@@ -367,10 +367,13 @@ class Config:
     # código. Ver motor/clasificador.py::debe_crear_identidad.
     autoenroll_new: bool = False   # RF_AUTOENROLL_NEW
 
-    # --- pesos-prior (SOLO desempate/reporte; la decisión usa autoridad/veto) ---
-    w_cara: float = 0.70                # peso-prior capa cara (L1a)
-    w_torso: float = 0.10               # peso-prior capa torso/ropa (L1b, apoyo)
-    w_llm: float = 0.10                 # peso-prior capas LLM (L2 vlm_local + L3 openai)
+    # --- pesos-prior (contrato de fusión; ver docs/specs/08) ---
+    # w_i = c_i * p_i ; S = Σ(w_i*s_i)/Σ(w_i). La señal no disponible queda
+    # fuera y su peso se redistribuye solo. La decisión situacional usa estos
+    # pesos para el helper de fusión/reporte y para la rama sin cara (F7).
+    w_cara: float = 0.60                # peso-prior capa cara (L1a)
+    w_torso: float = 0.15               # peso-prior capa torso/ropa (L1b, apoyo)
+    w_llm: float = 0.25                 # peso-prior capas LLM (L2 vlm_local + L3 openai)
     perfil_w: float = 0.60              # peso de la cara pose-consciente (perfil)
     silueta_w: float = 0.30             # peso de la silueta geométrica (acuerdo perfil)
     face_conf_secure_floor: float = 0.60  # (legacy) suelo de confianza para c_cara
@@ -398,7 +401,7 @@ class Config:
     vlm_enabled: bool = False
     vlm_base_url: str = "http://localhost:11434"
     vlm_model: str = "qwen2.5vl:3b"
-    vlm_num_ctx: int = 4096             # mínimo útil: 2 imgs (384px) + prompt ≈ 900 tokens
+    vlm_num_ctx: int = 4096             # mínimo contractual: 2 imgs + prompt
     vlm_num_gpu: int = 0
     vlm_timeout_s: float = 90.0         # CPU compartida y bajo carga: margen amplio
     vlm_keep_alive_s: float = 300.0     # descarga el modelo tras N s sin peticiones
@@ -473,7 +476,10 @@ class Config:
         cfg.llm_daily_budget = get_int(ruta, "RF_LLM_DAILY_BUDGET", cfg.llm_daily_budget)
         cfg.vlm_base_url = get(ruta, "RF_VLM_BASE_URL", cfg.vlm_base_url).rstrip("/")
         cfg.vlm_model = get(ruta, "RF_VLM_MODEL", cfg.vlm_model)
-        cfg.vlm_num_ctx = get_int(ruta, "RF_VLM_NUM_CTX", cfg.vlm_num_ctx)
+        # El encoder de visión de qwen2.5vl:3b genera >=1024 tokens/imagen; con
+        # 2 imágenes + prompt un contexto menor pierde la comparación. El
+        # contrato exige 4096 como SUELO (no se puede bajar por .env).
+        cfg.vlm_num_ctx = max(4096, get_int(ruta, "RF_VLM_NUM_CTX", cfg.vlm_num_ctx))
         cfg.vlm_num_gpu = get_int(ruta, "RF_VLM_NUM_GPU", cfg.vlm_num_gpu)
         cfg.vlm_timeout_s = get_float(ruta, "RF_VLM_TIMEOUT_S", cfg.vlm_timeout_s)
         cfg.vlm_keep_alive_s = get_float(ruta, "RF_VLM_KEEP_ALIVE_S", cfg.vlm_keep_alive_s)
@@ -570,6 +576,9 @@ class Config:
         cfg.silueta_enabled = get_bool(ruta, "RF_SILUETA_ENABLED", cfg.silueta_enabled)
         cfg.silueta_confirm_enabled = get_bool(ruta, "RF_SILUETA_CONFIRM", cfg.silueta_confirm_enabled)
         cfg.perfil_layer_enabled = get_bool(ruta, "RF_PERFIL_LAYER_ENABLED", cfg.perfil_layer_enabled)
+        # F2: matching pose-consciente. Se mantiene ON por defecto (decisión
+        # documentada en docs/specs/12); el flag permite desactivarlo sin código.
+        cfg.zones_enabled = get_bool(ruta, "RF_ZONES_ENABLED", cfg.zones_enabled)
         cfg.vlm_enabled = get_bool(ruta, "RF_VLM_ENABLED", cfg.vlm_enabled)
         cfg.openai_enabled = get_bool(ruta, "RF_OPENAI_ENABLED", cfg.openai_enabled)
         cfg.sync_tail_budget_ms = get_int(ruta, "RF_SYNC_TAIL_BUDGET_MS", cfg.sync_tail_budget_ms)
@@ -618,6 +627,11 @@ class Config:
             # Invariante G2 reaplicado tras el override de escala.
             cfg.secure_threshold = max(cfg.secure_threshold, cfg.match_threshold + 0.03)
         cfg.calib_apply = get_bool(ruta, "RF_CALIB_APPLY", cfg.calib_apply)
+        # F3: instrumentación/calibración. ON por defecto (docs/specs/12); no
+        # altera la ruta de decisión, solo registra feedback y re-pondera pesos.
+        cfg.feedback_enabled = get_bool(ruta, "RF_FEEDBACK_ENABLED", cfg.feedback_enabled)
+        cfg.calibration_enabled = get_bool(
+            ruta, "RF_CALIBRATION_ENABLED", cfg.calibration_enabled)
         # Enrolamiento: umbral de nitidez de las caras del registro (ajustable sin código).
         cfg.enrollment_min_sharpness = get_float(ruta, "RF_ENROLL_MIN_SHARPNESS", cfg.enrollment_min_sharpness)
         return cfg

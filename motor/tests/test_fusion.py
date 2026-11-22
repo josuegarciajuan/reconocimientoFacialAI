@@ -25,7 +25,7 @@ def _cfg(**kw):
                 secure_threshold=0.40, match_threshold=0.30, margin=0.03,
                 gray_low=0.28, gray_high=0.42, veto_conf=0.90,
                 llm_min_conf=0.85, silueta_min_score=0.50,
-                min_sharpness=55.0, w_cara=0.70, w_torso=0.10, w_llm=0.10)
+                min_sharpness=55.0, w_cara=0.60, w_torso=0.15, w_llm=0.25)
     base.update(kw)
     return Config(**base)
 

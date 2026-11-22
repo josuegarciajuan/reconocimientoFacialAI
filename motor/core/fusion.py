@@ -67,10 +67,15 @@ class CascadeContext:
 
 
 def fuse(layers: dict[str, LayerScore], weights: dict[str, float]) -> tuple[float, float]:
-    """Fusión ponderada (helper de desempate/reporte): (S, confianza agregada).
+    """Fusión ponderada (contrato Spec 08): (S, confianza agregada).
 
-    S = Σ(c_i*p_i*s_i) / Σ(c_i*p_i). Capa sin señal (available=False o c=0)
-    queda fuera y su peso se redistribuye automáticamente.
+    w_i = c_i * p_i  ;  S = Σ(w_i*s_i) / Σ(w_i)
+    Pesos-prior del contrato: cara=0.60, torso=0.15, LLM=0.25 (VLM + OpenAI).
+
+    Una capa SIN señal (available=False, c=0 o sin peso-prior) queda fuera del
+    numerador y del denominador: su peso se redistribuye automáticamente. Si
+    no queda ninguna señal válida se devuelve (0.0, 0.0) de forma explícita,
+    nunca una identidad por defecto ni una división por cero.
     """
     num = 0.0
     den = 0.0
