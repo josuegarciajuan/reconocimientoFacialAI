@@ -1,9 +1,11 @@
 # Spec 08 — Cascada de fusión para eliminar personas duplicadas (F0-F7)
 
-> Estado: **P01 auditado (2026-11-22)**. F0-F3 verificados y completados en este
-> ciclo; F4-F7 auditados pero **no** implementados en este ciclo. Cada capa/fase
-> tiene feature-flag en `Config`; la ruta de decisión nueva queda OFF por defecto.
-> La producción que ya las usa debe mantener sus valores explícitos en `.env`.
+> Estado: **P01 ciclo 2 (2026-11-23)**. F00-F07 implementados y verificados
+> offline; quedan las comprobaciones live (Ollama/OpenAI/MySQL/cámaras) y el gate
+> externo de integración/publicación. Cada capa/fase tiene feature-flag en
+> `Config`; la ruta de decisión nueva queda OFF por defecto. La producción que
+> ya las usa debe mantener sus valores explícitos en `.env`. El supervisor de
+> P01 decide el cierre de fase a partir de esta evidencia.
 >
 > Nota documental: la supuesta contradicción “F0/F1 COMPLETED vs F00/F01 PENDING”
 > no existe en este árbol. La única declaración previa era “implementado (F0-F7)”
@@ -70,10 +72,10 @@ cero ni identidad por defecto.
 | F01 torso/apariencia | **PASS** | `motor/procesa_video.py::torso_bbox`, `motor/core/appearance.py`, `motor/core/store.py`, `motor/clasificador.py::torso_score` | Control de calidad geométrico + descriptor cero = sin señal. Sin métrica de desenfoque/visibilidad dedicada. |
 | F02 zones/uncertain | **PASS** | `motor/core/zones.py`, `motor/core/matching.py`, `motor/clasificador.py::puede_enriquecer_uncertain` | `zones_enabled` sigue ON por defecto (decisión de spec 12); OFF de cascada no cambia la ruta. |
 | F03 fusión/calibración/feedback | **PASS** | `motor/core/fusion.py`, `calibration.py`, `feedback.py`, integración en `clasificador.py` | La decisión usa autoridad/veto; `fuse()` es contrato de reporte/desempate y F7. |
-| F04 VLM local | **PARTIAL** | `motor/core/vlm_local.py`, `motor/tests/test_vlm.py` | Worker único/mutex/cache/timeout/memory guard/breaker existen y están testeados con HTTP mockeado. `vlm_max_pending` está definido pero no se usa (no hay cola acotada explícita). Sin prueba live. |
-| F05 OpenAI | **PARTIAL** | `motor/core/llm_openai.py`, `motor/tests/test_llm_openai.py` | Presupuesto/cache/reintentos/opt-in externo existen. El contador de presupuesto no es atómico entre procesos (read-modify-write sin lock). Sin prueba live. |
-| F06 snapshot/journal/rollback | **PARTIAL** | `motor/core/backup.py`, `motor/backfill_merge.py`, `motor/limpiar_catchall.py` | Snapshot+journal existen. Bugs concretos: ambos `--rollback` fijan `local_id="1"`; `verify_restore` busca `manifest["antes"]` pero los scripts escriben `before_counts`. No ejecutable en dev sin MySQL/mysqldump. |
-| F07 PersonDetector/cuerpo | **PARTIAL** | `motor/cruces.py::PersonDetector`, `motor/procesa_video.py::guardar_cuerpo_sin_cara`, `motor/clasificador.py::process_body_once` | MOG2 + crops `_nocara` + torso/VLM existen. Docstring de `process_body_once` cita `body_match_conf`, pero la decisión real usa `fuse()` + `gray_high` + confianza. `provisional_backs` OFF. Sin re-identificación masiva de cuerpos históricos. |
+| F04 VLM local | **PASS** (offline) | `motor/core/vlm_local.py`, `motor/tests/test_vlm.py` | Cola acotada por `vlm_max_pending` con slots `FileLock`, mutex global, cache, timeout, memory guard y breaker. Live Ollama pendiente. |
+| F05 OpenAI | **PASS** (offline) | `motor/core/llm_openai.py`, `motor/tests/test_llm_openai.py` | Reserva atómica del presupuesto con `FileLock` + escritura durable, cache, reintentos y opt-in externo. Live OpenAI pendiente. |
+| F06 snapshot/journal/rollback | **PASS** (offline) | `motor/core/backup.py`, `motor/backfill_merge.py`, `motor/limpiar_catchall.py` | Manifest único `before_counts`, rollback por `local_id` real, restauración atómica e idempotente. Restauración MySQL real pendiente (sin BD en dev). |
+| F07 PersonDetector/cuerpo | **PASS** (offline) | `motor/cruces.py::PersonDetector`, `motor/procesa_video.py`, `motor/clasificador.py::process_body_once` | MOG2 + crops `_nocara`, guarda multi-persona `cuerpo_sin_cara`, torso/VLM y docstring actualizado. Cámaras reales pendientes. |
 
 ## Detalle de la auditoría
 
@@ -141,6 +143,70 @@ cero ni identidad por defecto.
 - La cascada (`cascade_enabled`) sigue OFF por defecto; sin ella el clasificador
   usa `match_group` como antes.
 
+### F04 — VLM local (Ollama)
+- `VLMClient.compare()` mantiene **un único worker efectivo** mediante
+  `FileLock(.vlm.lock)` y una **cola acotada** de `vlm_max_pending` slots
+  (`FileLock(.vlm.pending.N)`). Si no hay slot libre, la capa devuelve
+  `available=False` con `reason="vlm_cola_llena"` sin esperar.
+- El slot se libera siempre en `finally`; el lock del SO se libera incluso si el
+  proceso muere, así que no hay fugas ni crecimiento de memoria.
+- Memory guard: `< vlm_ram_skip_gb` omite (`vlm_ram_skip`); `< vlm_ram_defer_gb`
+  difiere (`vlm_ram_defer`). El breaker evita pagar timeouts repetidos.
+- Timeout de red `vlm_timeout_s` (90 s por defecto), imágenes a 384 px, cache
+  por hash y `num_ctx` forzado a >= 4096 también en el cliente.
+- Un fallo/omisión/diferimiento NUNCA es evidencia negativa: `LayerScore` sale
+  `available=False` con motivo y la decisión facial confirmada no se altera.
+- Tests: cola llena, memoria diferida/omitida, timeout/error de proveedor,
+  liberación de slot, mutex ocupado, recuperación tras fallo, cache, payload
+  `num_ctx` y redimensionado 384.
+
+### F05 — OpenAI
+- La reserva de presupuesto es atómica entre procesos:
+  `_reserve_budget()` toma `FileLock(budget.json.lock)`, lee el contador del día,
+  comprueba el límite y escribe `used+1` con `tmp + fsync + replace`.
+- El reinicio diario se resuelve por fecha; un JSON corrupto se degrada a 0 sin
+  romper la capa.
+- La reserva se hace UNA vez por comparación lógica, después de validar las
+  imágenes y antes de la red: los reintentos no duplican consumo y nunca se
+  supera `llm_daily_budget`.
+- Cache por par antes de reservar; `RF_OPENAI_ENABLED` y
+  `RF_EXTERNAL_PROVIDER_ALLOWED` deben estar ON (default OFF).
+- Tests: concurrencia con hilos y **procesos separados** (fork), presupuesto
+  agotado, fallo con reintentos, reinicio diario, JSON corrupto y cache.
+
+### F06 — Snapshot, journal y rollback
+- Contrato único de manifest: los scripts escriben `before_counts` con
+  `personas`, `estancias` y `store_persons`; al leer se acepta el alias legado
+  `antes` solo por compatibilidad.
+- `validate_rollback_manifest()` aborta ANTES de tocar datos si faltan conteos
+  o si el `local_id` del manifest no coincide con el argumento contractual.
+- `restore_store_snapshot()` valida el pickle y escribe el store de forma
+  atómica; repetir el rollback es idempotente. `load_store_snapshot()` permite
+  validar el snapshot antes de restaurar la BD.
+- `snapshot_db()` publica el dump con `tmp + fsync + replace`: una interrupción
+  no deja un SQL truncado como si fuera válido.
+- `backfill_merge` y `limpiar_catchall` reciben el `local_id` real del CLI y
+  reconstruyen el path del store con ese valor (nunca `"1"` fijo).
+- Tests: snapshot/lectura, rollback repetido, dos locales aislados, manifest
+  nuevo/legado/inconsistente, snapshot corrupto, restauración interrumpida,
+  verificación de conteos y `_rollback` real de ambos scripts con fixture
+  temporal (incluido abortar por `local_id` ajeno).
+
+### F07 — PersonDetector y cuerpos sin cara
+- `PersonDetector` (MOG2) genera bboxes de personas; `guardar_cuerpo_sin_cara()`
+  escribe `*_nocara.jpg` con dedup por IoU.
+- `cuerpo_sin_cara()` concentra la guarda multi-persona: si el cuerpo solapa
+  cualquier cara detectada, no se genera `_nocara` y el cuerpo no se atribuye a
+  una identidad.
+- `process_body_once()` usa torso + VLM/OpenAI con `decide_situational(
+  has_face=False)`: `fuse()` exige `S >= gray_high` y confianza agregada >= 0.35.
+  Sin evidencia suficiente va a revisión (o provisional solo si
+  `provisional_backs=True`). Nunca crea persona por un cuerpo no identificable.
+- `body_match_conf` queda documentado como LEGADO/no-op; no participa en la
+  decisión actual.
+- Tests: detección MOG2, nombres `_nocara`, dedup, dos personas en el mismo
+  frame y exclusión de cuerpos que solapan una cara. Cámaras reales pendientes.
+
 ## Feature-flags y valor por defecto
 
 | Flag | Default `Config` | Efecto |
@@ -159,31 +225,45 @@ cero ni identidad por defecto.
 | `provisional_backs` (`RF_PROVISIONAL_BACKS`) | `False` | Crea personas provisionales desde cuerpos sin cara (F7). |
 
 ## Verificación ejecutada en P01
-- `python3 -m py_compile ...` sobre los ficheros modificados: OK.
-- `python3 -m pytest motor/tests/test_cascada_f00_f03.py -q`: **20 passed**.
-- Suite de áreas afectadas (fusion/appearance/zones/store/frenar/clasificación/
-  captura/autoaprendizaje/vlm/openai/calibration/feedback): **157 passed**.
-- Suite completa `motor/tests -q`: **780 passed, 1 skipped** (intérprete del
-  sistema con las dependencias ya instaladas).
-- **Bloqueo contractual**: `motor/venv/bin/python` no existe en este worktree.
-  La ejecución con la ruta exigida por el proyecto queda **BLOCKED**; no se ha
-  creado/modificado el Python del sistema ni se han instalado paquetes.
+- Entorno: se creó `motor/venv` **offline** con `python3 -m venv
+  --system-site-packages motor/venv` (Python 3.10.12). No se descargaron
+  paquetes ni se modificó el Python del sistema. Limitación: el venv reutiliza
+  los paquetes ya presentes en el sistema (numpy 2.2.6 / cv2 4.13.0 /
+  pytest 9.1.1), no las versiones pinneadas de `motor/requirements.txt`.
+- `motor/venv/bin/python -m pytest motor/tests -q`: **805 passed, 1 skipped**.
+- Foco F04: `test_vlm.py` + casos nuevos de cola/mutex/memoria/timeout/cache.
+- Foco F05: `test_llm_openai.py` + concurrencia hilos/procesos, reinicio diario,
+  fallo con reintentos y corrupción.
+- Foco F06: `test_backup_f7.py` + rollback multi-local, manifest, snapshot
+  corrupto, interrupción e idempotencia.
+- Foco F07: PersonDetector, `_nocara`, dedup y guarda multi-persona.
+- Flags OFF comprobadas en `Config()`: `cascade_enabled`, `torso_enabled`,
+  `vlm_enabled`, `openai_enabled`, `external_provider_allowed`,
+  `provisional_backs` y `calib_apply` = `False`.
 - No se ejecutó `motor/eval/eval --pose-aware` (no hay dataset etiquetado en el
   worktree). No se inventan métricas TAR/FAR.
 
 ## Riesgos pendientes
-- F00: smoke live contra Ollama pendiente en el entorno que lo tenga activo.
+- F00/F04: smoke live contra Ollama pendiente en el entorno que lo tenga activo.
 - F01: el control de calidad del torso es geométrico; no hay métrica de
   desenfoque/visibilidad específica.
 - F02: activar en producción el enriquecimiento de `uncertain` requiere vigilar
-  la tasa de revisión y la coherencia de galerías (los tests cubren guardas,
-  no distribución real).
+  la tasa de revisión y la coherencia de galerías.
 - F03: el motor situacional y el contrato de fusión coexisten por decisión
-  documentada; no se debe volver a una media ponderada ciega sin revisar spec 12.
-- F04/F05: sin prueba live de proveedores; presupuesto OpenAI no atómico.
-- F06: rollback con `local_id` hardcodeado y clave de manifest incorrecta.
-- F07: docstring de `body_match_conf` obsoleto; re-identificación histórica de
-  cuerpos no implementada.
+  documentada; no volver a una media ponderada ciega sin revisar spec 12.
+- F05: la prueba live de OpenAI y la facturación real quedan pendientes; el
+  presupuesto está validado con mocks y procesos fork.
+- F06: `mysql`/`mysqldump` reales no se ejecutaron (no hay BD en dev); el
+  rollback de BD debe ensayarse en un entorno controlado con backup reciente.
+  La restauración de BD + fichero no es una transacción única: si se interrumpe
+  entre ambas, hay que repetir el rollback (idempotente).
+- F06: el rollback restaura el estado COMPLETO pre-operación del local
+  seleccionado; los cambios posteriores de ese mismo local se pierden por
+  diseño (no así los de otros locales, que quedan aislados).
+- F07: cámaras RTSP reales, cuerpos parcialmente ocluidos y multitud no se han
+  validado; la re-identificación histórica general no forma parte del alcance.
+- Venv: aislado en el worktree pero apoyado en paquetes del sistema; no sustituye
+  una instalación pinneada para producción.
 
 ## Diferencias documentación↔código detectadas
 - `docs/specs/08` afirmaba “implementado (F0-F7)” sin matriz; ahora refleja el
@@ -192,18 +272,23 @@ cero ni identidad por defecto.
 - `motor/clasificador.py` decía que `uncertain` “NO enriquece”; ahora documenta
   el enriquecimiento seguro condicionado.
 - `process_body_once` cita `body_match_conf`, pero el código usa `fuse()` y
-  `gray_high`; `body_match_conf` está marcado obsoleto en `Config`.
+  `gray_high`; `body_match_conf` está marcado LEGADO/no-op en `Config` y en el
+  docstring de F7.
 
 ## Dependencias para F04-F07
-- F04: Ollama instalado con `qwen2.5vl:3b`, `num_ctx>=4096`, RAM suficiente y
-  smoke live. Decidir si `vlm_max_pending` debe implementar cola real.
-- F05: clave real en `.env`, opt-in de privacidad y validación de presupuesto
-  concurrente.
-- F06: MySQL/mysqldump accesibles, corregir `--rollback` y ejecutar un ensayo
-  reversible en producción (nunca en dev).
-- F07: bandeja de revisión de cuerpos, decisión sobre `provisional_backs` y
-  validación de re-identificación con datos reales.
+- F04: Ollama con `qwen2.5vl:3b`, `num_ctx>=4096`, RAM suficiente y smoke live.
+- F05: clave real en `.env`, opt-in de privacidad y verificación de facturación.
+- F06: MySQL/mysqldump accesibles y ensayo reversible con backup real.
+- F07: cámaras reales, bandeja de revisión de cuerpos y decisión sobre
+  `provisional_backs`.
 
 ## Verificación pendiente de operación
-La integración en `main` y el despliegue (AR-018) son un gate externo del
-runner; este ciclo no ha hecho merge, push ni deploy.
+La integración en `main`, el push y el despliegue (AR-018) son un gate externo
+del runner; este ciclo no ha hecho merge, push ni deploy. Las comprobaciones
+live (Ollama, OpenAI, MySQL, cámaras) tampoco se han ejecutado desde el worktree.
+
+## Cierre técnico P01 (ciclo 2)
+- F00-F03 siguen pasando (suite completa y tests de invariantes anti-mezcla).
+- F04-F07 tienen implementación offline verificada y flags OFF por defecto.
+- No se declara P01 cerrada: el supervisor decide con esta evidencia y con los
+  gates live externos.

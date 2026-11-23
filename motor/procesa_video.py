@@ -286,6 +286,16 @@ def guardar_cuerpo_sin_cara(ruta: str, local_id: str, camara_id: str, fichero: s
     return True
 
 
+def cuerpo_sin_cara(bbox, faces) -> bool:
+    """F7: ¿el bbox de persona NO contiene/solapa ninguna cara detectada?
+
+    Función pura para la guarda de seguridad multi-persona: si el cuerpo
+    solapa CUALQUIER cara, no se genera `_nocara` (evita asociar a una persona
+    el cuerpo de otra o exponer un rostro como crop de cuerpo).
+    """
+    return not any(bbox_overlap(bbox, tuple(f.bbox)) for f in faces)
+
+
 def _detect_faces(frame, cfg: Config) -> list:
     """Detección de caras del frame; en DOS NIVELES (P3) hace una pasada barata.
 
@@ -391,7 +401,7 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
 
             # F7: personas SIN cara (de espaldas) -> crop de cuerpo
             for bb in persona_det.process(frame):
-                tiene_cara = any(bbox_overlap(bb, tuple(f.bbox)) for f in faces)
+                tiene_cara = not cuerpo_sin_cara(bb, faces)
                 if collector is not None:
                     try:
                         collector.on_body(bb, frame_idx, ts, tiene_cara)

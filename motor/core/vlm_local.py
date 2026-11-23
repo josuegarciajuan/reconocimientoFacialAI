@@ -24,10 +24,11 @@ import hashlib
 import json
 import os
 import time
+from contextlib import contextmanager
 
 import cv2
 import requests
-from filelock import FileLock
+from filelock import FileLock, Timeout as FileLockTimeout
 
 from .config import Config
 from .matching import LayerScore
@@ -35,10 +36,38 @@ from .prompts import SYSTEM_PROMPT, USER_PROMPT, map_to_layer, validate_identity
 from .attributes import ATTRIBUTES_PROMPT, parse_attributes_response
 
 LOCK_TIMEOUT_S = 5.0
+PENDING_LOCK_TIMEOUT_S = 0.0
 VLM_IMG_MAX_SIDE = 384
 VLM_IMG_JPEG_QUALITY = 85
 # Nombre del fichero de estado del circuit breaker dentro del cache dir VLM.
 _BREAKER_FILE = ".breaker.json"
+
+
+@contextmanager
+def _pending_slot(cache_dir: str, max_pending: int):
+    """Reserva UN slot de la cola VLM acotada, entre procesos.
+
+    Implementación con N `FileLock` (un fichero por slot) en vez de un contador
+    JSON: el lock es atómico, no se corrompe y el SO lo libera si el proceso
+    muere, así que no hay fugas ni crecimiento ilimitado. Si todos los slots
+    están ocupados se cede `False` inmediatamente (degradación, nunca espera).
+    """
+    n = max(1, int(max_pending or 1))
+    for i in range(n):
+        lock = FileLock(os.path.join(cache_dir, f".vlm.pending.{i}"))
+        try:
+            lock.acquire(timeout=PENDING_LOCK_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — sin slot disponible/IO: degradar
+            continue
+        try:
+            yield True
+        finally:
+            try:
+                lock.release()
+            except OSError:
+                pass
+        return
+    yield False
 
 
 def _breaker_read(cache_dir: str) -> dict:
@@ -132,40 +161,47 @@ class VLMClient:
     def compare(self, img_a: str, img_b: str) -> LayerScore:
         """Compara dos imágenes de la persona candidata. Nunca bloquea el flujo."""
         if not self.cfg.vlm_enabled:
-            return LayerScore(available=False)
+            return LayerScore(available=False, reason="vlm_disabled")
         key = _pair_key(img_a, img_b)
         cached = self._read_cache(key)
-        if cached is not None:
+        if isinstance(cached, dict) and "s" in cached and "c" in cached:
             return LayerScore(score=cached["s"], confidence=cached["c"], available=True)
 
         # CIRCUIT BREAKER: worker caído -> degradar YA, sin gastar vlm_timeout_s.
         if breaker_open(self.cache_dir):
-            return LayerScore(available=False)
+            return LayerScore(available=False, reason="vlm_breaker")
 
         # MEMORY GUARD
         free = _mem_free_gb()
         if free < self.cfg.vlm_ram_skip_gb:
-            return LayerScore(available=False)          # omitir
+            return LayerScore(available=False, reason="vlm_ram_skip")
         if free < self.cfg.vlm_ram_defer_gb:
-            return LayerScore(available=False)          # diferir (siguiente pasada)
+            return LayerScore(available=False, reason="vlm_ram_defer")
 
-        # MUTEX GLOBAL: solo 1 llamada VLM en curso (entre todos los daemons)
-        lock_path = os.path.join(self.cache_dir, ".vlm.lock")
-        try:
-            with FileLock(lock_path, timeout=LOCK_TIMEOUT_S):
-                result = self._call(img_a, img_b)
-        except TimeoutError:
-            return LayerScore(available=False)          # cola llena: degradar
-        except Exception:  # noqa: BLE001 — red/worker caído/colgado: degradar
-            breaker_note_failure(self.cache_dir, self.cfg.vlm_breaker_fails,
-                                 self.cfg.vlm_breaker_cooldown_s)
-            return LayerScore(available=False)
+        # COLA ACOTADA + MUTEX GLOBAL: como máximo `vlm_max_pending` peticiones
+        # pendientes (esperando o en curso) entre todos los daemons, y solo UNA
+        # llamada HTTP simultánea al worker Ollama.
+        max_pending = int(getattr(self.cfg, "vlm_max_pending", 1) or 1)
+        with _pending_slot(self.cache_dir, max_pending) as has_slot:
+            if not has_slot:
+                return LayerScore(available=False, reason="vlm_cola_llena")
+            lock_path = os.path.join(self.cache_dir, ".vlm.lock")
+            try:
+                with FileLock(lock_path, timeout=LOCK_TIMEOUT_S):
+                    result = self._call(img_a, img_b)
+                    s, c = map_to_layer(result)
+            except FileLockTimeout:
+                return LayerScore(available=False, reason="vlm_ocupado")
+            except Exception:  # noqa: BLE001 — red/worker caído/colgado: degradar
+                breaker_note_failure(self.cache_dir, self.cfg.vlm_breaker_fails,
+                                     self.cfg.vlm_breaker_cooldown_s)
+                return LayerScore(available=False, reason="vlm_error")
 
         breaker_note_success(self.cache_dir)
-        s, c = map_to_layer(result)
         if c > 0:
             self._write_cache(key, s, c)
-        return LayerScore(score=s, confidence=c, available=c > 0.0)
+        return LayerScore(score=s, confidence=c, available=c > 0.0,
+                          reason="" if c > 0 else "vlm_sin_senal")
 
     def healthcheck(self) -> bool:
         """Chat mínimo con timeout corto; al fallar abre el circuit breaker.
@@ -178,14 +214,19 @@ class VLMClient:
             return False
         url = f"{self.cfg.vlm_base_url}/api/chat"
         try:
-            r = requests.post(url, json={
-                "model": self.cfg.vlm_model,
-                "messages": [{"role": "user", "content": "ping"}],
-                "stream": False,
-                "options": {"num_predict": 1},
-                "keep_alive": self.cfg.vlm_keep_alive_s,
-            }, timeout=self.cfg.vlm_health_timeout_s)
-            r.raise_for_status()
+            with FileLock(os.path.join(self.cache_dir, ".vlm.lock"),
+                          timeout=LOCK_TIMEOUT_S):
+                r = requests.post(url, json={
+                    "model": self.cfg.vlm_model,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "stream": False,
+                    "options": {"num_predict": 1},
+                    "keep_alive": self.cfg.vlm_keep_alive_s,
+                }, timeout=self.cfg.vlm_health_timeout_s)
+                r.raise_for_status()
+        except FileLockTimeout:
+            # Mutex ocupado (otra consulta en curso): no es un fallo del worker.
+            return False
         except Exception:  # noqa: BLE001
             breaker_note_failure(self.cache_dir, self.cfg.vlm_breaker_fails,
                                  self.cfg.vlm_breaker_cooldown_s)
@@ -194,6 +235,7 @@ class VLMClient:
         return True
 
     def _call(self, img_a: str, img_b: str) -> dict:
+        num_ctx = max(4096, int(getattr(self.cfg, "vlm_num_ctx", 4096) or 4096))
         payload = {
             "model": self.cfg.vlm_model,
             "messages": [
@@ -201,7 +243,7 @@ class VLMClient:
                 {"role": "user", "content": USER_PROMPT, "images": [_b64(img_a), _b64(img_b)]},
             ],
             "stream": False,
-            "options": {"num_ctx": self.cfg.vlm_num_ctx, "num_gpu": self.cfg.vlm_num_gpu},
+            "options": {"num_ctx": num_ctx, "num_gpu": self.cfg.vlm_num_gpu},
             "keep_alive": self.cfg.vlm_keep_alive_s,
         }
         r = requests.post(self.url, json=payload, timeout=self.cfg.vlm_timeout_s)
@@ -222,12 +264,13 @@ class VLMClient:
             return None
         if breaker_open(self.cache_dir):
             return None
+        num_ctx = max(4096, int(getattr(self.cfg, "vlm_num_ctx", 4096) or 4096))
         try:
             with FileLock(os.path.join(self.cache_dir, ".vlm.lock"), timeout=LOCK_TIMEOUT_S):
                 r = requests.post(self.url, json={"model": self.cfg.vlm_model,
                     "messages": [{"role": "user", "content": ATTRIBUTES_PROMPT,
                                   "images": [_b64(image)]}], "stream": False,
-                    "options": {"num_ctx": self.cfg.vlm_num_ctx, "num_gpu": self.cfg.vlm_num_gpu}},
+                    "options": {"num_ctx": num_ctx, "num_gpu": self.cfg.vlm_num_gpu}},
                     timeout=self.cfg.vlm_timeout_s)
                 r.raise_for_status()
                 out = parse_attributes_response(r.json()["message"]["content"])

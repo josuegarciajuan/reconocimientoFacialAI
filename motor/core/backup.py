@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import subprocess
 import time
 
@@ -25,6 +26,13 @@ from filelock import FileLock
 
 from .env import load_env
 from .diskguard import check as disk_check
+
+
+# Contrato de manifest: los scripts escriben `before_counts`. Se acepta el
+# alias legado `antes` SOLO al leer, para rollbacks de snapshots anteriores.
+MANIFEST_BEFORE_KEY = "before_counts"
+MANIFEST_LEGACY_BEFORE_KEY = "antes"
+_COUNT_KEYS = ("personas", "estancias", "store_persons")
 
 
 # ---------------------------------------------------------------------------
@@ -55,11 +63,17 @@ def snapshot_db(ruta: str, out_dir: str) -> str:
     """Dump restaurable (--add-drop-table) de las 3 tablas de identidad."""
     d = _db_env(ruta)
     path = os.path.join(out_dir, "db_snapshot.sql")
+    tmp = path + ".tmp"
     cmd = ["mysqldump", "-u", d["user"], "-p" + d["pass"], "-h", d["host"],
            "--no-tablespaces", "--add-drop-table", "--single-transaction",
            d["name"], "personas", "estancias", "fotos"]
-    with open(path, "w") as fh:
+    # Escribir a temporal y publicar solo si mysqldump termina bien: una
+    # interrupción no deja un db_snapshot.sql truncado como si fuera válido.
+    with open(tmp, "w") as fh:
         subprocess.run(cmd, stdout=fh, check=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
     return path
 
 
@@ -132,22 +146,102 @@ def new_backup_dir(ruta: str, op: str) -> str:
 
 
 def write_manifest(out_dir: str, **meta) -> None:
-    with open(os.path.join(out_dir, "manifest.json"), "w") as fh:
-        json.dump({"ts": time.time(), **meta}, fh, indent=2, default=str)
+    raw = json.dumps({"ts": time.time(), **meta}, indent=2, default=str).encode("utf-8")
+    atomic_write_bytes(os.path.join(out_dir, "manifest.json"), raw)
+
+
+def atomic_write_bytes(path: str, data: bytes) -> None:
+    """Escritura durable y atómica (tmp + fsync + replace)."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def expected_counts(manifest: dict) -> dict | None:
+    """Conteos pre-operación del manifest (contrato nuevo o alias legado)."""
+    if not isinstance(manifest, dict):
+        return None
+    for key in (MANIFEST_BEFORE_KEY, MANIFEST_LEGACY_BEFORE_KEY):
+        val = manifest.get(key)
+        if isinstance(val, dict):
+            out = {k: val.get(k) for k in _COUNT_KEYS}
+            if all(v is not None for v in out.values()):
+                return out
+    return None
+
+
+def validate_rollback_manifest(manifest: dict, local_id: str | int) -> dict:
+    """Valida el manifest antes de restaurar; devuelve los conteos esperados.
+
+    - El `local_id` del manifest, si existe, DEBE coincidir con el argumento
+      contractual. Así un rollback nunca restaura el store de otra instancia.
+    - Sin conteos pre-op verificables se aborta ANTES de tocar datos: un
+      rollback no verificable no se declara correcto.
+    """
+    expected = expected_counts(manifest)
+    if expected is None:
+        raise RuntimeError(
+            f"manifest inconsistente: falta {MANIFEST_BEFORE_KEY} "
+            f"(o legado {MANIFEST_LEGACY_BEFORE_KEY}) con "
+            f"{', '.join(_COUNT_KEYS)}")
+    manifest_local = manifest.get("local_id")
+    if manifest_local is not None and str(manifest_local) != str(local_id):
+        raise RuntimeError(
+            f"manifest de otro local: backup local_id={manifest_local!r} "
+            f"!= rollback local_id={local_id!r}")
+    return expected
+
+
+def counts_match(now: dict, expected: dict) -> bool:
+    """¿Coinciden los recuentos observados con los esperados? (función pura)."""
+    if not expected:
+        return False
+    return all(now.get(k) == expected.get(k) for k in _COUNT_KEYS)
+
+
+def load_store_snapshot(backup_path: str) -> dict:
+    """Lee y valida un snapshot de `face_enc_v2` sin escribir nada."""
+    if not os.path.exists(backup_path):
+        raise RuntimeError(f"snapshot no encontrado: {backup_path}")
+    with open(backup_path, "rb") as fh:
+        raw = fh.read()
+    try:
+        data = pickle.loads(raw)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"snapshot pickle inválido: {e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("persons"), dict):
+        raise RuntimeError("snapshot inválido: falta el diccionario 'persons'")
+    return data
+
+
+def restore_store_snapshot(store_path: str, backup_path: str) -> dict:
+    """Restaura `face_enc_v2` desde un snapshot, validando antes de escribir.
+
+    La escritura es atómica: si el snapshot está corrupto o es inválido se lanza
+    excepción SIN tocar el store actual. Repetir la restauración es idempotente.
+    """
+    data = load_store_snapshot(backup_path)
+    atomic_write_bytes(store_path, pickle.dumps(data))
+    return data
 
 
 def verify_restore(ruta: str, store, expected: dict, journal_entries: int) -> None:
     """Verifica recuentos BD/diccionario tras el rollback contra `expected`.
 
-    `expected` debe ser el estado PRE-op (manifest['antes']), no el estado
-    actual en el momento del rollback.
+    `expected` debe ser el estado PRE-op (`manifest['before_counts']`), no el
+    estado actual en el momento del rollback. Un manifest sin conteos es un
+    error, no un "rollback correcto".
     """
+    if not expected or any(expected.get(k) is None for k in _COUNT_KEYS):
+        raise RuntimeError("rollback no verificable: conteos pre-op incompletos")
     now = {"personas": count_personas(ruta),
            "estancias": count_estancias(ruta),
            "store_persons": len(store.persons())}
-    ok = (now["personas"] == expected.get("personas")
-          and now["estancias"] == expected.get("estancias")
-          and now["store_persons"] == expected.get("store_persons"))
+    ok = counts_match(now, expected)
     print(f"verificación rollback: {'OK' if ok else 'DIVERGENCIA'}")
     print(f"  esperado (pre-op): {expected}")
     print(f"  ahora            : {now}")
@@ -157,8 +251,7 @@ def verify_restore(ruta: str, store, expected: dict, journal_entries: int) -> No
 
 
 def load_manifest(out_dir: str) -> dict:
-    """Lee manifest.json del backup (metadatos + `antes`)."""
-    import json
+    """Lee manifest.json del backup (metadatos + `before_counts`)."""
     p = os.path.join(out_dir, "manifest.json")
     if not os.path.exists(p):
         return {}

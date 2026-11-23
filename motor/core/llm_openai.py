@@ -18,6 +18,7 @@ import os
 import time
 
 import requests
+from filelock import FileLock
 
 from .config import Config
 from .matching import LayerScore
@@ -40,7 +41,8 @@ class OpenAICompare:
     def _today(self) -> str:
         return time.strftime("%Y-%m-%d")
 
-    def _read_budget(self) -> int:
+    def _read_budget_unlocked(self) -> int:
+        """Lectura del presupuesto (el llamador debe tener el lock)."""
         try:
             with open(self.budget_file) as fh:
                 data = json.load(fh)
@@ -50,12 +52,39 @@ class OpenAICompare:
             pass
         return 0
 
-    def _spend(self) -> None:
-        used = self._read_budget() + 1
+    def _read_budget(self) -> int:
+        with FileLock(self.budget_file + ".lock"):
+            return self._read_budget_unlocked()
+
+    def _write_budget_unlocked(self, used: int) -> None:
+        """Escritura durable: tmp + fsync + replace atómico."""
+        os.makedirs(self.cache_dir, exist_ok=True)
         tmp = self.budget_file + ".tmp"
         with open(tmp, "w") as fh:
             json.dump({"date": self._today(), "used": used}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, self.budget_file)
+
+    def _spend(self) -> None:
+        """Consume una unidad (compatibilidad con tests/uso manual)."""
+        with FileLock(self.budget_file + ".lock"):
+            self._write_budget_unlocked(self._read_budget_unlocked() + 1)
+
+    def _reserve_budget(self) -> bool:
+        """Reserva atómica entre procesos. True si queda presupuesto.
+
+        El contador es un JSON protegido por FileLock y escrito de forma atómica.
+        La reserva se hace UNA vez por comparación lógica (no por reintento): si
+        la llamada falla, la reserva se conserva porque el proveedor pudo ser
+        invocado; lo importante es no superar nunca el límite diario.
+        """
+        with FileLock(self.budget_file + ".lock"):
+            used = self._read_budget_unlocked()
+            if used >= int(self.cfg.llm_daily_budget):
+                return False
+            self._write_budget_unlocked(used + 1)
+            return True
 
     def budget_remaining(self) -> int:
         return max(0, self.cfg.llm_daily_budget - self._read_budget())
@@ -86,28 +115,33 @@ class OpenAICompare:
 
     def compare(self, img_a: str, img_b: str) -> LayerScore:
         if not self.cfg.openai_enabled or not self.cfg.external_provider_allowed or not self.cfg.llm_api_key:
-            return LayerScore(available=False)
-        if self.budget_remaining() <= 0:
-            return LayerScore(available=False)          # presupuesto agotado: degradar
+            return LayerScore(available=False, reason="openai_disabled")
         key = _pair_key(img_a, img_b)
         cached = self._read_cache(key)
-        if cached is not None:
+        if isinstance(cached, dict) and "s" in cached and "c" in cached:
             return LayerScore(score=cached["s"], confidence=cached["c"], available=True)
 
         headers = {"Authorization": f"Bearer {self.cfg.llm_api_key}"}
-        payload = {
-            "model": self.cfg.llm_model,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": [
-                    {"type": "text", "text": USER_PROMPT},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_b64(img_a)}"}},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_b64(img_b)}"}},
-                ]},
-            ],
-            "max_tokens": 400,
-            "response_format": {"type": "json_object"},
-        }
+        try:
+            payload = {
+                "model": self.cfg.llm_model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": USER_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_b64(img_a)}"}},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_b64(img_b)}"}},
+                    ]},
+                ],
+                "max_tokens": 400,
+                "response_format": {"type": "json_object"},
+            }
+        except Exception:  # noqa: BLE001 — imagen local inválida: capa sin señal
+            return LayerScore(available=False, reason="openai_imagen_invalida")
+        # Reserva ANTES de la red, pero después de validar/encodificar las
+        # imágenes: un fallo local no consume presupuesto.
+        if not self._reserve_budget():
+            return LayerScore(available=False, reason="presupuesto_agotado")
         last_err: Exception | None = None
         for attempt in range(1 + self.cfg.openai_retries):
             try:
@@ -120,31 +154,32 @@ class OpenAICompare:
                     raise ValueError("invalid provider response")
                 s, c = map_to_layer(result)
                 if c > 0:
-                    self._spend()                        # solo se descuenta si aporta señal
                     self._write_cache(key, s, c)
                 return LayerScore(score=s, confidence=c, available=c > 0.0)
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 time.sleep(1.0 * (attempt + 1))
-        return LayerScore(available=False)
+        return LayerScore(available=False, reason="openai_error")
 
     def attributes(self, image: str) -> dict | None:
         """Extract only the versioned structured attribute contract."""
         if not self.cfg.attributes_enabled or not self.cfg.openai_enabled or not self.cfg.external_provider_allowed or not self.cfg.llm_api_key:
             return None
-        if self.budget_remaining() <= 0:
+        try:
+            b64 = _b64(image)
+        except Exception:  # noqa: BLE001 — fallo local: no consume presupuesto
+            return None
+        if not self._reserve_budget():
             return None
         try:
             r = requests.post(URL, headers={"Authorization": f"Bearer {self.cfg.llm_api_key}"},
                 json={"model": self.cfg.llm_model,
                       "messages": [{"role": "system", "content": ATTRIBUTES_PROMPT},
-                                   {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_b64(image)}"}}]}],
+                                   {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}],
                       "max_tokens": 180, "response_format": {"type": "json_object"}},
                 timeout=self.cfg.openai_timeout_s)
             r.raise_for_status()
             result = parse_attributes_response(r.json()["choices"][0]["message"]["content"])
-            if result is not None:
-                self._spend()
             return result
         except Exception:  # noqa: BLE001
             return None

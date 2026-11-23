@@ -1652,9 +1652,15 @@ def process_body_once(ruta: str, local_id: str, camara_id: str, cfg: Config,
                       store: FaceStore) -> int:
     """F7: procesa crops de CUERPO sin cara (`*_nocara.jpg` en <cam>_cuerpo/).
 
-    Solo torso (L1b) + VLM (L2): si identifican a la persona con confianza MUY
-    alta (>= cfg.body_match_conf) se asigna; si no, el crop va a revisión manual.
-    NUNCA se crea una persona nueva por un crop de espaldas no identificable.
+    Solo torso (L1b) + VLM (L2), sin capa facial. La decisión la toma
+    `fusion.decide_situational()` con `Situation(has_face=False)`:
+    `fuse()` combina torso/VLM/OpenAI y se asigna únicamente si
+    `S >= gray_high` y la confianza agregada >= 0.35. Si no, el crop va a
+    revisión manual (o a persona provisional solo con `provisional_backs`).
+
+    `cfg.body_match_conf` es LEGADO y NO participa en esta decisión; se conserva
+    por compatibilidad de configuración. NUNCA se crea una persona nueva por un
+    crop de espaldas no identificable en el flujo por defecto.
     """
     from motor.core.appearance import Appearance, layer_score, torso_descriptor
     from motor.core.feedback import FeedbackCollector
