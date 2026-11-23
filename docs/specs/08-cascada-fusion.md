@@ -1,11 +1,12 @@
 # Spec 08 — Cascada de fusión para eliminar personas duplicadas (F0-F7)
 
-> Estado: **P01 ciclo 2 (2026-11-23)**. F00-F07 implementados y verificados
-> offline; quedan las comprobaciones live (Ollama/OpenAI/MySQL/cámaras) y el gate
-> externo de integración/publicación. Cada capa/fase tiene feature-flag en
-> `Config`; la ruta de decisión nueva queda OFF por defecto. La producción que
-> ya las usa debe mantener sus valores explícitos en `.env`. El supervisor de
-> P01 decide el cierre de fase a partir de esta evidencia.
+> Estado: **P01 ciclo 4 (2026-11-23)**. F00-F07 implementados y verificados
+> offline; AR-009 (entorno aislado) regularizado. Quedan las comprobaciones live
+> (Ollama/OpenAI/MySQL/cámaras), TAR/FAR sin dataset y AR-018 bloqueado por falta
+> de operación declarada. Cada capa/fase tiene feature-flag en `Config`; la ruta
+> de decisión nueva queda OFF por defecto. La producción que ya las usa debe
+> mantener sus valores explícitos en `.env`. El supervisor de P01 decide el
+> cierre de fase a partir de esta evidencia.
 >
 > Nota documental: la supuesta contradicción “F0/F1 COMPLETED vs F00/F01 PENDING”
 > no existe en este árbol. La única declaración previa era “implementado (F0-F7)”
@@ -225,11 +226,18 @@ cero ni identidad por defecto.
 | `provisional_backs` (`RF_PROVISIONAL_BACKS`) | `False` | Crea personas provisionales desde cuerpos sin cara (F7). |
 
 ## Verificación ejecutada en P01
-- Entorno: se creó `motor/venv` **offline** con `python3 -m venv
-  --system-site-packages motor/venv` (Python 3.10.12). No se descargaron
-  paquetes ni se modificó el Python del sistema. Limitación: el venv reutiliza
-  los paquetes ya presentes en el sistema (numpy 2.2.6 / cv2 4.13.0 /
-  pytest 9.1.1), no las versiones pinneadas de `motor/requirements.txt`.
+- Entorno: `motor/venv` reconstruido **aislado** con
+  `python3 -m venv --clear motor/venv` (Python 3.10.12,
+  `include-system-site-packages = false`) e instalación de
+  `motor/requirements.txt` dentro del propio venv. No se modificó el Python del
+  sistema ni se instalaron paquetes globales.
+- Versiones principales: insightface 0.7.3, onnxruntime-openvino 1.16.0,
+  opencv-python-headless 4.9.0.80, numpy 1.26.4, scipy 1.11.4,
+  scikit-image 0.21.0, filelock 3.13.1, requests 2.31.0, pytest 7.4.4.
+- `pip check`: **No broken requirements found**.
+- Importaciones verificadas: `insightface`, `FaceAnalysis`, `cv2`, `numpy`,
+  `scipy`, `skimage`, `onnxruntime`; providers disponibles:
+  `OpenVINOExecutionProvider` y `CPUExecutionProvider`.
 - `motor/venv/bin/python -m pytest motor/tests -q`: **807 passed, 1 skipped**.
 - Foco F04: `test_vlm.py` + casos nuevos de cola/mutex/memoria/timeout/cache.
 - Foco F05: `test_llm_openai.py` + concurrencia hilos/procesos, reinicio diario,
@@ -262,8 +270,8 @@ cero ni identidad por defecto.
   diseño (no así los de otros locales, que quedan aislados).
 - F07: cámaras RTSP reales, cuerpos parcialmente ocluidos y multitud no se han
   validado; la re-identificación histórica general no forma parte del alcance.
-- Venv: aislado en el worktree pero apoyado en paquetes del sistema; no sustituye
-  una instalación pinneada para producción.
+- Venv: aislado y con las versiones pinneadas de `motor/requirements.txt`;
+  `torch` sigue siendo opcional (SR/GFPGAN degradan sin él).
 
 ## Diferencias documentación↔código detectadas
 - `docs/specs/08` afirmaba “implementado (F0-F7)” sin matriz; ahora refleja el
@@ -293,34 +301,38 @@ live (Ollama, OpenAI, MySQL, cámaras) tampoco se han ejecutado desde el worktre
 - No se declara P01 cerrada: el supervisor decide con esta evidencia y con los
   gates live externos.
 
-## Auditoría final P01 (ciclo 3, 2026-11-23)
+## Auditoría final P01 (ciclos 3-4, 2026-11-23)
 
 ### Dictamen
-**PARTIAL** — implementación y pruebas offline acreditadas; aislamiento Python
-completo, evaluación TAR/FAR, proveedores live, MySQL real y AR-018 no están
-acreditados. No se declara producción ni cierre de despliegue.
+**PARTIAL** — implementación, pruebas offline y aislamiento Python acreditados;
+evaluación TAR/FAR, proveedores live, MySQL real y AR-018 no están acreditados.
+No se declara producción ni cierre de despliegue.
 
 ### Clasificación independiente
 | Área | Estado | Evidencia / motivo |
 |---|---|---|
 | Implementación F00-F07 | **PASS** | Código auditado; flags OFF por defecto; contratos F00-F07 presentes. |
 | Tests unitarios/integración offline | **PASS** | Suite completa verde; guardas anti-mezcla y rollback con fixtures. |
-| Entorno Python aislado | **PARTIAL** | `motor/venv` existe (Python 3.10.12) pero `include-system-site-packages = true`; faltan paquetes pinneados (`insightface`, `scikit-image`, `opencv-python-headless`, etc.). |
-| Evaluación TAR/FAR | **NOT_VERIFIED** | `motor/eval/data` no existe (0 imágenes); además `insightface` no está instalado en el venv. |
+| Entorno Python aislado | **PASS** | `motor/venv` Python 3.10.12, `include-system-site-packages = false`; requirements instalados, `pip check` limpio e imports críticos OK. |
+| Evaluación TAR/FAR | **NOT_VERIFIED** | `motor/eval/data` no existe (0 imágenes); no se ejecuta una evaluación sin dataset. |
 | Live Ollama/OpenAI/cámaras | **NOT_VERIFIED** | No se invocaron servicios externos ni RTSP. |
 | Restauración real MySQL | **NOT_VERIFIED** | Sin MySQL/mysqldump ni datos reales; solo fixtures temporales. |
-| AR-018 integración/despliegue | **PENDING_EXTERNAL_EXECUTION** | Los commits del worktree no están en `main`; no hay merge, push ni deploy. |
+| AR-018 integración/despliegue | **BLOCKED_NO_DECLARED_OPERATION** | No existe `.josuecode/tasks.json` ni operación declarada; no hay merge, push ni deploy. |
 
 ### Evidencia de aislamiento Python
 - `motor/venv/pyvenv.cfg`: `home = /usr/bin`, `version = 3.10.12`,
-  `include-system-site-packages = true`.
-- `sys.prefix` apunta al worktree, pero los paquetes se resuelven también desde
-  `/usr/local/lib/python3.10/dist-packages` y `/usr/lib/python3/dist-packages`.
-- Diferencias relevantes con `motor/requirements.txt`: numpy 2.2.6 (pin 1.26.4),
-  cv2 4.13.0 (pin headless 4.9), filelock 3.29.4 (pin 3.13.1), requests 2.34.2
-  (pin 2.31.0), pytest 9.1.1 (pin 7.4.4); `insightface` ausente.
-- No se descargaron paquetes ni se modificó el Python del sistema. No hay wheels
-  locales en el worktree para construir el entorno pinneado offline.
+  `include-system-site-packages = false`.
+- `sys.prefix` y `site.getsitepackages()` resuelven exclusivamente dentro de
+  `motor/venv`; no se cargan paquetes de `/usr` ni de `/usr/local`.
+- Instalado con `PIP_NO_CACHE_DIR=1` y `TMPDIR` dentro del worktree. Versiones
+  pinneadas verificadas: insightface 0.7.3, onnxruntime-openvino 1.16.0,
+  opencv-python-headless 4.9.0.80, numpy 1.26.4, scipy 1.11.4,
+  scikit-image 0.21.0, filelock 3.13.1, requests 2.31.0, pytest 7.4.4.
+- `pip check`: sin dependencias rotas. `FaceAnalysis` importa y
+  `onnxruntime` expone CPU y OpenVINO CPU.
+- `torch` no se instaló (opcional según requirements); SR/GFPGAN degradan sin él.
+- **AR-009 = PASS** (entorno aislado con requirements del proyecto; sin paquetes
+  globales). La ausencia de `torch` es una degradación prevista del contrato.
 
 ### Evidencia TAR/FAR
 - `find motor/eval/data -type f` → 0 ficheros; no hay dataset etiquetado.
@@ -329,7 +341,8 @@ acreditados. No se declara producción ni cierre de despliegue.
 
 ### Gate AR-018
 - Commits pendientes de integración en `main` (esta rama):
-  `8cb3cc8` (F00-F03), `dfa13be` (F04-F07) y el commit de auditoría de este ciclo.
+  `8cb3cc8` (F00-F03), `dfa13be` (F04-F07), `64027c4` (auditoría/caché) y el
+  commit de este ciclo si existe.
 - Publicación exige, según `docs/specs/14` y `AGENTS.md`: merge en `main`, push a
   `origin/main`, `deploy_prod.sh` (pull --ff-only, gate de sintaxis, units/Apache/
   dependencias si cambian, reinicio de servicios afectados y verificación
@@ -339,8 +352,19 @@ acreditados. No se declara producción ni cierre de despliegue.
 - Comprobaciones posteriores: servicios `active`, timers rearmados, panel
   laboral (`https://josue.ink/rf/`) y panel `ojos`
   (`https://josue.ink/ojos/`), logs sin errores de sintaxis/servicio.
-- **AR-018 = PENDING_EXTERNAL_EXECUTION**: no hay evidencia de merge, push ni
-  despliegue; no se declara publicado.
+- `.josuecode/tasks.json` **no existe**; no hay operaciones declaradas que el
+  supervisor pueda invocar mediante `PROJECT_TASK`.
+- **AR-018 = BLOCKED_NO_DECLARED_OPERATION**: el procedimiento está documentado
+  (`deploy_prod.sh` / `deploy/ojos/deploy_all.sh`), pero falta declarar la tarea
+  autorizada de integración/publicación/despliegue. No se ejecutó nada externo.
+- Inventario declarado: **ninguno**. Parámetros documentados del procedimiento:
+  `--all`, `--no-restart`, `--dry-run`, `--host`, `--path`; credenciales solo
+  desde `.env`.
+- Riesgos del gate: interrupción temporal de servicios, reinicio selectivo,
+  migraciones SQL nuevas, dependencias Python y separación estricta
+  `mail`/`ojos`. No hay rollback automático de despliegue declarado; la vuelta
+  atrás exigiría revertir en `main`, redeploy y, para datos, un procedimiento
+  específico con backup verificado.
 
 ### Correcciones documentales de esta auditoría
 - `AGENTS.md` y `docs/specs/14-flujo-despliegue-dev-prod.md` apuntaban a
