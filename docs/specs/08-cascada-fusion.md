@@ -400,7 +400,7 @@ No se declara producción ni cierre de despliegue.
     anteriores.
   - Recuperación documentada: usar el dump y su SHA-256 del manifiesto. No hay
     restauración automática ni rollback destructivo.
-  - Tests: `motor/tests/test_deploy_backup_gate.py` (12 casos) y contratos
+  - Tests: `motor/tests/test_deploy_backup_gate.py` (13 casos) y contratos
     estáticos en `motor/tests/test_deploy_contract.py`.
 - Correcciones de seguridad offline aplicadas en este ciclo:
   `deploy_prod.sh` usa `sshpass -e` (contraseña por entorno, no argv), valida
