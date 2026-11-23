@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -126,12 +127,53 @@ def test_manifest_corrupto_falla(tmp_path):
         gate.verify_backup_dir(final, "laboral", "reconocimientofacial")
 
 
+def test_manifest_no_es_objeto_falla(tmp_path):
+    runner, _ = _runner()
+    final = gate.create_backup(
+        "laboral", "reconocimientofacial", tmp_path / "backups",
+        env=_env(), runner=runner)
+    with open(final / "manifest.json", "w", encoding="utf-8") as fh:
+        fh.write("[]")
+    with pytest.raises(gate.BackupGateError, match="manifest"):
+        gate.verify_backup_dir(final, "laboral", "reconocimientofacial")
+
+
+def test_manifest_bytes_invalido_falla(tmp_path):
+    runner, _ = _runner()
+    final = gate.create_backup(
+        "laboral", "reconocimientofacial", tmp_path / "backups",
+        env=_env(), runner=runner)
+    manifest_path = final / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["bytes"] = "no-es-numero"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(gate.BackupGateError, match="bytes inválido"):
+        gate.verify_backup_dir(final, "laboral", "reconocimientofacial")
+
+
 def test_interrupcion_no_publica_backup(tmp_path):
     runner, _ = _runner(raise_exc=RuntimeError("corte"))
     with pytest.raises(RuntimeError):
         gate.create_backup("laboral", "reconocimientofacial",
                            tmp_path / "backups", env=_env(), runner=runner)
     assert not list((tmp_path / "backups").glob("*_deploy_backup_*"))
+
+
+def test_error_permisos_no_deja_traza_y_sale_2(tmp_path, monkeypatch, capsys):
+    def deny(*args, **kwargs):
+        raise PermissionError("sin permisos")
+
+    monkeypatch.setattr(gate.tempfile, "mkdtemp", deny)
+    monkeypatch.setenv("RF_DB_USER", "rf_test")
+    monkeypatch.setenv("RF_DB_HOST", "db-test")
+    rc = gate.main([
+        "--instance", "laboral", "--db-name", "reconocimientofacial",
+        "--out-root", str(tmp_path / "backups"), "--ruta", str(tmp_path),
+    ])
+    out = capsys.readouterr()
+    assert rc == 2
+    assert "ABORTADO" in out.err
+    assert "Traceback" not in out.err
 
 
 def test_cli_verify_only_valido(tmp_path, capsys):

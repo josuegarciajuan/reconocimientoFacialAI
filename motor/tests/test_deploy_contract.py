@@ -66,3 +66,18 @@ def test_backup_gate_existe_y_es_python():
                           str(ROOT / "deploy/backup_gate.py")],
                          capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
+
+
+def test_deploy_prod_dry_run_sale_antes_de_ssh():
+    script = _read("deploy/deploy_prod.sh")
+    dry = script.index('if [ "$DRY_RUN" = 1 ]')
+    ssh = script.index('printf \'%s\' "$REMOTE_SCRIPT" | "${SSH[@]}"')
+    assert dry < ssh
+
+
+def test_deploy_ojos_noop_antes_de_gate_y_sql():
+    script = _read("deploy/ojos/deploy_ojos.sh")
+    noop = script.index("sin cambios de código")
+    gate = script.index("deploy/backup_gate.py")
+    sql = script.index('echo "[ojos] aplicando migración')
+    assert noop < gate < sql

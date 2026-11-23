@@ -65,7 +65,7 @@ def verify_backup_dir(path: str | Path, instance: str, db_name: str) -> dict:
     """Valida un directorio de backup contra instancia/BD y su manifiesto."""
     p = Path(path)
     manifest = load_manifest(str(p))
-    if not manifest:
+    if not isinstance(manifest, dict) or not manifest:
         raise BackupGateError("manifest ausente/corrupto")
     if manifest.get("op") != "deploy_backup" or manifest.get("status") != "ok":
         raise BackupGateError("manifest no acredita un backup completado")
@@ -80,7 +80,11 @@ def verify_backup_dir(path: str | Path, instance: str, db_name: str) -> dict:
     if not _dump_complete(dump):
         raise BackupGateError("dump vacío o incompleto")
     size = dump.stat().st_size
-    if int(manifest.get("bytes", -1)) != size:
+    try:
+        manifest_bytes = int(manifest.get("bytes", -1))
+    except (TypeError, ValueError):
+        raise BackupGateError("manifest con bytes inválido")
+    if manifest_bytes != size:
         raise BackupGateError("tamaño del dump no coincide con manifest")
     sha = _sha256(dump)
     if manifest.get("sha256") != sha:
@@ -88,7 +92,7 @@ def verify_backup_dir(path: str | Path, instance: str, db_name: str) -> dict:
     checksum_file = p / CHECKSUM_NAME
     try:
         checksum = checksum_file.read_text(encoding="utf-8").split()[0]
-    except (OSError, IndexError):
+    except (OSError, IndexError, UnicodeDecodeError):
         raise BackupGateError("fichero de checksum ausente/inválido")
     if checksum != sha:
         raise BackupGateError("checksum externo no coincide")
@@ -195,6 +199,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except BackupGateError as e:
         print(f"[backup-gate] ABORTADO: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        # Permisos/espacio/interrupción de E/S: fail-closed sin traza sensible.
+        print(f"[backup-gate] ABORTADO: error de E/S: {e}", file=sys.stderr)
         return 2
 
 

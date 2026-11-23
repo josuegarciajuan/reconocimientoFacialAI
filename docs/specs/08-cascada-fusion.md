@@ -238,7 +238,7 @@ cero ni identidad por defecto.
 - Importaciones verificadas: `insightface`, `FaceAnalysis`, `cv2`, `numpy`,
   `scipy`, `skimage`, `onnxruntime`; providers disponibles:
   `OpenVINOExecutionProvider` y `CPUExecutionProvider`.
-- `motor/venv/bin/python -m pytest motor/tests -q`: **828 passed, 1 skipped**.
+- `motor/venv/bin/python -m pytest motor/tests -q`: **833 passed, 1 skipped**.
 - Foco F04: `test_vlm.py` + casos nuevos de cola/mutex/memoria/timeout/cache.
 - Foco F05: `test_llm_openai.py` + concurrencia hilos/procesos, reinicio diario,
   fallo con reintentos y corrupción.
@@ -400,7 +400,7 @@ No se declara producción ni cierre de despliegue.
     anteriores.
   - Recuperación documentada: usar el dump y su SHA-256 del manifiesto. No hay
     restauración automática ni rollback destructivo.
-  - Tests: `motor/tests/test_deploy_backup_gate.py` (13 casos) y contratos
+  - Tests: `motor/tests/test_deploy_backup_gate.py` (16 casos) y contratos
     estáticos en `motor/tests/test_deploy_contract.py`.
 - Correcciones de seguridad offline aplicadas en este ciclo:
   `deploy_prod.sh` usa `sshpass -e` (contraseña por entorno, no argv), valida
