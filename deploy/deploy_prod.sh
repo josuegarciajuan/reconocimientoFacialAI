@@ -190,12 +190,19 @@ if [ -n "$ADDED_SQL" ]; then
     echo "[deploy] migraciones SQL nuevas -> aplicando"
     set -a; [ -f .env ] && . ./.env; set +a
     DBNAME="${RF_DB_NAME:-reconocimientofacial}"
+    # GATE FAIL-CLOSED: ninguna migración sin backup verificado de ESTA BD.
+    if ! motor/venv/bin/python deploy/backup_gate.py \
+            --instance laboral --db-name "$DBNAME" --git-head "$NEW" \
+            --out-root "$PWD/motor/backups" --ruta "$PWD"; then
+        echo "[deploy] ABORTADO: backup no verificado; no se aplica SQL" >&2
+        exit 7
+    fi
     while IFS= read -r f; do
         [ -n "$f" ] || continue
         [ -f "$f" ] || continue
         echo "[deploy]   mysql < $f"
         if [ -n "${RF_DB_PASS:-}" ]; then
-            mysql -u"${RF_DB_USER:-root}" -p"$RF_DB_PASS" -h"${RF_DB_HOST:-localhost}" "$DBNAME" < "$f" \
+            MYSQL_PWD="$RF_DB_PASS" mysql -u"${RF_DB_USER:-root}" -h"${RF_DB_HOST:-localhost}" "$DBNAME" < "$f" \
                 || { echo "[deploy] SQL ERROR: $f"; FAIL=1; }
         else
             mysql -u"${RF_DB_USER:-root}" -h"${RF_DB_HOST:-localhost}" "$DBNAME" < "$f" \

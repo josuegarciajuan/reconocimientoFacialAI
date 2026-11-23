@@ -238,7 +238,7 @@ cero ni identidad por defecto.
 - Importaciones verificadas: `insightface`, `FaceAnalysis`, `cv2`, `numpy`,
   `scipy`, `skimage`, `onnxruntime`; providers disponibles:
   `OpenVINOExecutionProvider` y `CPUExecutionProvider`.
-- `motor/venv/bin/python -m pytest motor/tests -q`: **812 passed, 1 skipped**.
+- `motor/venv/bin/python -m pytest motor/tests -q`: **828 passed, 1 skipped**.
 - Foco F04: `test_vlm.py` + casos nuevos de cola/mutex/memoria/timeout/cache.
 - Foco F05: `test_llm_openai.py` + concurrencia hilos/procesos, reinicio diario,
   fallo con reintentos y corrupción.
@@ -379,10 +379,29 @@ No se declara producción ni cierre de despliegue.
   (laboral + ojos) desde el checkout principal; (6) verificar commits
   desplegados, servicios `active`, timers y paneles; (7) abortar y documentar
   ante cualquier fallo. No se ha creado una tarea ficticia.
-- Backup: los scripts de despliegue **no crean ni verifican un backup previo**
-  antes de aplicar migraciones SQL. Un despliegue autorizado debe exigir un dump
-  verificado y su ruta registrada; sin ese gate no se debe ejecutar una
-  migración productiva.
+- Backup gate implementado en `deploy/backup_gate.py` y conectado a ambos
+  scripts **solo cuando hay SQL pendiente**:
+  - `deploy_prod.sh`: si `ADDED_SQL` no está vacío, antes del primer `mysql`.
+  - `deploy_ojos.sh`: si hay ficheros de `sql/` no registrados en
+    `applied_sql.txt`, antes del primer `mysql`.
+  - El gate crea un dump completo con `mysqldump --single-transaction --quick
+    --no-tablespaces --add-drop-table`, exige exit code 0, tamaño > 0 y marca
+    `Dump completed`, calcula SHA-256, escribe `manifest.json` y
+    `db_snapshot.sql.sha256`, y valida todo antes de publicar el directorio en
+    `motor/backups/<UTC>_deploy_backup_<instancia>_<pid>`.
+  - Mapeo estricto: `laboral` → `reconocimientofacial`; `ojos` →
+    `reconocimientofacial_ojos`. Instancia/BD distintas abortan antes de
+    ejecutar `mysqldump`.
+  - La contraseña viaja por `MYSQL_PWD`, nunca por argv ni logs.
+  - Ante dump vacío/incompleto, error de mysqldump, checksum inválido,
+    manifiesto corrupto, interrupción o permisos insuficientes, el script
+    termina con código 7 y **no ejecuta SQL**.
+  - Un directorio temporal incompleto no se publica; no se borran backups
+    anteriores.
+  - Recuperación documentada: usar el dump y su SHA-256 del manifiesto. No hay
+    restauración automática ni rollback destructivo.
+  - Tests: `motor/tests/test_deploy_backup_gate.py` (12 casos) y contratos
+    estáticos en `motor/tests/test_deploy_contract.py`.
 - Correcciones de seguridad offline aplicadas en este ciclo:
   `deploy_prod.sh` usa `sshpass -e` (contraseña por entorno, no argv), valida
   `RF_INSTANCE=laboral`; `deploy_ojos.sh` valida `RF_INSTANCE/RF_SUPERSERVER_PROJECT=ojos`

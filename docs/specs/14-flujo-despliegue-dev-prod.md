@@ -128,10 +128,16 @@ completas. Sin esa regla el botón devuelve error de permisos (el AJAX lo report
 - Este worktree **no** contiene `.josuecode/tasks.json` ni un esquema normativo
   del mecanismo `PROJECT_TASK`/`operation_id`; no hay operación declarada que
   pueda ejecutarse desde el supervisor. No se debe inventar una tarea.
-- Los scripts `deploy_prod.sh` y `deploy/ojos/deploy_ojos.sh` aplican el pull y
-  el gate de sintaxis, pero **no crean un backup de BD** antes de migraciones.
-  Cualquier operación declarada debe exigir un dump verificado y registrar su
-  ruta antes de aplicar SQL en producción.
+- Los scripts `deploy_prod.sh` y `deploy/ojos/deploy_ojos.sh` aplican el pull,
+  el gate de sintaxis y, **antes de cualquier SQL pendiente**, un backup gate
+  fail-closed (`deploy/backup_gate.py`): dump de la BD de la instancia,
+  `Dump completed`, SHA-256, manifiesto y checksum. Si el gate falla, no se
+  ejecuta ninguna migración (exit 7).
+- El backup se publica en `motor/backups/<UTC>_deploy_backup_<instancia>_<pid>`;
+  no se borran backups anteriores. La recuperación manual usa el dump y el
+  SHA-256 del manifiesto; no hay restauración automática.
+- Mapeo estricto por instancia: `laboral` → `reconocimientofacial`; `ojos` →
+  `reconocimientofacial_ojos`. Una BD/instancia distinta aborta el gate.
 - Guardas de instancia: `deploy_prod.sh` aborta si `RF_INSTANCE` no es
   `laboral`; `deploy_ojos.sh` aborta si no es `ojos` y no reinicia servicios si
   el commit no cambió.

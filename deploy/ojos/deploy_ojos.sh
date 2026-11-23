@@ -76,15 +76,31 @@ if [ "$INSTANCE" != "ojos" ]; then
 fi
 DB_NAME="${RF_DB_NAME:?}"
 touch "$APPLIED"
+
+PENDING_SQL=""
 if [ -d "$DIR/sql" ]; then
     while IFS= read -r f; do
         base="$(basename "$f")"
         grep -qxF "$base" "$APPLIED" && continue
+        PENDING_SQL="${PENDING_SQL}${f}"$'\n'
+    done < <(find "$DIR/sql" -maxdepth 1 -name '*.sql' | sort)
+fi
+if [ -n "$PENDING_SQL" ]; then
+    # GATE FAIL-CLOSED: ninguna migración sin backup verificado de ESTA BD.
+    if ! "$DIR/motor/venv/bin/python" "$DIR/deploy/backup_gate.py" \
+            --instance ojos --db-name "$DB_NAME" --git-head "$NEW" \
+            --out-root "$DIR/motor/backups" --ruta "$DIR"; then
+        echo "[ojos] ABORTADO: backup no verificado; no se aplica SQL" >&2
+        exit 7
+    fi
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        base="$(basename "$f")"
         echo "[ojos] aplicando migración $base"
         MYSQL_PWD="${RF_DB_PASS:-}" mysql -u"${RF_DB_USER:-root}" -h"${RF_DB_HOST:-localhost}" "$DB_NAME" < "$f" \
             || { echo "[ojos] SQL ERROR: $base" >&2; exit 4; }
         echo "$base" >> "$APPLIED"
-    done < <(find "$DIR/sql" -maxdepth 1 -name '*.sql' | sort)
+    done <<< "$PENDING_SQL"
 fi
 
 # Recargar PHP-FPM/Apache (configs de la instancia).

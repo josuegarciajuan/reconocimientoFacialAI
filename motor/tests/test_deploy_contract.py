@@ -42,3 +42,27 @@ def test_scripts_deploy_sintaxis_bash():
         out = subprocess.run(["bash", "-n", str(ROOT / rel)],
                              capture_output=True, text=True)
         assert out.returncode == 0, f"{rel}: {out.stderr}"
+
+
+def test_deploy_prod_gate_antes_de_sql():
+    script = _read("deploy/deploy_prod.sh")
+    gate = script.index("deploy/backup_gate.py")
+    sql = script.index('echo "[deploy]   mysql <')
+    assert gate < sql
+    assert "exit 7" in script
+
+
+def test_deploy_ojos_gate_antes_de_sql():
+    script = _read("deploy/ojos/deploy_ojos.sh")
+    gate = script.index("deploy/backup_gate.py")
+    sql = script.index('echo "[ojos] aplicando migración')
+    assert gate < sql
+    assert "exit 7" in script
+
+
+def test_backup_gate_existe_y_es_python():
+    assert (ROOT / "deploy/backup_gate.py").is_file()
+    out = subprocess.run(["python3", "-m", "py_compile",
+                          str(ROOT / "deploy/backup_gate.py")],
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
