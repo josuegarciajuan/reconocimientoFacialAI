@@ -72,7 +72,10 @@ if [ -n "$PROD_PASS" ]; then
         echo "ERROR: sshpass no instalado y RF_PROD_SSH_PASS definido." >&2
         exit 2
     fi
-    SSH=("sshpass" "-p" "$PROD_PASS" "${SSH_BASE[@]}")
+    # La contraseña va por entorno (sshpass -e), nunca por argv: `ps` no debe
+    # exponer RF_PROD_SSH_PASS en la lista de procesos.
+    export SSHPASS="$PROD_PASS"
+    SSH=("sshpass" "-e" "${SSH_BASE[@]}")
 else
     SSH=("${SSH_BASE[@]}")
 fi
@@ -83,6 +86,15 @@ set -euo pipefail
 cd "__PROD_PATH__"
 ALL=__ALL__; NO_RESTART=__NO_RESTART__
 ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline"
+
+# Guarda de instancia: deploy_prod.sh es SOLO laboral. Si el host/entorno es
+# ojos (RF_INSTANCE=ojos) se aborta para no mezclar BD, servicios ni runtime.
+INSTANCE="$(grep -m1 '^RF_INSTANCE=' .env 2>/dev/null | cut -d= -f2- | cut -d'#' -f1 | tr -d ' \t"' || true)"
+INSTANCE="${INSTANCE:-laboral}"
+if [ "$INSTANCE" != "laboral" ]; then
+    echo "[deploy] ERROR: instancia '$INSTANCE' != laboral; abortado sin tocar nada" >&2
+    exit 6
+fi
 
 OLD=$(git rev-parse HEAD)
 echo "[deploy] HEAD antes:  ${OLD:0:7}"

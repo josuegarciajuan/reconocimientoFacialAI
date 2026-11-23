@@ -1,6 +1,6 @@
 # Spec 08 — Cascada de fusión para eliminar personas duplicadas (F0-F7)
 
-> Estado: **P01 ciclo 4 (2026-11-23)**. F00-F07 implementados y verificados
+> Estado: **P01 ciclo 5 (2026-11-23)**. F00-F07 implementados y verificados
 > offline; AR-009 (entorno aislado) regularizado. Quedan las comprobaciones live
 > (Ollama/OpenAI/MySQL/cámaras), TAR/FAR sin dataset y AR-018 bloqueado por falta
 > de operación declarada. Cada capa/fase tiene feature-flag en `Config`; la ruta
@@ -238,7 +238,7 @@ cero ni identidad por defecto.
 - Importaciones verificadas: `insightface`, `FaceAnalysis`, `cv2`, `numpy`,
   `scipy`, `skimage`, `onnxruntime`; providers disponibles:
   `OpenVINOExecutionProvider` y `CPUExecutionProvider`.
-- `motor/venv/bin/python -m pytest motor/tests -q`: **807 passed, 1 skipped**.
+- `motor/venv/bin/python -m pytest motor/tests -q`: **812 passed, 1 skipped**.
 - Foco F04: `test_vlm.py` + casos nuevos de cola/mutex/memoria/timeout/cache.
 - Foco F05: `test_llm_openai.py` + concurrencia hilos/procesos, reinicio diario,
   fallo con reintentos y corrupción.
@@ -317,7 +317,7 @@ No se declara producción ni cierre de despliegue.
 | Evaluación TAR/FAR | **NOT_VERIFIED** | `motor/eval/data` no existe (0 imágenes); no se ejecuta una evaluación sin dataset. |
 | Live Ollama/OpenAI/cámaras | **NOT_VERIFIED** | No se invocaron servicios externos ni RTSP. |
 | Restauración real MySQL | **NOT_VERIFIED** | Sin MySQL/mysqldump ni datos reales; solo fixtures temporales. |
-| AR-018 integración/despliegue | **BLOCKED_NO_DECLARED_OPERATION** | No existe `.josuecode/tasks.json` ni operación declarada; no hay merge, push ni deploy. |
+| AR-018 integración/despliegue | **BLOCKED_NO_VALID_TASK_CONTRACT** | No hay esquema normativo ni `.josuecode/tasks.json`; no existe operación declarada. |
 
 ### Evidencia de aislamiento Python
 - `motor/venv/pyvenv.cfg`: `home = /usr/bin`, `version = 3.10.12`,
@@ -354,9 +354,11 @@ No se declara producción ni cierre de despliegue.
   (`https://josue.ink/ojos/`), logs sin errores de sintaxis/servicio.
 - `.josuecode/tasks.json` **no existe**; no hay operaciones declaradas que el
   supervisor pueda invocar mediante `PROJECT_TASK`.
-- **AR-018 = BLOCKED_NO_DECLARED_OPERATION**: el procedimiento está documentado
-  (`deploy_prod.sh` / `deploy/ojos/deploy_all.sh`), pero falta declarar la tarea
-  autorizada de integración/publicación/despliegue. No se ejecutó nada externo.
+- **AR-018 = BLOCKED_NO_VALID_TASK_CONTRACT**: no hay esquema normativo del
+  mecanismo `PROJECT_TASK` en el worktree, ni `.josuecode/tasks.json`. El
+  procedimiento de despliegue está documentado (`deploy_prod.sh` /
+  `deploy/ojos/deploy_all.sh`), pero falta una operación declarada válida. No se
+  ejecutó nada externo.
 - Inventario declarado: **ninguno**. Parámetros documentados del procedimiento:
   `--all`, `--no-restart`, `--dry-run`, `--host`, `--path`; credenciales solo
   desde `.env`.
@@ -365,6 +367,27 @@ No se declara producción ni cierre de despliegue.
   `mail`/`ojos`. No hay rollback automático de despliegue declarado; la vuelta
   atrás exigiría revertir en `main`, redeploy y, para datos, un procedimiento
   específico con backup verificado.
+
+### Preparación AR-018 (no ejecutable)
+- Contrato de tareas: **no encontrado**. No hay documentación ni validador de
+  `.josuecode/tasks.json`, `operation_id`, `PROJECT_TASK` ni `verify_scripts`
+  dentro del worktree; `.josuecode/` está gitignored y no existe.
+- Propuesta técnica, **no ejecutable**: (1) verificar que `main` es ancestro de
+  la rama y que los cuatro commits están presentes; (2) integrar con merge sin
+  sobrescribir cambios ajenos y abortar ante conflicto; (3) ejecutar gate de
+  sintaxis; (4) push a `origin/main`; (5) ejecutar `deploy/ojos/deploy_all.sh`
+  (laboral + ojos) desde el checkout principal; (6) verificar commits
+  desplegados, servicios `active`, timers y paneles; (7) abortar y documentar
+  ante cualquier fallo. No se ha creado una tarea ficticia.
+- Backup: los scripts de despliegue **no crean ni verifican un backup previo**
+  antes de aplicar migraciones SQL. Un despliegue autorizado debe exigir un dump
+  verificado y su ruta registrada; sin ese gate no se debe ejecutar una
+  migración productiva.
+- Correcciones de seguridad offline aplicadas en este ciclo:
+  `deploy_prod.sh` usa `sshpass -e` (contraseña por entorno, no argv), valida
+  `RF_INSTANCE=laboral`; `deploy_ojos.sh` valida `RF_INSTANCE/RF_SUPERSERVER_PROJECT=ojos`
+  y no reinicia servicios si el commit no cambió. Tests estáticos en
+  `motor/tests/test_deploy_contract.py`.
 
 ### Correcciones documentales de esta auditoría
 - `AGENTS.md` y `docs/specs/14-flujo-despliegue-dev-prod.md` apuntaban a

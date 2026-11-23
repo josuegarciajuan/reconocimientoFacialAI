@@ -37,6 +37,8 @@ NEW="$(git -C "$DIR" rev-parse HEAD)"
 CHANGED="$(git -C "$DIR" diff --name-only "$OLD" "$NEW")"
 if [ "$OLD" = "$NEW" ]; then
     echo "[ojos] sin cambios de código ($NEW)."
+    # No reiniciar servicios ni aplicar migraciones si el commit no cambió.
+    exit 0
 else
     echo "[ojos] $OLD -> $NEW"
 fi
@@ -65,6 +67,13 @@ fi
 
 # Migraciones SQL nuevas (las históricas ya están en applied_sql.txt).
 set -a; . "$ENV_FILE"; set +a
+# Guarda de instancia: este script es SOLO ojos. Evita que un .env de laboral
+# (o uno sin instancia) aplique migraciones/servicios sobre la BD equivocada.
+INSTANCE="${RF_INSTANCE:-${RF_SUPERSERVER_PROJECT:-}}"
+if [ "$INSTANCE" != "ojos" ]; then
+    echo "[ojos] ERROR: instancia '${INSTANCE:-<vacía>}' != ojos; abortado" >&2
+    exit 6
+fi
 DB_NAME="${RF_DB_NAME:?}"
 touch "$APPLIED"
 if [ -d "$DIR/sql" ]; then

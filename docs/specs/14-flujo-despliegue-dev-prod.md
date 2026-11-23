@@ -123,6 +123,21 @@ completas. Sin esa regla el botón devuelve error de permisos (el AJAX lo report
   `git log`/`git diff`; para datos, restaurar desde el backup previo. Nunca
   `git reset --hard` ni `git clean -fd` (machacan datos/estado).
 
+## Gate de operación declarada (AR-018)
+
+- Este worktree **no** contiene `.josuecode/tasks.json` ni un esquema normativo
+  del mecanismo `PROJECT_TASK`/`operation_id`; no hay operación declarada que
+  pueda ejecutarse desde el supervisor. No se debe inventar una tarea.
+- Los scripts `deploy_prod.sh` y `deploy/ojos/deploy_ojos.sh` aplican el pull y
+  el gate de sintaxis, pero **no crean un backup de BD** antes de migraciones.
+  Cualquier operación declarada debe exigir un dump verificado y registrar su
+  ruta antes de aplicar SQL en producción.
+- Guardas de instancia: `deploy_prod.sh` aborta si `RF_INSTANCE` no es
+  `laboral`; `deploy_ojos.sh` aborta si no es `ojos` y no reinicia servicios si
+  el commit no cambió.
+- La integración/publicación sigue pendiente de un mecanismo de tareas válido y
+  de ejecución externa autorizada; este documento no acredita AR-018.
+
 ## Reset del sistema (empezar a capturar caras desde cero)
 
 > ⚠️ **EJECUTAR SIEMPRE EN PRODUCCIÓN (`<HOST_PRODUCCION>`), nunca en dev.**
