@@ -217,3 +217,17 @@ def test_presupuesto_atomico_entre_procesos(tmp_path):
     assert sum(reserved) == 5
     cfg = _make_cfg(tmp_path, llm_daily_budget=5)
     assert OpenAICompare(cfg, str(tmp_path))._read_budget() == 5
+
+
+def test_fallo_escritura_cache_no_pierde_senal(monkeypatch, tmp_path):
+    cfg = _make_cfg(tmp_path)
+    client = OpenAICompare(cfg, str(tmp_path))
+    monkeypatch.setattr("requests.post", lambda url, **kw: _success_response())
+
+    def boom(*args, **kwargs):
+        raise OSError("disco lleno")
+
+    monkeypatch.setattr(client, "_write_cache", boom)
+    ls = client.compare(_img(tmp_path, "a.jpg"), _img(tmp_path, "b.jpg"))
+    assert ls.available and ls.score == pytest.approx(0.8)
+    assert client._read_budget() == 1

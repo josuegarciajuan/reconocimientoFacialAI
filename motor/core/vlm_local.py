@@ -199,7 +199,11 @@ class VLMClient:
 
         breaker_note_success(self.cache_dir)
         if c > 0:
-            self._write_cache(key, s, c)
+            try:
+                self._write_cache(key, s, c)
+            except OSError:
+                # Fallo de disco: la señal VÁLIDA no se pierde; solo no se cachea.
+                pass
         return LayerScore(score=s, confidence=c, available=c > 0.0,
                           reason="" if c > 0 else "vlm_sin_senal")
 

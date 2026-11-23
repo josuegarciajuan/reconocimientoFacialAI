@@ -175,7 +175,7 @@ Además de producción (`mail`), `liveyourdre2` ejecuta la instancia personal
 
 ```bash
 bash deploy/ojos/deploy_ojos.sh     # solo ojos (liveyourdre2)
-bash deploy/deploy_all.sh           # laboral (mail) + ojos
+bash deploy/ojos/deploy_all.sh      # laboral (mail) + ojos
 ```
 
 - BD/datos propios: `reconocimientofacial_ojos` en `liveyourdre2`.

@@ -154,7 +154,11 @@ class OpenAICompare:
                     raise ValueError("invalid provider response")
                 s, c = map_to_layer(result)
                 if c > 0:
-                    self._write_cache(key, s, c)
+                    try:
+                        self._write_cache(key, s, c)
+                    except OSError:
+                        # Fallo de disco: no se descarta una respuesta válida.
+                        pass
                 return LayerScore(score=s, confidence=c, available=c > 0.0)
             except Exception as e:  # noqa: BLE001
                 last_err = e

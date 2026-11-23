@@ -230,7 +230,7 @@ cero ni identidad por defecto.
   paquetes ni se modificó el Python del sistema. Limitación: el venv reutiliza
   los paquetes ya presentes en el sistema (numpy 2.2.6 / cv2 4.13.0 /
   pytest 9.1.1), no las versiones pinneadas de `motor/requirements.txt`.
-- `motor/venv/bin/python -m pytest motor/tests -q`: **805 passed, 1 skipped**.
+- `motor/venv/bin/python -m pytest motor/tests -q`: **807 passed, 1 skipped**.
 - Foco F04: `test_vlm.py` + casos nuevos de cola/mutex/memoria/timeout/cache.
 - Foco F05: `test_llm_openai.py` + concurrencia hilos/procesos, reinicio diario,
   fallo con reintentos y corrupción.
@@ -292,3 +292,57 @@ live (Ollama, OpenAI, MySQL, cámaras) tampoco se han ejecutado desde el worktre
 - F04-F07 tienen implementación offline verificada y flags OFF por defecto.
 - No se declara P01 cerrada: el supervisor decide con esta evidencia y con los
   gates live externos.
+
+## Auditoría final P01 (ciclo 3, 2026-11-23)
+
+### Dictamen
+**PARTIAL** — implementación y pruebas offline acreditadas; aislamiento Python
+completo, evaluación TAR/FAR, proveedores live, MySQL real y AR-018 no están
+acreditados. No se declara producción ni cierre de despliegue.
+
+### Clasificación independiente
+| Área | Estado | Evidencia / motivo |
+|---|---|---|
+| Implementación F00-F07 | **PASS** | Código auditado; flags OFF por defecto; contratos F00-F07 presentes. |
+| Tests unitarios/integración offline | **PASS** | Suite completa verde; guardas anti-mezcla y rollback con fixtures. |
+| Entorno Python aislado | **PARTIAL** | `motor/venv` existe (Python 3.10.12) pero `include-system-site-packages = true`; faltan paquetes pinneados (`insightface`, `scikit-image`, `opencv-python-headless`, etc.). |
+| Evaluación TAR/FAR | **NOT_VERIFIED** | `motor/eval/data` no existe (0 imágenes); además `insightface` no está instalado en el venv. |
+| Live Ollama/OpenAI/cámaras | **NOT_VERIFIED** | No se invocaron servicios externos ni RTSP. |
+| Restauración real MySQL | **NOT_VERIFIED** | Sin MySQL/mysqldump ni datos reales; solo fixtures temporales. |
+| AR-018 integración/despliegue | **PENDING_EXTERNAL_EXECUTION** | Los commits del worktree no están en `main`; no hay merge, push ni deploy. |
+
+### Evidencia de aislamiento Python
+- `motor/venv/pyvenv.cfg`: `home = /usr/bin`, `version = 3.10.12`,
+  `include-system-site-packages = true`.
+- `sys.prefix` apunta al worktree, pero los paquetes se resuelven también desde
+  `/usr/local/lib/python3.10/dist-packages` y `/usr/lib/python3/dist-packages`.
+- Diferencias relevantes con `motor/requirements.txt`: numpy 2.2.6 (pin 1.26.4),
+  cv2 4.13.0 (pin headless 4.9), filelock 3.29.4 (pin 3.13.1), requests 2.34.2
+  (pin 2.31.0), pytest 9.1.1 (pin 7.4.4); `insightface` ausente.
+- No se descargaron paquetes ni se modificó el Python del sistema. No hay wheels
+  locales en el worktree para construir el entorno pinneado offline.
+
+### Evidencia TAR/FAR
+- `find motor/eval/data -type f` → 0 ficheros; no hay dataset etiquetado.
+- No se ejecutó `motor.eval.eval`; no se inventan TAR/FAR ni umbrales.
+- No existen definiciones AR-004/AR-037 en el worktree para comparar umbrales.
+
+### Gate AR-018
+- Commits pendientes de integración en `main` (esta rama):
+  `8cb3cc8` (F00-F03), `dfa13be` (F04-F07) y el commit de auditoría de este ciclo.
+- Publicación exige, según `docs/specs/14` y `AGENTS.md`: merge en `main`, push a
+  `origin/main`, `deploy_prod.sh` (pull --ff-only, gate de sintaxis, units/Apache/
+  dependencias si cambian, reinicio de servicios afectados y verificación
+  `active`).
+- Multi-instancia: `deploy/ojos/deploy_all.sh` (laboral + ojos) o
+  `deploy_prod.sh` + `deploy/ojos/deploy_ojos.sh`.
+- Comprobaciones posteriores: servicios `active`, timers rearmados, panel
+  laboral (`https://josue.ink/rf/`) y panel `ojos`
+  (`https://josue.ink/ojos/`), logs sin errores de sintaxis/servicio.
+- **AR-018 = PENDING_EXTERNAL_EXECUTION**: no hay evidencia de merge, push ni
+  despliegue; no se declara publicado.
+
+### Correcciones documentales de esta auditoría
+- `AGENTS.md` y `docs/specs/14-flujo-despliegue-dev-prod.md` apuntaban a
+  `deploy/deploy_all.sh`, que no existe; el script real es
+  `deploy/ojos/deploy_all.sh`.

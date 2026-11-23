@@ -310,3 +310,28 @@ def test_payload_ctx_4096_y_redimensionado_384(monkeypatch, tmp_path):
     dec = cv2.imdecode(np.frombuffer(base64.b64decode(_b64(str(big))), dtype=np.uint8),
                        cv2.IMREAD_COLOR)
     assert max(dec.shape[:2]) <= 384
+
+
+def test_fallo_escritura_cache_no_pierde_senal(monkeypatch, tmp_path):
+    """Un fallo de disco al cachear no convierte una respuesta válida en ausente."""
+    cfg = _make_cfg(tmp_path)
+    client = VLMClient(cfg, str(tmp_path))
+
+    def fake_post(url, **kwargs):
+        class R:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"message": {"content": json.dumps(
+                    {"probability_same": 0.9, "confidence": 0.8,
+                     "reasoning": "ok", "skip": False})}}
+        return R()
+
+    def boom(*args, **kwargs):
+        raise OSError("disco lleno")
+
+    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr(client, "_write_cache", boom)
+    ls = client.compare(_img(tmp_path, "a.jpg"), _img(tmp_path, "b.jpg"))
+    assert ls.available and ls.score == pytest.approx(0.9)
