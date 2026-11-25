@@ -109,8 +109,9 @@ motor de EVIDENCIA con enrutado (`motor/core/router.py` + `fusion.py`):
   `s < gray_low` degradan match a uncertain (nunca a new).
 - **Early-exit**: frontal nítida decide solo con la cara (sin capas caras).
 
-Pesos-prior realistas (solo desempate/reporte, la decisión usa autoridad/veto):
-`w_cara=0.70`, `w_torso=0.10`, `w_llm=0.10`, `perfil_w=0.60`, `silueta_w=0.30`.
+Pesos-prior del contrato de fusión (Spec 08; solo desempate/reporte, la
+decisión usa autoridad/veto): `w_cara=0.60`, `w_torso=0.15`, `w_llm=0.25`,
+`perfil_w=0.60`, `silueta_w=0.30`.
 
 Autoaprendizaje reconectado:
 - El clasificador registra features L1a + candidatos aunque la cascada esté

@@ -37,6 +37,8 @@ NEW="$(git -C "$DIR" rev-parse HEAD)"
 CHANGED="$(git -C "$DIR" diff --name-only "$OLD" "$NEW")"
 if [ "$OLD" = "$NEW" ]; then
     echo "[ojos] sin cambios de código ($NEW)."
+    # No reiniciar servicios ni aplicar migraciones si el commit no cambió.
+    exit 0
 else
     echo "[ojos] $OLD -> $NEW"
 fi
@@ -65,17 +67,40 @@ fi
 
 # Migraciones SQL nuevas (las históricas ya están en applied_sql.txt).
 set -a; . "$ENV_FILE"; set +a
+# Guarda de instancia: este script es SOLO ojos. Evita que un .env de laboral
+# (o uno sin instancia) aplique migraciones/servicios sobre la BD equivocada.
+INSTANCE="${RF_INSTANCE:-${RF_SUPERSERVER_PROJECT:-}}"
+if [ "$INSTANCE" != "ojos" ]; then
+    echo "[ojos] ERROR: instancia '${INSTANCE:-<vacía>}' != ojos; abortado" >&2
+    exit 6
+fi
 DB_NAME="${RF_DB_NAME:?}"
 touch "$APPLIED"
+
+PENDING_SQL=""
 if [ -d "$DIR/sql" ]; then
     while IFS= read -r f; do
         base="$(basename "$f")"
         grep -qxF "$base" "$APPLIED" && continue
+        PENDING_SQL="${PENDING_SQL}${f}"$'\n'
+    done < <(find "$DIR/sql" -maxdepth 1 -name '*.sql' | sort)
+fi
+if [ -n "$PENDING_SQL" ]; then
+    # GATE FAIL-CLOSED: ninguna migración sin backup verificado de ESTA BD.
+    if ! "$DIR/motor/venv/bin/python" "$DIR/deploy/backup_gate.py" \
+            --instance ojos --db-name "$DB_NAME" --git-head "$NEW" \
+            --out-root "$DIR/motor/backups" --ruta "$DIR"; then
+        echo "[ojos] ABORTADO: backup no verificado; no se aplica SQL" >&2
+        exit 7
+    fi
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        base="$(basename "$f")"
         echo "[ojos] aplicando migración $base"
         MYSQL_PWD="${RF_DB_PASS:-}" mysql -u"${RF_DB_USER:-root}" -h"${RF_DB_HOST:-localhost}" "$DB_NAME" < "$f" \
             || { echo "[ojos] SQL ERROR: $base" >&2; exit 4; }
         echo "$base" >> "$APPLIED"
-    done < <(find "$DIR/sql" -maxdepth 1 -name '*.sql' | sort)
+    done <<< "$PENDING_SQL"
 fi
 
 # Recargar PHP-FPM/Apache (configs de la instancia).

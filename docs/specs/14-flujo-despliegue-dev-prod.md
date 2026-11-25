@@ -123,6 +123,27 @@ completas. Sin esa regla el botón devuelve error de permisos (el AJAX lo report
   `git log`/`git diff`; para datos, restaurar desde el backup previo. Nunca
   `git reset --hard` ni `git clean -fd` (machacan datos/estado).
 
+## Gate de operación declarada (AR-018)
+
+- Este worktree **no** contiene `.josuecode/tasks.json` ni un esquema normativo
+  del mecanismo `PROJECT_TASK`/`operation_id`; no hay operación declarada que
+  pueda ejecutarse desde el supervisor. No se debe inventar una tarea.
+- Los scripts `deploy_prod.sh` y `deploy/ojos/deploy_ojos.sh` aplican el pull,
+  el gate de sintaxis y, **antes de cualquier SQL pendiente**, un backup gate
+  fail-closed (`deploy/backup_gate.py`): dump de la BD de la instancia,
+  `Dump completed`, SHA-256, manifiesto y checksum. Si el gate falla, no se
+  ejecuta ninguna migración (exit 7).
+- El backup se publica en `motor/backups/<UTC>_deploy_backup_<instancia>_<pid>`;
+  no se borran backups anteriores. La recuperación manual usa el dump y el
+  SHA-256 del manifiesto; no hay restauración automática.
+- Mapeo estricto por instancia: `laboral` → `reconocimientofacial`; `ojos` →
+  `reconocimientofacial_ojos`. Una BD/instancia distinta aborta el gate.
+- Guardas de instancia: `deploy_prod.sh` aborta si `RF_INSTANCE` no es
+  `laboral`; `deploy_ojos.sh` aborta si no es `ojos` y no reinicia servicios si
+  el commit no cambió.
+- La integración/publicación sigue pendiente de un mecanismo de tareas válido y
+  de ejecución externa autorizada; este documento no acredita AR-018.
+
 ## Reset del sistema (empezar a capturar caras desde cero)
 
 > ⚠️ **EJECUTAR SIEMPRE EN PRODUCCIÓN (`<HOST_PRODUCCION>`), nunca en dev.**
@@ -175,7 +196,7 @@ Además de producción (`mail`), `liveyourdre2` ejecuta la instancia personal
 
 ```bash
 bash deploy/ojos/deploy_ojos.sh     # solo ojos (liveyourdre2)
-bash deploy/deploy_all.sh           # laboral (mail) + ojos
+bash deploy/ojos/deploy_all.sh      # laboral (mail) + ojos
 ```
 
 - BD/datos propios: `reconocimientofacial_ojos` en `liveyourdre2`.
