@@ -45,9 +45,8 @@ from motor.core.model import analyze                 # noqa: E402
 from motor.core.quality import face_sharpness, pose_label  # noqa: E402
 from motor.core.store import FaceStore               # noqa: E402
 from motor.core.backup import (Journal, count_estancias, count_personas,
-                               load_manifest, load_store_snapshot,
-                               new_backup_dir, restore_db, restore_store_snapshot,
-                               snapshot_db, validate_rollback_manifest,
+                               load_manifest,
+                               new_backup_dir, restore_db, snapshot_db,
                                verify_restore, write_manifest)  # noqa: E402
 
 ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -185,7 +184,7 @@ def main() -> int:
     cods = CATCHALLS + args.cod
 
     if args.rollback:
-        return _rollback(args.ruta, args.rollback, args.local_id)
+        return _rollback(args.ruta, args.rollback)
 
     cfg = Config()
     cache = load_cache(args.cache)
@@ -293,7 +292,7 @@ def main() -> int:
     return 0
 
 
-def _rollback(ruta: str, backup_dir: str, local_id: str) -> int:
+def _rollback(ruta: str, backup_dir: str) -> int:
     """F6: restaura BD + face_enc_v2 al estado previo de la limpieza y verifica."""
     db_sql = os.path.join(backup_dir, "db_snapshot.sql")
     store_bak = os.path.join(backup_dir, "face_enc_v2.bak")
@@ -304,22 +303,17 @@ def _rollback(ruta: str, backup_dir: str, local_id: str) -> int:
     entries = Journal(journal_path).entries() if os.path.exists(journal_path) else []
 
     cfg = Config()
-    store_path = os.path.join(ruta, "motor/bbdd_reconocimiento", str(local_id), "face_enc_v2")
-    store = FaceStore(store_path,
+    local_id = "1"   # el dump restaura el estado completo; solo necesitamos el path del store
+    store = FaceStore(os.path.join(ruta, "motor/bbdd_reconocimiento", local_id, "face_enc_v2"),
                       max_per_person=cfg.max_encodings_per_person)
     manifest = load_manifest(backup_dir)
-    try:
-        esperado = validate_rollback_manifest(manifest, local_id)
-        load_store_snapshot(store_bak)
-    except RuntimeError as e:
-        print(f"ERROR: rollback abortado: {e}")
-        return 1
-    print(f"[rollback] local={local_id} | {len(entries)} ops en journal | "
-          f"estado esperado (pre-op): {esperado}")
+    esperado = manifest.get("antes") or {"personas": None, "estancias": None, "store_persons": None}
+    print(f"[rollback] {len(entries)} ops en journal | estado esperado (pre-op): {esperado}")
     restore_db(ruta, db_sql)
-    restore_store_snapshot(store_path, store_bak)
+    store_data = store.load_snapshot_bytes(store_bak)
+    with open(os.path.join(ruta, "motor/bbdd_reconocimiento", local_id, "face_enc_v2"), "wb") as fh:
+        pickle.dump(store_data, fh)
     print("[rollback] BD y face_enc_v2 restaurados desde snapshots")
-    store = FaceStore(store_path, max_per_person=cfg.max_encodings_per_person)
     verify_restore(ruta, store, esperado, len(entries))
     return 0
 

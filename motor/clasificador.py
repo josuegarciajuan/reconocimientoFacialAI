@@ -15,12 +15,11 @@ Sustituye a `procesa_fotos_def_borrosaparteV2.py`. Flujo por pasada:
 CASCADA DE FUSIÓN (F0-F7, feature-flags en Config, OFF por defecto):
   - cfg.cascade_enabled: sustituye la decisión binaria por fusión ponderada
     + escalada (L1a cara -> L1b torso -> L1c zonas -> L2 VLM local -> L3 OpenAI).
-  - F2 (2026-11): un "uncertain" con evidencia facial suficiente y margen
-    limpio puede ENRIQUECER la galería del top-1 SIN confirmar identidad. Cada
-    encoding pasa el control de admisión por cara; la foto sigue yendo a
-    revisión. Sin esa evidencia, el veredicto no toca la galería del candidato.
+  - ENDURECIDO 2026-09-01 (anti-mezcla): el veredicto "uncertain" NO enriquece la
+    galería del candidato (evita contaminar la identidad): crea persona nueva
+    (duplicada) y copia a revisión manual. Ante la duda, mejor un duplicado.
   - En zona gris tras la cascada: UNCERTAIN -> motor/revision/, NUNCA se crea
-    persona duplicada en silencio (no se asigna la foto al top-1 dudoso).
+    persona duplicada en silencio (ya no se asigna al top-1 dudoso).
 
 Uso (daemon, como antes):
     motor/venv/bin/python motor/clasificador.py <local> <cam>
@@ -423,9 +422,6 @@ def _cfg_snapshot(cfg: Config) -> dict:
             "gray_low", "gray_high", "exact_match_cos", "batch_seconds",
             # freno anti-fragmentación (rama de decisión del clasificador)
             "autoenroll_new",
-            # feature-flags y pesos-prior de la cascada (auditoría/replay)
-            "cascade_enabled", "torso_enabled", "zones_enabled",
-            "vlm_enabled", "openai_enabled", "w_cara", "w_torso", "w_llm",
             # scoring por centroide (auditoría/replay de la escala activa)
             "face_score_mode", "face_centroid_w", "centroid_match_threshold",
             "centroid_secure_threshold", "centroid_margin",
@@ -483,42 +479,6 @@ def debe_crear_identidad(verdict: str, person: str | None, cfg: Config,
     if verdict == "match" and person is not None:
         return True
     return bool(cfg.autoenroll_new)
-
-
-def puede_enriquecer_uncertain(result, cfg: Config,
-                               low_quality: bool = False) -> bool:
-    """F2: ¿procede enriquecer la galería del top-1 en un veredicto `uncertain`?
-
-    Función PURA (sin E/S) para que la guarda sea testeable. El enriquecimiento
-    NUNCA confirma identidad ni crea persona: solo añade encodings que además
-    pasan el control de admisión por cara de `_store_add` (admission_cosine +
-    admission_margin + pose-comparable), de modo que la evidencia débil o ajena
-    no contamina la galería.
-
-    Condiciones (todas obligatorias):
-      - cascada y matching pose-consciente (F2) activos;
-      - veredicto `uncertain` CON top-1 (la ambigüedad sin candidato no se toca);
-      - el top-1 está en la banda de candidatos y supera `match_threshold`
-        (no se enriquece desde la banda baja);
-      - margen limpio frente al 2º (`early_exit_min_margin`): dos personas
-        parecidas en la escena NO se mezclan;
-      - capa cara disponible y con confianza > 0;
-      - el sub-clúster no es de baja calidad (esos no tienen información).
-    """
-    if low_quality or not cfg.cascade_enabled or not cfg.zones_enabled:
-        return False
-    if result.verdict != "uncertain" or result.person is None:
-        return False
-    if result.person not in (result.candidates or []):
-        return False
-    if float(result.best_score) < cfg.match_threshold:
-        return False
-    if (float(result.best_score) - float(result.second_score)) < cfg.early_exit_min_margin:
-        return False
-    face = (result.layer_scores or {}).get("cara")
-    if face is None or not face.available or face.confidence <= 0.0:
-        return False
-    return True
 
 
 def cluster_faces(faces_emb, group_threshold: float) -> list[list[int]]:
@@ -735,10 +695,6 @@ class _CascadeCtx:
             self._torso_desc_cache["q"] = desc
         if desc is None or desc.size == 0:
             return LayerScore(available=False, reason="sin_crop_cuerpo")
-        if not np.any(desc):
-            # Crop degenerado (fuera de frame o sin píxeles útiles): SIN señal,
-            # no una señal 0 que pudiera arrastrar la fusión.
-            return LayerScore(available=False, reason="crop_cuerpo_invalido")
         gal = [Appearance(d, ts, s) for d, ts, s in zip(gallery["desc"], gallery["ts"], gallery.get("src", [""] * len(gallery["desc"])))]
         s, c, available = layer_score(desc, gal, ttl_days=self.cfg.torso_ttl_days)
         return LayerScore(score=s, confidence=c, available=available)
@@ -1077,11 +1033,10 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
         _PROCESSED_FACES.add(rep_hash)
         _dedup_record(ruta, local_id, cfg, rep_hash, rep_stem, camara_id)
 
-    # F2 (anti-mezcla + enriquecimiento seguro): "uncertain" NO se convierte en
-    # identidad confirmada. Por defecto va a revisión-only; si la evidencia facial
-    # es suficiente (margen limpio + confianza + admisión por cara), enriquece la
-    # galería del top-1 sin tocar la asignación de la foto. La evidencia débil o
-    # ambigua no enriquece a nadie.
+    # F2 fix (ENDURECIDO 2026-09-01 anti-mezcla): "uncertain" ya no se asigna al
+    # top-1 ni enriquece su galería (contaminaba la identidad). Se crea persona
+    # nueva/duplicada y va a revisión manual. Ante la duda, mejor un duplicado que
+    # mezclar caras de gente distinta.
 
     query_attributes = None
     if cfg.attributes_enabled:
@@ -1227,18 +1182,6 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
     if not debe_crear_identidad(result.verdict, result.person, cfg,
                                 hay_galeria=hay_galeria, low_quality=low_q):
         foto_id = random_code()
-        # F2: un `uncertain` con evidencia facial suficiente y margen limpio
-        # puede ENRIQUECER la galería del top-1. No se confirma identidad ni se
-        # crea persona: la foto sigue yendo a revisión y cada encoding debe
-        # pasar el control de admisión por cara de `_store_add`.
-        enrich_uncertain = puede_enriquecer_uncertain(result, cfg, low_quality=low_q)
-        if enrich_uncertain:
-            try:
-                _store_add(store, result.person, members, battery, cfg,
-                           foto_id=f"uncertain:{foto_id}")
-            except Exception as e:  # noqa: BLE001 — la revisión nunca se bloquea
-                enrich_uncertain = False
-                log(f"[uncertain-enrich] fallo enriqueciendo {result.person}: {e}")
         _preserve_evidence(ruta, local_id, camara_id, rep_item["path"], rep_stem,
                            "revision-" + result.verdict)
         from motor.core.matching import top_scores  # noqa: E402
@@ -1249,8 +1192,6 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
             "revision_only": True,
             "autoenroll_new": bool(cfg.autoenroll_new),
             "low_quality": bool(low_q),
-            "uncertain_enriched": bool(enrich_uncertain),
-            "enrich_person": result.person if enrich_uncertain else None,
             "top_scores": top_scores(face_scores, n=5),
             "cfg": _cfg_snapshot(cfg),
             "stem": rep_stem,
@@ -1294,8 +1235,7 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
         if busto_path and os.path.exists(busto_path):
             os.remove(busto_path)
         log(f"[revision-only] {len(item_idxs)} foto(s) verdict={result.verdict} "
-            f"-> revision (sin identidad, autoenroll_new={cfg.autoenroll_new}, "
-            f"enriched={enrich_uncertain})")
+            f"-> revision (sin identidad, autoenroll_new={cfg.autoenroll_new})")
         return
 
     if result.verdict in ("new", "uncertain", "review") or result.person is None:
@@ -1652,15 +1592,9 @@ def process_body_once(ruta: str, local_id: str, camara_id: str, cfg: Config,
                       store: FaceStore) -> int:
     """F7: procesa crops de CUERPO sin cara (`*_nocara.jpg` en <cam>_cuerpo/).
 
-    Solo torso (L1b) + VLM (L2), sin capa facial. La decisión la toma
-    `fusion.decide_situational()` con `Situation(has_face=False)`:
-    `fuse()` combina torso/VLM/OpenAI y se asigna únicamente si
-    `S >= gray_high` y la confianza agregada >= 0.35. Si no, el crop va a
-    revisión manual (o a persona provisional solo con `provisional_backs`).
-
-    `cfg.body_match_conf` es LEGADO y NO participa en esta decisión; se conserva
-    por compatibilidad de configuración. NUNCA se crea una persona nueva por un
-    crop de espaldas no identificable en el flujo por defecto.
+    Solo torso (L1b) + VLM (L2): si identifican a la persona con confianza MUY
+    alta (>= cfg.body_match_conf) se asigna; si no, el crop va a revisión manual.
+    NUNCA se crea una persona nueva por un crop de espaldas no identificable.
     """
     from motor.core.appearance import Appearance, layer_score, torso_descriptor
     from motor.core.feedback import FeedbackCollector
