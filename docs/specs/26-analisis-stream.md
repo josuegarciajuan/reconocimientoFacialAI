@@ -1,0 +1,123 @@
+# Spec 26 — Análisis directo del stream: viabilidad y muestreo inteligente
+
+Estado: **herramientas y núcleo implementados**; medición pendiente en `/rf` y en `mail`.
+Plan asociado: `/root/.opencode/plan/2026-12-01-analisis-stream-tiempo-real.md`.
+Fecha: 2026-12-01.
+
+## 1. Problema
+
+El flujo actual (movimiento → minivídeo → cola → `procesa_video.py`) acumula más de 24 h de
+cola: `RetinaFace@1280` es el 89 % del coste (0,56 s/frame aislado, 2,4-5 s bajo carga) y el
+déficit en hora punta es ~4× (medido en `16-optimizacion-rendimiento.md`). Las specs 22-25
+resuelven la arquitectura (cola duradera, unidades durante la grabación, resultados tempranos),
+pero **no reducen cuántos frames hay que inferir**.
+
+Hipótesis de esta spec: procesando el stream directamente y eligiendo de forma inteligente
+qué frames pasan por `RetinaFace@1280`, se mantiene el recall de identidades por paso con
+≥ 4× menos inferencias. Si no se cumple, el stream se descarta y se aplican las mejoras
+alternativas del plan (M1-M11), empezando por el `face_every` óptimo por cámara (M11).
+
+## 2. Piezas implementadas
+
+| Módulo | Qué hace |
+|---|---|
+| `motor/core/frame_quality.py` | Puntuación barata por frame (0,1-1 ms): nitidez en ROI, desenfoque de movimiento, luz. Sin inferencia. |
+| `motor/core/face_tracker.py` | Tracking IoU + flujo óptico con estado de calidad por track: cuándo merece la pena re-detectar y cuándo el track ya está resuelto. |
+| `motor/core/stream_sampling.py` | Estrategias A-E (ver §3) con contadores de coste (`effective_every`, llamadas/frame). |
+| `motor/scripts/stream_bench/bench.py` | Replay offline del banco, referencia automática (`face_every=1`) y comparación de estrategias. |
+| `motor/scripts/stream_bench/build_bench.py` | Grabación del banco por RTSP con `ffmpeg -c copy` (no toca la cola). |
+| `motor/scripts/stream_budget.py` | Presupuesto de cómputo desde el embudo + benchmark de inferencia aislado. |
+| `ws.php listado_camaras_bench` | Listado de cámaras activas con URL para el banco (solo operador). |
+
+El banco y los resultados se guardan en `motor/sandbox_stream/` (gitignored): **git = código,
+no datos**.
+
+## 3. Estrategias
+
+| ID | Nombre | Idea | Coste esperado |
+|---|---|---|---|
+| A | `A_face_every` | Línea base actual (`face_every=N`) | N inferencias por N frames |
+| B | `B_two_stage` | Puerta barata (`det@640`) y cara solo si hay candidato | ~0 si no hay caras |
+| C | `C_tracked` | Detectar cada N y propagar cajas con tracker | 1/N |
+| D | `D_quality` | C + no inferir en tracks ya resueltos | < 1/N |
+| E | `E_window_best` | Ventana de calidad + K mejores + respuesta rápida | 1-2 por segundo de persona |
+
+La estrategia **E** es la que implementa la idea de F2b: con 20 fps, analizar 1 frame por
+segundo puede caer en un frame barrido. E puntúa **todos** los frames con coste despreciable,
+acumula una ventana (~1 s) y pasa el detector caro solo al mejor candidato, con cierre urgente
+si aparece alguien y el frame actual ya es bueno. Si el track ya tiene una cara de calidad
+suficiente, deja de gastar inferencia hasta que caduque el cooldown o la persona se acerque.
+
+El `face_every` óptimo no se fija a mano: se elige del barrido de F2b (1, 2, 3, 5, 8, fps/2, fps)
+con las métricas de §5. Ese valor es **por cámara/perfil**, porque el fps efectivo varía
+(`camaraip` lo fija con `profile_fps`).
+
+## 4. Cómo se ejecuta
+
+```bash
+# 0) Presupuesto (solo lectura del embudo; bench opcional de la máquina)
+motor/venv/bin/python motor/scripts/stream_budget.py --local 1 --since-hours 168
+motor/venv/bin/python motor/scripts/stream_budget.py --local 1 --bench --json
+
+# 1) Banco: 10 min por cámara (necesita cámaras reales; no hay clips previos)
+motor/venv/bin/python -m motor.scripts.stream_bench.build_bench --minutes 10
+
+# 2) Referencia automática (face_every=1) sobre el banco
+motor/venv/bin/python -m motor.scripts.stream_bench.bench \
+    --manifest motor/sandbox_stream/banco/manifest.json --reference
+
+# 3) Comparación de estrategias (guarda JSON para el informe)
+motor/venv/bin/python -m motor.scripts.stream_bench.bench \
+    --manifest motor/sandbox_stream/banco/manifest.json \
+    --strategies A@2 A@1 B C@10 D E --out /tmp/stream_bench.json
+```
+
+El replay **no** toca la cola, la BD ni `motor/videos/`: lee clips del banco y escribe solo
+el JSON de resultados.
+
+## 5. Métricas y criterio de aceptación
+
+- `recall_paso`: fracción de pasos (presencias en el clip) con al menos una cara emparejable
+  (IoU ≥ 0,5) respecto a la referencia automática.
+- `calidad_relativa`: mediana de `calidad(cara elegida) / calidad(mejor cara posible del paso)`
+  (nitidez del crop normalizada). Objetivo F2b: mediana ≥ 0,95, p10 ≥ 0,85.
+- `face_every_equivalente`: frames por inferencia; mide el ahorro.
+- Cruces: se validan con `motor/eval_cruces.py` y `test_cruces.py` sobre el mismo banco.
+
+**Gate para pasar a lector en directo (F3):** alguna estrategia con `recall_paso` ≥ 98 % de la
+línea base, `calidad_relativa` mediana ≥ 0,95 y ≥ 4× menos inferencias. Si ninguna lo cumple,
+se descarta el stream y se aplican M1/M2/M6/M11.
+
+## 6. Fases del plan y estado
+
+| Fase | Contenido | Estado |
+|---|---|---|
+| F0 | Presupuesto de cómputo y hardware | script listo; **ejecutar en `/rf`/`mail`** |
+| F1 | Banco de referencia | grabador listo; **requiere cámaras** |
+| F2 | Simulación offline A-E | implementado + tests sintéticos |
+| F2b | Barrido de `face_every` y selección por calidad | implementado; falta medir |
+| F3 | Lector en directo en sombra (`/rf`) | pendiente del gate F2 |
+| F4 | Decisión y rollout por cámara | pendiente |
+| F5 | Mejoras M1-M11 | pendiente de F0 |
+| P | Postfase de validación | ver §7 |
+
+## 7. Postfase P — validación
+
+1. `pytest motor/tests` completo en verde + `php -l`/`py_compile` de lo tocado.
+2. `motor/eval/eval.py` sin regresión de TAR/FAR (el replay no debe cambiar umbrales).
+3. Informe A vs ganadora sobre el banco: recall, calidad relativa, inferencias, latencia.
+4. Carga: simular 11 cámaras a ritmo real ≥ 12 h en sandbox; cola estable, sin fugas de
+   FD/RAM/procesos, p95 estable; corte RTSP y reinicio sin duplicados.
+5. Operación: flags apagados por defecto, rollback a modo clip inmediato, sin secretos en el
+   diff, `perf_snapshot` sin degradar la web.
+6. Marcar el plan `EJECUTADO` con resultados, o `PARCIAL` con pendientes.
+
+## 8. Riesgos
+
+- El tracking puede fallar en grupos/oclusiones; C/D/E no sustituyen a una detección real cuando
+  la caja se desvía (por eso el tracker caduca y fuerza re-detección).
+- El banco depende de grabar escenas representativas (el proyecto está parado y no hay clips).
+- En `mail` (EPYC) la contención es el factor dominante: las pruebas en sombra deben correr con
+  CPU acotada para no degradar el sistema vivo.
+- La calidad relativa se mide con nitidez del crop; la validación final de identidad sigue siendo
+  `motor/eval`.

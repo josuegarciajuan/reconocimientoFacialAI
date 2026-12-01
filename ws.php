@@ -94,6 +94,27 @@ switch ($accion) {
         }
         exit;
 
+    case "listado_camaras_bench":
+        // Solo para el banco de pruebas offline (motor/scripts/stream_bench/build_bench.py):
+        // devuelve id, nombre y URL RTSP de las cámaras activas. La URL lleva credenciales,
+        // así que solo imprime a stdout del operador (igual que cualquier acción por CLI).
+        $rows = DB::select(
+            "SELECT id, nombre, url_conexion FROM camaras WHERE activa = 1 ORDER BY id"
+        );
+        $out = [];
+        foreach ($rows as $r) {
+            $url = (string) $r["url_conexion"];
+            $out[] = [
+                "cam" => (string) $r["id"],
+                "nombre" => (string) $r["nombre"],
+                "url_conexion" => $url,
+                // URL sin credenciales, para manifests y logs
+                "url_publica" => preg_replace('#^(rtsp://)[^@/]+@#i', '$1', $url),
+            ];
+        }
+        echo json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        exit;
+
     case "lineas_identificadorunico":
         echo generar_codigo_unico("cruces_lineas", "identificador");
         exit;
