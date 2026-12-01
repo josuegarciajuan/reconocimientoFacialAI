@@ -31,6 +31,7 @@ import time
 from dataclasses import asdict, dataclass, field
 
 import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
 
@@ -86,6 +87,27 @@ class ClipReference:
                    eval_seconds=d.get("eval_seconds", 0.0))
 
 
+class IdxFrame(np.ndarray):
+    """Frame con su índice y su timestamp, para detectores cacheados."""
+
+    def __new__(cls, arr, idx=0, ts=0.0):
+        obj = np.asarray(arr).view(cls)
+        obj.idx = int(idx)
+        obj.ts = float(ts)
+        return obj
+
+    def __array_finalize__(self, obj):
+        if obj is None:
+            return
+        self.idx = getattr(obj, "idx", 0)
+        self.ts = getattr(obj, "ts", 0.0)
+
+    __array_priority__ = -1000
+
+    def __array_wrap__(self, out_arr, context=None, return_scalar=False):
+        return np.asarray(out_arr)
+
+
 def read_frames(clip_path: str):
     cap = cv2.VideoCapture(clip_path)
     if not cap.isOpened():
@@ -96,9 +118,49 @@ def read_frames(clip_path: str):
         ok, frame = cap.read()
         if not ok:
             break
-        yield i, i / fps, frame
+        yield i, i / fps, IdxFrame(frame, i, i / fps)
         i += 1
     cap.release()
+
+
+class CachedDetector:
+    """Detector que sirve las detecciones ya calculadas de cada frame del clip.
+
+    Permite evaluar decenas de políticas de muestreo en segundos: la inferencia se paga
+    una sola vez (ver `build_detection_cache`). Respeta `roi` filtrando por contención y
+    usa `.idx` del frame cuando la estrategia evalúa un candidato anterior a la ventana.
+    """
+
+    def __init__(self, entries: dict, size: int | str = 1280):
+        self.entries = {int(k): v for k, v in entries.items()}
+        self.size = str(size)
+        self.current = -1
+        self.calls = 0
+
+    def __call__(self, frame, roi=None):
+        self.calls += 1
+        idx = int(getattr(frame, "idx", self.current))
+        boxes = self.entries.get(idx) or []
+        if roi is not None:
+            x1, y1, x2, y2 = (float(v) for v in roi)
+            boxes = [b for b in boxes
+                     if b[0][0] >= x1 - 1 and b[0][1] >= y1 - 1
+                     and b[0][2] <= x2 + 1 and b[0][3] <= y2 + 1]
+        return [(tuple(b[0]), b[1], b[2] if len(b) > 2 else None) for b in boxes]
+
+
+def build_detection_cache(clip_path: str, det_size: int = 1280,
+                          detector=None, sharp_ref: float = 200.0) -> dict:
+    """Una pasada de inferencia por frame; guarda cajas y calidad para el replay."""
+    det = detector or RealDetector(det_size=det_size, sharp_ref=sharp_ref)
+    entries = {}
+    for i, ts, frame in read_frames(clip_path):
+        dets = det(frame)
+        if dets:
+            entries[str(i)] = [[[float(v) for v in d[0]], float(d[1]),
+                                None if d[2] is None else
+                                [[float(p[0]), float(p[1])] for p in d[2]]] for d in dets]
+    return entries
 
 
 # --------------------------------------------------------------------------- detectores
@@ -139,9 +201,17 @@ class RealDetector:
 
 # --------------------------------------------------------------------------- referencia
 def build_reference(clip_path: str, gap_s: float = 1.0, detector=None,
+                    cache: dict | None = None, sharp_ref: float = 200.0,
                     **det_kw) -> ClipReference:
-    """Verdad automática: `detector` en TODOS los frames agrupado en pases."""
-    det = detector or RealDetector(**det_kw)
+    """Verdad automática: `detector` en TODOS los frames agrupado en pases.
+
+    La calidad de cada cara se mide SIEMPRE con `_face_quality` sobre el frame elegido, no
+    con la que devuelva el detector: así la referencia y las estrategias usan la misma vara
+    y el ratio elegida/mejor es comparable.
+    """
+    if detector is None and cache is not None:
+        detector = CachedDetector(cache, det_kw.get("det_size", 1280))
+    det = detector or RealDetector(**det_kw, sharp_ref=sharp_ref)
     t0 = time.time()
     fps, frames_n, w, h = 10.0, 0, 0, 0
     open_passes: list[Pass] = []
@@ -165,8 +235,9 @@ def build_reference(clip_path: str, gap_s: float = 1.0, detector=None,
             p = open_passes[-1]
             p.end_frame = i
             p.detections += len(dets)
-            for _bbox, q, _kps in dets:
-                if q > p.best_quality:
+            for d in dets:
+                q = _face_quality(frame, d[0], sharp_ref)
+                if q >= p.best_quality:
                     p.best_quality, p.best_frame = q, i
             last_face_frame = i
         # cierra pases inactivos
@@ -187,7 +258,9 @@ def _face_quality(frame, bbox, sharp_ref: float = 200.0) -> float:
     if crop.size == 0:
         return 0.0
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-    return float(min(1.0, cv2.Laplacian(gray, cv2.CV_64F).var() / max(1.0, sharp_ref)))
+    # Sin recorte a 1.0: el ratio elegida/mejor sí debe discriminar aunque la cara sea
+    # muy nítida; el ratio se satura a 1 en el agregado.
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var() / max(1.0, sharp_ref))
 
 
 def make_strategy(name: str, fps: float, env: dict | None = None):
@@ -219,11 +292,16 @@ def make_strategy(name: str, fps: float, env: dict | None = None):
 
 def replay(clip_path: str, ref: ClipReference, strategy_name: str,
            cheap_det_size: int = 640, sharp_ref: float = 200.0,
-           detector=None, cheap_detector=None) -> dict:
+           detector=None, cheap_detector=None, cache: dict | None = None,
+           cheap_cache: dict | None = None) -> dict:
     """Ejecuta UNA estrategia sobre el clip y la compara con la referencia."""
+    if detector is None and cache is not None:
+        detector = CachedDetector(cache, 1280)
     det = detector or RealDetector(det_size=1280, sharp_ref=sharp_ref)
-    cheap = cheap_detector or detector or RealDetector(det_size=cheap_det_size,
-                                                       sharp_ref=sharp_ref)
+    if cheap_detector is None and cheap_cache is not None:
+        cheap_detector = CachedDetector(cheap_cache, cheap_det_size)
+    cheap = cheap_detector or (det if cache is not None else None) or \
+        RealDetector(det_size=cheap_det_size, sharp_ref=sharp_ref)
     strategy = make_strategy(strategy_name, ref.fps)
     hits: dict[int, float] = {}          # pass_idx -> mejor calidad emparejada
     all_frames = 0
@@ -266,6 +344,69 @@ def replay(clip_path: str, ref: ClipReference, strategy_name: str,
 
 
 
+def cache_path(clip_path: str, det_size: int = 1280, sharp_ref: float = 200.0) -> str:
+    stem = os.path.splitext(os.path.basename(clip_path))[0]
+    d = os.path.join(os.path.dirname(os.path.abspath(clip_path)), ".detcache")
+    return os.path.join(d, f"{stem}_det{int(det_size)}_q{int(sharp_ref)}.json")
+
+
+def load_cache(path: str) -> dict | None:
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)["frames"]
+
+
+def save_cache(path: str, clip: str, entries: dict, det_size: int) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"clip": clip, "det_size": det_size, "frames": entries}, fh)
+
+
+def summarize(replays: list[dict]) -> list[dict]:
+    """Agrega por estrategia: media de recall y calidad, suma de inferencias."""
+    by: dict[str, list[dict]] = {}
+    for r in replays:
+        by.setdefault(r["strategy"], []).append(r)
+    out = []
+    for name, rows in sorted(by.items()):
+        n = len(rows)
+        frames = sum(r["frames"] for r in rows)
+        calls = sum(r["inferencias"] for r in rows)
+        out.append({
+            "strategy": name,
+            "clips": n,
+            "recall_paso_medio": round(sum(r["recall_paso"] for r in rows) / n, 4),
+            "calidad_relativa_mediana": round(statistics.median(
+                [r["calidad_relativa_mediana"] for r in rows]), 4),
+            "calidad_relativa_min": round(min(r["calidad_relativa_min"] for r in rows), 4),
+            "inferencias": calls,
+            "frames": frames,
+            "face_every_equivalente": round(frames / calls, 2) if calls else None,
+            "inferencias_por_frame": round(calls / frames, 5) if frames else None,
+        })
+    return out
+
+
+def decide_gate(summary: list[dict], baseline: str = "A@2",
+                min_recall: float = 0.98, min_quality: float = 0.95,
+                min_reduction: float = 4.0) -> dict:
+    """Aplica el criterio de la spec 26: recall >= 98 %, calidad >= 0,95 y 4x menos."""
+    base = next((s for s in summary if s["strategy"] == baseline), None)
+    if base is None:
+        return {"ok": False, "reason": f"falta la línea base {baseline}"}
+    passing = []
+    for s in summary:
+        if s["strategy"] == baseline or not s["inferencias"] or not base["inferencias"]:
+            continue
+        ok = (s["recall_paso_medio"] >= min_recall * base["recall_paso_medio"]
+              and s["calidad_relativa_mediana"] >= min_quality
+              and s["inferencias"] * min_reduction <= base["inferencias"])
+        if ok:
+            passing.append(s["strategy"])
+    return {"ok": bool(passing), "passing": passing, "baseline": base}
+
+
 # --------------------------------------------------------------------------- CLI
 def _manifest_clips(manifest_path: str) -> list[str]:
     mp = os.path.abspath(manifest_path)
@@ -282,36 +423,68 @@ def main() -> int:
     ap.add_argument("--reference", action="store_true", help="genera referencia automática")
     ap.add_argument("--ref-out", default=None)
     ap.add_argument("--ref-in", default=None)
-    ap.add_argument("--strategies", nargs="*", default=["A@2", "A@5", "B", "C@10", "D", "E"])
+    ap.add_argument("--strategies", nargs="*", default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--sweep", action="store_true",
+                    help="barrido F2b: A@2 A@1 A@3 A@5 A@8 A@25 C@10 D E@0.5 E@1.0")
+    ap.add_argument("--baseline", default="A@2")
     ap.add_argument("--gap-s", type=float, default=1.0)
     ap.add_argument("--det-size", type=int, default=1280)
     ap.add_argument("--sharp-ref", type=float, default=200.0)
+    ap.add_argument("--cheap-det-size", type=int, default=640)
+    ap.add_argument("--no-cache", action="store_true",
+                    help="no usar caché de detecciones (recalcula; lento)")
     args = ap.parse_args()
+
+    if args.sweep:
+        strategies = ["A@2", "A@1", "A@3", "A@5", "A@8", "A@25", "C@10", "D", "E@0.5",
+                      "E@1.0"]
+    else:
+        strategies = args.strategies or ["A@2", "A@5", "C@10", "D", "E@1.0"]
+    needs_cheap = any(s.upper().startswith("B") for s in strategies)
 
     clips = _manifest_clips(args.manifest)
     results = {"clips": [], "replays": []}
 
-    if args.reference:
-        refs = [build_reference(c, gap_s=args.gap_s, det_size=args.det_size,
-                                sharp_ref=args.sharp_ref) for c in clips]
-        payload = {"clips": [r.as_dict() for r in refs]}
-        out = args.ref_out or os.path.join(os.path.dirname(os.path.abspath(args.manifest)),
-                                           "reference.json")
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, ensure_ascii=False)
-        print(f"referencia -> {out}")
-        results["clips"] = payload["clips"]
-        if not args.strategies:
-            return 0
+    def _cache_for(clip: str, size: int) -> dict | None:
+        if args.no_cache:
+            return None
+        path = cache_path(clip, size, args.sharp_ref)
+        data = load_cache(path)
+        if data is not None:
+            print(f"  caché det@{size}: {os.path.basename(path)}")
+            return data
+        t0 = time.time()
+        print(f"  cacheando det@{size} de {os.path.basename(clip)}…", flush=True)
+        data = build_detection_cache(clip, det_size=size, sharp_ref=args.sharp_ref)
+        save_cache(path, os.path.basename(clip), data, size)
+        print(f"  caché det@{size} lista en {time.time() - t0:.0f}s "
+              f"({len(data)} frames con cara)", flush=True)
+        return data
 
-    if not args.reference:
+    refs: dict[str, ClipReference] = {}
+    if args.reference:
+        ref_path_out = args.ref_out or os.path.join(
+            os.path.dirname(os.path.abspath(args.manifest)), "reference.json")
+        refs = {}
+        for clip in clips:
+            cache = _cache_for(clip, args.det_size)
+            ref = build_reference(clip, gap_s=args.gap_s, det_size=args.det_size,
+                                  sharp_ref=args.sharp_ref, cache=cache)
+            refs[ref.clip] = ref
+            print(f"  {ref.clip}: {len(ref.passes)} pasos, {ref.frames} frames")
+        payload = {"clips": [r.as_dict() for r in refs.values()]}
+        with open(ref_path_out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+        print(f"referencia -> {ref_path_out}")
+        results["clips"] = payload["clips"]
+    else:
         ref_path = args.ref_in or os.path.join(
             os.path.dirname(os.path.abspath(args.manifest)), "reference.json")
         with open(ref_path, encoding="utf-8") as fh:
             results["clips"] = json.load(fh)["clips"]
+        refs = {r["clip"]: ClipReference.from_dict(r) for r in results["clips"]}
 
-    refs = {r["clip"]: ClipReference.from_dict(r) for r in results["clips"]}
     for clip in clips:
         ref = refs.get(os.path.basename(clip))
         if ref is None:
@@ -320,12 +493,29 @@ def main() -> int:
         if not ref.boxes:
             print(f"{os.path.basename(clip)}: referencia sin cajas (¿antigua?); se omite")
             continue
-        for name in args.strategies:
-            r = replay(clip, ref, name, sharp_ref=args.sharp_ref)
+        cache = _cache_for(clip, args.det_size) if not args.no_cache else None
+        cheap_cache = _cache_for(clip, args.cheap_det_size) if needs_cheap else None
+        for name in strategies:
+            r = replay(clip, ref, name, sharp_ref=args.sharp_ref, cache=cache,
+                       cheap_cache=cheap_cache, cheap_det_size=args.cheap_det_size)
             results["replays"].append(r)
-            print(f"{os.path.basename(clip):40s} {name:8s} "
+            print(f"{os.path.basename(clip):32s} {name:8s} "
                   f"recall={r['recall_paso']:.2f} cal={r['calidad_relativa_mediana']:.2f} "
-                  f"inf/inf={r['face_every_equivalente']:.1f}x")
+                  f"inf/cara={r['face_every_equivalente']:.1f}x", flush=True)
+
+    if results["replays"]:
+        summary = summarize(results["replays"])
+        results["summary"] = summary
+        results["gate"] = decide_gate(summary, baseline=args.baseline)
+        print()
+        print(f"{'estrategia':12s} {'clips':>5} {'recall':>7} {'calidad':>8} {'inf/frame':>10}")
+        for s in summary:
+            print(f"{s['strategy']:12s} {s['clips']:5d} {s['recall_paso_medio']:7.3f} "
+                  f"{s['calidad_relativa_mediana']:8.3f} {s['inferencias_por_frame'] or 0:10.4f}")
+        g = results["gate"]
+        print(f"gate spec 26 vs {g.get('baseline', {}).get('strategy')}: "
+              f"{'PASA ' + ','.join(g.get('passing', [])) if g.get('ok') else 'NO PASA'}"
+              + (f" ({g.get('reason')})" if g.get("reason") else ""))
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:

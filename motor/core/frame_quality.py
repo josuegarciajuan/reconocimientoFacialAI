@@ -50,7 +50,8 @@ class FrameQualityScorer:
     """
 
     def __init__(self, analysis_side: int = 320, lap_ref: float = 120.0,
-                 motion_ref: float = 18.0, weights: tuple[float, float, float] = (0.6, 0.3, 0.1)):
+                 motion_ref: float = 18.0, weights: tuple[float, float, float] = (0.9, 0.0, 0.1),
+                 mode: str = "blocks"):
         self.analysis_side = max(64, int(analysis_side))
         # `lap_ref`: varianza Laplaciana del ROI que se considera "nítido" (1.0). 120 es
         # conservador para escenas de interior; el barrido puede reajustarlo con datos.
@@ -58,6 +59,13 @@ class FrameQualityScorer:
         # `motion_ref`: diferencia media (0..255) entre frames consecutivos que se considera
         # "movimiento total" (0.0 en steady). 18 ≈ barrido claro en interior.
         self.motion_ref = float(max(1e-6, motion_ref))
+        # `mode`: "blocks" puntúa la nitidez con el percentil 95 de la varianza Laplaciana
+        # por bloques 4x4 (la cara suele ser la zona más nítida del encuadre) y "full" con
+        # la varianza del ROI entero. Medido en el banco (calibrate_quality.py): "blocks"
+        # predice la calidad del crop mejor que el frame completo; `steady` correlaciona
+        # NEGATIVO con la calidad (un frame estático no es más nítido), por eso su peso
+        # por defecto es 0.
+        self.mode = mode if mode in ("blocks", "full") else "blocks"
         w_s, w_st, w_l = weights
         total = float(w_s + w_st + w_l) or 1.0
         self.w_sharp, self.w_steady, self.w_light = w_s / total, w_st / total, w_l / total
@@ -112,7 +120,14 @@ class FrameQualityScorer:
         gray = self._prepare(frame)
         sub = self._roi(gray, roi)
 
-        lap_var = float(cv2.Laplacian(sub, cv2.CV_64F).var())
+        lap = cv2.Laplacian(sub, cv2.CV_64F)
+        lap_var = float(lap.var())
+        if self.mode == "blocks":
+            hh, ww = sub.shape[:2]
+            bh, bw = max(1, hh // 4), max(1, ww // 4)
+            vals = [float(lap[y:y + bh, x:x + bw].var())
+                    for y in range(0, hh - bh + 1, bh) for x in range(0, ww - bw + 1, bw)]
+            lap_var = float(np.percentile(vals, 95)) if vals else lap_var
         sharp = min(1.0, lap_var / self.lap_ref)
 
         mean_lum = float(sub.mean())
