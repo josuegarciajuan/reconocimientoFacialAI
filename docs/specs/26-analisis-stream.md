@@ -90,6 +90,41 @@ se descarta el stream y se aplican M1/M2/M6/M11.
 
 ## 6. Fases del plan y estado
 
+### 6.1 F0 — resultados medidos (2026-12-01)
+
+Entorno: proyecto parado desde octubre. `motor/logs/embudo_*.jsonl` **vacío** y sin clips
+en `motor/videos/`: no hay histórico para presupuestar, por eso el banco se graba de nuevo (F1).
+
+Coste de inferencia aislada (`analyze` sobre 1080p, 2 hilos ORT, `min_score=0.3`, imagen
+sintética con textura; **indicativo**, mide la máquina en reposo):
+
+| Host | CPU | `det@1280` | `det@640` | Lectura |
+|---|---|---:|---:|---|
+| `mail` (prod `/rf`) | AMD EPYC 10 vCPU | 1974 ms (0,51 fps/worker) | 1257 ms (0,80 fps/worker) | coincide con spec 16 (2,4 s bajo carga) |
+| `liveyourdre2` (dev `/ojos`) | Xeon Gold 6230R 10 vCPU | ~2400 ms | ~1210 ms | CPU EP; OpenVINO no mejora en esta prueba |
+
+**Conclusión F0:** la pasada barata a 640 solo es ~1,6× más rápida que a 1280 en el EPYC. La
+estrategia **B** (puerta a 640) por sí sola no es la palanca; el ahorro tiene que venir de
+**inferir menos frames** (C/D/E). Con ~0,5 fps/worker a 1280 y 5 cores de inferencia, la
+capacidad ronda 2,5 inferencias/s: para 11 cámaras a 10 fps con `face_every=2` (55/s) el
+déficit es ~20×; con 1 inferencia por segundo y cámara (11/s) sigue faltando ~4×, y con
+~0,5/s por cámara (5,5/s) entra con margen. Ese es el orden de magnitud que debe demostrar F2.
+
+Flota SuperServer (tailssh, `state.json` + `lscpu`):
+
+| Nodo | CPU | Núcleos | Notas |
+|---|---|---:|---|
+| `liveyourdre2` | Xeon Gold 6230R | 10 | dev `/ojos`, AVX-512+VNNI (OpenVINO sí acelera aquí) |
+| `mail` | AMD EPYC | 10 | prod `/rf`, CPU EP |
+| `dedi3133109` | Xeon E3-1230 v6 | 8 | sin AVX-512 |
+| `oficina` | i5-4570 | 4 | sin AVX-512 |
+| `josue` | i3-6006U | 4 | portátil, poca capacidad |
+| `vps649560` | Haswell vCPU | 2 | residual |
+
+`M7` (pool distribuida) suma ~18 cores modestos: útil como desahogo, no como solución.
+`M8` (OpenVINO/INT8) solo tiene recorrido real en `liveyourdre2` (AVX-512); en `mail` está
+descartado por medición (spec 16).
+
 | Fase | Contenido | Estado |
 |---|---|---|
 | F0 | Presupuesto de cómputo y hardware | script listo; **ejecutar en `/rf`/`mail`** |
