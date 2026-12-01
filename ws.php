@@ -100,8 +100,10 @@ switch ($accion) {
         // así que solo imprime a stdout del operador (igual que cualquier acción por CLI).
         // Mismo filtro que capturador.php: cámaras reales (sistema=0) encendidas.
         $rows = DB::select(
-            "SELECT id, descripcion, url_conexion FROM camaras
-             WHERE sistema = 0 AND encendida = 1 ORDER BY id"
+            "SELECT id, descripcion, url_conexion, local_id, fps, segundos_analizar,
+                    porcentaje_mov, dontCare, sensibilidad, maximo_videos,
+                    seg_antes, seg_despues, threshold, blur, dilate, redimesionframe
+             FROM camaras WHERE sistema = 0 AND encendida = 1 ORDER BY id"
         );
         $out = [];
         foreach ($rows as $r) {
@@ -112,6 +114,21 @@ switch ($accion) {
                 "url_conexion" => $url,
                 // URL sin credenciales, para manifests y logs
                 "url_publica" => preg_replace('#^(rtsp://)[^@/]+@#i', '$1', $url),
+                "local_id" => (int) $r["local_id"],
+                "fps" => (int) $r["fps"],
+                "segundos_analizar" => (int) $r["segundos_analizar"],
+                "porcentaje_mov" => (int) $r["porcentaje_mov"],
+                "dontCare" => (int) $r["dontCare"],
+                "sensibilidad" => (int) $r["sensibilidad"],
+                "maximo_videos" => (int) $r["maximo_videos"],
+                "redimesionframe" => (int) $r["redimesionframe"],
+                "seg_antes" => $r["seg_antes"] !== null ? (float) $r["seg_antes"] : null,
+                "seg_despues" => $r["seg_despues"] !== null ? (float) $r["seg_despues"] : null,
+                "threshold" => $r["threshold"] !== null ? (int) $r["threshold"] : null,
+                "blur" => $r["blur"] !== null ? (int) $r["blur"] : null,
+                "dilate" => $r["dilate"] !== null ? (int) $r["dilate"] : null,
+                "lineas" => array_map("intval", array_column(
+                    DB::select("SELECT id FROM lineas WHERE camara_id = ?", [$r["id"]]), "id")),
             ];
         }
         echo json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
