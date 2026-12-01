@@ -142,3 +142,30 @@ def test_politica_cfg_a_d_e():
 def test_cpu_pct_devuelve_numero():
     v = live_shadow._cpu_pct()
     assert isinstance(v, float) and v >= 0.0
+
+
+# ---------------------------------------------------------------- galería (constructor)
+def test_construir_promedia_y_normaliza():
+    import numpy as np
+
+    from motor.scripts.stream_bench.build_gallery import construir
+
+    v1 = np.zeros(512, dtype=np.float32)
+    v1[0] = 1.0
+    v2 = np.zeros(512, dtype=np.float32)
+    v2[0] = 1.0
+    v2[1] = 0.2
+    cand = [{"embedding": v1, "sharp": 100, "width": 120, "clip": "a"},
+            {"embedding": v2, "sharp": 90, "width": 110, "clip": "b"}]
+    emb, info = construir(cand, keep=10)
+    assert emb is not None
+    assert float(np.linalg.norm(emb)) == pytest.approx(1.0, abs=1e-6)
+    assert info["n_frames"] == 2
+    assert info["clips"] == ["a", "b"]
+
+
+def test_construir_vacio():
+    from motor.scripts.stream_bench.build_gallery import construir
+
+    emb, info = construir([], keep=5)
+    assert emb is None and info["n_frames"] == 0
