@@ -98,15 +98,17 @@ switch ($accion) {
         // Solo para el banco de pruebas offline (motor/scripts/stream_bench/build_bench.py):
         // devuelve id, nombre y URL RTSP de las cámaras activas. La URL lleva credenciales,
         // así que solo imprime a stdout del operador (igual que cualquier acción por CLI).
+        // Mismo filtro que capturador.php: cámaras reales (sistema=0) encendidas.
         $rows = DB::select(
-            "SELECT id, nombre, url_conexion FROM camaras WHERE activa = 1 ORDER BY id"
+            "SELECT id, descripcion, url_conexion FROM camaras
+             WHERE sistema = 0 AND encendida = 1 ORDER BY id"
         );
         $out = [];
         foreach ($rows as $r) {
             $url = (string) $r["url_conexion"];
             $out[] = [
                 "cam" => (string) $r["id"],
-                "nombre" => (string) $r["nombre"],
+                "nombre" => (string) $r["descripcion"],
                 "url_conexion" => $url,
                 // URL sin credenciales, para manifests y logs
                 "url_publica" => preg_replace('#^(rtsp://)[^@/]+@#i', '$1', $url),
