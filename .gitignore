@@ -26,6 +26,7 @@ motor/alinear_caras/
 motor/laterales_test/
 motor/cosas_en_la_cara/
 motor/eval/data/
+motor/sandbox_stream/
 # Datos runtime de la cascada de fusión (F0-F7)
 motor/feedback/
 motor/revision/
