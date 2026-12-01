@@ -125,15 +125,82 @@ Flota SuperServer (tailssh, `state.json` + `lscpu`):
 `M8` (OpenVINO/INT8) solo tiene recorrido real en `liveyourdre2` (AVX-512); en `mail` está
 descartado por medición (spec 16).
 
+### 6.2 F1 — banco real (2026-12-01)
+
+- Las cámaras de `/rf` **solo son alcanzables desde `mail`** (LAN de oficina 172.16.51.x); el
+  banco se graba allí con `ffmpeg -c copy` y se copia a dev. Todas las cámaras transmiten a
+  **25 fps** (la BD declara 10-12): el muestreo temporal debe pensarse en segundos, no en
+  frames asumidos.
+- 12 cámaras activas; 7 entregan vídeo copiable. Varias son **HEVC + audio PCM alaw** y
+  fallan al copiar si no se usa `-fflags +genpts -an -tag:v hvc1` (corregido en
+  `build_bench.grabar`).
+- Solo 3 cámaras tienen personas en la grabación (proyecto parado, oficina casi vacía):
+  cam 19 (recepción, persona sentada, cara de 45×57 px en 1080p) y cam 17 (pasillo con
+  presencias intermitentes). El resto: escenas vacías.
+
+### 6.3 F2/F2b — medición real (cam 17, 30 s, 3 pasos, 25 fps)
+
+Referencia automática = detección en **todos** los frames (`face_every=1`), 751 frames.
+Calidad relativa = nitidez del crop elegido / mejor crop posible del mismo paso.
+
+| Estrategia | Recall de paso | Calidad relativa | Inferencias (× menos) |
+|---|---:|---:|---:|
+| `A@1` (referencia) | 1,00 | 1,00 | 1,0× |
+| `A@2` (actual) | 1,00 | 1,00 | 2,0× |
+| `A@5` | 1,00 | **0,91** | 5,0× |
+| `A@8` | 1,00 | 0,81 | 8,0× |
+| `A@25` (1/s) | 1,00 | 0,76 | 24× |
+| `C@10` (tracker) | 1,00 | 0,76 | 9,9× |
+| `D` (tracker + supresión) | 1,00 | 0,90 | 1,7× |
+| `E@0,5` (ventana 0,5 s) | 1,00 | 0,75 | 12,9× |
+| `E@1,0` (ventana 1 s) | 1,00 | 0,70 | 25,9× |
+
+Calibración de la puntuación barata (`calibrate_quality.py`, mismo clip): correlación de
+Spearman con la calidad del crop y ratio conseguido eligiendo el mejor frame de una ventana:
+
+| Métrica sin inferencia | Spearman | ventana 5 fr | 12 fr | 25 fr |
+|---|---:|---:|---:|---:|
+| `maxblock` (p95 por bloques) | 0,20 | 0,90 | 0,87 | **0,79** |
+| `tenengrad` | 0,07 | 0,90 | 0,87 | 0,77 |
+| Laplaciano del frame completo | 0,08 | 0,90 | 0,83 | 0,75 |
+| `steady` (1 - movimiento) | **-0,14** | 0,89 | 0,81 | 0,70 |
+
+### 6.4 Conclusión medida
+
+1. **La hipótesis de F2b no se confirma**: elegir "1 frame por segundo" con puntuación barata
+   pierde ~25-30 % de la calidad de crop que se consigue mirando todos los frames. Con
+   ventanas de 1 s la calidad relativa se queda en 0,70-0,79, no en 0,95.
+2. **`face_every` alto sin selección tampoco es equivalente**: `A@25` = 0,76.
+3. **Las dos palancas que sí funcionan hoy**:
+   - **muestreo cada ~0,2 s (`A@5`)**: mismo recall, calidad 0,91 y **5× menos inferencias**;
+   - **supresión por track resuelto (`D`)**: calidad 0,90 con 1,7× menos.
+4. La métrica barata que mejor predice es la nitidez por bloques (`maxblock`); la componente
+   de "estabilidad" (steady) correlaciona **negativo** y se ha puesto a peso 0 por defecto en
+   `FrameQualityScorer`.
+5. El gate de la spec (≥98 % recall + calidad ≥0,95 + ≥4×) **NO pasa** con ninguna estrategia
+   probada sobre este escenario: 4× de ahorro y 0,95 de calidad son incompatibles con la
+   puntuación barata actual.
+6. Consecuencia práctica: **no se reescribe el motor para procesar el stream**. La mejora que
+   sí reduce la cola de forma medible es bajar `RF_FACE_EVERY` de 2 a ~5 (0,2 s de muestreo)
+   con el modo clip actual, validada con `motor/eval` (identidad, TAR/FAR) y `eval_cruces.py`.
+   Solo si esa validación sale limpia se plantea el lector en directo (F3).
+
+### 6.5 Pendiente para cerrar F3/F4
+
+- Validación de identidad de `face_every=5` con `motor/eval` sobre datos reales (hoy no hay
+  galería en dev ni personas etiquetadas).
+- Repetir el banco con personas reales en varias cámaras (hoy solo 2 cámaras con gente).
+- Si `A@5` degrada identidad, probar `D` (tracker) como alternativa con 1,7× de ahorro.
+
 | Fase | Contenido | Estado |
 |---|---|---|
-| F0 | Presupuesto de cómputo y hardware | script listo; **ejecutar en `/rf`/`mail`** |
-| F1 | Banco de referencia | grabador listo; **requiere cámaras** |
-| F2 | Simulación offline A-E | implementado + tests sintéticos |
-| F2b | Barrido de `face_every` y selección por calidad | implementado; falta medir |
-| F3 | Lector en directo en sombra (`/rf`) | pendiente del gate F2 |
-| F4 | Decisión y rollout por cámara | pendiente |
-| F5 | Mejoras M1-M11 | pendiente de F0 |
+| F0 | Presupuesto de cómputo y hardware | **hecho** (§6.1) |
+| F1 | Banco de referencia | **hecho** (§6.2) |
+| F2 | Simulación offline A-E | **implementado + medido** (§6.3) |
+| F2b | Barrido de `face_every` y selección por calidad | **medido: no cumple** (§6.3-6.4) |
+| F3 | Lector en directo en sombra (`/rf`) | **no procede** hasta validar `A@5` |
+| F4 | Decisión y rollout por cámara | pendiente de la validación de identidad |
+| F5 | Mejoras M1-M11 | M11 (`face_every` óptimo) es la vía principal |
 | P | Postfase de validación | ver §7 |
 
 ## 7. Postfase P — validación

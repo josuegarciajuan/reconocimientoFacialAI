@@ -70,9 +70,13 @@ def load_camaras(path: str | None) -> list[dict]:
 
 def grabar(url: str, destino: str, seconds: int, extra: list[str] | None = None) -> bool:
     """Graba `seconds` segundos con copia de flujo (sin recodificar)."""
+    # `-fflags +genpts`: algunas cámaras (HEVC con audio PCM alaw) entregan paquetes sin
+    # timestamp y el muxer falla al copiar; `-an` evita el audio (no se usa) y `hvc1`
+    # permite HEVC dentro de MP4. Sin recodificar: mismo pixel que ve el motor.
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-           "-rtsp_transport", "tcp", "-i", url, "-t", str(seconds),
-           "-c", "copy", "-f", "mp4", destino]
+           "-rtsp_transport", "tcp", "-fflags", "+genpts", "-i", url,
+           "-t", str(seconds), "-an", "-c:v", "copy", "-tag:v", "hvc1",
+           "-movflags", "+faststart", "-f", "mp4", destino]
     if extra:
         cmd[-1:-1] = extra
     t0 = time.time()
