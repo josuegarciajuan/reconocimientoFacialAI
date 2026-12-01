@@ -75,6 +75,6 @@ Opciones: `--all`, `--no-restart`, `--dry-run`. Si el deploy falla, hay que repo
 - **Personal `ojos`**: `liveyourdre2`, BD `reconocimientofacial_ojos`, panel
   `https://josue.ink/ojos/`, mismo checkout y mismo `main`.
 - Cualquier cambio de código se despliega a las dos instancias:
-  `bash deploy/ojos/deploy_all.sh` (o `deploy_prod.sh` + `deploy/ojos/deploy_ojos.sh`).
+  `bash deploy/deploy_all.sh` (o `deploy_prod.sh` + `deploy/ojos/deploy_ojos.sh`).
 - Los datos de `ojos` viven en `liveyourdre2`; no se copian ni se reutilizan los
   de `mail`. Ver `docs/specs/20-instancia-ojos.md`.

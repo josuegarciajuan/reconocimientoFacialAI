@@ -113,17 +113,11 @@ def layer_score(query_desc: np.ndarray,
     c_torso = visibilidad * frescura de la mejor coincidencia.
     available = hay query y galería no vacía.
     """
-    # Un descriptor todo-cero significa "crop inválido" (torso fuera de frame o
-    # demasiado pequeño). No debe entrar en la fusión: sería una señal falsa
-    # con score 0. Tratarlo como SIN señal es la degradación segura.
-    if (query_desc is None or query_desc.size == 0
-            or not np.any(query_desc) or not gallery):
+    if query_desc is None or query_desc.size == 0 or not gallery:
         return 0.0, 0.0, False
     now = now if now is not None else time.time()
     best_s, best_f = 0.0, 0.0
     for g in gallery:
-        if g.desc is None or g.desc.size == 0 or not np.any(g.desc):
-            continue
         s = appearance_similarity(query_desc, g.desc)
         f = freshness(g.ts, now, ttl_days)
         # la confianza combina similitud y frescura de ESA coincidencia
@@ -131,7 +125,5 @@ def layer_score(query_desc: np.ndarray,
         if c > best_s * best_f or (s > best_s and f >= best_f):
             if s * f > best_s * best_f:
                 best_s, best_f = s, f
-    if best_s <= 0.0 and best_f <= 0.0:
-        return 0.0, 0.0, False
     c = best_s * best_f
     return float(best_s), float(c), True
