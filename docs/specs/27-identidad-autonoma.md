@@ -83,3 +83,27 @@ del clasificador sin trabajo manual.
 - `motor/stream_inference_worker.py` — integración y publicación.
 - `motor/consolidar_nacidos.py` — fusión y confirmación automática.
 - `motor/reconsolidar.py` — reconciliación manual y rollback.
+
+## Resultado de la puesta en marcha (2026-12-02)
+
+Reset completo de las dos instancias y arranque solo de `/rf` (11 cámaras,
+`authority`, `rf-clasificador` activo). Medición a los ~6 minutos:
+
+| Métrica | Valor |
+|---|---:|
+| Caras detectadas | 65 |
+| `matches` sobre identidades creadas en la propia marcha | 32 |
+| Identidades provisionales creadas | 7 |
+| Descartes por calidad | 26 (25 `small_face`, 1 `low_det_score`) |
+| Errores | 0 |
+| Ficheros en `motor/revision` | **0** |
+| BD | 7 personas · 19 fotos · 13 estancias |
+| Galería | 7 personas · 45 encodings |
+| Pendientes de consolidación | 0 |
+| Salud / reinicios | `ok` / 0 |
+
+Lectura: con la galería vacía el sistema creó 7 identidades sin intervención y
+ya reconoció a esas mismas personas 32 veces. Ninguna cara fue a una bandeja
+manual y no se escribió ni un fichero de revisión.
+
+`/ojos` quedó vacío, apagado y deshabilitado (incluido `rf-live`).
