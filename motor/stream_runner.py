@@ -165,6 +165,7 @@ class StreamRunner:
         buffer_max_mb: int = 64,
         broker_max_items: int = 2000,
         legacy_check: Callable[[], bool] | None = None,
+        inference: bool = False,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
@@ -199,6 +200,11 @@ class StreamRunner:
         self.runtimes: list[CameraRuntime] = []
         for spec in specs:
             self.runtimes.append(self._build_runtime(spec))
+
+        self.inference_worker = None
+        if mode == "authority" and inference:
+            self._build_inference()
+        self._inf_thread = None
 
         self.accepted = 0
         self.duplicates = 0
@@ -244,6 +250,46 @@ class StreamRunner:
         holder["w"] = worker
         return CameraRuntime(spec=spec, worker=worker, buffer=buffer)
 
+    # -- inferencia -----------------------------------------------------
+
+    def _runtime_for(self, camera_id: str):
+        for rt in self.runtimes:
+            if rt.spec.camera_id == str(camera_id):
+                return rt
+        return None
+
+    def _buffer_for(self, candidate):
+        rt = self._runtime_for(candidate.camera_id)
+        return rt.buffer.get(candidate.frame_idx) if rt is not None else None
+
+    def _release(self, candidate) -> None:
+        rt = self._runtime_for(candidate.camera_id)
+        if rt is not None:
+            rt.worker.release_candidate(candidate)
+
+    def _build_inference(self) -> None:
+        from motor.core.config import Config
+        from motor.core.review_store import ReviewStore
+        from motor.core.store import FaceStore
+        from motor.local_publication_sink import PublicationSink
+        from motor.stream_inference_worker import InferenceWorker, file_publisher
+
+        local = self.runtimes[0].spec.local_id if self.runtimes else 1
+        cfg = Config.from_env(PROYECTO)
+        store = FaceStore(os.path.join(
+            PROYECTO, "motor", "bbdd_reconocimiento", str(local), "face_enc_v2"))
+        review = ReviewStore(os.path.join(
+            PROYECTO, "motor", "revision_index", f"{local}.json"))
+        sink = PublicationSink(
+            os.path.join(PROYECTO, "motor", "stream_published", f"{local}.jsonl"),
+            file_publisher(PROYECTO), self.generation)
+        self.inference_worker = InferenceWorker(
+            broker=self.broker, supervisor=self.supervisor,
+            buffer_for=self._buffer_for, release=self._release,
+            store=store, cfg=cfg, sink=sink, review_store=review,
+            generation=self.generation, local_id=local, review_root=PROYECTO,
+        )
+
     # -- callbacks ------------------------------------------------------
 
     def _on_candidate(self, worker: CameraWorker, candidate: FrameCandidate) -> None:
@@ -282,6 +328,12 @@ class StreamRunner:
                                          daemon=True)
             rt.thread.start()
 
+        if self.inference_worker is not None:
+            self._inf_thread = threading.Thread(
+                target=self.inference_worker.run, args=(stop,),
+                name="inference", daemon=True)
+            self._inf_thread.start()
+
         deadline = None if minutes is None else self.started_at + minutes * 60.0
         next_cleanup = time.time() + 600.0
         try:
@@ -296,6 +348,8 @@ class StreamRunner:
                 time.sleep(0.5)
         finally:
             stop.set()
+            if self._inf_thread is not None:
+                self._inf_thread.join(timeout=10)
             for rt in self.runtimes:
                 if rt.thread is not None:
                     rt.thread.join(timeout=10)
@@ -325,6 +379,8 @@ class StreamRunner:
             },
             "events": {"total": self.events, "kept_evidence": self.events_kept},
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
+            "inference": (self.inference_worker.stats()
+                          if self.inference_worker else None),
             "broker": self.broker.stats(),
             "spool": {
                 "pending": spool_stats.pending,
@@ -370,6 +426,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--status", action="store_true", help="imprime el último estado y sale")
     ap.add_argument("--no-abort", action="store_true",
                     help="no detenerse aunque la salud sea crítica (solo authority)")
+    ap.add_argument("--no-inference", action="store_true",
+                    help="en authority, no consumir candidatos (solo captura/clips)")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -389,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
             specs, mode=args.mode, spool_root=args.spool_root,
             clip_root=args.clip_root, clip_retention_days=args.clip_retention_days,
             resize=args.resize,
+            inference=(args.mode == "authority" and not args.no_inference),
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -65,6 +65,12 @@ class StreamSupervisor:
         self._queued.discard(candidate.candidate_id)
         worker.release_candidate(candidate)
 
+    def complete_with(self, release, candidate: FrameCandidate) -> None:
+        """Igual que `complete_candidate`, pero con una función de liberación."""
+        self.broker.complete(candidate)
+        self._queued.discard(candidate.candidate_id)
+        release(candidate)
+
     # -- cierre de evento ----------------------------------------------
 
     def on_event_closed(self, worker, event: dict) -> None:
