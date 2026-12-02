@@ -10,7 +10,7 @@ TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups)
 ONESHOT_UNITS=(rf-reprocesa rf-reten-backups)
 # Unidades que se instalan pero NO se activan automáticamente (interruptor de
 # seguridad hasta la puesta en marcha controlada).
-DISABLED_UNITS=(rf-pipeline)
+DISABLED_UNITS=(rf-pipeline rf-stream)
 
 echo "==> Copiando unidades systemd desde $DIR/deploy/systemd"
 for s in "${SERVICES[@]}" "${ONESHOT_UNITS[@]}" "${DISABLED_UNITS[@]}"; do
