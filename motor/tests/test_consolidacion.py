@@ -137,3 +137,27 @@ def test_cooccurring_pairs_misma_camara(tmp_path):
     pairs = cooccurring_pairs(ruta, "1", window_s=60.0)
     assert frozenset(("A", "B")) in pairs
     assert frozenset(("A", "C")) not in pairs
+
+
+def test_confirm_after_s_clears_queue(tmp_path):
+    """Una provisional sin pareja segura no queda colgando: se confirma por tiempo."""
+    from motor.consolidar_nacidos import pending_count, run_once
+    cfg = _cfg(pending_min_poses=0, pending_max_wait_s=0.0,
+               pending_max_attempts=99, pending_hard_deadline_s=1e9)
+    store = _store(tmp_path, {"NUEVA": [_e(0)], "OTRA": [_e(1)]})
+    enqueue(str(tmp_path), "1", "NUEVA")
+    assert pending_count(str(tmp_path), "1") == 1
+    n = run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None,
+                 confirm_after_s=0.0)
+    assert n == 1
+    assert pending_count(str(tmp_path), "1") == 0
+
+
+def test_without_confirm_time_stays_pending(tmp_path):
+    from motor.consolidar_nacidos import pending_count, run_once
+    cfg = _cfg(pending_min_poses=0, pending_max_wait_s=0.0,
+               pending_max_attempts=99, pending_hard_deadline_s=1e9)
+    store = _store(tmp_path, {"NUEVA": [_e(0)], "OTRA": [_e(1)]})
+    enqueue(str(tmp_path), "1", "NUEVA")
+    run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None)
+    assert pending_count(str(tmp_path), "1") == 1

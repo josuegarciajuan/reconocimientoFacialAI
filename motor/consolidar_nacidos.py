@@ -195,8 +195,16 @@ def _distinct_poses(store: FaceStore, cod: str) -> int:
 # worker
 # ---------------------------------------------------------------------------
 
+def pending_count(ruta: str, local_id: str) -> int:
+    """Nº de identidades provisionales esperando consolidación."""
+    try:
+        return len(_read_queue(ruta, local_id))
+    except Exception:  # noqa: BLE001 — el estado nunca debe romper el health
+        return 0
+
+
 def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
-             log=print) -> int:
+             log=print, confirm_after_s: float | None = None) -> int:
     """Procesa la cola de pendientes: fusiona o confirma/descarta candidatos.
 
     Devuelve el nº de operaciones (merges + confirmaciones). No bloquea: si
@@ -229,9 +237,16 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         cand = choose_merge_candidate(store, cfg, cod, exclude=other_pending, blocked=blocked)
         if cand is None:
             e["attempts"] = attempts + 1
-            if attempts + 1 > cfg.pending_max_attempts or age >= cfg.pending_hard_deadline_s:
+            # Confirmación por TIEMPO: una provisional sin pareja segura no debe
+            # quedar pendiente para siempre (identidad autónoma = nada colgando).
+            por_tiempo = (confirm_after_s is not None
+                          and age >= float(confirm_after_s))
+            if (attempts + 1 > cfg.pending_max_attempts
+                    or age >= cfg.pending_hard_deadline_s or por_tiempo):
+                e["confirmed"] = True
                 log(f"[consolidar] {cod} confirmada como persona NUEVA definitiva "
-                    f"(intentos={attempts + 1}, poses={poses})")
+                    f"(intentos={attempts + 1}, poses={poses}"
+                    f"{', por tiempo' if por_tiempo else ''})")
                 done += 1
             continue
         # --- fusión (con snapshot del store para reversibilidad) ---
@@ -260,7 +275,7 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         p = store.person(cod)
         age = now - float(e.get("ts", now))
         attempts = int(e.get("attempts", 0))
-        if p is None or attempts > cfg.pending_max_attempts or age >= cfg.pending_hard_deadline_s:
+        if p is None or e.get("confirmed") or attempts > cfg.pending_max_attempts or age >= cfg.pending_hard_deadline_s:
             continue
         remaining.append(e)
     _write_queue(ruta, local_id, remaining)
@@ -327,12 +342,15 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("local_id")
     ap.add_argument("--ruta", default=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    ap.add_argument("--confirm-after-s", type=float, default=None,
+                    help="confirma como nueva una provisional sin pareja tras N s")
     args = ap.parse_args()
     cfg = Config.from_env(args.ruta)
     store = FaceStore(os.path.join(args.ruta, "motor/bbdd_reconocimiento",
                                    args.local_id, "face_enc_v2"),
                       max_per_person=cfg.max_encodings_per_person)
-    n = run_once(args.ruta, args.local_id, cfg, store)
+    n = run_once(args.ruta, args.local_id, cfg, store,
+                 confirm_after_s=args.confirm_after_s)
     print(f"[consolidar] {n} operacion(es)")
     return 0
 

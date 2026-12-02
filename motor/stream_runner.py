@@ -236,6 +236,8 @@ class StreamRunner:
         self.duplicates = 0
         self.full = 0
         self.shed = 0
+        self._consolidation_ops = 0
+        self._consolidation_last = 0.0
         self.events = 0
         self.events_kept = 0
         self.started_at = 0.0
@@ -314,6 +316,9 @@ class StreamRunner:
         store = FaceStore(os.path.join(
             PROYECTO, "motor", "bbdd_reconocimiento", str(local), "face_enc_v2"))
         identity = AutonomousIdentityService(store, cfg)
+        self._cfg = cfg
+        self._store = store
+        self._identity_local = local
         sink = PublicationSink(
             os.path.join(PROYECTO, "motor", "stream_published", f"{local}.jsonl"),
             file_publisher(PROYECTO), self.generation)
@@ -410,6 +415,10 @@ class StreamRunner:
                     name=f"inference-{i}", daemon=True)
                 th.start()
                 self._inf_threads.append(th)
+            th = threading.Thread(target=self._consolidate_loop, args=(stop,),
+                                  name="consolidate", daemon=True)
+            th.start()
+            self._inf_threads.append(th)
 
         deadline = None if minutes is None else self.started_at + minutes * 60.0
         next_cleanup = time.time() + 600.0
@@ -430,6 +439,62 @@ class StreamRunner:
             for rt in self.runtimes:
                 if rt.thread is not None:
                     rt.thread.join(timeout=10)
+
+    # -- consolidación automática ---------------------------------------
+
+    def _consolidate_loop(self, stop: threading.Event) -> None:
+        """Fusiona/confirma provisionales sin intervención humana.
+
+        Usa un lock de fichero porque el clasificador legacy (si alguna vez
+        vuelve a correr) también puede vaciar la cola; dos workers a la vez
+        podrían fusionar dos veces la misma identidad.
+        """
+        cfg = getattr(self, "_cfg", None)
+        store = getattr(self, "_store", None)
+        local = getattr(self, "_identity_local", None)
+        if cfg is None or store is None or local is None:
+            return
+        interval = max(5.0, float(getattr(cfg, "consolidate_interval_s", 60.0)))
+        lock_path = os.path.join(PROYECTO, "motor", "pending", "consolidate.lock")
+
+        while not stop.is_set():
+            try:
+                from filelock import FileLock
+
+                from motor.consolidar_nacidos import run_once
+
+                os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+                with FileLock(lock_path, timeout=10):
+                    n = run_once(
+                        PROYECTO, str(local), cfg, store,
+                        log=lambda *a: print(*a, file=sys.stderr),
+                        confirm_after_s=float(
+                            getattr(cfg, "identity_confirm_after_s", 900.0)),
+                    )
+                if n:
+                    self._consolidation_ops += int(n)
+                self._consolidation_last = time.time()
+            except Exception:  # noqa: BLE001 — nunca detener el pipeline
+                traceback.print_exc()
+            stop.wait(interval)
+
+    def consolidation_status(self) -> dict:
+        last = float(getattr(self, "_consolidation_last", 0.0) or 0.0)
+        pending = 0
+        cfg = getattr(self, "_cfg", None)
+        local = getattr(self, "_identity_local", None)
+        if cfg is not None and local is not None:
+            try:
+                from motor.consolidar_nacidos import pending_count
+
+                pending = pending_count(PROYECTO, str(local))
+            except Exception:  # noqa: BLE001
+                pending = 0
+        return {
+            "ops": int(getattr(self, "_consolidation_ops", 0)),
+            "pending": int(pending),
+            "last_run_s": round(time.time() - last, 1) if last else None,
+        }
 
     def status(self) -> dict:
         cameras = []
@@ -459,6 +524,7 @@ class StreamRunner:
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
             "inference": (self.inference_worker.stats()
                           if self.inference_worker else None),
+            "consolidation": self.consolidation_status(),
             "broker": self.broker.stats(),
             "spool": {
                 "pending": spool_stats.pending,
