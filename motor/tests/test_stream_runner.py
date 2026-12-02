@@ -87,6 +87,14 @@ def test_authority_builds_clip_writer(tmp_path):
     assert st["clips"]["max_queue"] >= 1
 
 
+def test_authority_prewarm_can_be_disabled(tmp_path):
+    runner = StreamRunner([_spec()], mode="authority", spool_root=str(tmp_path),
+                          inference=True, prewarm=False,
+                          legacy_check=lambda: False)
+    assert runner.prewarm is False
+    assert runner.warmup_s >= 60.0
+
+
 def test_status_includes_health(tmp_path):
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
     st = runner.status()
