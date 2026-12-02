@@ -108,6 +108,7 @@ class InferenceWorker:
         encode_fn=None,
         clock=time.time,
         idle_sleep: float = 0.05,
+        on_face_found=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -141,6 +142,7 @@ class InferenceWorker:
         self.encode = encode_fn or _default_encode
         self.clock = clock
         self.idle_sleep = float(idle_sleep)
+        self.on_face_found = on_face_found
 
         self.processed = 0
         self.faces = 0
@@ -168,6 +170,11 @@ class InferenceWorker:
             if img is None:
                 return 0
             faces = self._detect(img, candidate.camera_id)
+            if faces and self.on_face_found is not None:
+                try:
+                    self.on_face_found(candidate.camera_id, candidate.event_id)
+                except Exception:  # noqa: BLE001
+                    pass
             for idx, face in enumerate(faces):
                 self._handle(candidate, img, face, idx)
         except Exception:  # noqa: BLE001

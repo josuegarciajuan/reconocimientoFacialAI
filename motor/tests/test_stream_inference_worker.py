@@ -224,6 +224,33 @@ def test_low_score_escalates(tmp_path):
     assert w.faces == 1
 
 
+def test_face_found_callback_fires_once_per_candidate(tmp_path):
+    calls = []
+    face = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100))
+    broker = FakeBroker([_cand()])
+    w = InferenceWorker(
+        broker=broker, supervisor=FakeSupervisor(),
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None, store=FakeStore(), cfg=Config(),
+        sink=FakeSink(), review_store=FakeReview(), generation="g1", local_id=1,
+        review_root=str(tmp_path),
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c", encode_fn=lambda i: b"c",
+        analyze_low_fn=lambda img: [face], analyze_high_fn=lambda img: [],
+        on_face_found=lambda cam, evt: calls.append((cam, evt)),
+    )
+    w.process_once()
+    assert calls == [("17", "evt")]
+
+
+def test_face_found_callback_not_called_without_faces(tmp_path):
+    calls = []
+    w, _b, _s = _worker_two_stage(
+        tmp_path, [_cand()], low_fn=lambda img: [], high_fn=lambda img: [])
+    w.on_face_found = lambda cam, evt: calls.append((cam, evt))
+    w.process_once()
+    assert calls == []
+
+
 def test_file_publisher_writes_album(tmp_path):
     pub = file_publisher(str(tmp_path))
     pub({"person": "P1", "camera_id": "17", "local_id": 1, "event_id": "evt",
