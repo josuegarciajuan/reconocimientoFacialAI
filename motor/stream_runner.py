@@ -30,8 +30,12 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
+
+# Permite ejecutar el runner como script (`python motor/stream_runner.py`)
+# además de como módulo (`-m motor.stream_runner`).
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from motor.core.candidate_selector import CandidateSelector, SelectorConfig
 from motor.core.evidence_spool import EvidenceSpool, NullSpool
