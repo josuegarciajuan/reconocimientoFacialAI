@@ -1,12 +1,14 @@
 """Consumidor de inferencia del pipeline de stream.
 
 Cierra el circuito: toma candidatos del broker, decodifica el fotograma del
-búfer, detecta caras, decide identidad con `ClassificationEngine` y:
+búfer, detecta caras y delega la identidad en `AutonomousIdentityService`:
 
-- si es un `match` confirmado → publica la foto con `PublicationSink`
-  (idempotente por candidato/cara);
-- si no → registra/actualiza una tarjeta de revisión deduplicada;
-- en ambos casos, libera el fotograma del búfer.
+- `match`       → publica en la identidad existente;
+- `provisional` → crea identidad nueva y publica;
+- `reinforce`   → refuerza la provisional abierta en la sesión;
+- `defer` / `discard` → no publica (sin bandeja manual).
+
+En todos los casos, libera el fotograma del búfer.
 
 Todo lo pesado (modelo, OpenCV) se inyecta o se importa perezosamente para poder
 testear sin RTSP ni modelos.
@@ -17,8 +19,15 @@ import os
 import time
 import uuid
 
-from motor.core.classification_engine import ClassificationEngine, DecisionInput
-from motor.core.matching import top_scores
+from motor.core.identity_service import (
+    DEFER,
+    DISCARD,
+    MATCH,
+    PROVISIONAL,
+    REINFORCE,
+    AutonomousIdentityService,
+    Observation,
+)
 
 
 def _default_decode(jpeg: bytes):
@@ -53,6 +62,20 @@ def _default_analyze(img, det_size, min_score):
     return analyze(img, det_size=det_size, min_score=min_score)
 
 
+def album_filename(camera_id: str, ts: float, foto_id: str) -> str:
+    """Nombre canónico que `clasificadorV2.php::extrae_datos()` sabe interpretar.
+
+    Formato `{cam}_{Y-m-d}_{H}_{offset}_{foto_id}.jpg` donde `offset` son los
+    segundos transcurridos desde el inicio de esa hora. Sin esto, `extrae_datos`
+    (que exige ≥4 tokens con `_`) devolvía `now()` y todas las estancias
+    quedaban fechadas con la hora de la ingesta.
+    """
+    lt = time.localtime(float(ts or time.time()))
+    offset = int(lt.tm_min) * 60 + int(lt.tm_sec)
+    return (f"{camera_id}_{time.strftime('%Y-%m-%d', lt)}_"
+            f"{time.strftime('%H', lt)}_{offset}_{foto_id}.jpg")
+
+
 def file_publisher(root: str):
     """Publicador que escribe la foto en el contrato de álbum del clasificador.
 
@@ -69,7 +92,8 @@ def file_publisher(root: str):
             raise RuntimeError("publicación incompleta (persona/cámara/foto)")
         out_dir = os.path.join(root, "motor", "caras", local, cam, person)
         os.makedirs(out_dir, exist_ok=True)
-        name = f"{d.get('event_id', 'evt')}_{uuid.uuid4().hex[:10]}.jpg"
+        foto_id = str(d.get("foto_id") or uuid.uuid4().hex[:10])
+        name = album_filename(cam, float(d.get("ts") or time.time()), foto_id)
         tmp = os.path.join(out_dir, "." + name + ".tmp")
         with open(tmp, "wb") as fh:
             fh.write(crop)
@@ -90,6 +114,7 @@ class InferenceWorker:
         cfg,
         sink=None,
         review_store=None,
+        identity=None,
         generation: str = "",
         local_id: int = 1,
         review_root: str | None = None,
@@ -117,7 +142,10 @@ class InferenceWorker:
         self.store = store
         self.cfg = cfg
         self.sink = sink
+        # `review_store`/`review_root` quedan por compatibilidad con llamadores
+        # antiguos, pero el camino del stream YA NO escribe una bandeja manual.
         self.review_store = review_store
+        self.identity = identity or AutonomousIdentityService(store, cfg)
         self.generation = str(generation)
         self.local_id = int(local_id)
         self.review_root = review_root or os.getcwd()
@@ -147,7 +175,10 @@ class InferenceWorker:
         self.processed = 0
         self.faces = 0
         self.matches = 0
-        self.reviews = 0
+        self.provisional = 0
+        self.reinforced = 0
+        self.deferred = 0
+        self.discarded = 0
         self.errors = 0
         self.low_calls = 0
         self.high_calls = 0
@@ -222,52 +253,79 @@ class InferenceWorker:
         if embedding is None:
             return
         self.faces += 1
-        decision = ClassificationEngine(self.store, self.cfg).decide(
-            DecisionInput(embeddings=[embedding])
+        from motor.core.quality import face_sharpness
+
+        bbox = getattr(face, "bbox", (0, 0, 0, 0))
+        side = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]))
+        try:
+            sharpness = float(face_sharpness(img, face))
+        except Exception:  # noqa: BLE001 — la nitidez nunca debe romper el flujo
+            sharpness = 0.0
+
+        obs = Observation(
+            embedding=embedding,
+            sharpness=sharpness,
+            det_score=float(getattr(face, "det_score", 1.0) or 0.0),
+            face_side=float(side),
+            pose=None,
+            ts=float(candidate.frame_ts or self.clock()),
+            key=f"{candidate.event_id}:{candidate.frame_idx}:{idx}",
+            camera_id=str(candidate.camera_id),
         )
-        result = decision.result
+        decision = self.identity.decide(
+            obs, local_id=int(candidate.local_id),
+            camera_id=str(candidate.camera_id),
+            session_key=f"{int(candidate.local_id)}:{candidate.camera_id}",
+        )
+
+        if decision.action == DISCARD:
+            self.discarded += 1
+            return
+        if decision.action == DEFER:
+            self.deferred += 1
+            return
+
+        person = decision.person
+        if not person:
+            return
+
+        # Publicar la evidencia (un único camino para match y provisional).
         key = f"{candidate.event_id}:{candidate.frame_idx}:{idx}"
         crop = self.encode(self.crop(img, face))
-
-        if result.verdict == "match" and result.person and self.sink is not None:
+        status = "error"
+        if self.sink is not None:
             status = self.sink.apply({
                 "key": key,
                 "generation": self.generation,
                 "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id,
                 "local_id": candidate.local_id,
-                "verdict": result.verdict,
-                "person": result.person,
+                "verdict": decision.action,
+                "person": person,
                 "crop": crop,
-                "bbox": list(face.bbox),
+                "bbox": list(bbox),
                 "ts": candidate.frame_ts,
+                "foto_id": uuid.uuid4().hex[:10],
             })
-            if status == "applied":
-                self.matches += 1
+        if status != "applied":
             return
 
-        if self.review_store is not None:
-            name = self._write_review(candidate, idx, crop)
-            self.review_store.upsert({
-                "local_id": candidate.local_id,
-                "camera_id": candidate.camera_id,
-                "file": name,
-                "ts": candidate.frame_ts,
-                "quality": float(getattr(face, "det_score", 0.0) or 0.0),
-                "embedding": [float(v) for v in embedding],
-                "reason": result.verdict,
-                "candidates": top_scores(decision.face_scores, n=5),
-            })
-            self.reviews += 1
+        # Refuerzo de la galería: el embedding con el que se decidió pasa a ser
+        # plantilla de la identidad (match y provisional por igual).
+        try:
+            self.store.add(
+                person, [embedding], [sharpness], [decision.reason],
+                sources=[f"stream:{candidate.camera_id}:{candidate.frame_idx}"],
+            )
+        except Exception:  # noqa: BLE001 — la galería se reintenta en la próxima
+            pass
 
-    def _write_review(self, candidate, idx: int, crop: bytes) -> str:
-        out_dir = os.path.join(self.review_root, "motor", "revision",
-                               str(candidate.local_id), str(candidate.camera_id))
-        os.makedirs(out_dir, exist_ok=True)
-        name = f"{candidate.event_id}_{candidate.frame_idx}_{idx}_{uuid.uuid4().hex[:8]}.jpg"
-        with open(os.path.join(out_dir, name), "wb") as fh:
-            fh.write(crop)
-        return name
+        if decision.action == MATCH:
+            self.matches += 1
+        elif decision.action == PROVISIONAL:
+            self.provisional += 1
+        elif decision.action == REINFORCE:
+            self.reinforced += 1
 
     # -- bucle ----------------------------------------------------------
 
@@ -282,11 +340,15 @@ class InferenceWorker:
             "processed": self.processed,
             "faces": self.faces,
             "matches": self.matches,
-            "reviews": self.reviews,
+            "provisional": self.provisional,
+            "reinforced": self.reinforced,
+            "deferred": self.deferred,
+            "discarded": self.discarded,
             "errors": self.errors,
             "low_calls": self.low_calls,
             "high_calls": self.high_calls,
             "escalated": self.escalated,
             "low_negatives": self.low_negatives,
             "pending": self.broker.pending(),
+            "identity": self.identity.stats(),
         }
