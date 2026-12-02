@@ -185,6 +185,88 @@ Spearman con la calidad del crop y ratio conseguido eligiendo el mejor frame de 
    con el modo clip actual, validada con `motor/eval` (identidad, TAR/FAR) y `eval_cruces.py`.
    Solo si esa validación sale limpia se plantea el lector en directo (F3).
 
+### 6.6 Demanda real medida en directo (2026-12-01, 99 min)
+
+`live_probe.py` (sin guardar vídeo) sobre 11 cámaras, 17:21-19:00:
+
+| Dato | Valor |
+|---|---|
+| Clips que el motor habría creado | **1.424** (14,4/min, ~863/h) |
+| Vídeo total | 15.747 s (~4,4 h de vídeo en 1,65 h de reloj) |
+| Duración media de clip | 11,1 s |
+| Cámaras más activas | 24 (211), 16 (202), 21 (177), 18 (166), 15 (163) |
+| Casi mudas | 14 (4), 20 (67), 22 (77) |
+
+Con `face_every=2` a 12 fps eso son **~15,8 inferencias/s**, frente a **2,5/s** de capacidad
+de `mail`: **6,3×** de déficit en una tarde normal.
+
+### 6.7 Corrección: el motor trabaja a 12 fps, no a 25
+
+Los barridos de §6.3 se hicieron sobre clips a 25 fps (el fps de la cámara). El motor graba a
+~12 fps (`fps` de la tabla `camaras`), así que `face_every=N` son N frames **del motor**:
+
+- `face_every=2` real = 0,17 s entre inferencias (lo que ya usamos);
+- el `A@5` del banco (0,2 s) equivale a `~2,4` en producción;
+- el `face_every=5` real (0,42 s) equivale a `A@10` del banco, calidad ~0,81.
+
+`bench.py --fps-target 12` (nuevo) decima cualquier clip al fps del motor para que las
+políticas medidas sean las reales.
+
+### 6.8 Banco de pasos reales y prueba de identidad sin enrolar
+
+No hay personas enroladas en dev, así que la verdad se construye del propio banco:
+
+1. `pass_hunter.py`: clips cortos disparados por movimiento con los parámetros reales de la
+   BD (sin grabación continua, con topes de clips/bytes/disco y cooldown). En 16 min capturó
+   **54 clips** (9 por cámara, 204 MB) en 6 cámaras; caras de 25-52 px.
+2. `analyze_passes.py`: una pasada por clip a 12 fps con el detector real; agrupa frames en
+   pasos, calcula el centroide de embeddings por paso y agrupa los pasos en identidades con
+   `RF_CLUSTER_COSINE=0,50`.
+3. Cada política de muestreo se simula sobre esas detecciones (coste 0) y se compara con la
+   referencia: fidelidad del crop elegido, acierto de identidad, pasos perdidos y ahorro.
+4. `report_passes.py` cruza el ahorro con la demanda real y la capacidad para decidir si la
+   política cabe en hora punta.
+
+### 6.9 Resultado de la prueba de identidad (2026-12-02)
+
+Banco: 54 clips de 20 s disparados por movimiento en 6 cámaras. Caras útiles (>=40 px):
+cam 24 (sala de juntas, 49-52 px) y cam 17 (oficina, 37-45 px) son las únicas con pasos
+suficientes. Analizados **14 clips = 30 pasos** con el detector real; referencia = detección
+en todos los frames a 12 fps (el fps del motor) y agrupación por coseno 0,50.
+
+| Política | Fidelidad | p10 | Acierto identidad | Pasos perdidos | Ahorro | Inf/s necesarias | Cabe |
+|---|---:|---:|---:|---:|---:|---:|:--:|
+| `24` (2 s) | 0,897 | 0,885 | 0,745 | 25,5 % | 22,7× | 1,39 | **sí** |
+| `12` (1 s) | 0,918 | 0,907 | 0,803 | 19,7 % | 11,9× | 2,65 | no |
+| `8` | 0,933 | 0,924 | 0,883 | 11,7 % | 7,8× | 4,05 | no |
+| `E@1.0` | 0,922 | 0,911 | 0,850 | 15,0 % | 6,7× | 4,71 | no |
+| `5` | 0,934 | 0,929 | 0,920 | 8,0 % | 5,0× | 6,36 | no |
+| `3` | 0,940 | 0,932 | 0,896 | 10,4 % | 3,0× | 10,61 | no |
+| `2` (actual) | 0,952 | 0,932 | 0,941 | 6,0 % | 2,0× | 15,84 | no |
+| `D` (tracker) | 0,937 | 0,927 | 0,942 | 5,8 % | 1,3× | 24,66 | no |
+
+Lectura:
+
+1. **La calidad del crop no es el problema**: la fidelidad se mantiene en 0,90-0,95 incluso
+   mirando 1 de cada 24 frames. El problema es la **cobertura**: al bajar la cadencia se
+   pierden pasos cortos (25 % a 2 s) y el acierto de identidad cae a 0,75.
+2. **Ninguna política cumple las dos cosas a la vez.** La única que cabe en la capacidad de
+   `mail` (2,5 inf/s) es `24` (una inferencia cada 2 s) y pierde 1 de cada 4 pasos.
+3. `face_every=2` (lo actual) exige 15,8 inf/s = **6,3×** la capacidad.
+4. El tracker (`D`) no aporta aquí: los pasos son cortos y la supresión apenas ahorra.
+
+### 6.10 De dónde puede salir el factor que falta
+
+Datos propios del banco para las palancas restantes:
+
+| Palanca | Medida | Efecto |
+|---|---|---|
+| **Filtro previo de clips sin persona** | de 54 clips, **32 tenían cara** (59 %); 41 % sin nadie | coste ~3 frames a 640 (3,8 s de CPU por clip, 3 % de una pasada completa) → **~1,7×** menos inferencias |
+
+Combinación realista: filtro previo (1,7×) × `face_every=5` (2,5×) × tracker (1,3×) ≈ **5,5×**,
+con acierto de identidad ~0,92 y 8 % de pasos perdidos. Aún por debajo del 6,3× y del criterio
+de identidad; lo que falta es capacidad o menos clips.
+
 ### 6.5 Pendiente para cerrar F3/F4
 
 - Validación de identidad de `face_every=5` con `motor/eval` sobre datos reales (hoy no hay
