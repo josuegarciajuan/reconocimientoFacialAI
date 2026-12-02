@@ -52,6 +52,14 @@ def test_reset_fails_closed_without_project() -> None:
     assert "se asume 'reconocimientoFacial'" not in text
 
 
+def test_reset_covers_stream_pipeline() -> None:
+    text = (DEPLOY / "reset_datos.sh").read_text(encoding="utf-8")
+    # rf-stream escribe datos: debe pararse y sus directorios vaciarse.
+    assert "rf-stream" in text.split("SERVICIOS=(", 1)[1].split(")", 1)[0]
+    for token in ("motor/stream_clips", "motor/stream_spool", "motor/revision_index"):
+        assert token in text, f"reset_datos.sh no borra {token}"
+
+
 def test_reset_keeps_live_and_does_not_restart_in_no_start() -> None:
     text = (DEPLOY / "reset_datos.sh").read_text(encoding="utf-8")
     assert "LIVE_SERVICE=rf-live" in text
