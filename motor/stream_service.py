@@ -17,6 +17,7 @@ from typing import Callable
 from motor.core.evidence_spool import EvidenceSpool
 from motor.core.inference_broker import CandidateBroker, SubmitResult
 from motor.core.pipeline_contracts import EvidencePacket, FrameCandidate, InstanceRef
+from motor.evidence_clip_writer import ClipJob
 
 
 class StreamSupervisor:
@@ -29,6 +30,8 @@ class StreamSupervisor:
         instance: str = "rf",
         config_hash: str = "",
         clock: Callable[[], float] = time.time,
+        clip_writer=None,
+        clip_fps: int = 12,
     ):
         self.spool = spool
         self.broker = broker
@@ -36,8 +39,12 @@ class StreamSupervisor:
         self.instance = str(instance)
         self.config_hash = str(config_hash)
         self.clock = clock
+        self.clip_writer = clip_writer
+        self.clip_fps = max(1, int(clip_fps))
         self._queued: set[str] = set()
         self._persisted: set[str] = set()
+        self.clips_submitted = 0
+        self.clips_dropped = 0
 
     # -- candidatos -----------------------------------------------------
 
@@ -66,10 +73,36 @@ class StreamSupervisor:
         if keep and candidates:
             self._persist(worker, candidates, event.get("event_id") or "",
                           event.get("reasons") or ())
+            self._submit_clip(worker, event, candidates)
         for c in candidates:
             if c.candidate_id in self._queued:
                 continue  # el broker todavía necesita el fotograma
             worker.release_candidate(c)
+
+    def _submit_clip(self, worker, event: dict, candidates: list[FrameCandidate]) -> None:
+        """Encola un clip corto del evento útil (nunca bloquea el reconocimiento)."""
+        if self.clip_writer is None or not candidates:
+            return
+        buffer = getattr(worker, "buffer", None)
+        frames = []
+        if buffer is not None:
+            tss = [c.frame_ts for c in candidates]
+            for f in buffer.frames_between(min(tss), max(tss)):
+                frames.append((f.frame_idx, f.frame_ts, f.jpeg))
+        event_id = str(event.get("event_id") or f"evt-{uuid.uuid4().hex[:8]}")
+        job = ClipJob(
+            clip_id=event_id,
+            local_id=candidates[0].local_id,
+            camera_id=candidates[0].camera_id,
+            event_id=event_id,
+            frames=frames,
+            fps=self.clip_fps,
+            meta={"reasons": list(event.get("reasons") or ())},
+        )
+        if self.clip_writer.submit(job):
+            self.clips_submitted += 1
+        else:
+            self.clips_dropped += 1
 
     # -- persistencia ---------------------------------------------------
 
@@ -117,4 +150,9 @@ class StreamSupervisor:
             "spool": dataclasses.asdict(self.spool.stats()),
             "queued": len(self._queued),
             "persisted": len(self._persisted),
+            "clips": {
+                "submitted": self.clips_submitted,
+                "dropped": self.clips_dropped,
+                "writer": self.clip_writer.stats() if self.clip_writer else None,
+            },
         }

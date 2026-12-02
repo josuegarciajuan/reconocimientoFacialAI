@@ -42,6 +42,7 @@ from motor.core.evidence_spool import EvidenceSpool, NullSpool
 from motor.core.inference_broker import CandidateBroker
 from motor.core.pipeline_contracts import FrameCandidate, new_run_generation
 from motor.core.stream_buffer import StreamRingBuffer
+from motor.evidence_clip_writer import ClipWriter
 from motor.stream_camera_worker import CameraWorker
 from motor.stream_service import StreamSupervisor
 
@@ -154,6 +155,8 @@ class StreamRunner:
         *,
         mode: str = "shadow",
         spool_root: str | None = None,
+        clip_root: str | None = None,
+        clip_retention_days: float = 7.0,
         generation: str | None = None,
         instance: str = "rf",
         resize: float = 0.5,
@@ -182,11 +185,14 @@ class StreamRunner:
         if mode == "authority":
             root = spool_root or os.path.join(PROYECTO, "motor", "stream_spool")
             self.spool = EvidenceSpool(root)
+            croot = clip_root or os.path.join(PROYECTO, "motor", "stream_clips")
+            self.clip_writer = ClipWriter(croot, retention_days=clip_retention_days)
         else:
             self.spool = NullSpool()
+            self.clip_writer = None
         self.supervisor = StreamSupervisor(
             spool=self.spool, broker=self.broker, generation=self.generation,
-            instance=self.instance,
+            instance=self.instance, clip_writer=self.clip_writer,
         )
 
         self.runtimes: list[CameraRuntime] = []
@@ -276,10 +282,16 @@ class StreamRunner:
             rt.thread.start()
 
         deadline = None if minutes is None else self.started_at + minutes * 60.0
+        next_cleanup = time.time() + 600.0
         try:
             while not stop.is_set():
                 if deadline is not None and time.time() >= deadline:
                     break
+                if self.clip_writer is not None:
+                    self.clip_writer.drain()
+                    if time.time() >= next_cleanup:
+                        self.clip_writer.cleanup()
+                        next_cleanup = time.time() + 600.0
                 time.sleep(0.5)
         finally:
             stop.set()
@@ -311,6 +323,7 @@ class StreamRunner:
                 "full": self.full,
             },
             "events": {"total": self.events, "kept_evidence": self.events_kept},
+            "clips": (self.clip_writer.stats() if self.clip_writer else None),
             "broker": self.broker.stats(),
             "spool": {
                 "pending": spool_stats.pending,
@@ -347,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--minutes", type=float, default=None)
     ap.add_argument("--resize", type=float, default=0.5)
     ap.add_argument("--spool-root", default=None)
+    ap.add_argument("--clip-root", default=None)
+    ap.add_argument("--clip-retention-days", type=float, default=7.0)
     ap.add_argument("--status-file", default=os.path.join(PROYECTO, "motor/logs/stream_status.json"))
     ap.add_argument("--status-every", type=float, default=15.0)
     ap.add_argument("--status", action="store_true", help="imprime el último estado y sale")
@@ -366,7 +381,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         runner = StreamRunner(
-            specs, mode=args.mode, spool_root=args.spool_root, resize=args.resize,
+            specs, mode=args.mode, spool_root=args.spool_root,
+            clip_root=args.clip_root, clip_retention_days=args.clip_retention_days,
+            resize=args.resize,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

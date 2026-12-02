@@ -77,6 +77,22 @@ def test_authority_uses_real_spool(tmp_path):
     assert (tmp_path / "applied").is_dir()
 
 
+def test_authority_builds_clip_writer(tmp_path):
+    runner = StreamRunner([_spec()], mode="authority",
+                          spool_root=str(tmp_path / "spool"),
+                          clip_root=str(tmp_path / "clips"),
+                          legacy_check=lambda: False)
+    assert runner.clip_writer is not None
+    st = runner.status()
+    assert st["clips"]["max_queue"] >= 1
+
+
+def test_shadow_has_no_clip_writer(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    assert runner.clip_writer is None
+    assert runner.status()["clips"] is None
+
+
 def test_invalid_mode_rejected():
     with pytest.raises(ValueError):
         StreamRunner([_spec()], mode="turbo")
