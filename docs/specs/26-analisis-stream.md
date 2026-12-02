@@ -288,6 +288,44 @@ RF_FACE_GATE_DET_SIZE=640
 RF_FACE_GATE_SAMPLES=3
 ```
 
+### 6.12 Activación en producción (2026-12-02, `/rf`)
+
+Configuración aplicada en `mail` (`.env`, con backup `.env.bak-gate-*`):
+
+```
+RF_FACE_EVERY=5
+RF_FACE_GATE=1
+RF_FACE_GATE_DET_SIZE=640
+RF_FACE_GATE_SAMPLES=3
+RF_VIDEO_CRF=20          # antes 18: menos CPU de codificación
+```
+
+Servicios: `rf-capturador`, `rf-detector`, `rf-clasificador` y `rf-live` activos. El motor
+está en modo `local` (sin SuperServer) y `rf-pipeline` sigue apagado. `/ojos` sigue parado.
+
+Primeros 15 minutos:
+
+| Métrica | Valor |
+|---|---|
+| Clips procesados | 26 (13 con `gate=sin_cara`, 13 con cara) |
+| Caras detectadas | 302 |
+| Fotos en BD | 20 · Cruces en BD | 10 |
+| Cola del detector (`aux/*.txt`) | 13, **estable** (no crece) |
+| Panel | 6 ms de respuesta (302) |
+| `loadavg` | ~30 (alto pero estable; 15 % idle) |
+| Espera en cola | p50 33 s, p95 266 s |
+| Extremo a extremo | p50 300 s, p95 562 s |
+
+El reparto del gate coincide con el banco (50 % sin cara). La cola no crece, que era el
+criterio; el e2e alto es el arranque con los clips acumulados en el primer cuarto de hora.
+
+**Reversión**: `RF_FACE_GATE=0` y `RF_FACE_EVERY=2` en `.env`, luego
+`systemctl restart rf-capturador rf-detector`. Si hay que parar el motor:
+`sudo deploy/rf_power.sh off`.
+
+**Ajuste fino previsto**: si la cola empieza a crecer, subir `RF_FACE_EVERY` a 8
+(2,1 inf/s, identidad 0,88 en banco) sin tocar código.
+
 ### 6.5 Pendiente para cerrar F3/F4
 
 - Validación de identidad de `face_every=5` con `motor/eval` sobre datos reales (hoy no hay
