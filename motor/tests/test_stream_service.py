@@ -25,14 +25,15 @@ def _cand(cid: str, frame_idx: int = 0) -> FrameCandidate:
     )
 
 
-def _setup(tmp_path, max_items=10):
+def _setup(tmp_path, max_items=10, persist_on_close=False):
     buf = StreamRingBuffer(max_seconds=60, max_bytes=10_000_000)
     for i in range(5):
         buf.push(i, 1000.0 + i, b"j" * 50)
     worker = FakeWorker(buf)
     spool = EvidenceSpool(tmp_path)
     broker = CandidateBroker(max_items=max_items)
-    sup = StreamSupervisor(spool=spool, broker=broker, generation="g1")
+    sup = StreamSupervisor(spool=spool, broker=broker, generation="g1",
+                           persist_on_close=persist_on_close)
     return buf, worker, spool, broker, sup
 
 
@@ -78,7 +79,7 @@ def test_event_close_without_evidence_releases_all(tmp_path):
 
 
 def test_event_close_with_evidence_persists_packet(tmp_path):
-    buf, worker, spool, broker, sup = _setup(tmp_path)
+    buf, worker, spool, broker, sup = _setup(tmp_path, persist_on_close=True)
     cands = [_cand("a", 0), _cand("b", 1)]
     buf.pin(0)
     buf.pin(1)
@@ -86,6 +87,17 @@ def test_event_close_with_evidence_persists_packet(tmp_path):
                                  "reasons": ("face",), "candidates": cands})
     assert spool.stats().pending == 1
     assert sorted(worker.released) == ["a", "b"]
+
+
+def test_event_close_does_not_persist_by_default(tmp_path):
+    buf, worker, spool, broker, sup = _setup(tmp_path)
+    sup.clip_writer = FakeClipWriter()
+    c = _cand("a", 0)
+    buf.pin(0)
+    sup.on_event_closed(worker, {"event_id": "evt", "keep_evidence": True,
+                                 "reasons": ("face",), "candidates": [c]})
+    assert spool.stats().pending == 0
+    assert len(sup.clip_writer.jobs) == 1
 
 
 def test_event_close_keeps_frames_still_queued(tmp_path):
@@ -156,7 +168,7 @@ def test_clip_queue_full_is_counted(tmp_path):
 
 
 def test_persist_is_idempotent_per_candidate(tmp_path):
-    buf, worker, spool, broker, sup = _setup(tmp_path)
+    buf, worker, spool, broker, sup = _setup(tmp_path, persist_on_close=True)
     c = _cand("a", 0)
     buf.pin(0)
     ev = {"event_id": "evt", "keep_evidence": True, "reasons": ("face",), "candidates": [c]}
