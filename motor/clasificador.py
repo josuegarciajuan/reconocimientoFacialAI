@@ -448,37 +448,9 @@ def _preserve_evidence(ruta: str, local_id: str, camara_id: str,
         log(f"[preserve] fallo copiando evidencia {stem}: {e}")
 
 
-def debe_crear_identidad(verdict: str, person: str | None, cfg: Config,
-                         hay_galeria: bool = True, low_quality: bool = False) -> bool:
-    """Decide si un sub-clúster debe crear/actualizar una identidad persistente.
-
-    Función PURA (sin E/S) que implementa la guarda anti-fragmentación:
-
-    - CALIDAD (2026-10-14): un sub-clúster de BAJA CALIDAD (`low_quality`, caras
-      por debajo del mínimo de información) NUNCA crea identidad, ni siquiera con
-      `autoenroll_new` activo ni en bootstrap. Su embedding no es discriminativo:
-      enrollarlo fabrica una identidad-junk que nadie podrá volver a matchear y,
-      en producción, generó 258 "visitantes" (uno por cara diminuta). Va a la
-      cola de revisión (rama `revision_only`).
-    - BOOTSTRAPPING (2026-09-29): si la galería está VACÍA (`hay_galeria=False`)
-      y la cara tiene calidad suficiente, SIEMPRE se crea identidad. Un sistema
-      recién reseteado no tiene ningún embedding contra el que hacer `match`, así
-      que sin esta excepción el freno anti-fragmentación dejaba el clasificador
-      "muerto": todo iba a revisión y nunca nacía ninguna persona.
-    - Un `match` con persona asignada SIEMPRE escribe en esa identidad (True).
-    - Cualquier otro caso (`new`, `uncertain`, `review`, o `match` sin persona)
-      NO crea identidad salvo que `cfg.autoenroll_new` esté activo.
-
-    La rama de revisión-only pura (evidencia + auditoría, sin identidad) es la
-    inversa: `not debe_crear_identidad(...)`.
-    """
-    if low_quality:
-        return False
-    if not hay_galeria:
-        return True
-    if verdict == "match" and person is not None:
-        return True
-    return bool(cfg.autoenroll_new)
+# La guarda anti-fragmentación vive ahora en el motor de decisión reutilizable.
+# Se reexporta aquí para no romper imports/tests existentes.
+from motor.core.classification_engine import debe_crear_identidad  # noqa: E402,F401
 
 
 def cluster_faces(faces_emb, group_threshold: float) -> list[list[int]]:
@@ -1104,61 +1076,48 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
             })
         return
 
+    from motor.core.classification_engine import ClassificationEngine, DecisionInput  # noqa: E402
+
+    cascade_runner = None
+    if cfg.cascade_enabled:
+        def cascade_runner():
+            fs = _face_scores(embs, store, cfg, query_pose)
+            ranked = sorted(fs.items(), key=lambda kv: kv[1], reverse=True)
+            s1 = ranked[0][1] if ranked else 0.0
+            s2 = ranked[1][1] if len(ranked) > 1 else 0.0
+            face_layer = LayerScore(score=s1, confidence=face_confidence(s1, s2, best_sharp, cfg))
+            # Fase 4 (M2): scores robustos top-k para exigir margen en zona ambigua
+            from motor.core.matching import robust_scores_per_person  # noqa: E402
+            robust_scores = robust_scores_per_person(embs, store, k=cfg.robust_k,
+                                                     min_quality=0.0, pose=query_pose)
+            ctx = _CascadeCtx(ruta, local_id, camara_id, cfg, store, fs,
+                              query_pose, rep_item["path"], torso_path, busto_path,
+                              rep_item["img"], rep_face,
+                              query_attributes=query_attributes)
+            cc = CascadeContext(torso=ctx.torso_score, attributes=ctx.attributes_score,
+                                zonas=ctx.zonas_score,
+                                silueta=ctx.silueta_score,
+                                vlm=ctx.vlm_score, openai=ctx.openai_score)
+            situ = Situation(pose=query_pose, sharpness=best_sharp,
+                             has_face=True, has_torso=torso_path is not None)
+            resultado = run_cascade(fs, cc, cfg, face_layer, situation=situ,
+                                    robust_scores=robust_scores)
+            return resultado, fs
+
+    decision = ClassificationEngine(store, cfg).decide(DecisionInput(
+        embeddings=embs,
+        pose=query_pose,
+        sharpness=best_sharp,
+        low_quality=low_q,
+        exact_persons=tuple(exact_persons),
+        best_exact=float(best_exact),
+        cascade_runner=cascade_runner,
+    ))
+    result = decision.result
+    face_scores = decision.face_scores
     if low_q:
-        # Baja calidad: nunca match/exact (evita contaminar). El veredicto
-        # "uncertain" crea persona nueva/provisional + revisión + consolidación.
+        # Preserva la semántica de auditoría previa (la baja calidad nunca es exact).
         exact_match = False
-        face_scores = _face_scores(embs, store, cfg, query_pose)
-        result = MatchResult(
-            verdict="uncertain", person=None, best_score=0.0, second_score=0.0,
-            scores=dict(face_scores), confidence=0.0,
-            layer_scores={"cara": LayerScore(score=0.0, confidence=0.0)},
-            candidates=select_candidates(face_scores, cfg))
-    elif exact_match:
-        face_scores = _face_scores(embs, store, cfg, query_pose)
-        result = MatchResult(
-            verdict="match", person=exact_persons[0],
-            best_score=float(best_exact), second_score=0.0,
-            scores=dict(face_scores), confidence=1.0,
-            layer_scores={"cara": LayerScore(score=float(best_exact), confidence=1.0)},
-            candidates=[exact_persons[0]])
-    elif cfg.cascade_enabled:
-        face_scores = _face_scores(embs, store, cfg, query_pose)
-        ranked = sorted(face_scores.items(), key=lambda kv: kv[1], reverse=True)
-        s1 = ranked[0][1] if ranked else 0.0
-        s2 = ranked[1][1] if len(ranked) > 1 else 0.0
-        face_layer = LayerScore(score=s1, confidence=face_confidence(s1, s2, best_sharp, cfg))
-        # Fase 4 (M2): scores robustos top-k para exigir margen en zona ambigua
-        from motor.core.matching import robust_scores_per_person  # noqa: E402
-        robust_scores = robust_scores_per_person(embs, store, k=cfg.robust_k,
-                                                 min_quality=0.0, pose=query_pose)
-        ctx = _CascadeCtx(ruta, local_id, camara_id, cfg, store, face_scores,
-                          query_pose, rep_item["path"], torso_path, busto_path,
-                          rep_item["img"], rep_face,
-                          query_attributes=query_attributes)
-        cc = CascadeContext(torso=ctx.torso_score, attributes=ctx.attributes_score,
-                            zonas=ctx.zonas_score,
-                            silueta=ctx.silueta_score,
-                            vlm=ctx.vlm_score, openai=ctx.openai_score)
-        situ = Situation(pose=query_pose, sharpness=best_sharp,
-                         has_face=True, has_torso=torso_path is not None)
-        result = run_cascade(face_scores, cc, cfg, face_layer, situation=situ,
-                             robust_scores=robust_scores)
-    else:
-        result = match_group(embs, store, cfg)
-        # pose-consciente (F2) sin cascada: se activa con zones_enabled
-        if cfg.zones_enabled:
-            result = match_group(embs, store, cfg, sharpness=best_sharp, pose=query_pose)
-        # F3 (autoaprendizaje): aunque no haya cascada, registrar features de la
-        # capa cara (score+confidence) y candidatos top-1/top-2. Sin esto,
-        # decisions.jsonl quedaba con layers={} y la calibración nunca tenía
-        # matriz de features (feedback.py::_features descartaba la decisión).
-        face_scores = _face_scores(embs, store, cfg, query_pose)
-        s1 = result.best_score
-        s2 = result.second_score
-        face_layer = LayerScore(score=s1, confidence=face_confidence(s1, s2, best_sharp, cfg))
-        result.layer_scores = {"cara": face_layer}
-        result.candidates = select_candidates(face_scores, cfg)
 
     # C2 (2026-09-02): "review" se trata como "uncertain": NUNCA asigna al top-1
     # existente (contaminaba su galería vía new_person=True). Crea persona nueva
