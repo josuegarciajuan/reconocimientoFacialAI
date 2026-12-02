@@ -1,0 +1,120 @@
+"""Supervisor del pipeline de stream: une workers, broker y spool.
+
+Mantiene la regla clave del diseño: un candidato **nunca** se pierde en
+silencio. Si el broker acepta, el frame queda reservado hasta que se consume; si
+se satura, se persiste el paquete compacto en el spool; si está duplicado, se
+libera.
+
+Módulo testeable con workers y spool inyectados (sin RTSP ni modelos).
+"""
+from __future__ import annotations
+
+import dataclasses
+import time
+import uuid
+from typing import Callable
+
+from motor.core.evidence_spool import EvidenceSpool
+from motor.core.inference_broker import CandidateBroker, SubmitResult
+from motor.core.pipeline_contracts import EvidencePacket, FrameCandidate, InstanceRef
+
+
+class StreamSupervisor:
+    def __init__(
+        self,
+        *,
+        spool: EvidenceSpool,
+        broker: CandidateBroker,
+        generation: str,
+        instance: str = "rf",
+        config_hash: str = "",
+        clock: Callable[[], float] = time.time,
+    ):
+        self.spool = spool
+        self.broker = broker
+        self.generation = str(generation)
+        self.instance = str(instance)
+        self.config_hash = str(config_hash)
+        self.clock = clock
+        self._queued: set[str] = set()
+        self._persisted: set[str] = set()
+
+    # -- candidatos -----------------------------------------------------
+
+    def submit(self, worker, candidate: FrameCandidate) -> SubmitResult:
+        res = self.broker.submit(candidate)
+        if res is SubmitResult.ACCEPTED:
+            self._queued.add(candidate.candidate_id)
+        elif res is SubmitResult.DUPLICATE:
+            worker.release_candidate(candidate)
+        elif res is SubmitResult.FULL:
+            self._persist(worker, [candidate], candidate.event_id, ())
+            worker.release_candidate(candidate)
+        return res
+
+    def complete_candidate(self, worker, candidate: FrameCandidate) -> None:
+        """El consumidor terminó con el candidato: liberar el frame."""
+        self.broker.complete(candidate)
+        self._queued.discard(candidate.candidate_id)
+        worker.release_candidate(candidate)
+
+    # -- cierre de evento ----------------------------------------------
+
+    def on_event_closed(self, worker, event: dict) -> None:
+        candidates: list[FrameCandidate] = list(event.get("candidates") or [])
+        keep = bool(event.get("keep_evidence"))
+        if keep and candidates:
+            self._persist(worker, candidates, event.get("event_id") or "",
+                          event.get("reasons") or ())
+        for c in candidates:
+            if c.candidate_id in self._queued:
+                continue  # el broker todavía necesita el fotograma
+            worker.release_candidate(c)
+
+    # -- persistencia ---------------------------------------------------
+
+    def _persist(self, worker, candidates: list[FrameCandidate], event_id: str,
+                 reasons) -> EvidencePacket | None:
+        fresh = [c for c in candidates if c.candidate_id not in self._persisted]
+        if not fresh:
+            return None
+
+        buffer = getattr(worker, "buffer", None)
+        jpegs: dict[str, bytes] = {}
+        if buffer is not None:
+            for c in fresh:
+                frame = buffer.get(c.frame_idx)
+                if frame is not None:
+                    jpegs[c.candidate_id] = frame.jpeg
+
+        ts = [c.frame_ts for c in fresh]
+        packet = EvidencePacket(
+            packet_id=f"{event_id}-{uuid.uuid4().hex[:8]}",
+            event_id=event_id,
+            instance=InstanceRef(instance=self.instance, run_generation=self.generation),
+            local_id=fresh[0].local_id,
+            camera_id=fresh[0].camera_id,
+            generation=self.generation,
+            started_at=min(ts),
+            ended_at=max(ts),
+            candidates=fresh,
+            files={},
+            config_hash=self.config_hash,
+            reasons=tuple(reasons),
+            created_at=self.clock(),
+        )
+        self.spool.write_packet(packet, jpegs)
+        self._persisted.update(c.candidate_id for c in fresh)
+        return packet
+
+    # -- métricas -------------------------------------------------------
+
+    def stats(self) -> dict:
+        return {
+            "generation": self.generation,
+            "instance": self.instance,
+            "broker": self.broker.stats(),
+            "spool": dataclasses.asdict(self.spool.stats()),
+            "queued": len(self._queued),
+            "persisted": len(self._persisted),
+        }

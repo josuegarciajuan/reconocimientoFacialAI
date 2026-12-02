@@ -344,6 +344,41 @@ criterio; el e2e alto es el arranque con los clips acumulados en el primer cuart
 | F5 | Mejoras M1-M11 | M11 (`face_every` óptimo) es la vía principal |
 | P | Postfase de validación | ver §7 |
 
+## 6.13 Nuevo plan aprobado (2026-12-02): stream híbrido y evidencia útil
+
+La decisión de §6.11 (gate + `face_every`) redujo inferencias pero **no** la producción de
+vídeos: con 138 clips en 30 min y 143 pendientes, la cola MP4 seguía creciendo. El plan
+definitivo pasa a procesar durante la captura y a usar el vídeo solo como evidencia:
+
+Plan: `/root/.opencode/plan/2026-12-02-stream-hibrido-evidencia.md`.
+
+Arquitectura:
+
+```text
+RTSP → movimiento/cruces + búfer RAM → candidatos → broker central
+     → sesión de presencia → publicación única → clip corto solo si útil
+```
+
+Decisiones: clips solo de eventos con cara/cruce/alarma (retención 7 días), p95 < 30 s,
+evidencia compacta antes de perder un evento, y una sola tarjeta de revisión por identidad
+dudosa (no por crop).
+
+Estado de implementación (commits en `work/20261202113953-stream-hibrido`):
+
+| Pieza | Estado |
+|---|---|
+| `pipeline_contracts`: `FrameCandidate`, `EvidencePacket`, prioridades | hecho |
+| `stream_buffer`: ventana RAM por tiempo/bytes con reservas | hecho |
+| `candidate_selector`: cobertura por cubos, alternativas y cadencia tras cara | hecho |
+| `evidence_spool`: paquetes atómicos con checksums y estados | hecho |
+| `inference_broker`: prioridad, dedupe y backpressure | hecho |
+| `stream_camera_worker` + `stream_service`: eventos y pérdida cero | hecho |
+| Servicio en sombra, sesiones/sink, revisión deduplicada y clips | pendiente |
+| Purga acotada del backlog actual | pendiente (destructiva, confirmar) |
+
+Los tests del núcleo están en `motor/tests/test_stream_*.py` e `test_evidence_spool.py` /
+`test_inference_broker.py`.
+
 ## 7. Postfase P — validación
 
 1. `pytest motor/tests` completo en verde + `php -l`/`py_compile` de lo tocado.
