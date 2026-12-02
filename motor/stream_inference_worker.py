@@ -65,15 +65,20 @@ def _default_analyze(img, det_size, min_score):
 def album_filename(camera_id: str, ts: float, foto_id: str) -> str:
     """Nombre canónico que `clasificadorV2.php::extrae_datos()` sabe interpretar.
 
-    Formato `{cam}_{Y-m-d}_{H}_{offset}_{foto_id}.jpg` donde `offset` son los
-    segundos transcurridos desde el inicio de esa hora. Sin esto, `extrae_datos`
-    (que exige ≥4 tokens con `_`) devolvía `now()` y todas las estancias
-    quedaban fechadas con la hora de la ingesta.
+    Formato `{cam}_{Y-m-d}_{H:M:S}_{offset}_{foto_id}.jpg`.
+
+    Restricciones REALES de `extrae_datos()` (no evidentes en su código):
+    - token 2 = fecha `Y-m-d`;
+    - token 3 se corta por "." y se usa como hora: hoy solo `H:M:S` con dos
+      puntos lo parsea `strtotime` (`"2026-12-02 16"` devuelve false y la
+      estancia acaba en 1970);
+    - token 4 = segundos a sumar (numérico; si no, `strtotime` falla);
+    - token 5 = foto_id (último segmento → `fotos.identificador_unico`).
     """
     lt = time.localtime(float(ts or time.time()))
-    offset = int(lt.tm_min) * 60 + int(lt.tm_sec)
-    return (f"{camera_id}_{time.strftime('%Y-%m-%d', lt)}_"
-            f"{time.strftime('%H', lt)}_{offset}_{foto_id}.jpg")
+    date = time.strftime("%Y-%m-%d", lt)
+    hora = time.strftime("%H:%M:%S", lt)
+    return f"{camera_id}_{date}_{hora}_0_{foto_id}.jpg"
 
 
 def file_publisher(root: str):

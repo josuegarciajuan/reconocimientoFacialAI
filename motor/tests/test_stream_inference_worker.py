@@ -353,11 +353,27 @@ def test_stats_include_identity_counters(tmp_path):
 def test_album_filename_is_parseable(tmp_path):
     name = album_filename("17", 1796221484.0, "abc123")
     parts = name[:-len(".jpg")].split("_")
-    assert len(parts) >= 4
+    assert len(parts) == 5
     assert parts[0] == "17"
     assert len(parts[1]) == 10 and parts[1][4] == "-" and parts[1][7] == "-"
-    assert parts[2].isdigit() and len(parts[2]) == 2
+    # H:M:S con dos puntos: `strtotime("... HH")` devuelve false y las
+    # estancias acabarían fechadas en 1970.
+    assert parts[2].count(":") == 2
     assert parts[3].isdigit()
+    assert parts[4] == "abc123"
+
+
+def test_album_filename_roundtrips_to_real_date():
+    import time
+
+    ts = 1796221484.0
+    name = album_filename("17", ts, "abc123")
+    parts = name[:-len(".jpg")].split("_")
+    lt = time.localtime(ts)
+    assert parts[1] == time.strftime("%Y-%m-%d", lt)
+    assert parts[2] == time.strftime("%H:%M:%S", lt)
+    assert int(time.mktime(time.strptime(
+        f"{parts[1]} {parts[2]}", "%Y-%m-%d %H:%M:%S"))) == int(ts)
 
 
 def test_file_publisher_writes_album(tmp_path):
