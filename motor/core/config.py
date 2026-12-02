@@ -380,7 +380,7 @@ class Config:
     # crea una identidad PROVISIONAL que se refuerza y consolida después.
     # Estos umbrales deciden qué evidencia basta para existir.
     identity_min_sharpness: float = 25.0      # nitidez mínima (face_sharpness)
-    identity_min_face_side: float = 40.0      # lado mínimo del bbox (px originales)
+    identity_min_face_side: float = 30.0      # lado mínimo del bbox (px originales)
     identity_min_det_score: float = 0.55      # confianza mínima del detector
     # Coherencia entre observaciones de la MISMA sesión (misma cámara/evento):
     # dos caras compatibles por encima de esto son la misma persona.
