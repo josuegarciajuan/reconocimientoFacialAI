@@ -1,0 +1,188 @@
+"""Selector de candidatos por cobertura temporal.
+
+La prueba sobre banco real demostró que elegir solo el fotograma "más nítido" de
+una ventana puede perder pasos cortos. Este selector garantiza **cobertura**:
+
+- emite un candidato inmediato al abrir el evento;
+- emite al menos uno por cubo temporal (`bucket_ms`);
+- admite alternativas por cubo solo si mejoran la calidad de forma apreciable;
+- tras encontrar una cara, reduce la frecuencia del mismo track pero mantiene
+  la búsqueda de personas nuevas;
+- expone un informe de cobertura por cubos.
+
+Módulo puro (sin OpenCV ni modelos) y determinista: testeable en aislamiento.
+"""
+from __future__ import annotations
+
+import dataclasses
+
+from motor.core.pipeline_contracts import CandidatePriority, FrameCandidate
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SelectorConfig:
+    """Parámetros del selector (valores iniciales; se calibran con replay)."""
+
+    bucket_ms: int = 500
+    max_alt_per_bucket: int = 2
+    quality_step: float = 0.10
+    post_face_stride: int = 2
+    quality_jump: float = 0.15
+    min_quality: float = 0.0
+
+
+@dataclasses.dataclass(slots=True)
+class _Bucket:
+    idx: int
+    best_quality: float
+    emitted: int = 0
+
+
+class CandidateSelector:
+    """Decide qué fotogramas de un evento pasan a inferencia."""
+
+    def __init__(self, config: SelectorConfig | None = None):
+        self.config = config or SelectorConfig()
+        self._reset()
+
+    # -- ciclo de evento ------------------------------------------------
+
+    def begin_event(
+        self,
+        event_id: str,
+        local_id: int,
+        camera_id: str,
+        started_at: float,
+    ) -> None:
+        self._reset()
+        self._event_id = str(event_id)
+        self._local_id = int(local_id)
+        self._camera_id = str(camera_id)
+        self._started_at = float(started_at)
+
+    @property
+    def active(self) -> bool:
+        return self._event_id is not None
+
+    def _reset(self) -> None:
+        self._event_id: str | None = None
+        self._local_id = 0
+        self._camera_id = ""
+        self._started_at = 0.0
+        self._last_ts = 0.0
+        self._seq = 0
+        self._face_found = False
+        self._last_emitted_bucket: int | None = None
+        self._buckets: dict[int, _Bucket] = {}
+        self._candidates: list[FrameCandidate] = []
+
+    # -- decisión -------------------------------------------------------
+
+    def _bucket(self, frame_ts: float) -> int:
+        delta_ms = (float(frame_ts) - self._started_at) * 1000.0
+        return max(0, int(delta_ms // max(1, int(self.config.bucket_ms))))
+
+    def mark_face_found(self) -> None:
+        """Indica que el evento ya tiene una cara válida (baja la cadencia)."""
+        self._face_found = True
+
+    def offer(
+        self,
+        frame_idx: int,
+        frame_ts: float,
+        *,
+        quality: float = 0.0,
+        motion_ratio: float = 0.0,
+        keep_evidence: bool = False,
+        reasons: tuple[str, ...] = (),
+    ) -> FrameCandidate | None:
+        """Propone un fotograma; devuelve el candidato si debe ir a inferencia."""
+        if self._event_id is None:
+            raise RuntimeError("offer() sin evento activo: llama begin_event() antes")
+
+        ts = float(frame_ts)
+        bucket = self._bucket(ts)
+        b = self._buckets.get(bucket)
+        quality = float(quality)
+
+        if b is None:
+            emit = True
+        elif b.emitted >= max(1, int(self.config.max_alt_per_bucket)):
+            emit = False
+        elif quality < self.config.min_quality:
+            emit = False
+        else:
+            emit = quality >= b.best_quality + float(self.config.quality_step)
+
+        if emit and self._face_found and self._last_emitted_bucket is not None:
+            stride = max(1, int(self.config.post_face_stride))
+            too_soon = (bucket - self._last_emitted_bucket) < stride
+            big_jump = quality >= self._best_quality() + float(self.config.quality_jump)
+            if too_soon and not big_jump:
+                emit = False
+
+        if not emit:
+            return None
+
+        if b is None:
+            first = not self._buckets
+            b = _Bucket(idx=bucket, best_quality=quality)
+            self._buckets[bucket] = b
+            priority = int(CandidatePriority.NEW_EVENT if first
+                           else CandidatePriority.POSSIBLE_NEW_PERSON)
+        else:
+            priority = int(CandidatePriority.QUALITY_IMPROVEMENT)
+
+        b.best_quality = max(b.best_quality, quality)
+        b.emitted += 1
+        self._last_emitted_bucket = bucket
+        self._last_ts = max(self._last_ts, ts)
+
+        candidate = FrameCandidate(
+            candidate_id=f"{self._event_id}:c{self._seq}",
+            event_id=self._event_id,
+            local_id=self._local_id,
+            camera_id=self._camera_id,
+            frame_idx=int(frame_idx),
+            frame_ts=ts,
+            bucket_idx=bucket,
+            quality=quality,
+            motion_ratio=float(motion_ratio),
+            priority=priority,
+            keep_evidence=bool(keep_evidence),
+            reasons=tuple(reasons),
+        )
+        self._seq += 1
+        self._candidates.append(candidate)
+        return candidate
+
+    def _best_quality(self) -> float:
+        return max((b.best_quality for b in self._buckets.values()), default=0.0)
+
+    # -- cierre e informes ---------------------------------------------
+
+    @property
+    def candidates(self) -> list[FrameCandidate]:
+        return list(self._candidates)
+
+    def coverage(self) -> dict[str, float | int]:
+        """Cobertura de cubos temporales entre el inicio y el último fotograma."""
+        if self._event_id is None or not self._buckets:
+            return {"buckets": 0, "expected": 0, "covered": 0, "coverage_pct": 0.0}
+        expected = self._bucket(self._last_ts) + 1
+        covered = len(self._buckets)
+        pct = 100.0 * covered / expected if expected else 0.0
+        return {
+            "buckets": len(self._buckets),
+            "expected": expected,
+            "covered": covered,
+            "coverage_pct": round(pct, 2),
+        }
+
+    def end_event(self, ended_at: float | None = None) -> list[FrameCandidate]:
+        """Cierra el evento y devuelve todos los candidatos emitidos."""
+        out = list(self._candidates)
+        if ended_at is not None:
+            self._last_ts = max(self._last_ts, float(ended_at))
+        self._reset()
+        return out

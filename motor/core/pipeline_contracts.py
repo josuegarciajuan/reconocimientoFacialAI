@@ -493,6 +493,146 @@ class JobResult:
         )
 
 
+class EventReason(str, enum.Enum):
+    """Motivo por el que un evento merece conservarse o analizarse."""
+
+    MOTION = "motion"
+    FACE = "face"
+    CROSSING = "crossing"
+    ALARM = "alarm"
+    MANUAL = "manual"
+
+
+class CandidatePriority(enum.IntEnum):
+    """Prioridad de inferencia de un candidato (menor valor = más urgente)."""
+
+    ALARM = 0
+    NEW_EVENT = 1
+    POSSIBLE_NEW_PERSON = 2
+    QUALITY_IMPROVEMENT = 3
+    BACKGROUND = 4
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FrameCandidate:
+    """Fotograma candidato a inferencia dentro de un evento de stream.
+
+    Reemplaza al vídeo como unidad de trabajo: referencia un fotograma concreto
+    del búfer en RAM, con su contexto temporal y de calidad. Nunca contiene la
+    imagen; el búfer y el spool son los dueños del JPEG.
+    """
+
+    candidate_id: str
+    event_id: str
+    local_id: int
+    camera_id: str
+    frame_idx: int
+    frame_ts: float
+    bucket_idx: int
+    quality: float = 0.0
+    motion_ratio: float = 0.0
+    priority: int = int(CandidatePriority.NEW_EVENT)
+    keep_evidence: bool = False
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "event_id": self.event_id,
+            "local_id": self.local_id,
+            "camera_id": self.camera_id,
+            "frame_idx": self.frame_idx,
+            "frame_ts": self.frame_ts,
+            "bucket_idx": self.bucket_idx,
+            "quality": self.quality,
+            "motion_ratio": self.motion_ratio,
+            "priority": self.priority,
+            "keep_evidence": self.keep_evidence,
+            "reasons": list(self.reasons),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "FrameCandidate":
+        return cls(
+            candidate_id=str(d["candidate_id"]),
+            event_id=str(d["event_id"]),
+            local_id=int(d["local_id"]),
+            camera_id=str(d["camera_id"]),
+            frame_idx=int(d["frame_idx"]),
+            frame_ts=float(d["frame_ts"]),
+            bucket_idx=int(d["bucket_idx"]),
+            quality=float(d.get("quality") or 0.0),
+            motion_ratio=float(d.get("motion_ratio") or 0.0),
+            priority=int(d.get("priority", int(CandidatePriority.NEW_EVENT))),
+            keep_evidence=bool(d.get("keep_evidence", False)),
+            reasons=tuple(str(r) for r in (d.get("reasons") or ())),
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class EvidencePacket:
+    """Paquete compacto y durable de un evento (JPEG + metadatos, nunca vídeo).
+
+    Es la unidad de recuperación ante saturación o caída: permite reintentar el
+    reconocimiento sin depender de ningún MP4.
+    """
+
+    packet_id: str
+    event_id: str
+    instance: InstanceRef
+    local_id: int
+    camera_id: str
+    generation: str
+    started_at: float
+    ended_at: float
+    candidates: list[FrameCandidate]
+    files: dict[str, str]
+    config_hash: str
+    reasons: tuple[str, ...]
+    created_at: float
+    attempts: int = 0
+    state: str = "pending"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "packet_id": self.packet_id,
+            "event_id": self.event_id,
+            "instance": self.instance.to_dict(),
+            "local_id": self.local_id,
+            "camera_id": self.camera_id,
+            "generation": self.generation,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "candidates": [c.to_dict() for c in self.candidates],
+            "files": dict(self.files),
+            "config_hash": self.config_hash,
+            "reasons": list(self.reasons),
+            "created_at": self.created_at,
+            "attempts": self.attempts,
+            "state": self.state,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "EvidencePacket":
+        return cls(
+            packet_id=str(d["packet_id"]),
+            event_id=str(d["event_id"]),
+            instance=InstanceRef.from_dict(d["instance"]),
+            local_id=int(d["local_id"]),
+            camera_id=str(d["camera_id"]),
+            generation=str(d["generation"]),
+            started_at=float(d["started_at"]),
+            ended_at=float(d["ended_at"]),
+            candidates=[FrameCandidate.from_dict(c) for c in d.get("candidates") or []],
+            files=dict(d.get("files") or {}),
+            config_hash=str(d.get("config_hash") or ""),
+            reasons=tuple(str(r) for r in (d.get("reasons") or ())),
+            created_at=float(d.get("created_at") or 0.0),
+            attempts=int(d.get("attempts") or 0),
+            state=str(d.get("state") or "pending"),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Utilidades
 # ---------------------------------------------------------------------------
