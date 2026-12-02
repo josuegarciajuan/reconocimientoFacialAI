@@ -46,8 +46,10 @@ done
 
 [ -x "$PY" ] || { echo "ERROR: no existe $PY" >&2; exit 2; }
 
+export PYTHONPATH="${PROYECTO}${PYTHONPATH:+:${PYTHONPATH}}"
+
 if [ "$MODE" = "__status__" ]; then
-  exec "$PY" "$PROYECTO/motor/stream_runner.py" --status --status-file "$STATUS_FILE"
+  exec "$PY" -m motor.stream_runner --status --status-file "$STATUS_FILE"
 fi
 
 case "$MODE" in
@@ -66,4 +68,5 @@ if command -v taskset >/dev/null 2>&1 && [ "$(nproc)" -ge 8 ]; then
 fi
 
 echo "[stream] host=$(hostname) modo=${MODE} camaras=${CAMS:-todas} minutos=${MINUTES:-sin-límite}"
-exec nice -n 10 "${CPU_ARGS[@]}" "$PY" "$PROYECTO/motor/stream_runner.py" "${ARGS[@]}"
+cd "$PROYECTO"
+exec nice -n 10 "${CPU_ARGS[@]}" "$PY" -m motor.stream_runner "${ARGS[@]}"
