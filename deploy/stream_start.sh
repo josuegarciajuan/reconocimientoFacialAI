@@ -53,7 +53,10 @@ if [ -f "$PIDFILE" ]; then
 fi
 
 if [ "$MODE" = "authority" ]; then
-  for svc in rf-capturador rf-detector rf-clasificador; do
+  # Solo los PRODUCTORES legacy (captura/extracción) deben estar parados.
+  # `rf-clasificador` es la ingesta PHP (clasificadorV2.php) y es necesaria
+  # para publicar las fotos en BD; no compite con el stream.
+  for svc in rf-capturador rf-detector; do
     if systemctl is-active --quiet "$svc" 2>/dev/null; then
       echo "ERROR: $svc activo; authority exige legacy parado (doble escritura)" >&2
       exit 1
