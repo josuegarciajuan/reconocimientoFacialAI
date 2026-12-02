@@ -17,6 +17,7 @@ def evaluate(
     pending_degraded_s: float = 60.0,
     pending_critical_s: float = 120.0,
     warmup_s: float = 60.0,
+    consolidation_pending_degraded: int = 50,
 ) -> dict:
     state = "ok"
     reasons: list[str] = []
@@ -29,6 +30,14 @@ def evaluate(
 
     elapsed = float(status.get("elapsed_s") or 0.0)
     warming = elapsed < float(warmup_s)
+
+    # Consolidación: si las provisionales se acumulan sin resolverse, la
+    # identidad autónoma está fragmentando y hay que mirarlo.
+    consol = status.get("consolidation") or {}
+    if not warming:
+        pend = int(consol.get("pending") or 0)
+        if pend >= int(consolidation_pending_degraded):
+            mark("degraded", f"{pend} provisionales sin consolidar")
 
     spool = status.get("spool") or {}
     pct = float(spool.get("usage_pct") or 0.0)

@@ -69,3 +69,12 @@ def test_no_frames_after_warmup_is_critical():
     cams = [{"camera_id": "17", "frames": 0, "error": ""}]
     assert evaluate(_status(cameras=cams))["state"] == "critical"
     assert evaluate(_status(cameras=cams, elapsed_s=5))["state"] == "ok"
+
+
+def test_consolidation_pending_degrades():
+    st = _status(consolidation={"pending": 60})
+    out = evaluate(st)
+    assert out["state"] == "degraded"
+    assert any("sin consolidar" in r for r in out["reasons"])
+    # Durante el calentamiento no penaliza.
+    assert evaluate(_status(consolidation={"pending": 60}, elapsed_s=5))["state"] == "ok"
