@@ -1,0 +1,123 @@
+"""Tests del runner de stream (modos, guardas y estado)."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from motor.core.stream_buffer import StreamRingBuffer
+from motor.stream_runner import (
+    CameraSpec,
+    StreamRunner,
+    load_specs_from_json,
+)
+
+
+def _spec(cam="17", url="rtsp://user:secret@10.0.0.1/stream") -> CameraSpec:
+    return CameraSpec(
+        local_id=1,
+        camera_id=cam,
+        url=url,
+        url_publica="rtsp://10.0.0.1/stream",
+        fps=12,
+        segundos_analizar=2,
+        porcentaje_mov=60,
+        dontCare=220,
+        sensibilidad=1,
+    )
+
+
+def test_camera_spec_from_dict_and_public():
+    spec = CameraSpec.from_dict({
+        "cam": "24", "local_id": 1, "url_conexion": "rtsp://a:b@h/s",
+        "url_publica": "rtsp://h/s", "fps": 10, "dontCare": 150,
+    })
+    assert spec.camera_id == "24" and spec.fps == 10 and spec.dontCare == 150
+    pub = spec.public()
+    assert "url" not in pub and pub["url_publica"] == "rtsp://h/s"
+
+
+def test_load_specs_from_json(tmp_path):
+    p = tmp_path / "cams.json"
+    p.write_text(json.dumps([
+        {"cam": "17", "url_conexion": "rtsp://h/1", "local_id": 1},
+        {"cam": "24", "url_conexion": "rtsp://h/2", "local_id": 1},
+    ]), encoding="utf-8")
+    assert [s.camera_id for s in load_specs_from_json(str(p))] == ["17", "24"]
+    assert [s.camera_id for s in load_specs_from_json(str(p), {"24"})] == ["24"]
+
+
+def test_shadow_runner_builds_one_runtime_per_camera(tmp_path):
+    runner = StreamRunner([_spec("17"), _spec("24")], mode="shadow",
+                          spool_root=str(tmp_path))
+    assert len(runner.runtimes) == 2
+    st = runner.status()
+    assert st["mode"] == "shadow"
+    assert [c["camera_id"] for c in st["cameras"]] == ["17", "24"]
+    assert st["spool"]["pending"] == 0
+
+
+def test_shadow_never_leaks_credentials_in_status(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    text = json.dumps(runner.status())
+    assert "secret" not in text
+    assert "url_conexion" not in text
+
+
+def test_authority_rejected_when_legacy_running(tmp_path):
+    with pytest.raises(RuntimeError):
+        StreamRunner([_spec()], mode="authority", spool_root=str(tmp_path),
+                     legacy_check=lambda: True)
+
+
+def test_authority_uses_real_spool(tmp_path):
+    runner = StreamRunner([_spec()], mode="authority", spool_root=str(tmp_path),
+                          legacy_check=lambda: False)
+    assert (tmp_path / "pending").is_dir()
+    assert (tmp_path / "applied").is_dir()
+
+
+def test_invalid_mode_rejected():
+    with pytest.raises(ValueError):
+        StreamRunner([_spec()], mode="turbo")
+
+
+def test_on_candidate_counts_accept_and_duplicate(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    buf = StreamRingBuffer()
+    buf.push(0, 1000.0, b"j" * 10, quality=0.0)
+    buf.pin(0)
+
+    class W:
+        buffer = buf
+        def release_candidate(self, c):
+            buf.unpin(c.frame_idx)
+
+    from motor.core.pipeline_contracts import FrameCandidate
+    c = FrameCandidate(candidate_id="evt:c0", event_id="evt", local_id=1,
+                       camera_id="17", frame_idx=0, frame_ts=1000.0, bucket_idx=0)
+    w = W()
+    runner._on_candidate(w, c)
+    runner._on_candidate(w, c)          # duplicado
+    assert runner.accepted == 1
+    assert runner.duplicates == 1
+
+
+def test_on_event_closed_counts_kept_evidence(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    buf = StreamRingBuffer()
+    buf.push(0, 1000.0, b"j" * 10)
+    buf.pin(0)
+
+    class W:
+        buffer = buf
+        def release_candidate(self, c):
+            buf.unpin(c.frame_idx)
+
+    from motor.core.pipeline_contracts import FrameCandidate
+    c = FrameCandidate(candidate_id="evt:c0", event_id="evt", local_id=1,
+                       camera_id="17", frame_idx=0, frame_ts=1000.0, bucket_idx=0)
+    runner._on_event_closed(W(), {"event_id": "evt", "keep_evidence": True,
+                                  "reasons": ("face",), "candidates": [c]})
+    assert runner.events == 1
+    assert runner.events_kept == 1

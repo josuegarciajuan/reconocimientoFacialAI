@@ -57,6 +57,32 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+class NullSpool:
+    """Spool que no escribe nada (modo sombra: mide sin tocar disco/BD).
+
+    Mantiene la misma interfaz que `EvidenceSpool` para que el supervisor no
+    cambie, pero descarta los paquetes y devuelve métricas a cero.
+    """
+
+    def write_packet(self, packet, jpegs) -> None:  # noqa: ARG002
+        return None
+
+    def claim(self, packet_id):  # noqa: ARG002
+        return None
+
+    def complete(self, packet_id):  # noqa: ARG002
+        return None
+
+    def fail(self, packet_id, reason):  # noqa: ARG002
+        return None
+
+    def stats(self) -> SpoolStats:
+        return SpoolStats(0, 0, 0, 0, 0, 0.0, False, 0.0)
+
+    def cleanup_applied(self, max_age_s: float, now: float | None = None) -> int:  # noqa: ARG002
+        return 0
+
+
 class EvidenceSpool:
     """Cola durable por estados: pending → claimed → applied | dead_letter."""
 
