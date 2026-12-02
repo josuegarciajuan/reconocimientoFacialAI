@@ -304,7 +304,7 @@ class StreamRunner:
 
     def _build_inference(self) -> None:
         from motor.core.config import Config
-        from motor.core.review_store import ReviewStore
+        from motor.core.identity_service import AutonomousIdentityService
         from motor.core.store import FaceStore
         from motor.local_publication_sink import PublicationSink
         from motor.stream_inference_worker import InferenceWorker, file_publisher
@@ -313,21 +313,21 @@ class StreamRunner:
         cfg = Config.from_env(PROYECTO)
         store = FaceStore(os.path.join(
             PROYECTO, "motor", "bbdd_reconocimiento", str(local), "face_enc_v2"))
-        review = ReviewStore(os.path.join(
-            PROYECTO, "motor", "revision_index", f"{local}.json"))
+        identity = AutonomousIdentityService(store, cfg)
         sink = PublicationSink(
             os.path.join(PROYECTO, "motor", "stream_published", f"{local}.jsonl"),
             file_publisher(PROYECTO), self.generation)
         self.inference_worker = InferenceWorker(
             broker=self.broker, supervisor=self.supervisor,
             buffer_for=self._buffer_for, release=self._release,
-            store=store, cfg=cfg, sink=sink, review_store=review,
+            store=store, cfg=cfg, sink=sink, identity=identity,
             generation=self.generation, local_id=local, review_root=PROYECTO,
             det_size_low=(self.det_size_low, self.det_size_low),
             det_size_high=(int(getattr(cfg, "det_size", 1280)),
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
         )
+        self._prewarm_inference(cfg)
         self._prewarm_inference(cfg)
 
     def _prewarm_inference(self, cfg) -> None:

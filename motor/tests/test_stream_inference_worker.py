@@ -8,8 +8,13 @@ from types import SimpleNamespace
 import numpy as np
 
 from motor.core.config import Config
+from motor.core.identity_service import AutonomousIdentityService
 from motor.core.pipeline_contracts import FrameCandidate
-from motor.stream_inference_worker import InferenceWorker, file_publisher
+from motor.stream_inference_worker import (
+    InferenceWorker,
+    album_filename,
+    file_publisher,
+)
 
 
 def _unit(v):
@@ -18,14 +23,24 @@ def _unit(v):
 
 
 class FakeStore:
+    def __init__(self, persons=None):
+        self._p = dict(persons or {"P1": [_unit([1, 0, 0, 0])]})
+        self.added = []
+
     def persons(self):
-        return ["P1"]
+        return list(self._p.keys())
 
     def person(self, cod):
-        return {"encodings": [_unit([1, 0, 0, 0])], "poses": [None]}
+        return {"encodings": self._p.get(cod, []), "poses": [None]}
 
     def person_encodings(self, cod):
-        return np.asarray([_unit([1, 0, 0, 0])], dtype=np.float32)
+        enc = self._p.get(cod)
+        return np.asarray(enc, dtype=np.float32) if enc else None
+
+    def add(self, cod, encodings, qualities, poses, sources=None, sils=None):
+        self.added.append((cod, len(encodings)))
+        self._p.setdefault(cod, [])
+        self._p[cod].extend([np.asarray(e, dtype=np.float32) for e in encodings])
 
 
 class FakeBroker:
@@ -63,6 +78,8 @@ class FakeSink:
 
 
 class FakeReview:
+    """Solo comprueba que NO se escribe nada en la bandeja."""
+
     def __init__(self):
         self.items = []
 
@@ -71,8 +88,8 @@ class FakeReview:
         return (None, "created")
 
 
-def _cand(cid="evt:c0", frame_idx=0):
-    return FrameCandidate(candidate_id=cid, event_id="evt", local_id=1,
+def _cand(cid="evt:c0", frame_idx=0, event_id="evt"):
+    return FrameCandidate(candidate_id=cid, event_id=event_id, local_id=1,
                           camera_id="17", frame_idx=frame_idx, frame_ts=1000.0,
                           bucket_idx=0)
 
@@ -80,14 +97,30 @@ def _cand(cid="evt:c0", frame_idx=0):
 @dataclasses.dataclass
 class FakeFace:
     embedding: list
-    bbox: tuple = (0, 0, 4, 4)
+    bbox: tuple = (0, 0, 400, 400)
     det_score: float = 0.9
 
 
-def _worker(tmp_path, *, faces, sink=None, review=None, analyze_error=False):
+def _cfg(**kw):
+    cfg = Config()
+    cfg.identity_min_sharpness = 0.0     # los tests usan imágenes sintéticas
+    cfg.identity_min_face_side = 10.0
+    cfg.identity_min_det_score = 0.5
+    cfg.identity_session_min_obs = 2
+    for k, v in kw.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def _worker(tmp_path, *, faces, sink=None, review=None, analyze_error=False,
+            store=None, cfg=None, codes=None):
     broker = FakeBroker([_cand()])
     sup = FakeSupervisor()
     released = []
+    cfg = cfg or _cfg()
+    store = store or FakeStore()
+    it = iter(list(codes or ["NUEVA1", "NUEVA2", "NUEVA3"]))
+    identity = AutonomousIdentityService(store, cfg, code_factory=lambda: next(it))
 
     def analyze(_img):
         if analyze_error:
@@ -98,8 +131,9 @@ def _worker(tmp_path, *, faces, sink=None, review=None, analyze_error=False):
         broker=broker, supervisor=sup,
         buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
         release=lambda c: released.append(c.candidate_id),
-        store=FakeStore(), cfg=Config(), sink=sink, review_store=review,
-        generation="g1", local_id=1, review_root=str(tmp_path),
+        store=store, cfg=cfg, sink=sink, review_store=review,
+        identity=identity, generation="g1", local_id=1,
+        review_root=str(tmp_path),
         analyze_fn=analyze,
         decode_fn=lambda j: "img",
         crop_fn=lambda img, f: b"crop",
@@ -123,19 +157,64 @@ def test_match_publishes_and_releases(tmp_path):
     assert w.matches == 1
 
 
-def test_unknown_goes_to_review_with_file(tmp_path):
+def test_unknown_never_writes_review(tmp_path):
     sink = FakeSink()
     review = FakeReview()
     w, broker, sup = _worker(tmp_path, faces=[FakeFace(_unit([0, 1, 0, 0]))],
                              sink=sink, review=review)
-    assert w.process_once() == 1
+    w.process_once()
+    assert review.items == []
+    assert not os.path.isdir(os.path.join(str(tmp_path), "motor", "revision"))
+    # La primera observación queda en sesión, sin publicar.
+    assert sink.calls == [] and w.deferred == 1
+
+
+def test_second_compatible_observation_creates_identity(tmp_path):
+    sink = FakeSink()
+    store = FakeStore({"P1": [_unit([1, 0, 0, 0])]})
+    face = FakeFace(_unit([0, 1, 0, 0]))
+    broker = FakeBroker([_cand("evt:c0", 0), _cand("evt:c1", 1)])
+    w = InferenceWorker(
+        broker=broker, supervisor=FakeSupervisor(),
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None, store=store, cfg=_cfg(), sink=sink,
+        generation="g1", local_id=1, review_root=str(tmp_path),
+        analyze_fn=lambda img: [face],
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c",
+        encode_fn=lambda i: b"c",
+    )
+    w.process_once()
     assert sink.calls == []
-    assert len(review.items) == 1
-    obs = review.items[0]
-    assert obs["local_id"] == 1 and obs["camera_id"] == "17"
-    f = os.path.join(str(tmp_path), "motor", "revision", "1", "17", obs["file"])
-    assert os.path.isfile(f)
-    assert w.reviews == 1
+    w.process_once()
+    assert len(sink.calls) == 1
+    assert sink.calls[0]["verdict"] == "provisional"
+    assert w.provisional == 1
+    assert store.added and store.added[-1][0] == sink.calls[0]["person"]
+
+
+def test_after_provisional_next_sighting_matches_same_identity(tmp_path):
+    sink = FakeSink()
+    store = FakeStore({"P1": [_unit([1, 0, 0, 0])]})
+    face = FakeFace(_unit([0, 1, 0, 0]))
+    broker = FakeBroker([_cand("evt:c0", 0), _cand("evt:c1", 1),
+                         _cand("evt:c2", 2)])
+    w = InferenceWorker(
+        broker=broker, supervisor=FakeSupervisor(),
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None, store=store, cfg=_cfg(), sink=sink,
+        generation="g1", local_id=1, review_root=str(tmp_path),
+        analyze_fn=lambda img: [face],
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c",
+        encode_fn=lambda i: b"c",
+    )
+    w.process_once()   # defer (1 observación)
+    w.process_once()   # provisional + alta en galería
+    w.process_once()   # ya está en galería -> match con la MISMA identidad
+    assert len(sink.calls) == 2
+    assert sink.calls[0]["person"] == sink.calls[1]["person"]
+    assert sink.calls[0]["verdict"] == "provisional"
+    assert sink.calls[1]["verdict"] == "match"
+    assert w.provisional == 1 and w.matches == 1
 
 
 def test_no_faces_completes_candidate(tmp_path):
@@ -154,13 +233,23 @@ def test_analyze_error_is_counted_and_releases(tmp_path):
     assert sup.completed == ["evt:c0"]
 
 
-def test_duplicate_publish_status_does_not_count_match(tmp_path):
+def test_duplicate_publish_status_does_not_count(tmp_path):
     sink = FakeSink(status="duplicate")
     w, broker, sup = _worker(tmp_path, faces=[FakeFace(_unit([1, 0, 0, 0]))],
                              sink=sink, review=FakeReview())
     w.process_once()
     assert len(sink.calls) == 1
     assert w.matches == 0
+
+
+def test_low_quality_face_is_discarded_without_publish(tmp_path):
+    sink = FakeSink()
+    cfg = _cfg(identity_min_sharpness=1000.0)
+    w, broker, sup = _worker(tmp_path, faces=[FakeFace(_unit([0, 1, 0, 0]))],
+                             sink=sink, cfg=cfg)
+    w.process_once()
+    assert sink.calls == []
+    assert w.discarded == 1
 
 
 def _worker_two_stage(tmp_path, cands, low_fn, high_fn, sink=None):
@@ -170,7 +259,7 @@ def _worker_two_stage(tmp_path, cands, low_fn, high_fn, sink=None):
         broker=broker, supervisor=sup,
         buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
         release=lambda c: None,
-        store=FakeStore(), cfg=Config(), sink=sink or FakeSink(),
+        store=FakeStore(), cfg=_cfg(), sink=sink or FakeSink(),
         review_store=FakeReview(), generation="g1", local_id=1,
         review_root=str(tmp_path),
         decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c",
@@ -220,7 +309,6 @@ def test_low_score_escalates(tmp_path):
         tmp_path, [_cand()], low_fn=lambda img: [weak], high_fn=lambda img: [])
     w.process_once()
     assert w.high_calls == 1
-    # si la alta no devuelve nada, se usa la baja
     assert w.faces == 1
 
 
@@ -231,8 +319,8 @@ def test_face_found_callback_fires_once_per_candidate(tmp_path):
     w = InferenceWorker(
         broker=broker, supervisor=FakeSupervisor(),
         buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
-        release=lambda c: None, store=FakeStore(), cfg=Config(),
-        sink=FakeSink(), review_store=FakeReview(), generation="g1", local_id=1,
+        release=lambda c: None, store=FakeStore(), cfg=_cfg(),
+        sink=FakeSink(), generation="g1", local_id=1,
         review_root=str(tmp_path),
         decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c", encode_fn=lambda i: b"c",
         analyze_low_fn=lambda img: [face], analyze_high_fn=lambda img: [],
@@ -251,10 +339,33 @@ def test_face_found_callback_not_called_without_faces(tmp_path):
     assert calls == []
 
 
+def test_stats_include_identity_counters(tmp_path):
+    w, _b, _s = _worker(tmp_path, faces=[])
+    st = w.stats()
+    for k in ("matches", "provisional", "reinforced", "deferred",
+              "discarded", "errors", "identity"):
+        assert k in st
+    assert "reviews" not in st
+
+
+# -- contrato del álbum -----------------------------------------------------
+
+def test_album_filename_is_parseable(tmp_path):
+    name = album_filename("17", 1796221484.0, "abc123")
+    parts = name[:-len(".jpg")].split("_")
+    assert len(parts) >= 4
+    assert parts[0] == "17"
+    assert len(parts[1]) == 10 and parts[1][4] == "-" and parts[1][7] == "-"
+    assert parts[2].isdigit() and len(parts[2]) == 2
+    assert parts[3].isdigit()
+
+
 def test_file_publisher_writes_album(tmp_path):
     pub = file_publisher(str(tmp_path))
     pub({"person": "P1", "camera_id": "17", "local_id": 1, "event_id": "evt",
-         "crop": b"jpgdata"})
+         "ts": 1796221484.0, "foto_id": "fid1", "crop": b"jpgdata"})
     d = tmp_path / "motor" / "caras" / "1" / "17" / "P1"
     files = list(d.glob("*.jpg"))
     assert len(files) == 1 and files[0].read_bytes() == b"jpgdata"
+    assert files[0].name.split("_")[0] == "17"
+    assert "fid1" in files[0].name
