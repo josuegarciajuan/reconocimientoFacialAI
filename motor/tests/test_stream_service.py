@@ -110,6 +110,51 @@ def test_complete_candidate_releases_and_dedupes(tmp_path):
     assert sup.stats()["queued"] == 0
 
 
+class FakeClipWriter:
+    def __init__(self, ok=True):
+        self.jobs = []
+        self.ok = ok
+
+    def submit(self, job):
+        self.jobs.append(job)
+        return self.ok
+
+    def stats(self):
+        return {"submitted": len(self.jobs)}
+
+
+def test_event_with_evidence_submits_clip(tmp_path):
+    buf, worker, spool, broker, sup = _setup(tmp_path)
+    sup.clip_writer = FakeClipWriter()
+    c = _cand("a", 0)
+    buf.pin(0)
+    sup.on_event_closed(worker, {"event_id": "evt", "keep_evidence": True,
+                                 "reasons": ("face",), "candidates": [c]})
+    assert len(sup.clip_writer.jobs) == 1
+    assert sup.clip_writer.jobs[0].event_id == "evt"
+    assert sup.clips_submitted == 1
+
+
+def test_event_without_evidence_submits_no_clip(tmp_path):
+    buf, worker, spool, broker, sup = _setup(tmp_path)
+    sup.clip_writer = FakeClipWriter()
+    c = _cand("a", 0)
+    buf.pin(0)
+    sup.on_event_closed(worker, {"event_id": "evt", "keep_evidence": False,
+                                 "reasons": (), "candidates": [c]})
+    assert sup.clip_writer.jobs == []
+
+
+def test_clip_queue_full_is_counted(tmp_path):
+    buf, worker, spool, broker, sup = _setup(tmp_path)
+    sup.clip_writer = FakeClipWriter(ok=False)
+    c = _cand("a", 0)
+    buf.pin(0)
+    sup.on_event_closed(worker, {"event_id": "evt", "keep_evidence": True,
+                                 "reasons": ("face",), "candidates": [c]})
+    assert sup.clips_dropped == 1
+
+
 def test_persist_is_idempotent_per_candidate(tmp_path):
     buf, worker, spool, broker, sup = _setup(tmp_path)
     c = _cand("a", 0)

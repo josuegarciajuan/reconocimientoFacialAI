@@ -149,6 +149,53 @@ def make_reference_check(paths: set[str]) -> ReferenceCheck:
     return _check
 
 
+def cleanup_files(
+    root: str,
+    *,
+    max_age_s: float,
+    is_referenced: ReferenceCheck | None = None,
+    suffixes: tuple[str, ...] = (),
+    dry_run: bool = False,
+    now: float | None = None,
+) -> dict:
+    """Elimina ficheros antiguos y no referenciados bajo ``root``.
+
+    Pensado para clips de evidencia (`.mp4` + sidecars). No toca directorios ni
+    ficheros más nuevos que ``max_age_s``; si ``is_referenced`` devuelve True, se
+    conserva.
+    """
+    now = time.time() if now is None else float(now)
+    removed: list[str] = []
+    freed = 0
+    if not os.path.isdir(root):
+        return {"removed": removed, "bytes_freed": 0, "count": 0, "dry_run": dry_run}
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            if suffixes and not name.endswith(tuple(suffixes)):
+                continue
+            p = os.path.join(base, name)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if now - st.st_mtime < max_age_s:
+                continue
+            if is_referenced is not None and is_referenced(p):
+                continue
+            if dry_run:
+                removed.append(p)
+                freed += int(st.st_size)
+                continue
+            try:
+                os.remove(p)
+                removed.append(p)
+                freed += int(st.st_size)
+            except OSError:
+                continue
+    return {"removed": removed, "bytes_freed": freed, "count": len(removed),
+            "dry_run": dry_run}
+
+
 def disk_usage_pct(path: str) -> float:
     """Porcentaje de uso del sistema de ficheros que contiene ``path``."""
     try:
