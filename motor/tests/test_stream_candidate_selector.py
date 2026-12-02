@@ -100,6 +100,19 @@ def test_candidate_ids_are_unique_and_ordered():
     assert ids == sorted(ids, key=lambda x: int(x.rsplit("c", 1)[1]))
 
 
+def test_min_gap_limits_rate_per_camera():
+    s = CandidateSelector(SelectorConfig(bucket_ms=100, max_alt_per_bucket=5,
+                                         min_gap_ms=2000))
+    s.begin_event("evt", 1, "17", 1000.0)
+    # El primero del evento siempre se emite.
+    assert s.offer(0, 1000.0) is not None
+    # Dentro del gap no se emite nada aunque cambie el cubo.
+    assert s.offer(1, 1000.5) is None
+    assert s.offer(2, 1001.9) is None
+    # Pasado el gap vuelve a emitir.
+    assert s.offer(3, 1002.1) is not None
+
+
 def test_end_event_returns_all_and_resets():
     s = _sel()
     s.offer(1, 1000.0)

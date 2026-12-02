@@ -64,6 +64,11 @@ class StreamSupervisor:
             worker.release_candidate(candidate)
         return res
 
+    def drop_candidate(self, worker, candidate: FrameCandidate) -> None:
+        """Descarta un candidato por backpressure (sin spool ni inferencia)."""
+        self._queued.discard(candidate.candidate_id)
+        worker.release_candidate(candidate)
+
     def complete_candidate(self, worker, candidate: FrameCandidate) -> None:
         """El consumidor terminó con el candidato: liberar el frame."""
         self.broker.complete(candidate)

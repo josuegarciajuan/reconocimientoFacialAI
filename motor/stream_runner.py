@@ -40,7 +40,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from motor.core.candidate_selector import CandidateSelector, SelectorConfig
 from motor.core.evidence_spool import EvidenceSpool, NullSpool
 from motor.core.inference_broker import CandidateBroker
-from motor.core.pipeline_contracts import FrameCandidate, new_run_generation
+from motor.core.pipeline_contracts import (
+    CandidatePriority,
+    FrameCandidate,
+    new_run_generation,
+)
 from motor.core.stream_buffer import StreamRingBuffer
 from motor.core.stream_health import evaluate as evaluate_health
 from motor.evidence_clip_writer import ClipWriter
@@ -167,9 +171,13 @@ class StreamRunner:
         legacy_check: Callable[[], bool] | None = None,
         inference: bool = False,
         det_size_low: int = 640,
-        inference_workers: int = 2,
+        inference_workers: int = 3,
         warmup_s: float = 240.0,
         prewarm: bool = True,
+        max_fps: float = 8.0,
+        max_event_s: float = 180.0,
+        shed_above: int = 150,
+        selector_min_gap_ms: int = 2000,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
@@ -185,6 +193,14 @@ class StreamRunner:
         # (la primera inferencia puede tardar en cargar el modelo en frío).
         self.warmup_s = float(warmup_s)
         self.prewarm = bool(prewarm)
+        # Tope de fps de decodificación: 11 RTSP a 12 fps saturaban la CPU y
+        # dejaban sin tiempo a la inferencia. 8 fps conserva el movimiento.
+        self.max_fps = float(max_fps)
+        self.max_event_s = float(max_event_s)
+        # Backpressure: a partir de esta cola se descartan mejoras sin perder
+        # el primer fotograma de cada evento (0 desactiva el descarte).
+        self.shed_above = int(shed_above)
+        self.selector_min_gap_ms = int(selector_min_gap_ms)
 
         if mode == "authority":
             check = legacy_check or legacy_running
@@ -219,6 +235,7 @@ class StreamRunner:
         self.accepted = 0
         self.duplicates = 0
         self.full = 0
+        self.shed = 0
         self.events = 0
         self.events_kept = 0
         self.started_at = 0.0
@@ -232,7 +249,8 @@ class StreamRunner:
             max_seconds=self.buffer_seconds,
             max_bytes=self.buffer_max_mb * 1024 * 1024,
         )
-        selector = CandidateSelector(SelectorConfig())
+        selector = CandidateSelector(SelectorConfig(
+            min_gap_ms=self.selector_min_gap_ms))
         motion = MotionDetector(MotionConfig(
             segundos_analizar=spec.segundos_analizar,
             porcentaje_mov=spec.porcentaje_mov,
@@ -255,7 +273,8 @@ class StreamRunner:
             on_event_closed=lambda e: self._on_event_closed(holder["w"], e),
             motion_detector=motion,
             resize_scale=self.resize,
-            fps=spec.fps,
+            fps=min(spec.fps, self.max_fps) if self.max_fps else spec.fps,
+            max_event_s=self.max_event_s,
         )
         holder["w"] = worker
         return CameraRuntime(spec=spec, worker=worker, buffer=buffer)
@@ -339,6 +358,16 @@ class StreamRunner:
     # -- callbacks ------------------------------------------------------
 
     def _on_candidate(self, worker: CameraWorker, candidate: FrameCandidate) -> None:
+        # Backpressure de origen: si la inferencia va muy retrasada se descartan
+        # los fotogramas de mejora, nunca el primero de un evento. La evidencia
+        # visual sigue garantizada por el clip del evento.
+        if (self.mode == "authority" and self.inference_worker is not None
+                and self.shed_above > 0
+                and self.broker.pending() >= self.shed_above
+                and candidate.priority > int(CandidatePriority.NEW_EVENT)):
+            self.supervisor.drop_candidate(worker, candidate)
+            self.shed += 1
+            return
         res = self.supervisor.submit(worker, candidate)
         name = getattr(res, "value", str(res))
         if name == "accepted":
@@ -424,6 +453,7 @@ class StreamRunner:
                 "accepted": self.accepted,
                 "duplicates": self.duplicates,
                 "full": self.full,
+                "shed": self.shed,
             },
             "events": {"total": self.events, "kept_evidence": self.events_kept},
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
@@ -478,8 +508,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="en authority, no consumir candidatos (solo captura/clips)")
     ap.add_argument("--det-low", type=int, default=640,
                     help="resolución de la primera etapa de detección")
-    ap.add_argument("--inf-workers", type=int, default=2,
+    ap.add_argument("--inf-workers", type=int, default=3,
                     help="hilos de inferencia en authority")
+    ap.add_argument("--max-fps", type=float, default=8.0,
+                    help="tope de fps de decodificación por cámara (0 = sin tope)")
+    ap.add_argument("--max-event-s", type=float, default=180.0,
+                    help="duración máxima de un evento antes de cerrarlo")
+    ap.add_argument("--shed-above", type=int, default=150,
+                    help="cola a partir de la cual se descartan mejoras (0 = nunca)")
+    ap.add_argument("--min-gap-ms", type=int, default=2000,
+                    help="ritmo máximo por cámara entre candidatos (0 = sin tope)")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -502,6 +540,10 @@ def main(argv: list[str] | None = None) -> int:
             inference=(args.mode == "authority" and not args.no_inference),
             det_size_low=args.det_low,
             inference_workers=args.inf_workers,
+            max_fps=args.max_fps,
+            max_event_s=args.max_event_s,
+            shed_above=args.shed_above,
+            selector_min_gap_ms=args.min_gap_ms,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

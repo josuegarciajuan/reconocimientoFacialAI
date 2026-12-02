@@ -29,6 +29,11 @@ class SelectorConfig:
     post_face_stride: int = 2
     quality_jump: float = 0.15
     min_quality: float = 0.0
+    # Ritmo máximo por cámara (independiente del cubo): con movimiento continuo
+    # (calle, árboles, luz) un evento puede durar horas y emitir 2 cand/s por
+    # cámara, saturando la inferencia. El runner lo activa a 2000 ms (cobertura
+    # de sobra para reconocer a quien pasa); 0 = sin tope (comportamiento puro).
+    min_gap_ms: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -113,6 +118,13 @@ class CandidateSelector:
             emit = False
         else:
             emit = quality >= b.best_quality + float(self.config.quality_step)
+
+        # Tope de ritmo por cámara: nunca más de un candidato cada min_gap_ms
+        # (salvo el primero del evento, que abre la cobertura).
+        if emit and self._buckets and self.config.min_gap_ms > 0:
+            gap_ms = (ts - self._last_ts) * 1000.0
+            if gap_ms < float(self.config.min_gap_ms):
+                emit = False
 
         if emit and self._face_found and self._last_emitted_bucket is not None:
             stride = max(1, int(self.config.post_face_stride))

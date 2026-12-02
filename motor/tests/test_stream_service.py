@@ -89,6 +89,16 @@ def test_event_close_with_evidence_persists_packet(tmp_path):
     assert sorted(worker.released) == ["a", "b"]
 
 
+def test_drop_candidate_releases_without_spool(tmp_path):
+    buf, worker, spool, broker, sup = _setup(tmp_path)
+    c = _cand("d", 0)
+    buf.pin(0)
+    sup.drop_candidate(worker, c)
+    assert worker.released == ["d"]
+    assert spool.stats().pending == 0
+    assert broker.pending() == 0
+
+
 def test_event_close_does_not_persist_by_default(tmp_path):
     buf, worker, spool, broker, sup = _setup(tmp_path)
     sup.clip_writer = FakeClipWriter()

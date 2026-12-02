@@ -59,6 +59,7 @@ class CameraWorker:
         quality_fn: Callable | None = None,
         clock: Callable[[], float] = time.time,
         event_end_grace_s: float = 1.5,
+        max_event_s: float = 180.0,
         resize_scale: float = 0.5,
         fps: int = 12,
         reconnect_attempts: int = 5,
@@ -76,6 +77,12 @@ class CameraWorker:
         self.quality_fn = quality_fn or (lambda frame: 0.0)
         self.clock = clock
         self.event_end_grace_s = float(event_end_grace_s)
+        # Con movimiento continuo el evento podría no cerrarse nunca: sus cubos
+        # y su lista de candidatos crecerían sin límite (fuga de memoria) y el
+        # selector iría emitiendo indefinidamente. Se corta por duración y, si
+        # sigue habiendo movimiento, se abre un evento nuevo en el acto.
+        self.max_event_s = float(max_event_s)
+        self._event_started_ts = 0.0
         self.fps = max(1, int(fps))
         self.reconnect_attempts = max(1, int(reconnect_attempts))
 
@@ -127,6 +134,14 @@ class CameraWorker:
         if hay and not self.event_open:
             self._open_event(ts)
 
+        if (self.event_open and self.max_event_s > 0
+                and (ts - self._event_started_ts) > self.max_event_s):
+            # Evento demasiado largo: se cierra y, si sigue habiendo movimiento,
+            # se abre uno nuevo para no perder la continuidad de la vigilancia.
+            self._close_event(ts)
+            if hay:
+                self._open_event(ts)
+
         if self.event_open:
             if hay:
                 self.last_motion_ts = ts
@@ -155,6 +170,7 @@ class CameraWorker:
         self.event_open = True
         self.event_id = f"{self.camera_id}-{int(ts * 1000)}"
         self.last_motion_ts = ts
+        self._event_started_ts = ts
         self._event_candidates = []
         # Las marcas (cara/cruce/alarma) NO se reinician al abrir: un cruce o
         # una alarma pueden haberse detectado justo antes del primer frame.
