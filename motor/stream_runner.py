@@ -166,6 +166,7 @@ class StreamRunner:
         broker_max_items: int = 2000,
         legacy_check: Callable[[], bool] | None = None,
         inference: bool = False,
+        det_size_low: int = 640,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
@@ -175,6 +176,7 @@ class StreamRunner:
         self.resize = float(resize)
         self.buffer_seconds = float(buffer_seconds)
         self.buffer_max_mb = int(buffer_max_mb)
+        self.det_size_low = int(det_size_low)
 
         if mode == "authority":
             check = legacy_check or legacy_running
@@ -288,6 +290,9 @@ class StreamRunner:
             buffer_for=self._buffer_for, release=self._release,
             store=store, cfg=cfg, sink=sink, review_store=review,
             generation=self.generation, local_id=local, review_root=PROYECTO,
+            det_size_low=(self.det_size_low, self.det_size_low),
+            det_size_high=(int(getattr(cfg, "det_size", 1280)),
+                           int(getattr(cfg, "det_size", 1280))),
         )
 
     # -- callbacks ------------------------------------------------------
@@ -428,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="no detenerse aunque la salud sea crítica (solo authority)")
     ap.add_argument("--no-inference", action="store_true",
                     help="en authority, no consumir candidatos (solo captura/clips)")
+    ap.add_argument("--det-low", type=int, default=640,
+                    help="resolución de la primera etapa de detección")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -448,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
             clip_root=args.clip_root, clip_retention_days=args.clip_retention_days,
             resize=args.resize,
             inference=(args.mode == "authority" and not args.no_inference),
+            det_size_low=args.det_low,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
