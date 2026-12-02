@@ -1,0 +1,22 @@
+[Unit]
+Description=RF Stream — captura y analisis en directo (shadow por defecto)
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/reconocimientoFacial
+# El .env puede fijar RF_STREAM_MODE=authority; si no, arranca en shadow.
+EnvironmentFile=-/root/reconocimientoFacial/.env
+Environment=PYTHONPATH=/root/reconocimientoFacial
+Environment=RF_STREAM_MODE=shadow
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --status-file /root/reconocimientoFacial/motor/logs/stream_status.json
+Restart=on-failure
+RestartSec=5
+User=root
+Nice=10
+CPUAffinity=2-7
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

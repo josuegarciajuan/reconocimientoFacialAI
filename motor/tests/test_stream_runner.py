@@ -87,6 +87,13 @@ def test_authority_builds_clip_writer(tmp_path):
     assert st["clips"]["max_queue"] >= 1
 
 
+def test_status_includes_health(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    st = runner.status()
+    assert st["health"]["state"] in ("ok", "degraded", "critical")
+    assert isinstance(st["health"]["reasons"], list)
+
+
 def test_shadow_has_no_clip_writer(tmp_path):
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
     assert runner.clip_writer is None

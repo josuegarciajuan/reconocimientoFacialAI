@@ -85,7 +85,7 @@ fi
 # 2) Timers primero y después servicios. rf-live NO se toca.
 TIMERS=(rf-calibra.timer rf-vigilar-deriva.timer rf-reprocesa.timer)
 SERVICES=(rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control
-          rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-reprocesa)
+          rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-reprocesa rf-stream)
 for t in "${TIMERS[@]}"; do run systemctl stop "$t" 2>/dev/null || true; done
 for s in "${SERVICES[@]}"; do run systemctl stop "$s" 2>/dev/null || true; done
 if [ "$NO_DISABLE" -eq 0 ]; then
@@ -101,6 +101,7 @@ PATTERNS=(
   "reprocesar_bridge.py" "photo_worker_pool.py" "video_orchestrator.py"
   "reprocesar.py" "pipeline_service.py" "procesa_video.py" "procesa_video_pool.py"
   "clasificador.py" "photo_worker.py" "guarda_movimientosV3.py" "pose.py"
+  "motor.stream_runner" "stream_camera_worker.py"
   "cruces.py" "enrolamiento.py" "calibrador.py" "vigilar_deriva.py"
   "capturador.php" "detector.php" "clasificadorV2.php" "conciliador.php"
   "vinculador.php" "alarmador.php" "procesos_panel_control.php"
