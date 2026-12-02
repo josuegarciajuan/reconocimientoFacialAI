@@ -259,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --local debe ser numérico", file=sys.stderr)
         return 2
 
-    ids_fn = None if args.no_db else db_orphan_video_ids
+    ids_fn = None if args.no_db else (lambda loc: db_orphan_video_ids(args.ruta, loc))
     del_fn = None if args.no_db else db_delete_videos
 
     if args.apply:
