@@ -345,6 +345,46 @@ class RecognitionSession:
             },
         )
 
+    # -- utilidades de agrupación ---------------------------------------
+
+    def add_many(self, results) -> int:
+        """Añade varias unidades; devuelve el total de caras nuevas."""
+        return sum(self.add(r) for r in results)
+
+    def best_face(self, cluster):
+        """Cara representativa de un clúster (mayor calidad)."""
+        if not cluster.faces:
+            return None
+        return max(cluster.faces, key=lambda f: f.quality_score)
+
+    def clusters_summary(self) -> list[dict[str, Any]]:
+        """Resumen por clúster con su mejor representante."""
+        out: list[dict[str, Any]] = []
+        for c in self.clusters:
+            bf = self.best_face(c)
+            out.append({
+                "cluster_id": c.cluster_id,
+                "size": c.size,
+                "best_quality": c.best_quality,
+                "best_frame_idx": bf.frame_idx if bf else None,
+                "best_frame_ts": bf.frame_ts if bf else None,
+            })
+        return out
+
+    @classmethod
+    def reconstruct(
+        cls,
+        key: SessionKey,
+        results,
+        *,
+        config: SessionConfig | None = None,
+        gallery: GalleryMatcher | None = None,
+    ) -> "RecognitionSession":
+        """Reconstruye una sesión a partir de resultados persistidos."""
+        session = cls(key, config=config, gallery=gallery)
+        session.add_many(results)
+        return session
+
     # -- diagnóstico ----------------------------------------------------
 
     def stats(self) -> dict[str, Any]:
