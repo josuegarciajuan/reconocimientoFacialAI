@@ -103,6 +103,32 @@ def test_on_candidate_counts_accept_and_duplicate(tmp_path):
     assert runner.duplicates == 1
 
 
+def test_shadow_candidates_are_completed_and_released(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    buf = StreamRingBuffer()
+    for i in range(2):
+        buf.push(i, 1000.0 + i, b"j" * 10)
+        buf.pin(i)
+
+    class W:
+        buffer = buf
+        released = []
+        def release_candidate(self, c):
+            self.released.append(c.candidate_id)
+            buf.unpin(c.frame_idx)
+
+    from motor.core.pipeline_contracts import FrameCandidate
+    w = W()
+    for i in range(2):
+        c = FrameCandidate(candidate_id=f"evt:c{i}", event_id="evt", local_id=1,
+                           camera_id="17", frame_idx=i, frame_ts=1000.0 + i, bucket_idx=i)
+        runner._on_candidate(w, c)
+    assert runner.accepted == 2
+    assert sorted(w.released) == ["evt:c0", "evt:c1"]
+    assert runner.broker.pending() == 0
+    assert buf.stats()["pinned"] == 0
+
+
 def test_on_event_closed_counts_kept_evidence(tmp_path):
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
     buf = StreamRingBuffer()
