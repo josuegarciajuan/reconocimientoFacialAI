@@ -68,7 +68,7 @@ def procesar_clip(clip: str, decim: int, det_size: int = 1280,
             "decim": decim, "segundos": round(time.time() - t0, 1)}
 
 
-def pasos_y_grupos(data: dict, gap_frames: int = 12, cluster: float = 0.50,
+def pasos_y_grupos(data: dict, gap_frames: int = 18, cluster: float = 0.50,
                    min_w: float = 40.0) -> tuple[list, list]:
     """Agrupa frames en pasos y los pasos en identidades por coseno del centroide."""
     frames, orden = data["frames"], data["orden"]
@@ -94,12 +94,21 @@ def pasos_y_grupos(data: dict, gap_frames: int = 12, cluster: float = 0.50,
         p["n_caras"] = len(p["caras"])
 
     grupos: list[dict] = []
+    previo = None
     for p in pasos:
         if p["centroide"] is None:
             p["grupo"] = -1
             continue
         asignado = -1
+        # Misma persona que el paso anterior y con poca separación: mismo grupo aunque el
+        # centroide salga algo distinto (el detector deja huecos dentro de una presencia).
+        if previo is not None and previo["grupo"] >= 0 and \
+                (p["ini"] - previo["fin"]) <= 2 * gap_frames:
+            if float(grupos[previo["grupo"]]["centroide"] @ p["centroide"]) >= cluster - 0.1:
+                asignado = previo["grupo"]
         for gi, g in enumerate(grupos):
+            if asignado >= 0:
+                break
             if float(g["centroide"] @ p["centroide"]) >= cluster:
                 asignado = gi
                 break
@@ -109,6 +118,7 @@ def pasos_y_grupos(data: dict, gap_frames: int = 12, cluster: float = 0.50,
         grupos[asignado]["n"] += 1
         grupos[asignado]["pasos"].append(p)
         p["grupo"] = asignado
+        previo = p
     return pasos, grupos
 
 
