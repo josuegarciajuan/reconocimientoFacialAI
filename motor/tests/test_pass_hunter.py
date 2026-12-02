@@ -134,3 +134,9 @@ def test_camaras_desde_casa_descarta_no_rtsp(monkeypatch):
                         lambda *a, **kw: type("R", (), {"stdout": payload})())
     assert [c["cam"] for c in pass_hunter.camaras_desde_casa()] == ["14"]
     assert [c["cam"] for c in pass_hunter.camaras_desde_casa({"15"})] == []
+
+
+def test_disco_libre_gb_con_directorio_inexistente(tmp_path):
+    from motor.scripts.stream_bench.pass_hunter import disco_libre_gb
+
+    assert disco_libre_gb(str(tmp_path / "no" / "existe" / "aun")) > 1.0

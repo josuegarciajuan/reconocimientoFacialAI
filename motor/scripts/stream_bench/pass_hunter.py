@@ -52,10 +52,23 @@ def camaras_desde_casa(filtro: set[str] | None = None) -> list[dict]:
 
 
 def disco_libre_gb(path: str) -> float:
-    try:
-        return shutil.disk_usage(path).free / 1e9
-    except OSError:
-        return 0.0
+    """Espacio libre del sistema de ficheros que contiene `path`.
+
+    Sube por los padres hasta encontrar uno existente: se llama antes de crear el
+    directorio de la cámara y si no, `disk_usage` lanzaría y devolveríamos 0 GB
+    (bloquearía todas las capturas por "disco_bajo").
+    """
+    p = os.path.abspath(path)
+    while True:
+        if os.path.exists(p):
+            try:
+                return shutil.disk_usage(p).free / 1e9
+            except OSError:
+                return 0.0
+        padre = os.path.dirname(p)
+        if padre == p:
+            return 0.0
+        p = padre
 
 
 class CameraHunter(threading.Thread):
@@ -69,6 +82,7 @@ class CameraHunter(threading.Thread):
 
         self.cam = cam
         self.cam_id = str(cam["cam"])
+        self.base_dir = out_dir
         self.out_dir = os.path.join(out_dir, self.cam_id)
         self.salida = salida
         self.hasta = hasta
@@ -114,7 +128,7 @@ class CameraHunter(threading.Thread):
             return "captura_en_curso"
         if (time.time() - self.ultimo_fin) < self.cooldown_s:
             return "cooldown"
-        if disco_libre_gb(self.out_dir) < self.min_free_gb:
+        if disco_libre_gb(self.base_dir) < self.min_free_gb:
             return "disco_bajo"
         if self.max_total_bytes and self.bytes >= self.max_total_bytes:
             return "tope_bytes"
@@ -216,7 +230,7 @@ class CameraHunter(threading.Thread):
                     ultimo_status = time.time()
                     self._log(ev="status", frames=self.frames, clips=self.clips,
                               bytes=self.bytes,
-                              disco_libre_gb=round(disco_libre_gb(self.out_dir), 1))
+                              disco_libre_gb=round(disco_libre_gb(self.base_dir), 1))
             cap.release()
         self._cerrar_en_vuelo()
         self._log(ev="fin", frames=self.frames, clips=self.clips, bytes=self.bytes)
