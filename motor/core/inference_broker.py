@@ -103,9 +103,13 @@ class CandidateBroker:
 
     def complete(self, candidate: FrameCandidate | str) -> None:
         cid = candidate if isinstance(candidate, str) else candidate.candidate_id
-        if cid in self._inflight:
-            self._inflight.discard(cid)
-            self.completed += 1
+        self._inflight.discard(cid)
+        # Si aún estaba en la cola (p. ej. modo sombra sin consumidor), se quita.
+        if any(item.candidate.candidate_id == cid for item in self._heap):
+            self._heap = [it for it in self._heap
+                          if it.candidate.candidate_id != cid]
+            heapq.heapify(self._heap)
+        self.completed += 1
 
     def requeue(self, candidate: FrameCandidate, *, priority: int | None = None) -> None:
         """Devuelve un candidato fallido a la cola (sin romper la deduplicación)."""

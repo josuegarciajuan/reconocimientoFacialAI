@@ -244,6 +244,10 @@ class StreamRunner:
         name = getattr(res, "value", str(res))
         if name == "accepted":
             self.accepted += 1
+            if self.mode == "shadow":
+                # En sombra no hay consumidor de inferencia: se completa al
+                # instante para no acumular frames fijados (fuga de memoria).
+                self.supervisor.complete_candidate(worker, candidate)
         elif name == "duplicate":
             self.duplicates += 1
         elif name == "full":
