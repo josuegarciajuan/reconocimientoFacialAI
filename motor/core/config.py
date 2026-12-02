@@ -374,6 +374,28 @@ class Config:
     # código. Ver motor/clasificador.py::debe_crear_identidad.
     autoenroll_new: bool = False   # RF_AUTOENROLL_NEW
 
+    # --- identidad autónoma (2026-12-02) ---
+    # El pipeline de stream clasifica solo: ninguna cara debe acabar en una
+    # bandeja manual. Una cara válida se asigna a una identidad existente o
+    # crea una identidad PROVISIONAL que se refuerza y consolida después.
+    # Estos umbrales deciden qué evidencia basta para existir.
+    identity_min_sharpness: float = 25.0      # nitidez mínima (face_sharpness)
+    identity_min_face_side: float = 40.0      # lado mínimo del bbox (px originales)
+    identity_min_det_score: float = 0.55      # confianza mínima del detector
+    # Coherencia entre observaciones de la MISMA sesión (misma cámara/evento):
+    # dos caras compatibles por encima de esto son la misma persona.
+    identity_session_cos: float = 0.42
+    identity_session_ttl_s: float = 120.0     # vida de una sesión sin actividad
+    identity_session_min_obs: int = 2         # observaciones para crear identidad
+    # Una sola observación EXCEPCIONAL (muy nítida) basta para alta provisional,
+    # de modo que una persona que pasa una única vez no se pierda.
+    identity_excellent_sharpness: float = 60.0
+    # Confirmación por tiempo: una provisional sin pareja segura deja de estar
+    # "pendiente de consolidación" tras este plazo (no queda colgando nunca).
+    identity_confirm_after_s: float = 900.0
+    # Interruptor de la bandeja manual en el camino del stream (0 = apagada).
+    review_enabled: bool = False              # RF_REVIEW_ENABLED
+
     # --- pesos-prior (SOLO desempate/reporte; la decisión usa autoridad/veto) ---
     w_cara: float = 0.70                # peso-prior capa cara (L1a)
     w_torso: float = 0.10               # peso-prior capa torso/ropa (L1b, apoyo)
@@ -566,6 +588,25 @@ class Config:
         # Freno anti-fragmentación: por defecto (False) los verdicts que no son
         # `match` confirmado NO crean identidad persistente; solo revisión.
         cfg.autoenroll_new = get_bool(ruta, "RF_AUTOENROLL_NEW", cfg.autoenroll_new)
+        # Identidad autónoma: umbrales de existencia y confirmación.
+        cfg.identity_min_sharpness = get_float(
+            ruta, "RF_IDENTITY_MIN_SHARPNESS", cfg.identity_min_sharpness)
+        cfg.identity_min_face_side = get_float(
+            ruta, "RF_IDENTITY_MIN_FACE_SIDE", cfg.identity_min_face_side)
+        cfg.identity_min_det_score = get_float(
+            ruta, "RF_IDENTITY_MIN_DET_SCORE", cfg.identity_min_det_score)
+        cfg.identity_session_cos = get_float(
+            ruta, "RF_IDENTITY_SESSION_COS", cfg.identity_session_cos)
+        cfg.identity_session_ttl_s = get_float(
+            ruta, "RF_IDENTITY_SESSION_TTL_S", cfg.identity_session_ttl_s)
+        cfg.identity_session_min_obs = get_int(
+            ruta, "RF_IDENTITY_SESSION_MIN_OBS", cfg.identity_session_min_obs)
+        cfg.identity_excellent_sharpness = get_float(
+            ruta, "RF_IDENTITY_EXCELLENT_SHARPNESS", cfg.identity_excellent_sharpness)
+        cfg.identity_confirm_after_s = get_float(
+            ruta, "RF_IDENTITY_CONFIRM_AFTER_S", cfg.identity_confirm_after_s)
+        cfg.review_enabled = get_bool(
+            ruta, "RF_REVIEW_ENABLED", cfg.review_enabled)
         # Invariante anti-inconsistencia (G2): secure SIEMPRE por encima de match.
         # Producción llegó a correr secure=0.45 < match=0.48 (el gate s1<match se
         # ejecuta antes y el suelo seguro no rescataba la banda [0.45, 0.48)).

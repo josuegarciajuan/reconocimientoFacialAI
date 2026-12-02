@@ -1,0 +1,365 @@
+"""Servicio de identidad autónoma (2026-12-02).
+
+El pipeline de stream debe **clasificar solo**: ninguna cara debe terminar en
+una bandeja manual. Este módulo decide, para cada cara detectada, entre cinco
+acciones:
+
+- `match`       : se asigna a una identidad existente (evidencia suficiente).
+- `provisional` : se crea una identidad NUEVA con código propio y se publica.
+- `reinforce`   : observación compatible con la provisional abierta en la
+                  misma sesión; refuerza esa identidad (mismo código).
+- `defer`       : aún no hay evidencia suficiente; se acumula en la sesión.
+- `discard`     : cara no utilizable (pequeña, borrosa o con baja confianza).
+
+Principios de diseño:
+
+1. **Preferir duplicado a mezcla.** Ante duda entre asignar a una identidad
+   existente o crear una nueva, se devuelve `provisional`/`defer`. Equivocarse
+   creando una identidad de más se corrige con la consolidación automática;
+   mezclar dos personas distintas es mucho más caro de deshacer.
+2. **Una decisión por observación, determinista.** Sin E/S de disco ni modelos:
+   recibe embeddings ya calculados y un `store` de galería inyectable.
+3. **Sesiones explícitas.** Las observaciones se agrupan por (local, cámara,
+   pista) y solo se acumulan si son coherentes entre sí (coseno >= umbral). Dos
+   personas distintas en la misma cámara abren sesiones separadas.
+4. **Nada se queda colgando.** Una sesión sin evidencia suficiente se descarta
+   al cerrarse (o al expirar), salvo que su mejor observación sea excelente.
+
+El módulo no publica ni escribe galería: el llamador (worker de inferencia)
+aplica la decisión con `PublicationSink` y `FaceStore`.
+"""
+from __future__ import annotations
+
+import dataclasses
+import time
+from typing import Callable
+
+import numpy as np
+
+from motor.core.classification_engine import ClassificationEngine, DecisionInput
+
+MATCH = "match"
+PROVISIONAL = "provisional"
+REINFORCE = "reinforce"
+DEFER = "defer"
+DISCARD = "discard"
+
+ACTIONS = (MATCH, PROVISIONAL, REINFORCE, DEFER, DISCARD)
+
+# Razones de descarte (se exponen en métricas; nunca en una bandeja de fotos).
+R_LOW_SHARPNESS = "low_sharpness"
+R_SMALL_FACE = "small_face"
+R_LOW_DET_SCORE = "low_det_score"
+R_NO_EVIDENCE = "no_evidence"
+R_EXPIRED = "expired"
+
+
+def _as_vector(embedding) -> np.ndarray:
+    v = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    n = float(np.linalg.norm(v))
+    if n > 0:
+        v = v / n
+    return v
+
+
+def cosine(a, b) -> float:
+    """Coseno entre dos embeddings ya normalizados (defensivo ante ceros)."""
+    va = _as_vector(a)
+    vb = _as_vector(b)
+    if va.size == 0 or vb.size == 0 or va.size != vb.size:
+        return 0.0
+    return float(np.clip(np.dot(va, vb), -1.0, 1.0))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Observation:
+    """Una cara ya procesada (embedding + calidad) lista para decidir."""
+
+    embedding: object
+    sharpness: float = 0.0
+    det_score: float = 1.0
+    face_side: float = 0.0
+    pose: str | None = None
+    ts: float = 0.0
+    key: str = ""
+    camera_id: str = ""
+
+    def quality_rank(self) -> tuple[float, float]:
+        return (float(self.sharpness), float(self.det_score))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class IdentityDecision:
+    """Resultado de evaluar una observación."""
+
+    action: str
+    reason: str = ""
+    person: str | None = None
+    session_key: str = ""
+    observations: int = 0
+    score: float = 0.0
+    second: float = 0.0
+    representative: Observation | None = None
+
+    @property
+    def should_publish(self) -> bool:
+        return self.action in (MATCH, PROVISIONAL, REINFORCE)
+
+    @property
+    def creates_identity(self) -> bool:
+        return self.action == PROVISIONAL
+
+
+@dataclasses.dataclass
+class _Session:
+    """Grupo de observaciones compatibles de una misma pista/cámara."""
+
+    key: str
+    local_id: int
+    camera_id: str
+    created: float
+    last: float
+    observations: list[Observation] = dataclasses.field(default_factory=list)
+    person: str | None = None
+    published_rank: tuple[float, float] = (-1.0, -1.0)
+
+    # -- utilidades ----------------------------------------------------
+
+    @property
+    def size(self) -> int:
+        return len(self.observations)
+
+    def representative(self) -> Observation | None:
+        if not self.observations:
+            return None
+        return max(self.observations, key=lambda o: o.quality_rank())
+
+    def add(self, obs: Observation, cos_threshold: float) -> bool:
+        """Añade si es coherente con el representante actual. False si no."""
+        rep = self.representative()
+        if rep is not None and cosine(rep.embedding, obs.embedding) < cos_threshold:
+            return False
+        self.observations.append(obs)
+        self.last = max(self.last, float(obs.ts or self.last))
+        return True
+
+    def ready(self, cfg) -> bool:
+        if self.size >= max(1, int(cfg.identity_session_min_obs)):
+            return True
+        rep = self.representative()
+        if rep is None:
+            return False
+        # Una única observación excepcional basta para no perder a quien pasa.
+        return float(rep.sharpness) >= float(cfg.identity_excellent_sharpness)
+
+
+class AutonomousIdentityService:
+    """Decide identidad sin intervención humana y sin bandeja de revisión."""
+
+    def __init__(
+        self,
+        store,
+        cfg,
+        *,
+        engine: ClassificationEngine | None = None,
+        clock: Callable[[], float] = time.time,
+        code_factory: Callable[[], str] | None = None,
+    ):
+        self.store = store
+        self.cfg = cfg
+        self.engine = engine or ClassificationEngine(store, cfg)
+        self.clock = clock
+        self.code_factory = code_factory or _default_code
+        # Sesiones activas indexadas por clave de pista ("local:cam:track").
+        self._sessions: dict[str, list[_Session]] = {}
+        self.matched = 0
+        self.provisional_created = 0
+        self.reinforced = 0
+        self.reinforce_skipped = 0
+        self.deferred = 0
+        self.discarded = 0
+        self.discard_reasons: dict[str, int] = {}
+
+    # -- calidad --------------------------------------------------------
+
+    def quality_reject(self, obs: Observation) -> str | None:
+        """Motivo de descarte por calidad, o None si la cara es utilizable."""
+        cfg = self.cfg
+        if float(obs.sharpness) < float(cfg.identity_min_sharpness):
+            return R_LOW_SHARPNESS
+        if float(obs.face_side) < float(cfg.identity_min_face_side):
+            return R_SMALL_FACE
+        if float(obs.det_score) < float(cfg.identity_min_det_score):
+            return R_LOW_DET_SCORE
+        return None
+
+    # -- decisión -------------------------------------------------------
+
+    def decide(
+        self,
+        obs: Observation,
+        *,
+        local_id: int,
+        camera_id: str,
+        session_key: str | None = None,
+    ) -> IdentityDecision:
+        """Evalúa una observación y devuelve la acción a aplicar."""
+        now = self.clock()
+        self._expire(now, local_id=local_id)
+        key = session_key or f"{int(local_id)}:{camera_id}"
+
+        reason = self.quality_reject(obs)
+        if reason is not None:
+            self.discarded += 1
+            self.discard_reasons[reason] = self.discard_reasons.get(reason, 0) + 1
+            return IdentityDecision(DISCARD, reason, session_key=key)
+
+        # 1) ¿Existe ya una identidad con evidencia suficiente?
+        decision = self.engine.decide(DecisionInput(embeddings=[obs.embedding]))
+        result = decision.result
+        if result.verdict == MATCH and result.person:
+            self.matched += 1
+            return IdentityDecision(
+                MATCH, "match", person=result.person, session_key=key,
+                score=float(result.best_score), second=float(result.second_score),
+                representative=obs,
+            )
+
+        # 2) Acumular en la sesión compatible (o abrir una nueva).
+        session = self._route(key, int(local_id), camera_id, obs, now)
+        if session.person is not None:
+            return self._reinforce(session, obs)
+
+        if session.ready(self.cfg):
+            return self._create_provisional(session, obs)
+
+        self.deferred += 1
+        return IdentityDecision(
+            DEFER, f"accumulating:{session.size}", session_key=key,
+            observations=session.size, representative=session.representative(),
+        )
+
+    def _route(self, key: str, local_id: int, camera_id: str,
+               obs: Observation, now: float) -> _Session:
+        """Sesión compatible para la observación, creándola si no existe."""
+        sessions = self._sessions.setdefault(key, [])
+        cos_th = float(self.cfg.identity_session_cos)
+        # Preferencia: reforzar una provisional abierta, si es compatible.
+        for s in sessions:
+            if s.person is not None and s.add(obs, cos_th):
+                return s
+        # Si no, acumular en una sesión aún sin identidad.
+        for s in sessions:
+            if s.person is None and s.add(obs, cos_th):
+                return s
+        s = _Session(key=key, local_id=local_id, camera_id=camera_id,
+                     created=now, last=now)
+        s.add(obs, cos_th)
+        sessions.append(s)
+        return s
+
+    def _create_provisional(self, session: _Session,
+                            obs: Observation) -> IdentityDecision:
+        cod = str(self.code_factory())
+        session.person = cod
+        rep = session.representative() or obs
+        session.published_rank = rep.quality_rank()
+        self.provisional_created += 1
+        return IdentityDecision(
+            PROVISIONAL, "bootstrap" if not self.store.persons() else "new",
+            person=cod, session_key=session.key, observations=session.size,
+            representative=rep,
+        )
+
+    def _reinforce(self, session: _Session,
+                   obs: Observation) -> IdentityDecision:
+        # Se publica solo cuando la nueva observación mejora la representante:
+        # refuerza sin inflar el álbum con fotos redundantes.
+        publish = obs.quality_rank() > session.published_rank
+        if publish:
+            session.published_rank = obs.quality_rank()
+            self.reinforced += 1
+        else:
+            self.reinforce_skipped += 1
+        return IdentityDecision(
+            REINFORCE if publish else DEFER,
+            "reinforce" if publish else "reinforce_skipped",
+            person=session.person, session_key=session.key,
+            observations=session.size,
+            representative=obs if publish else session.representative(),
+        )
+
+    # -- cierre y expiración --------------------------------------------
+
+    def close(self, session_key: str) -> list[IdentityDecision]:
+        """Cierra las sesiones de una pista: promueve o descarta lo acumulado."""
+        out: list[IdentityDecision] = []
+        sessions = self._sessions.pop(session_key, [])
+        for s in sessions:
+            if s.person is not None:
+                continue
+            rep = s.representative()
+            if rep is None:
+                continue
+            if s.ready(self.cfg):
+                out.append(self._create_provisional(s, rep))
+            else:
+                self.discarded += 1
+                self.discard_reasons[R_NO_EVIDENCE] = (
+                    self.discard_reasons.get(R_NO_EVIDENCE, 0) + 1)
+                out.append(IdentityDecision(
+                    DISCARD, R_NO_EVIDENCE, session_key=session_key,
+                    observations=s.size, representative=rep,
+                ))
+        return out
+
+    def _expire(self, now: float, *, local_id: int | None = None) -> None:
+        """Caduca sesiones sin actividad: se descartan (nunca quedan colgando).
+
+        Nota: una sesión "lista" ya se promovió en `decide()`, así que aquí solo
+        quedan sesiones sin evidencia suficiente.
+        """
+        ttl = float(self.cfg.identity_session_ttl_s)
+        if ttl <= 0:
+            return
+        for key in list(self._sessions.keys()):
+            keep: list[_Session] = []
+            for s in self._sessions[key]:
+                if local_id is not None and s.local_id != int(local_id):
+                    keep.append(s)
+                    continue
+                if (now - s.last) <= ttl:
+                    keep.append(s)
+                    continue
+                if s.person is None:
+                    self.discarded += 1
+                    self.discard_reasons[R_EXPIRED] = (
+                        self.discard_reasons.get(R_EXPIRED, 0) + 1)
+            if keep:
+                self._sessions[key] = keep
+            else:
+                self._sessions.pop(key, None)
+
+    # -- estado ---------------------------------------------------------
+
+    def stats(self) -> dict:
+        activas = sum(len(v) for v in self._sessions.values())
+        return {
+            "matched": self.matched,
+            "provisional_created": self.provisional_created,
+            "provisional_reinforced": self.reinforced,
+            "reinforce_skipped": self.reinforce_skipped,
+            "deferred": self.deferred,
+            "discarded": self.discarded,
+            "discard_reasons": dict(self.discard_reasons),
+            "sessions_active": activas,
+        }
+
+
+def _default_code(n: int = 25) -> str:
+    """Código de identidad con el mismo alfabeto/formato que el clasificador."""
+    import secrets
+    import string
+
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(n))
