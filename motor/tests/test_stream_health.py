@@ -33,6 +33,11 @@ def test_broker_saturated_is_degraded():
     assert evaluate(_status(broker={"saturated": True}))["state"] == "degraded"
 
 
+def test_broker_backlog_age():
+    assert evaluate(_status(broker={"saturated": False, "oldest_pending_s": 70}))["state"] == "degraded"
+    assert evaluate(_status(broker={"saturated": False, "oldest_pending_s": 130}))["state"] == "critical"
+
+
 def test_no_cameras_is_critical_after_warmup():
     assert evaluate(_status(cameras=[]))["state"] == "critical"
     assert evaluate(_status(cameras=[], elapsed_s=10))["state"] == "ok"
