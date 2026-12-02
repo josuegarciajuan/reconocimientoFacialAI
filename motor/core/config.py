@@ -103,6 +103,13 @@ class Config:
     # --- procesa_video.py ---
     dedup_cosine: float = 0.97       # salta caras casi idénticas a las ya guardadas
     face_every: int = 2              # muestreo: analiza 1 de cada N frames (más muestras MF-SR/HQ)
+    # Filtro previo de caras (gate): antes del bucle principal se miran `face_gate_samples`
+    # frames a `face_gate_det_size`. Si no hay ninguna cara, el clip se procesa igual para
+    # CRUCES (barato) pero se salta la inferencia de caras (89 % del coste). Medido en banco:
+    # 48 % de los clips no tienen cara, con un coste de ~0,8 s por clip.
+    face_gate: bool = False
+    face_gate_det_size: int = 640
+    face_gate_samples: int = 3
 
     # --- Fase 2 (recall): separar "capturar" de "admitir" ---
     # En la extracción NO se descarta una cara por nitidez/tamaño (eso decidía
@@ -525,6 +532,9 @@ class Config:
         cfg.sr_embed_enabled = get_bool(ruta, "RF_SR_EMBED_ENABLED", cfg.sr_embed_enabled)
         cfg.min_display_side = get_int(ruta, "RF_MIN_DISPLAY_SIDE", cfg.min_display_side)
         cfg.det_size = get_int(ruta, "RF_DET_SIZE", cfg.det_size)
+        cfg.face_gate = get_bool(ruta, "RF_FACE_GATE", cfg.face_gate)
+        cfg.face_gate_det_size = get_int(ruta, "RF_FACE_GATE_DET_SIZE", cfg.face_gate_det_size)
+        cfg.face_gate_samples = get_int(ruta, "RF_FACE_GATE_SAMPLES", cfg.face_gate_samples)
         cfg.two_stage_det = get_bool(ruta, "RF_TWO_STAGE_DET", cfg.two_stage_det)
         cfg.two_stage_det_size = get_int(ruta, "RF_TWO_STAGE_DET_SIZE", cfg.two_stage_det_size)
         cfg.crop_det_size = get_int(ruta, "RF_CROP_DET_SIZE", cfg.crop_det_size)
