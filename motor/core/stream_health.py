@@ -43,6 +43,11 @@ def evaluate(
     broker = status.get("broker") or {}
     if broker.get("saturated"):
         mark("degraded", "cola de inferencia saturada")
+    broker_oldest = float(broker.get("oldest_pending_s") or 0.0)
+    if broker_oldest >= pending_critical_s:
+        mark("critical", f"inferencia atrasada {broker_oldest:.0f}s")
+    elif broker_oldest >= pending_degraded_s:
+        mark("degraded", f"inferencia atrasada {broker_oldest:.0f}s")
 
     elapsed = float(status.get("elapsed_s") or 0.0)
     warming = elapsed < float(warmup_s)

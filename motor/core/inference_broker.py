@@ -13,6 +13,7 @@ import collections
 import dataclasses
 import enum
 import heapq
+import threading
 import time
 from typing import Callable
 
@@ -30,6 +31,7 @@ class _Queued:
     priority: int
     seq: int
     candidate: FrameCandidate = dataclasses.field(compare=False)
+    submitted_at: float = dataclasses.field(default=0.0, compare=False)
 
 
 class CandidateBroker:
@@ -48,6 +50,7 @@ class CandidateBroker:
         self.max_seen = max(100, int(max_seen))
         self.overflow_handler = overflow_handler
 
+        self._lock = threading.Lock()
         self._heap: list[_Queued] = []
         self._seq = 0
         self._inflight: set[str] = set()
@@ -75,54 +78,76 @@ class CandidateBroker:
 
     def submit(self, candidate: FrameCandidate) -> SubmitResult:
         now = time.time()
-        if self._is_duplicate(candidate.candidate_id, now):
-            self.duplicates += 1
-            return SubmitResult.DUPLICATE
-        if len(self._heap) >= self.max_items:
-            self.overflows += 1
+        with self._lock:
+            if self._is_duplicate(candidate.candidate_id, now):
+                self.duplicates += 1
+                return SubmitResult.DUPLICATE
+            if len(self._heap) >= self.max_items:
+                self.overflows += 1
+                full = True
+            else:
+                self._seq += 1
+                heapq.heappush(self._heap, _Queued(candidate.priority, self._seq,
+                                                   candidate, now))
+                self._remember(candidate.candidate_id, now)
+                self.accepted += 1
+                full = False
+        if full:
             if self.overflow_handler is not None:
                 self.overflow_handler(candidate)
             return SubmitResult.FULL
-        self._seq += 1
-        heapq.heappush(self._heap, _Queued(candidate.priority, self._seq, candidate))
-        self._remember(candidate.candidate_id, now)
-        self.accepted += 1
         return SubmitResult.ACCEPTED
 
     # -- consumo --------------------------------------------------------
 
     def pop(self) -> FrameCandidate | None:
-        while self._heap:
-            item = heapq.heappop(self._heap)
-            cid = item.candidate.candidate_id
-            if cid in self._inflight:
-                continue
-            self._inflight.add(cid)
-            return item.candidate
-        return None
+        with self._lock:
+            while self._heap:
+                item = heapq.heappop(self._heap)
+                cid = item.candidate.candidate_id
+                if cid in self._inflight:
+                    continue
+                self._inflight.add(cid)
+                return item.candidate
+            return None
 
     def complete(self, candidate: FrameCandidate | str) -> None:
         cid = candidate if isinstance(candidate, str) else candidate.candidate_id
-        self._inflight.discard(cid)
-        # Si aún estaba en la cola (p. ej. modo sombra sin consumidor), se quita.
-        if any(item.candidate.candidate_id == cid for item in self._heap):
-            self._heap = [it for it in self._heap
-                          if it.candidate.candidate_id != cid]
-            heapq.heapify(self._heap)
-        self.completed += 1
+        with self._lock:
+            self._inflight.discard(cid)
+            # Si aún estaba en la cola (p. ej. modo sombra sin consumidor), se quita.
+            if any(item.candidate.candidate_id == cid for item in self._heap):
+                self._heap = [it for it in self._heap
+                              if it.candidate.candidate_id != cid]
+                heapq.heapify(self._heap)
+            self.completed += 1
 
     def requeue(self, candidate: FrameCandidate, *, priority: int | None = None) -> None:
         """Devuelve un candidato fallido a la cola (sin romper la deduplicación)."""
         cid = candidate.candidate_id
-        self._inflight.discard(cid)
         prio = candidate.priority if priority is None else int(priority)
-        self._seq += 1
-        heapq.heappush(self._heap, _Queued(prio, self._seq, candidate))
+        with self._lock:
+            self._inflight.discard(cid)
+            self._seq += 1
+            heapq.heappush(self._heap, _Queued(prio, self._seq, candidate, time.time()))
 
     # -- estado ---------------------------------------------------------
 
     def pending(self) -> int:
         return len(self._heap)
+
+    def oldest_pending_age_s(self, now: float | None = None) -> float:
+        """Antigüedad del candidato más antiguo en cola (0 si está vacía)."""
+        now = time.time() if now is None else float(now)
+        oldest = 0.0
+        with self._lock:
+            for item in self._heap:
+                ts = float(item.submitted_at or 0.0)
+                if ts > 0:
+                    age = now - ts
+                    if age > oldest:
+                        oldest = age
+        return oldest
 
     def in_flight(self) -> int:
         return len(self._inflight)
@@ -137,8 +162,10 @@ class CandidateBroker:
             "overflows": self.overflows,
             "completed": self.completed,
             "saturated": len(self._heap) >= self.max_items,
+            "oldest_pending_s": round(self.oldest_pending_age_s(), 2),
         }
 
     def clear(self) -> None:
-        self._heap.clear()
-        self._inflight.clear()
+        with self._lock:
+            self._heap.clear()
+            self._inflight.clear()

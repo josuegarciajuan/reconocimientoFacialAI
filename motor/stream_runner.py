@@ -167,6 +167,7 @@ class StreamRunner:
         legacy_check: Callable[[], bool] | None = None,
         inference: bool = False,
         det_size_low: int = 640,
+        inference_workers: int = 2,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
@@ -177,6 +178,7 @@ class StreamRunner:
         self.buffer_seconds = float(buffer_seconds)
         self.buffer_max_mb = int(buffer_max_mb)
         self.det_size_low = int(det_size_low)
+        self.inference_workers = max(1, int(inference_workers))
 
         if mode == "authority":
             check = legacy_check or legacy_running
@@ -206,7 +208,7 @@ class StreamRunner:
         self.inference_worker = None
         if mode == "authority" and inference:
             self._build_inference()
-        self._inf_thread = None
+        self._inf_threads: list[threading.Thread] = []
 
         self.accepted = 0
         self.duplicates = 0
@@ -341,10 +343,12 @@ class StreamRunner:
             rt.thread.start()
 
         if self.inference_worker is not None:
-            self._inf_thread = threading.Thread(
-                target=self.inference_worker.run, args=(stop,),
-                name="inference", daemon=True)
-            self._inf_thread.start()
+            for i in range(self.inference_workers):
+                th = threading.Thread(
+                    target=self.inference_worker.run, args=(stop,),
+                    name=f"inference-{i}", daemon=True)
+                th.start()
+                self._inf_threads.append(th)
 
         deadline = None if minutes is None else self.started_at + minutes * 60.0
         next_cleanup = time.time() + 600.0
@@ -360,8 +364,8 @@ class StreamRunner:
                 time.sleep(0.5)
         finally:
             stop.set()
-            if self._inf_thread is not None:
-                self._inf_thread.join(timeout=10)
+            for th in self._inf_threads:
+                th.join(timeout=10)
             for rt in self.runtimes:
                 if rt.thread is not None:
                     rt.thread.join(timeout=10)
@@ -442,6 +446,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="en authority, no consumir candidatos (solo captura/clips)")
     ap.add_argument("--det-low", type=int, default=640,
                     help="resolución de la primera etapa de detección")
+    ap.add_argument("--inf-workers", type=int, default=2,
+                    help="hilos de inferencia en authority")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -463,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
             resize=args.resize,
             inference=(args.mode == "authority" and not args.no_inference),
             det_size_low=args.det_low,
+            inference_workers=args.inf_workers,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

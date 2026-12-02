@@ -80,6 +80,31 @@ def test_completed_candidate_stays_deduped():
     assert b.submit(c) == SubmitResult.DUPLICATE
 
 
+def test_oldest_pending_age():
+    import time as _t
+    b = CandidateBroker()
+    assert b.oldest_pending_age_s() == 0.0
+    b.submit(_cand("a"))
+    _t.sleep(0.02)
+    assert b.oldest_pending_age_s() >= 0.01
+    assert b.stats()["oldest_pending_s"] >= 0.01
+
+
+def test_concurrent_submit_is_consistent():
+    import threading
+    b = CandidateBroker(max_items=1000)
+    def worker(n):
+        for i in range(50):
+            b.submit(_cand(f"t{n}-{i}"))
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert b.stats()["accepted"] == 200
+    assert b.pending() == 200
+
+
 def test_stats_and_clear():
     b = CandidateBroker()
     b.submit(_cand("a"))
