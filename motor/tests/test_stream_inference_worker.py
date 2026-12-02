@@ -163,6 +163,67 @@ def test_duplicate_publish_status_does_not_count_match(tmp_path):
     assert w.matches == 0
 
 
+def _worker_two_stage(tmp_path, cands, low_fn, high_fn, sink=None):
+    broker = FakeBroker(cands)
+    sup = FakeSupervisor()
+    w = InferenceWorker(
+        broker=broker, supervisor=sup,
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None,
+        store=FakeStore(), cfg=Config(), sink=sink or FakeSink(),
+        review_store=FakeReview(), generation="g1", local_id=1,
+        review_root=str(tmp_path),
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c",
+        encode_fn=lambda i: b"c",
+        analyze_low_fn=low_fn, analyze_high_fn=high_fn,
+        escalate_every_negatives=4,
+    )
+    return w, broker, sup
+
+
+def test_low_negative_escalates_only_every_n(tmp_path):
+    cands = [_cand(f"evt:c{i}", i) for i in range(4)]
+    high_face = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100))
+    w, broker, sup = _worker_two_stage(
+        tmp_path, cands, low_fn=lambda img: [], high_fn=lambda img: [high_face])
+    for _ in range(3):
+        w.process_once()
+    assert w.high_calls == 0
+    w.process_once()
+    assert w.high_calls == 1
+    assert w.faces == 1
+
+
+def test_large_face_does_not_escalate(tmp_path):
+    face = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100), det_score=0.95)
+    w, _b, _s = _worker_two_stage(
+        tmp_path, [_cand()], low_fn=lambda img: [face],
+        high_fn=lambda img: (_ for _ in ()).throw(AssertionError("no debe escalar")))
+    w.process_once()
+    assert w.high_calls == 0
+    assert w.faces == 1
+
+
+def test_small_face_escalates_to_high(tmp_path):
+    small = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 20, 20), det_score=0.9)
+    big = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100), det_score=0.95)
+    w, _b, _s = _worker_two_stage(
+        tmp_path, [_cand()], low_fn=lambda img: [small], high_fn=lambda img: [big])
+    w.process_once()
+    assert w.high_calls == 1
+    assert w.faces == 1
+
+
+def test_low_score_escalates(tmp_path):
+    weak = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100), det_score=0.3)
+    w, _b, _s = _worker_two_stage(
+        tmp_path, [_cand()], low_fn=lambda img: [weak], high_fn=lambda img: [])
+    w.process_once()
+    assert w.high_calls == 1
+    # si la alta no devuelve nada, se usa la baja
+    assert w.faces == 1
+
+
 def test_file_publisher_writes_album(tmp_path):
     pub = file_publisher(str(tmp_path))
     pub({"person": "P1", "camera_id": "17", "local_id": 1, "event_id": "evt",

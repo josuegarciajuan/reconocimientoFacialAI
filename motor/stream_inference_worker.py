@@ -94,8 +94,15 @@ class InferenceWorker:
         local_id: int = 1,
         review_root: str | None = None,
         det_size=(640, 640),
+        det_size_low=(640, 640),
+        det_size_high=None,
         min_score: float = 0.3,
+        escalate_face_side: float = 48.0,
+        escalate_score: float = 0.6,
+        escalate_every_negatives: int = 4,
         analyze_fn=None,
+        analyze_low_fn=None,
+        analyze_high_fn=None,
         decode_fn=None,
         crop_fn=None,
         encode_fn=None,
@@ -114,8 +121,21 @@ class InferenceWorker:
         self.local_id = int(local_id)
         self.review_root = review_root or os.getcwd()
         self.det_size = det_size
+        self.det_size_low = det_size_low
+        self.det_size_high = det_size_high or det_size
         self.min_score = float(min_score)
-        self.analyze = analyze_fn or (lambda img: _default_analyze(img, self.det_size, self.min_score))
+        self.escalate_face_side = float(escalate_face_side)
+        self.escalate_score = float(escalate_score)
+        self.escalate_every_negatives = max(1, int(escalate_every_negatives))
+        if analyze_fn is not None:
+            low = high = analyze_fn
+        else:
+            low = analyze_low_fn or (
+                lambda img: _default_analyze(img, self.det_size_low, self.min_score))
+            high = analyze_high_fn or (
+                lambda img: _default_analyze(img, self.det_size_high, self.min_score))
+        self.analyze_low = low
+        self.analyze_high = high
         self.decode = decode_fn or _default_decode
         self.crop = crop_fn or _default_crop
         self.encode = encode_fn or _default_encode
@@ -127,6 +147,11 @@ class InferenceWorker:
         self.matches = 0
         self.reviews = 0
         self.errors = 0
+        self.low_calls = 0
+        self.high_calls = 0
+        self.escalated = 0
+        self.low_negatives = 0
+        self._negativas: dict[str, int] = {}
 
     # -- una unidad -----------------------------------------------------
 
@@ -142,7 +167,7 @@ class InferenceWorker:
             img = self.decode(frame.jpeg)
             if img is None:
                 return 0
-            faces = list(self.analyze(img) or [])
+            faces = self._detect(img, candidate.camera_id)
             for idx, face in enumerate(faces):
                 self._handle(candidate, img, face, idx)
         except Exception:  # noqa: BLE001
@@ -151,6 +176,39 @@ class InferenceWorker:
             self.supervisor.complete_with(self.release, candidate)
             self.processed += 1
         return len(faces)
+
+    def _detect(self, img, camera_id: str) -> list:
+        """Detección en dos etapas: 640 siempre; 1280 solo si hace falta."""
+        low = list(self.analyze_low(img) or [])
+        self.low_calls += 1
+
+        if low:
+            self._negativas[camera_id] = 0
+            needs_high = False
+            for f in low:
+                bbox = getattr(f, "bbox", (0, 0, 0, 0))
+                side = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]))
+                score = float(getattr(f, "det_score", 1.0) or 0.0)
+                if side < self.escalate_face_side or score < self.escalate_score:
+                    needs_high = True
+                    break
+            if needs_high:
+                self.high_calls += 1
+                self.escalated += 1
+                high = list(self.analyze_high(img) or [])
+                if high:
+                    return high
+            return low
+
+        self.low_negatives += 1
+        n = self._negativas.get(camera_id, 0) + 1
+        if n >= self.escalate_every_negatives:
+            self._negativas[camera_id] = 0
+            self.high_calls += 1
+            self.escalated += 1
+            return list(self.analyze_high(img) or [])
+        self._negativas[camera_id] = n
+        return []
 
     def _handle(self, candidate, img, face, idx: int) -> None:
         embedding = getattr(face, "embedding", None)
@@ -219,5 +277,9 @@ class InferenceWorker:
             "matches": self.matches,
             "reviews": self.reviews,
             "errors": self.errors,
+            "low_calls": self.low_calls,
+            "high_calls": self.high_calls,
+            "escalated": self.escalated,
+            "low_negatives": self.low_negatives,
             "pending": self.broker.pending(),
         }
