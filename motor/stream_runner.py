@@ -269,6 +269,12 @@ class StreamRunner:
         if rt is not None:
             rt.worker.release_candidate(candidate)
 
+    def _mark_face(self, camera_id: str, event_id: str) -> None:
+        """Marca el evento abierto para conservar clip (solo si sigue abierto)."""
+        rt = self._runtime_for(camera_id)
+        if rt is not None and rt.worker.event_open and rt.worker.event_id == event_id:
+            rt.worker.mark_face_found()
+
     def _build_inference(self) -> None:
         from motor.core.config import Config
         from motor.core.review_store import ReviewStore
@@ -293,6 +299,7 @@ class StreamRunner:
             det_size_low=(self.det_size_low, self.det_size_low),
             det_size_high=(int(getattr(cfg, "det_size", 1280)),
                            int(getattr(cfg, "det_size", 1280))),
+            on_face_found=self._mark_face,
         )
 
     # -- callbacks ------------------------------------------------------
