@@ -82,7 +82,7 @@ REMOTE_SCRIPT="$(cat <<'REMOTE'
 set -euo pipefail
 cd "__PROD_PATH__"
 ALL=__ALL__; NO_RESTART=__NO_RESTART__
-ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline"
+ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream"
 
 OLD=$(git rev-parse HEAD)
 echo "[deploy] HEAD antes:  ${OLD:0:7}"
@@ -235,6 +235,29 @@ for s in $SVC; do
     SVC_FILTERED="$SVC_FILTERED $s"
 done
 SVC="$(for s in $SVC_FILTERED; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+
+# Si el pipeline de stream tiene autoridad, los PRODUCTORES legacy no deben
+# arrancar: crearían doble escritura. Se excluyen aunque estén enabled y se
+# detienen si quedaran vivos. La ingesta PHP (rf-clasificador) sí se mantiene.
+STREAM_AUTHORITY=0
+if systemctl is-active --quiet rf-stream 2>/dev/null; then
+    MODE_STREAM="$(grep -m1 '^RF_STREAM_MODE=' .env 2>/dev/null | cut -d= -f2- | tr -d ' \t"')"
+    [ "${MODE_STREAM:-shadow}" = "authority" ] && STREAM_AUTHORITY=1
+fi
+if [ "$STREAM_AUTHORITY" = 1 ]; then
+    SVC_NEW=""
+    for s in $SVC; do
+        case "$s" in
+            rf-capturador|rf-detector)
+                echo "[deploy] stream authority: se omite $s (doble escritura)"
+                ;;
+            *) SVC_NEW="$SVC_NEW $s" ;;
+        esac
+    done
+    SVC="$SVC_NEW"
+    systemctl stop rf-capturador rf-detector 2>/dev/null || true
+fi
+SVC="$(for s in $SVC; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//')"
 
 if [ -z "$SVC" ]; then
     echo "[deploy] cambios sin impacto en daemons activos (solo web/docs/standby). Pull aplicado."
