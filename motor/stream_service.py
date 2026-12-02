@@ -32,6 +32,7 @@ class StreamSupervisor:
         clock: Callable[[], float] = time.time,
         clip_writer=None,
         clip_fps: int = 12,
+        persist_on_close: bool = False,
     ):
         self.spool = spool
         self.broker = broker
@@ -41,6 +42,10 @@ class StreamSupervisor:
         self.clock = clock
         self.clip_writer = clip_writer
         self.clip_fps = max(1, int(clip_fps))
+        # El paquete de evidencia en disco es la red de seguridad ante
+        # saturación, no un archivo por evento: por defecto NO se persiste al
+        # cerrar (la publicación ya es idempotente y el clip cubre la evidencia).
+        self.persist_on_close = bool(persist_on_close)
         self._queued: set[str] = set()
         self._persisted: set[str] = set()
         self.clips_submitted = 0
@@ -77,8 +82,9 @@ class StreamSupervisor:
         candidates: list[FrameCandidate] = list(event.get("candidates") or [])
         keep = bool(event.get("keep_evidence"))
         if keep and candidates:
-            self._persist(worker, candidates, event.get("event_id") or "",
-                          event.get("reasons") or ())
+            if self.persist_on_close:
+                self._persist(worker, candidates, event.get("event_id") or "",
+                              event.get("reasons") or ())
             self._submit_clip(worker, event, candidates)
         for c in candidates:
             if c.candidate_id in self._queued:
