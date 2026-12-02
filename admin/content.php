@@ -16,7 +16,11 @@ switch($_GET["page"] ?? ""){
         require_once "./pages/visitantes/index.php";
         break;
     case "revision":
-        require_once "./pages/revision/index.php";
+        // Retirada del producto (2026-12-02): el pipeline clasifica solo. La
+        // bandeja se conserva como herramienta CLI de diagnóstico, no como
+        // sección del panel. Rollback = revertir este commit.
+        header("Location: ?page=inicio");
+        exit;
         break;
     case "accesos":
         require_once "./pages/accesos/index.php";
