@@ -1,0 +1,392 @@
+"""Runner del pipeline de stream (modo sombra y autoridad).
+
+Descubre las cámaras activas de la casa (`ws.php listado_camaras_bench`), levanta
+un `CameraWorker` por cámara y los une al broker/spool a través de
+`StreamSupervisor`.
+
+Modos:
+
+- ``shadow`` (por defecto): mide y valida sin escribir BD, galería, revisión ni
+  clips. Usa `NullSpool`; los candidatos se cuentan pero no se persisten.
+- ``authority``: escribe evidencia en el spool. Exige que no haya procesos
+  legacy del motor en marcha para evitar doble escritura.
+
+Uso en `mail`:
+
+    motor/venv/bin/python motor/stream_runner.py --mode shadow --minutes 120
+    motor/venv/bin/python motor/stream_runner.py --mode shadow --camaras 17,24
+    motor/venv/bin/python motor/stream_runner.py --status
+
+La URL RTSP lleva credenciales: nunca se registra en logs ni en el estado.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from dataclasses import dataclass, field
+from typing import Callable
+
+from motor.core.candidate_selector import CandidateSelector, SelectorConfig
+from motor.core.evidence_spool import EvidenceSpool, NullSpool
+from motor.core.inference_broker import CandidateBroker
+from motor.core.pipeline_contracts import FrameCandidate, new_run_generation
+from motor.core.stream_buffer import StreamRingBuffer
+from motor.stream_camera_worker import CameraWorker
+from motor.stream_service import StreamSupervisor
+
+PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+MODES = ("shadow", "authority")
+
+
+@dataclass(frozen=True)
+class CameraSpec:
+    """Configuración mínima de una cámara para el runner."""
+
+    local_id: int
+    camera_id: str
+    url: str
+    url_publica: str = ""
+    fps: int = 12
+    segundos_analizar: int = 2
+    porcentaje_mov: int = 60
+    dontCare: int = 220
+    sensibilidad: int = 1
+    threshold: int | None = None
+    blur: int | None = None
+    dilate: int | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "CameraSpec":
+        return cls(
+            local_id=int(d.get("local_id") or 1),
+            camera_id=str(d.get("cam") or d.get("camera_id") or ""),
+            url=str(d.get("url_conexion") or d.get("url") or ""),
+            url_publica=str(d.get("url_publica") or ""),
+            fps=int(d.get("fps") or 12),
+            segundos_analizar=int(d.get("segundos_analizar") or 2),
+            porcentaje_mov=int(d.get("porcentaje_mov") or 60),
+            dontCare=int(d.get("dontCare") or 220),
+            sensibilidad=int(d.get("sensibilidad") or 1),
+            threshold=d.get("threshold"),
+            blur=d.get("blur"),
+            dilate=d.get("dilate"),
+        )
+
+    def public(self) -> dict:
+        return {
+            "camera_id": self.camera_id,
+            "local_id": self.local_id,
+            "url_publica": self.url_publica,
+            "fps": self.fps,
+        }
+
+
+def load_specs_from_casa(filtro: set[str] | None = None) -> list[CameraSpec]:
+    """Cámaras activas desde la BD local (solo en el host con PHP y BD)."""
+    try:
+        r = subprocess.run(
+            ["php", os.path.join(PROYECTO, "ws.php"), "listado_camaras_bench"],
+            capture_output=True, text=True, timeout=30, cwd=PROYECTO,
+        )
+        data = json.loads(r.stdout.strip() or "[]")
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
+        return []
+    specs = []
+    for d in data:
+        spec = CameraSpec.from_dict(d)
+        if not spec.url.lower().startswith("rtsp://"):
+            continue
+        if filtro and spec.camera_id not in filtro:
+            continue
+        specs.append(spec)
+    return specs
+
+
+def load_specs_from_json(path: str, filtro: set[str] | None = None) -> list[CameraSpec]:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict):
+        data = data.get("camaras") or data.get("cameras") or []
+    specs = [CameraSpec.from_dict(d) for d in data]
+    return [s for s in specs if not filtro or s.camera_id in filtro]
+
+
+def legacy_running() -> bool:
+    """True si hay procesos legacy del motor que podrían escribir a la vez."""
+    patrones = ("guarda_movimientosV3.py", "procesa_video.py", "clasificador.py")
+    for pat in patrones:
+        try:
+            r = subprocess.run(["pgrep", "-f", f"[{pat[0]}]{pat[1:]}"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                return True
+        except (subprocess.SubprocessError, OSError):
+            continue
+    return False
+
+
+@dataclass
+class CameraRuntime:
+    spec: CameraSpec
+    worker: CameraWorker
+    buffer: StreamRingBuffer
+    error: str = ""
+    thread: threading.Thread | None = None
+
+
+class StreamRunner:
+    """Orquesta workers, broker y spool para todas las cámaras."""
+
+    def __init__(
+        self,
+        specs: list[CameraSpec],
+        *,
+        mode: str = "shadow",
+        spool_root: str | None = None,
+        generation: str | None = None,
+        instance: str = "rf",
+        resize: float = 0.5,
+        buffer_seconds: float = 45.0,
+        buffer_max_mb: int = 64,
+        broker_max_items: int = 2000,
+        legacy_check: Callable[[], bool] | None = None,
+    ):
+        if mode not in MODES:
+            raise ValueError(f"modo inválido: {mode}")
+        self.mode = mode
+        self.generation = generation or new_run_generation()
+        self.instance = instance
+        self.resize = float(resize)
+        self.buffer_seconds = float(buffer_seconds)
+        self.buffer_max_mb = int(buffer_max_mb)
+
+        if mode == "authority":
+            check = legacy_check or legacy_running
+            if check():
+                raise RuntimeError(
+                    "modo authority rechazado: hay procesos legacy del motor activos"
+                )
+
+        self.broker = CandidateBroker(max_items=broker_max_items)
+        if mode == "authority":
+            root = spool_root or os.path.join(PROYECTO, "motor", "stream_spool")
+            self.spool = EvidenceSpool(root)
+        else:
+            self.spool = NullSpool()
+        self.supervisor = StreamSupervisor(
+            spool=self.spool, broker=self.broker, generation=self.generation,
+            instance=self.instance,
+        )
+
+        self.runtimes: list[CameraRuntime] = []
+        for spec in specs:
+            self.runtimes.append(self._build_runtime(spec))
+
+        self.accepted = 0
+        self.duplicates = 0
+        self.full = 0
+        self.events = 0
+        self.events_kept = 0
+        self.started_at = 0.0
+
+    # -- construcción ---------------------------------------------------
+
+    def _build_runtime(self, spec: CameraSpec) -> CameraRuntime:
+        from motor.core.motion import MotionConfig, MotionDetector
+
+        buffer = StreamRingBuffer(
+            max_seconds=self.buffer_seconds,
+            max_bytes=self.buffer_max_mb * 1024 * 1024,
+        )
+        selector = CandidateSelector(SelectorConfig())
+        motion = MotionDetector(MotionConfig(
+            segundos_analizar=spec.segundos_analizar,
+            porcentaje_mov=spec.porcentaje_mov,
+            dontCare=spec.dontCare,
+            fps=max(1, spec.fps),
+            sensibilidad=max(1, spec.sensibilidad),
+            threshold=spec.threshold if spec.threshold is not None else 21,
+            blur=spec.blur if spec.blur is not None else 21,
+            dilate=spec.dilate if spec.dilate is not None else 2,
+        ))
+
+        holder: dict[str, CameraWorker] = {}
+        worker = CameraWorker(
+            local_id=spec.local_id,
+            camera_id=spec.camera_id,
+            url=spec.url,
+            buffer=buffer,
+            selector=selector,
+            on_candidate=lambda c: self._on_candidate(holder["w"], c),
+            on_event_closed=lambda e: self._on_event_closed(holder["w"], e),
+            motion_detector=motion,
+            resize_scale=self.resize,
+            fps=spec.fps,
+        )
+        holder["w"] = worker
+        return CameraRuntime(spec=spec, worker=worker, buffer=buffer)
+
+    # -- callbacks ------------------------------------------------------
+
+    def _on_candidate(self, worker: CameraWorker, candidate: FrameCandidate) -> None:
+        res = self.supervisor.submit(worker, candidate)
+        name = getattr(res, "value", str(res))
+        if name == "accepted":
+            self.accepted += 1
+        elif name == "duplicate":
+            self.duplicates += 1
+        elif name == "full":
+            self.full += 1
+
+    def _on_event_closed(self, worker: CameraWorker, event: dict) -> None:
+        self.events += 1
+        if event.get("keep_evidence"):
+            self.events_kept += 1
+        self.supervisor.on_event_closed(worker, event)
+
+    # -- ejecución ------------------------------------------------------
+
+    def run(self, *, minutes: float | None = None,
+            stop: threading.Event | None = None) -> None:
+        stop = stop or threading.Event()
+        self.started_at = time.time()
+        for rt in self.runtimes:
+            def target(rt=rt):
+                try:
+                    rt.worker.run(stop=stop.is_set)
+                except Exception as exc:  # noqa: BLE001
+                    rt.error = f"{type(exc).__name__}: {exc}"
+            rt.thread = threading.Thread(target=target, name=f"cam-{rt.spec.camera_id}",
+                                         daemon=True)
+            rt.thread.start()
+
+        deadline = None if minutes is None else self.started_at + minutes * 60.0
+        try:
+            while not stop.is_set():
+                if deadline is not None and time.time() >= deadline:
+                    break
+                time.sleep(0.5)
+        finally:
+            stop.set()
+            for rt in self.runtimes:
+                if rt.thread is not None:
+                    rt.thread.join(timeout=10)
+
+    def status(self) -> dict:
+        cameras = []
+        for rt in self.runtimes:
+            cameras.append({
+                **rt.spec.public(),
+                "frames": rt.worker.frames,
+                "events": rt.worker.events,
+                "buffer": rt.buffer.stats(),
+                "error": rt.error,
+            })
+        spool_stats = self.spool.stats()
+        return {
+            "mode": self.mode,
+            "generation": self.generation,
+            "instance": self.instance,
+            "started_at": self.started_at,
+            "elapsed_s": round(time.time() - self.started_at, 1) if self.started_at else 0.0,
+            "cameras": cameras,
+            "candidates": {
+                "accepted": self.accepted,
+                "duplicates": self.duplicates,
+                "full": self.full,
+            },
+            "events": {"total": self.events, "kept_evidence": self.events_kept},
+            "broker": self.broker.stats(),
+            "spool": {
+                "pending": spool_stats.pending,
+                "bytes": spool_stats.bytes_total,
+                "usage_pct": spool_stats.usage_pct,
+            },
+            "ts": time.time(),
+        }
+
+
+def write_status(path: str, status: dict) -> None:
+    tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(status, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _print_status(path: str) -> int:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            print(json.dumps(json.load(fh), ensure_ascii=False, indent=2))
+        return 0
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"error leyendo estado: {exc}", file=sys.stderr)
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Runner del pipeline de stream")
+    ap.add_argument("--mode", choices=MODES, default="shadow")
+    ap.add_argument("--camaras", default=None, help="ids separados por coma")
+    ap.add_argument("--specs-json", default=None, help="cámaras desde JSON (offline/tests)")
+    ap.add_argument("--minutes", type=float, default=None)
+    ap.add_argument("--resize", type=float, default=0.5)
+    ap.add_argument("--spool-root", default=None)
+    ap.add_argument("--status-file", default=os.path.join(PROYECTO, "motor/logs/stream_status.json"))
+    ap.add_argument("--status-every", type=float, default=15.0)
+    ap.add_argument("--status", action="store_true", help="imprime el último estado y sale")
+    args = ap.parse_args(argv)
+
+    if args.status:
+        return _print_status(args.status_file)
+
+    filtro = {c.strip() for c in args.camaras.split(",")} if args.camaras else None
+    if args.specs_json:
+        specs = load_specs_from_json(args.specs_json, filtro)
+    else:
+        specs = load_specs_from_casa(filtro)
+    if not specs:
+        print("sin cámaras disponibles", file=sys.stderr)
+        return 2
+
+    try:
+        runner = StreamRunner(
+            specs, mode=args.mode, spool_root=args.spool_root, resize=args.resize,
+        )
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+
+    stop = threading.Event()
+
+    def _sig(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+
+    def _status_loop():
+        while not stop.is_set():
+            try:
+                write_status(args.status_file, runner.status())
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+            stop.wait(max(1.0, args.status_every))
+
+    th = threading.Thread(target=_status_loop, daemon=True)
+    th.start()
+    runner.run(minutes=args.minutes, stop=stop)
+    stop.set()
+    write_status(args.status_file, runner.status())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

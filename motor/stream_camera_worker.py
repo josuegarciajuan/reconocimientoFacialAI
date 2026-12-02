@@ -60,6 +60,8 @@ class CameraWorker:
         clock: Callable[[], float] = time.time,
         event_end_grace_s: float = 1.5,
         resize_scale: float = 0.5,
+        fps: int = 12,
+        reconnect_attempts: int = 5,
     ):
         self.local_id = int(local_id)
         self.camera_id = str(camera_id)
@@ -74,6 +76,8 @@ class CameraWorker:
         self.quality_fn = quality_fn or (lambda frame: 0.0)
         self.clock = clock
         self.event_end_grace_s = float(event_end_grace_s)
+        self.fps = max(1, int(fps))
+        self.reconnect_attempts = max(1, int(reconnect_attempts))
 
         self.frame_idx = 0
         self.frames = 0
@@ -188,15 +192,34 @@ class CameraWorker:
 
         if not self.url:
             raise RuntimeError("CameraWorker.run requiere una fuente RTSP (url)")
-        cap = (open_capture or cv2.VideoCapture)(self.url)
+        opener = open_capture or cv2.VideoCapture
+        cap = opener(self.url)
         processed = 0
+        fallos = 0
+        intervalo = 1.0 / self.fps
+        ultimo = 0.0
         try:
             while True:
                 if stop is not None and stop():
                     break
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    break
+                    fallos += 1
+                    if fallos > self.reconnect_attempts:
+                        break
+                    try:
+                        cap.release()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(1.0)
+                    cap = opener(self.url)
+                    continue
+                fallos = 0
+                now = time.time()
+                espera = intervalo - (now - ultimo)
+                if espera > 0:
+                    time.sleep(espera)
+                ultimo = time.time()
                 self.process_frame(frame)
                 processed += 1
                 if max_frames is not None and processed >= max_frames:
