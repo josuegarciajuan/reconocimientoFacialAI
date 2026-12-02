@@ -113,6 +113,66 @@ def _error(msg: str, as_json: bool) -> int:
 # Subcomandos
 # ---------------------------------------------------------------------------
 
+def _indice_path(ruta: str, local: str) -> str:
+    return os.path.join(ruta, "motor", "revision_index", f"{local}.json")
+
+
+def _aplicar_indice(ruta: str, local: str, items: list[dict]) -> list[dict]:
+    """Colapsa los crops de un mismo grupo en una sola entrada (la mejor).
+
+    Si existe el índice de revisión, oculta los miembros no representativos y
+    añade `review_id`/`appearances` a la entrada visible. Sin índice, no cambia
+    nada (compatibilidad total).
+    """
+    if not str(local).isdigit():
+        return items
+    path = _indice_path(ruta, local)
+    if not os.path.isfile(path):
+        return items
+    try:
+        from motor.core.review_store import ReviewStore
+        store = ReviewStore(path)
+    except Exception:  # noqa: BLE001
+        return items
+    best: dict[tuple, object] = {}
+    members: dict[tuple, str] = {}
+    for it in store.all_items():
+        if it.local_id != int(local):
+            continue
+        if it.best_file:
+            best[(it.best_cam, it.best_file)] = it
+        for f in it.files:
+            members[(f.get("cam"), f.get("file"))] = it.review_id
+    out: list[dict] = []
+    for e in items:
+        key = (e["cam"], e["file"])
+        if key in members and key not in best:
+            continue
+        it = best.get(key)
+        if it is not None:
+            e = dict(e)
+            e["review_id"] = it.review_id
+            e["appearances"] = it.appearances
+            e["cameras"] = it.cameras
+        out.append(e)
+    return out
+
+
+def _resolver_indice(ruta: str, local: str, cam: str, file: str,
+                     state: str, person: str | None = None) -> None:
+    """Marca la tarjeta asociada como resuelta (best-effort, nunca rompe)."""
+    if not str(local).isdigit():
+        return
+    path = _indice_path(ruta, local)
+    if not os.path.isfile(path):
+        return
+    try:
+        from motor.core.review_store import ReviewStore
+        ReviewStore(path).resolve_by_file(int(local), cam, file, state=state, person=person)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def cmd_listar(args) -> int:
     """Lista `motor/revision/<local>/*/*` (solo imágenes), mtime desc."""
     if not componente_valido(args.local):
@@ -138,6 +198,7 @@ def cmd_listar(args) -> int:
                     "mtime": int(st.st_mtime),
                     "size": int(st.st_size),
                 })
+    items = _aplicar_indice(args.ruta, args.local, items)
     items.sort(key=lambda x: x["mtime"], reverse=True)
     print(json.dumps(items, ensure_ascii=False))
     return 0
@@ -232,6 +293,9 @@ def _procesar(args, cod_destino: str | None) -> int:
     except OSError as e:
         print(f"[revision] no se pudo borrar el pendiente: {e}", file=sys.stderr)
 
+    _resolver_indice(args.ruta, args.local, args.cam, args.file,
+                     "approved" if cod_destino is None else "assigned", person=cod)
+
     album = os.path.relpath(dest_dir, args.ruta).replace(os.sep, "/")
     print(json.dumps({"ok": True, "cod": cod, "album": album}, ensure_ascii=False))
     return 0
@@ -257,6 +321,7 @@ def cmd_descartar(args) -> int:
         os.remove(ruta_fichero)
     except OSError as e:
         return _error(f"no se pudo borrar el pendiente: {e}", args.json)
+    _resolver_indice(args.ruta, args.local, args.cam, args.file, "discarded")
     print(json.dumps({"ok": True, "descartado": args.file}, ensure_ascii=False))
     return 0
 
