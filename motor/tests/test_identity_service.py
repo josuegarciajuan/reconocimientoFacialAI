@@ -1,0 +1,239 @@
+"""Tests del servicio de identidad autónoma (sin modelos ni disco)."""
+from __future__ import annotations
+
+import numpy as np
+
+from motor.core.config import Config
+from motor.core.identity_service import (
+    DEFER,
+    DISCARD,
+    MATCH,
+    PROVISIONAL,
+    REINFORCE,
+    AutonomousIdentityService,
+    Observation,
+    cosine,
+)
+
+
+def _unit(*v):
+    a = np.asarray(v, dtype=np.float32)
+    return a / np.linalg.norm(a)
+
+
+class FakeStore:
+    """Galería mínima: persona -> lista de embeddings."""
+
+    def __init__(self, persons: dict | None = None):
+        self._p = {k: [np.asarray(e, dtype=np.float32).reshape(-1) for e in v]
+                   for k, v in (persons or {}).items()}
+
+    def persons(self):
+        return list(self._p.keys())
+
+    def person_encodings(self, cod):
+        enc = self._p.get(cod)
+        return np.asarray(enc, dtype=np.float32) if enc else None
+
+
+class Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, d):
+        self.t += d
+
+
+def _cfg(**kw):
+    cfg = Config()
+    cfg.identity_min_sharpness = 25.0
+    cfg.identity_min_face_side = 40.0
+    cfg.identity_min_det_score = 0.55
+    cfg.identity_session_cos = 0.42
+    cfg.identity_session_ttl_s = 120.0
+    cfg.identity_session_min_obs = 2
+    cfg.identity_excellent_sharpness = 60.0
+    for k, v in kw.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def _obs(emb, sharpness=35.0, det=0.9, side=100.0, ts=1000.0, key="k"):
+    return Observation(embedding=emb, sharpness=sharpness, det_score=det,
+                       face_side=side, ts=ts, key=key, camera_id="17")
+
+
+def _service(store=None, cfg=None, clock=None, codes=None):
+    codes = list(codes or ["NUEVA1", "NUEVA2", "NUEVA3"])
+    it = iter(codes)
+    return AutonomousIdentityService(
+        store if store is not None else FakeStore(),
+        cfg or _cfg(),
+        clock=clock or Clock(),
+        code_factory=lambda: next(it),
+    )
+
+
+# -- calidad ---------------------------------------------------------------
+
+def test_low_sharpness_is_discarded():
+    svc = _service()
+    d = svc.decide(_obs(_unit(1, 0, 0), sharpness=5.0), local_id=1, camera_id="17")
+    assert d.action == DISCARD and d.reason == "low_sharpness"
+    assert svc.stats()["discard_reasons"]["low_sharpness"] == 1
+
+
+def test_small_face_is_discarded():
+    svc = _service()
+    d = svc.decide(_obs(_unit(1, 0, 0), side=10.0), local_id=1, camera_id="17")
+    assert d.action == DISCARD and d.reason == "small_face"
+
+
+def test_low_det_score_is_discarded():
+    svc = _service()
+    d = svc.decide(_obs(_unit(1, 0, 0), det=0.2), local_id=1, camera_id="17")
+    assert d.action == DISCARD and d.reason == "low_det_score"
+
+
+# -- match -----------------------------------------------------------------
+
+def test_secure_match_does_not_create_identity():
+    store = FakeStore({"P1": [_unit(1, 0, 0)]})
+    svc = _service(store=store)
+    d = svc.decide(_obs(_unit(1, 0, 0.02)), local_id=1, camera_id="17")
+    assert d.action == MATCH and d.person == "P1"
+    assert svc.stats()["matched"] == 1
+    assert svc.stats()["provisional_created"] == 0
+
+
+# -- provisional -----------------------------------------------------------
+
+def test_empty_gallery_needs_two_compatible_observations():
+    svc = _service()
+    d1 = svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="17")
+    assert d1.action == DEFER
+    d2 = svc.decide(_obs(_unit(1, 0.05, 0)), local_id=1, camera_id="17")
+    assert d2.action == PROVISIONAL and d2.person == "NUEVA1"
+    assert d2.observations == 2
+    assert svc.stats()["provisional_created"] == 1
+
+
+def test_excellent_single_observation_creates_identity():
+    svc = _service()
+    d = svc.decide(_obs(_unit(0, 1, 0), sharpness=75.0),
+                   local_id=1, camera_id="17")
+    assert d.action == PROVISIONAL and d.person == "NUEVA1"
+
+
+def test_incompatible_observations_never_group():
+    svc = _service()
+    svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="17")
+    d = svc.decide(_obs(_unit(0, 1, 0)), local_id=1, camera_id="17")
+    assert d.action == DEFER and d.observations == 1
+    # Dos personas distintas: no se crea identidad cruzada.
+    assert svc.stats()["provisional_created"] == 0
+
+
+def test_two_people_same_camera_create_two_identities():
+    svc = _service(codes=["A", "B"])
+    for _ in range(2):
+        svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="17")
+    for _ in range(2):
+        svc.decide(_obs(_unit(0, 1, 0)), local_id=1, camera_id="17")
+    assert svc.stats()["provisional_created"] == 2
+
+
+def test_reinforce_same_identity_when_quality_improves():
+    svc = _service()
+    svc.decide(_obs(_unit(1, 0, 0), sharpness=30.0), local_id=1, camera_id="17")
+    d2 = svc.decide(_obs(_unit(1, 0, 0), sharpness=35.0), local_id=1, camera_id="17")
+    assert d2.action == PROVISIONAL
+    d3 = svc.decide(_obs(_unit(1, 0, 0), sharpness=50.0), local_id=1, camera_id="17")
+    assert d3.action == REINFORCE and d3.person == d2.person
+    # Una observación peor NO publica de nuevo.
+    d4 = svc.decide(_obs(_unit(1, 0, 0), sharpness=31.0), local_id=1, camera_id="17")
+    assert d4.action == DEFER and d4.person == d2.person
+
+
+def test_session_key_separates_cameras():
+    svc = _service()
+    svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="17")
+    d = svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="24")
+    assert d.action == DEFER and d.observations == 1
+
+
+def test_local_id_isolation():
+    svc = _service()
+    svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="17")
+    d = svc.decide(_obs(_unit(1, 0, 0)), local_id=2, camera_id="17")
+    assert d.action == DEFER
+
+
+# -- cierre y expiración ---------------------------------------------------
+
+def test_close_promotes_ready_session():
+    svc = _service()
+    svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="17")
+    svc.decide(_obs(_unit(1, 0, 0)), local_id=1, camera_id="17")
+    out = svc.close("1:17")
+    assert out == []          # ya se había promovido al llegar la 2ª
+
+
+def test_close_discards_without_evidence():
+    svc = _service()
+    svc.decide(_obs(_unit(1, 0, 0), sharpness=26.0), local_id=1, camera_id="17")
+    out = svc.close("1:17")
+    assert len(out) == 1 and out[0].action == DISCARD
+    assert out[0].reason == "no_evidence"
+    assert svc.stats()["discarded"] == 1
+
+
+def test_close_promotes_excellent_single():
+    svc = _service()
+    svc.decide(_obs(_unit(1, 0, 0), sharpness=26.0), local_id=1, camera_id="17")
+    svc._sessions["1:17"][0].observations[0] = _obs(_unit(1, 0, 0), sharpness=90.0)
+    out = svc.close("1:17")
+    assert len(out) == 1 and out[0].action == PROVISIONAL
+
+
+def test_expired_session_is_discarded():
+    clock = Clock()
+    svc = _service(clock=clock)
+    # Una sola observación mediocre no basta para existir: al expirar la sesión
+    # se descarta (sin identidad ni foto pendiente).
+    svc.decide(_obs(_unit(1, 0, 0), sharpness=30.0, ts=1000.0),
+               local_id=1, camera_id="17")
+    clock.advance(500)
+    svc.decide(_obs(_unit(0, 1, 0), ts=clock.t), local_id=1, camera_id="17")
+    st = svc.stats()
+    assert st["provisional_created"] == 0
+    assert st["discard_reasons"].get("expired") == 1
+    assert st["sessions_active"] == 1
+
+
+def test_excellent_single_promotes_immediately():
+    svc = _service()
+    d = svc.decide(_obs(_unit(1, 0, 0), sharpness=90.0), local_id=1, camera_id="17")
+    assert d.action == PROVISIONAL
+    assert svc.stats()["provisional_created"] == 1
+
+
+# -- utilidades ------------------------------------------------------------
+
+def test_cosine_handles_unormed_and_zero():
+    assert cosine([1, 0, 0], [2, 0, 0]) == 1.0
+    assert cosine([1, 0, 0], [0, 1, 0]) == 0.0
+    assert cosine([0, 0, 0], [1, 0, 0]) == 0.0
+    assert cosine([1, 0], [1, 0, 0]) == 0.0
+
+
+def test_stats_shape():
+    svc = _service()
+    st = svc.stats()
+    for k in ("matched", "provisional_created", "provisional_reinforced",
+              "reinforce_skipped", "deferred", "discarded",
+              "discard_reasons", "sessions_active"):
+        assert k in st
