@@ -261,11 +261,32 @@ Datos propios del banco para las palancas restantes:
 
 | Palanca | Medida | Efecto |
 |---|---|---|
-| **Filtro previo de clips sin persona** | de 54 clips, **32 tenían cara** (59 %); 41 % sin nadie | coste ~3 frames a 640 (3,8 s de CPU por clip, 3 % de una pasada completa) → **~1,7×** menos inferencias |
+| **Filtro previo de clips sin persona** (implementado, `RF_FACE_GATE`) | de 54 clips, **28 tenían cara** (52 %); **48 % sin nadie**. Coste medido: 0,76 s por clip | **1,9×** menos inferencias; los cruces de línea se siguen calculando (no se salta el clip) |
 
 Combinación realista: filtro previo (1,7×) × `face_every=5` (2,5×) × tracker (1,3×) ≈ **5,5×**,
 con acierto de identidad ~0,92 y 8 % de pasos perdidos. Aún por debajo del 6,3× y del criterio
 de identidad; lo que falta es capacidad o menos clips.
+
+### 6.11 Decisión adoptada (2026-12-02)
+
+1. **Gate de caras ON** (`RF_FACE_GATE=1`, 3 muestras a 640): 1,9× de ahorro con pérdida
+   nula de cruces. Reversible por `.env`.
+2. **`RF_FACE_EVERY=5`** (0,42 s entre inferencias a 12 fps): 2,5× menos inferencias, con
+   acierto de identidad 0,92 y 8 % de pasos perdidos medidos en banco.
+3. Combinado: 15,8 inf/s → **~3,3 inf/s** frente a 2,5 de capacidad: en hora punta puede
+   formarse una cola pequeña. Si se observa que crece, subir a `RF_FACE_EVERY=8` (2,1 inf/s,
+   identidad 0,88) sin tocar código.
+4. El tracker y las ventanas por calidad **no** se activan: no aportan con pasos cortos.
+5. El stream en directo (F3) queda descartado: no mejora el balance calidad/coste medido.
+
+Variables de entorno involucradas (no se versionan; se fijan en `.env` de cada instancia):
+
+```
+RF_FACE_EVERY=5
+RF_FACE_GATE=1
+RF_FACE_GATE_DET_SIZE=640
+RF_FACE_GATE_SAMPLES=3
+```
 
 ### 6.5 Pendiente para cerrar F3/F4
 

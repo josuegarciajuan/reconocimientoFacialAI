@@ -304,6 +304,41 @@ def _detect_faces(frame, cfg: Config) -> list:
     return analyze(frame, det_size=full, min_score=cfg.capture_min_det_score)
 
 
+def _gate_hay_cara(cap, cfg: Config, frame_ini: int, frame_fin: int | None) -> bool:
+    """Filtro previo: ¿hay alguna cara en una muestra de frames del clip?
+
+    Mira `cfg.face_gate_samples` frames repartidos (20/50/80 % del rango) con el detector
+    a `cfg.face_gate_det_size` (640). Coste medido ~0,8 s por clip frente a ~100 s de una
+    pasada completa a 1280 con `face_every=2`. Si devuelve False, el clip sigue procesándose
+    para CRUCES de línea (baratos) pero se salta la inferencia de caras.
+    """
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    ini = int(frame_ini or 0)
+    fin = int(frame_fin) if frame_fin is not None else total
+    n = max(1, int(cfg.face_gate_samples))
+    posiciones = [ini + int((fin - ini) * (k + 1) / (n + 1)) for k in range(n)]
+    posiciones = [p for p in posiciones if p >= 0 and (not total or p < total)]
+    if not posiciones:
+        return True          # sin información: no se descarta nada
+    ahorro_pos = cap.get(cv2.CAP_PROP_POS_FRAMES)
+    try:
+        for pos in posiciones:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            if analyze(frame, det_size=(int(cfg.face_gate_det_size),
+                                        int(cfg.face_gate_det_size)),
+                       min_score=cfg.capture_min_det_score):
+                return True
+        return False
+    finally:
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(ahorro_pos or ini))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
                   cfg: Config, face_every: int, lineas: list | None = None,
                   efectos: bool = True, eventos: list | None = None,
@@ -332,6 +367,11 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return 0
+
+    # Gate de caras (opt-in): si el clip no tiene ninguna cara, se evita la inferencia.
+    gate_sin_cara = False
+    if getattr(cfg, "face_gate", False):
+        gate_sin_cara = not _gate_hay_cara(cap, cfg, frame_ini, frame_fin)
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 10.0
     # Rango de frames opcional (troceado distribuido): el índice es ABSOLUTO en el
@@ -370,8 +410,8 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
                         pass
                 cruces += 1
 
-        # caras (muestreo para no saturar CPU)
-        if frame_idx % face_every == 0:
+        # caras (muestreo para no saturar CPU). El gate puede saltarse toda esta parte.
+        if not gate_sin_cara and frame_idx % face_every == 0:
             faces = _detect_faces(frame, cfg)
             caras_detect += len(faces)
             for fi, f in enumerate(faces):
@@ -429,7 +469,8 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
         log_evento(ruta, local_id, "video", cam=camara_id, fichero=fichero,
                    frames=frames_leidos, caras_detect=caras_detect, caras_guard=caras_guard,
                    caras_borroso=caras_borroso, caras_dedup=caras_dedup,
-                   cuerpos=cuerpos, cruces=cruces)
+                   cuerpos=cuerpos, cruces=cruces,
+                   gate=("sin_cara" if gate_sin_cara else "con_cara"))
     elif resumen is not None:
         # Modo pool: la casa aplicará borrado, marker, cruces y embudo con estos datos.
         resumen.update({
@@ -437,12 +478,14 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
             "frames": frames_leidos,
             "frame_ini": frame_idx - frames_leidos, "frame_fin": frame_idx,
             "cruces": len(eventos or []),
+            "gate": "sin_cara" if gate_sin_cara else "con_cara",
             "caras_detect": caras_detect, "caras_guard": caras_guard,
             "caras_borroso": caras_borroso, "caras_dedup": caras_dedup,
             "cuerpos": cuerpos,
         })
 
     print(f"procesa_video {local_id}/{camara_id} {fichero}: {frames_leidos} frames, {cruces} cruces, "
+          f"gate={'sin_cara' if gate_sin_cara else 'con_cara'}, "
           f"{caras_detect} caras detectadas, {caras_guard} guardadas "
           f"({caras_borroso} borrosas, {caras_dedup} dedup), {cuerpos} cuerpos-sin-cara", flush=True)
     return frames_leidos
