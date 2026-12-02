@@ -1,0 +1,56 @@
+"""Tests de la evaluación de salud del stream."""
+from __future__ import annotations
+
+from motor.core.stream_health import evaluate
+
+
+def _status(**kw):
+    base = {
+        "elapsed_s": 300.0,
+        "spool": {"usage_pct": 0.0, "oldest_pending_s": 0.0},
+        "broker": {"saturated": False},
+        "cameras": [{"camera_id": "17", "frames": 100, "error": ""}],
+    }
+    base.update(kw)
+    return base
+
+
+def test_ok():
+    assert evaluate(_status())["state"] == "ok"
+
+
+def test_spool_degraded_and_critical():
+    assert evaluate(_status(spool={"usage_pct": 86, "oldest_pending_s": 0}))["state"] == "degraded"
+    assert evaluate(_status(spool={"usage_pct": 96, "oldest_pending_s": 0}))["state"] == "critical"
+
+
+def test_pending_age():
+    assert evaluate(_status(spool={"usage_pct": 0, "oldest_pending_s": 70}))["state"] == "degraded"
+    assert evaluate(_status(spool={"usage_pct": 0, "oldest_pending_s": 130}))["state"] == "critical"
+
+
+def test_broker_saturated_is_degraded():
+    assert evaluate(_status(broker={"saturated": True}))["state"] == "degraded"
+
+
+def test_no_cameras_is_critical_after_warmup():
+    assert evaluate(_status(cameras=[]))["state"] == "critical"
+    assert evaluate(_status(cameras=[], elapsed_s=10))["state"] == "ok"
+
+
+def test_all_cameras_error_is_critical():
+    cams = [{"camera_id": "17", "frames": 0, "error": "boom"},
+            {"camera_id": "24", "frames": 0, "error": "boom"}]
+    assert evaluate(_status(cameras=cams))["state"] == "critical"
+
+
+def test_one_camera_error_is_degraded():
+    cams = [{"camera_id": "17", "frames": 100, "error": ""},
+            {"camera_id": "24", "frames": 0, "error": "boom"}]
+    assert evaluate(_status(cameras=cams))["state"] == "degraded"
+
+
+def test_no_frames_after_warmup_is_critical():
+    cams = [{"camera_id": "17", "frames": 0, "error": ""}]
+    assert evaluate(_status(cameras=cams))["state"] == "critical"
+    assert evaluate(_status(cameras=cams, elapsed_s=5))["state"] == "ok"

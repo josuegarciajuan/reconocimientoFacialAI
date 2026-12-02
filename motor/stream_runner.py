@@ -42,6 +42,7 @@ from motor.core.evidence_spool import EvidenceSpool, NullSpool
 from motor.core.inference_broker import CandidateBroker
 from motor.core.pipeline_contracts import FrameCandidate, new_run_generation
 from motor.core.stream_buffer import StreamRingBuffer
+from motor.core.stream_health import evaluate as evaluate_health
 from motor.evidence_clip_writer import ClipWriter
 from motor.stream_camera_worker import CameraWorker
 from motor.stream_service import StreamSupervisor
@@ -310,7 +311,7 @@ class StreamRunner:
                 "error": rt.error,
             })
         spool_stats = self.spool.stats()
-        return {
+        status = {
             "mode": self.mode,
             "generation": self.generation,
             "instance": self.instance,
@@ -332,6 +333,8 @@ class StreamRunner:
             },
             "ts": time.time(),
         }
+        status["health"] = evaluate_health(status)
+        return status
 
 
 def write_status(path: str, status: dict) -> None:
@@ -365,6 +368,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--status-file", default=os.path.join(PROYECTO, "motor/logs/stream_status.json"))
     ap.add_argument("--status-every", type=float, default=15.0)
     ap.add_argument("--status", action="store_true", help="imprime el último estado y sale")
+    ap.add_argument("--no-abort", action="store_true",
+                    help="no detenerse aunque la salud sea crítica (solo authority)")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -400,7 +405,13 @@ def main(argv: list[str] | None = None) -> int:
     def _status_loop():
         while not stop.is_set():
             try:
-                write_status(args.status_file, runner.status())
+                st = runner.status()
+                write_status(args.status_file, st)
+                if (args.mode == "authority" and not args.no_abort
+                        and st["health"]["state"] == "critical"):
+                    print("[stream] salud crítica, deteniendo: "
+                          + "; ".join(st["health"]["reasons"]), file=sys.stderr)
+                    stop.set()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
             stop.wait(max(1.0, args.status_every))
