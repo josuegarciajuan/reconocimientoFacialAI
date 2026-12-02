@@ -117,7 +117,8 @@ PREV_FILE="${MODE_FILE}.rf-prev"
 # rf-live NO va aquí: el "En Directo" debe seguir visible durante y después del
 # reset. rf-reprocesa es un oneshot de larga duración: se para aparte.
 SERVICIOS=(rf-capturador rf-detector rf-clasificador rf-conciliador \
-           rf-vinculador rf-alarmador rf-photo rf-panel-control rf-pipeline)
+           rf-vinculador rf-alarmador rf-photo rf-panel-control rf-pipeline \
+           rf-stream)
 STOP_EXTRA=(rf-reprocesa)
 LIVE_SERVICE=rf-live
 
@@ -134,6 +135,12 @@ RUTAS_BORRAR=(
   # borran con el resto de vídeos.
   "motor/jobs"
   "motor/artifacts"
+  # Pipeline de stream (2026-12-02): clips de evidencia, spool durable y el
+  # índice de revisión deduplicado. Son datos derivados de identidad y deben
+  # vaciarse en un reset a cero; si no, arrastran caras y tarjetas previas.
+  "motor/stream_clips"
+  "motor/stream_spool"
+  "motor/revision_index"
   # `motor/caras` entero (no solo el local): contiene lotes de crops y metadatos
   # de caras en directorios OCULTOS (.batch_<local>_<cam>_<hash>/, .faces_*.json)
   # que un borrado por-local dejaba atrás. Se recrea `motor/caras/1` después.
