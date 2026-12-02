@@ -176,3 +176,23 @@ def test_cache_path_y_roundtrip(tmp_path, clip):
     data = load_cache(str(tmp_path / "c.json"))
     assert data["0"][0][1] == 0.9
     assert load_cache(str(tmp_path / "nope.json")) is None
+
+
+def test_decimacion_igualando_fps_del_motor(clip):
+    from motor.scripts.stream_bench.bench import clip_fps, decim_for, read_frames
+
+    fps = clip_fps(clip)
+    total = len(list(read_frames(clip)))
+    decim = decim_for(clip, fps / 2)
+    assert decim >= 2
+    subset = list(read_frames(clip, decim=decim))
+    assert len(subset) <= total
+    assert all(i % decim == 0 for i, _ts, _f in subset)
+
+
+def test_cache_path_incluye_decim(tmp_path):
+    from motor.scripts.stream_bench.bench import cache_path
+
+    p1 = cache_path("/tmp/a.mp4", 1280, 200, 1)
+    p2 = cache_path("/tmp/a.mp4", 1280, 200, 2)
+    assert p1 != p2 and p2.endswith("_d2.json")

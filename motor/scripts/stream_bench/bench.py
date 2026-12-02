@@ -108,7 +108,13 @@ class IdxFrame(np.ndarray):
         return np.asarray(out_arr)
 
 
-def read_frames(clip_path: str):
+def read_frames(clip_path: str, decim: int = 1):
+    """Itera (idx, ts, frame). `decim>1` descarta frames para igualar el fps del motor.
+
+    El motor graba a ~12 fps aunque la cámara emita a 25. Medir con los frames del motor
+    es lo que hace comparables las políticas (`face_every=N` es N frames DEL MOTOR).
+    El índice devuelto es el del frame ORIGINAL, para casar con la caché de detecciones.
+    """
     cap = cv2.VideoCapture(clip_path)
     if not cap.isOpened():
         raise SystemExit(f"no se puede abrir {clip_path}")
@@ -118,7 +124,8 @@ def read_frames(clip_path: str):
         ok, frame = cap.read()
         if not ok:
             break
-        yield i, i / fps, IdxFrame(frame, i, i / fps)
+        if decim <= 1 or i % decim == 0:
+            yield i, i / fps, IdxFrame(frame, i, i / fps)
         i += 1
     cap.release()
 
@@ -150,11 +157,12 @@ class CachedDetector:
 
 
 def build_detection_cache(clip_path: str, det_size: int = 1280,
-                          detector=None, sharp_ref: float = 200.0) -> dict:
+                          detector=None, sharp_ref: float = 200.0,
+                          decim: int = 1) -> dict:
     """Una pasada de inferencia por frame; guarda cajas y calidad para el replay."""
     det = detector or RealDetector(det_size=det_size, sharp_ref=sharp_ref)
     entries = {}
-    for i, ts, frame in read_frames(clip_path):
+    for i, ts, frame in read_frames(clip_path, decim=decim):
         dets = det(frame)
         if dets:
             entries[str(i)] = [[[float(v) for v in d[0]], float(d[1]),
@@ -202,7 +210,7 @@ class RealDetector:
 # --------------------------------------------------------------------------- referencia
 def build_reference(clip_path: str, gap_s: float = 1.0, detector=None,
                     cache: dict | None = None, sharp_ref: float = 200.0,
-                    **det_kw) -> ClipReference:
+                    decim: int = 1, **det_kw) -> ClipReference:
     """Verdad automática: `detector` en TODOS los frames agrupado en pases.
 
     La calidad de cada cara se mide SIEMPRE con `_face_quality` sobre el frame elegido, no
@@ -219,7 +227,7 @@ def build_reference(clip_path: str, gap_s: float = 1.0, detector=None,
     boxes: dict[int, list] = {}
     last_face_frame = -10 ** 9
     gap_frames = max(1, int(gap_s * 10))
-    for i, _ts, frame in read_frames(clip_path):
+    for i, _ts, frame in read_frames(clip_path, decim=decim):
         frames_n += 1
         h, w = frame.shape[:2]
         if frames_n == 1:
@@ -293,7 +301,7 @@ def make_strategy(name: str, fps: float, env: dict | None = None):
 def replay(clip_path: str, ref: ClipReference, strategy_name: str,
            cheap_det_size: int = 640, sharp_ref: float = 200.0,
            detector=None, cheap_detector=None, cache: dict | None = None,
-           cheap_cache: dict | None = None) -> dict:
+           cheap_cache: dict | None = None, decim: int = 1) -> dict:
     """Ejecuta UNA estrategia sobre el clip y la compara con la referencia."""
     if detector is None and cache is not None:
         detector = CachedDetector(cache, 1280)
@@ -307,7 +315,7 @@ def replay(clip_path: str, ref: ClipReference, strategy_name: str,
     all_frames = 0
     t0 = time.time()
     ref_boxes = ref.boxes
-    for i, ts, frame in read_frames(clip_path):
+    for i, ts, frame in read_frames(clip_path, decim=decim):
         all_frames += 1
         res = strategy.step(frame, ts, det, cheap_detect=cheap)
         truth_boxes = ref_boxes.get(i) or []
@@ -344,10 +352,26 @@ def replay(clip_path: str, ref: ClipReference, strategy_name: str,
 
 
 
-def cache_path(clip_path: str, det_size: int = 1280, sharp_ref: float = 200.0) -> str:
+def clip_fps(clip_path: str) -> float:
+    cap = cv2.VideoCapture(clip_path)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 12.0)
+    cap.release()
+    return fps
+
+
+def decim_for(clip_path: str, fps_target: float = 12.0) -> int:
+    """Factor de decimación para llevar el clip al fps del motor (0/None = sin decimar)."""
+    if not fps_target or fps_target <= 0:
+        return 1
+    return max(1, int(round(clip_fps(clip_path) / float(fps_target))))
+
+
+def cache_path(clip_path: str, det_size: int = 1280, sharp_ref: float = 200.0,
+               decim: int = 1) -> str:
     stem = os.path.splitext(os.path.basename(clip_path))[0]
     d = os.path.join(os.path.dirname(os.path.abspath(clip_path)), ".detcache")
-    return os.path.join(d, f"{stem}_det{int(det_size)}_q{int(sharp_ref)}.json")
+    suf = f"_d{int(decim)}" if decim and decim > 1 else ""
+    return os.path.join(d, f"{stem}_det{int(det_size)}_q{int(sharp_ref)}{suf}.json")
 
 
 def load_cache(path: str) -> dict | None:
@@ -432,6 +456,8 @@ def main() -> int:
     ap.add_argument("--det-size", type=int, default=1280)
     ap.add_argument("--sharp-ref", type=float, default=200.0)
     ap.add_argument("--cheap-det-size", type=int, default=640)
+    ap.add_argument("--fps-target", type=float, default=12.0,
+                    help="fps objetivo (el motor graba a ~12); 0 = frames originales")
     ap.add_argument("--no-cache", action="store_true",
                     help="no usar caché de detecciones (recalcula; lento)")
     args = ap.parse_args()
@@ -446,17 +472,18 @@ def main() -> int:
     clips = _manifest_clips(args.manifest)
     results = {"clips": [], "replays": []}
 
-    def _cache_for(clip: str, size: int) -> dict | None:
+    def _cache_for(clip: str, size: int, decim: int = 1) -> dict | None:
         if args.no_cache:
             return None
-        path = cache_path(clip, size, args.sharp_ref)
+        path = cache_path(clip, size, args.sharp_ref, decim)
         data = load_cache(path)
         if data is not None:
             print(f"  caché det@{size}: {os.path.basename(path)}")
             return data
         t0 = time.time()
         print(f"  cacheando det@{size} de {os.path.basename(clip)}…", flush=True)
-        data = build_detection_cache(clip, det_size=size, sharp_ref=args.sharp_ref)
+        data = build_detection_cache(clip, det_size=size, sharp_ref=args.sharp_ref,
+                                     decim=decim)
         save_cache(path, os.path.basename(clip), data, size)
         print(f"  caché det@{size} lista en {time.time() - t0:.0f}s "
               f"({len(data)} frames con cara)", flush=True)
@@ -468,9 +495,12 @@ def main() -> int:
             os.path.dirname(os.path.abspath(args.manifest)), "reference.json")
         refs = {}
         for clip in clips:
-            cache = _cache_for(clip, args.det_size)
+            decim = decim_for(clip, args.fps_target)
+            if decim > 1:
+                print(f"  decimando 1/{decim} para igualar {args.fps_target:.0f} fps")
+            cache = _cache_for(clip, args.det_size, decim)
             ref = build_reference(clip, gap_s=args.gap_s, det_size=args.det_size,
-                                  sharp_ref=args.sharp_ref, cache=cache)
+                                  sharp_ref=args.sharp_ref, cache=cache, decim=decim)
             refs[ref.clip] = ref
             print(f"  {ref.clip}: {len(ref.passes)} pasos, {ref.frames} frames")
         payload = {"clips": [r.as_dict() for r in refs.values()]}
@@ -493,11 +523,14 @@ def main() -> int:
         if not ref.boxes:
             print(f"{os.path.basename(clip)}: referencia sin cajas (¿antigua?); se omite")
             continue
-        cache = _cache_for(clip, args.det_size) if not args.no_cache else None
-        cheap_cache = _cache_for(clip, args.cheap_det_size) if needs_cheap else None
+        decim = decim_for(clip, args.fps_target)
+        cache = _cache_for(clip, args.det_size, decim) if not args.no_cache else None
+        cheap_cache = (_cache_for(clip, args.cheap_det_size, decim)
+                       if needs_cheap else None)
         for name in strategies:
             r = replay(clip, ref, name, sharp_ref=args.sharp_ref, cache=cache,
-                       cheap_cache=cheap_cache, cheap_det_size=args.cheap_det_size)
+                       cheap_cache=cheap_cache, cheap_det_size=args.cheap_det_size,
+                       decim=decim)
             results["replays"].append(r)
             print(f"{os.path.basename(clip):32s} {name:8s} "
                   f"recall={r['recall_paso']:.2f} cal={r['calidad_relativa_mediana']:.2f} "
