@@ -123,6 +123,29 @@ def test_multiple_buckets_emit_multiple_candidates():
     assert len(buckets) == 3
 
 
+def test_long_event_is_closed_and_reopened():
+    clock = Clock()
+    buf = StreamRingBuffer(max_seconds=600, max_bytes=10_000_000)
+    sel = CandidateSelector(SelectorConfig(bucket_ms=500))
+    motion = FakeMotion()
+    emitted, closed = [], []
+    w = CameraWorker(
+        local_id=1, camera_id="17", buffer=buf, selector=sel,
+        on_candidate=emitted.append, on_event_closed=closed.append,
+        motion_detector=motion,
+        encoder=lambda f: b"j" * 100,
+        clock=clock, resize=lambda f: f, quality_fn=lambda f: 0.0,
+        max_event_s=10.0,
+    )
+    motion.feed = True
+    w.process_frame("f")          # abre evento
+    clock.advance(11)
+    w.process_frame("f")          # cierra el anterior y abre uno nuevo
+    assert len(closed) == 1
+    assert w.event_open is True
+    assert closed[0]["event_id"] != w.event_id
+
+
 def test_run_requires_url():
     clock = Clock()
     w, *_ = _worker(clock)

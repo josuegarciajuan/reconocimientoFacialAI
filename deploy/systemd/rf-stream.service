@@ -24,7 +24,7 @@ Nice=10
 CPUAffinity=2-7
 # Dos modelos (640 y 1280) residentes: ~3 GB. 2G forzaba swap y ralentizaba
 # la carga en frío hasta minutos.
-MemoryMax=6G
+MemoryMax=8G
 
 [Install]
 WantedBy=multi-user.target
