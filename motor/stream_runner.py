@@ -168,6 +168,8 @@ class StreamRunner:
         inference: bool = False,
         det_size_low: int = 640,
         inference_workers: int = 2,
+        warmup_s: float = 240.0,
+        prewarm: bool = True,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
@@ -179,6 +181,10 @@ class StreamRunner:
         self.buffer_max_mb = int(buffer_max_mb)
         self.det_size_low = int(det_size_low)
         self.inference_workers = max(1, int(inference_workers))
+        # Ventana de calentamiento: durante N segundos no se penaliza la cola
+        # (la primera inferencia puede tardar en cargar el modelo en frío).
+        self.warmup_s = float(warmup_s)
+        self.prewarm = bool(prewarm)
 
         if mode == "authority":
             check = legacy_check or legacy_running
@@ -303,6 +309,32 @@ class StreamRunner:
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
         )
+        self._prewarm_inference(cfg)
+
+    def _prewarm_inference(self, cfg) -> None:
+        """Carga el modelo ANTES de arrancar las cámaras.
+
+        Sin esto, con la galería vacía la primera inferencia compite con la
+        decodificación de N streams y la carga en frío puede tardar minutos:
+        la cola crece, el watchdog la ve crítica y detiene el runner. Constructor
+        único y en serie evita además dos inicializaciones concurrentes.
+        """
+        if not self.prewarm:
+            return
+        try:
+            import numpy as np
+
+            from motor.core.model import analyze
+
+            blank = np.zeros((160, 120, 3), dtype=np.uint8)
+            analyze(blank, det_size=(self.det_size_low, self.det_size_low),
+                    min_score=0.9)
+            high = int(getattr(cfg, "det_size", 0) or 0)
+            if high and high != self.det_size_low:
+                analyze(blank, det_size=(high, high), min_score=0.9)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[stream] aviso: precalentado de modelo falló: {exc}",
+                  file=sys.stderr)
 
     # -- callbacks ------------------------------------------------------
 
@@ -405,7 +437,7 @@ class StreamRunner:
             },
             "ts": time.time(),
         }
-        status["health"] = evaluate_health(status)
+        status["health"] = evaluate_health(status, warmup_s=self.warmup_s)
         return status
 
 

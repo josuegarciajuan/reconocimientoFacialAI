@@ -27,6 +27,9 @@ def evaluate(
             state = level
         reasons.append(reason)
 
+    elapsed = float(status.get("elapsed_s") or 0.0)
+    warming = elapsed < float(warmup_s)
+
     spool = status.get("spool") or {}
     pct = float(spool.get("usage_pct") or 0.0)
     if pct >= spool_critical_pct:
@@ -34,23 +37,25 @@ def evaluate(
     elif pct >= spool_degraded_pct:
         mark("degraded", f"spool al {pct:.0f}%")
 
+    # Durante el arranque la cola puede crecer mientras se carga el modelo en
+    # frío (arranque con la galería vacía): no se penaliza la antigüedad hasta
+    # pasar la ventana de calentamiento.
     oldest = float(spool.get("oldest_pending_s") or 0.0)
-    if oldest >= pending_critical_s:
-        mark("critical", f"evento pendiente {oldest:.0f}s")
-    elif oldest >= pending_degraded_s:
-        mark("degraded", f"evento pendiente {oldest:.0f}s")
+    if not warming:
+        if oldest >= pending_critical_s:
+            mark("critical", f"evento pendiente {oldest:.0f}s")
+        elif oldest >= pending_degraded_s:
+            mark("degraded", f"evento pendiente {oldest:.0f}s")
 
     broker = status.get("broker") or {}
     if broker.get("saturated"):
         mark("degraded", "cola de inferencia saturada")
     broker_oldest = float(broker.get("oldest_pending_s") or 0.0)
-    if broker_oldest >= pending_critical_s:
-        mark("critical", f"inferencia atrasada {broker_oldest:.0f}s")
-    elif broker_oldest >= pending_degraded_s:
-        mark("degraded", f"inferencia atrasada {broker_oldest:.0f}s")
-
-    elapsed = float(status.get("elapsed_s") or 0.0)
-    warming = elapsed < float(warmup_s)
+    if not warming:
+        if broker_oldest >= pending_critical_s:
+            mark("critical", f"inferencia atrasada {broker_oldest:.0f}s")
+        elif broker_oldest >= pending_degraded_s:
+            mark("degraded", f"inferencia atrasada {broker_oldest:.0f}s")
 
     cameras = status.get("cameras") or []
     if not cameras:

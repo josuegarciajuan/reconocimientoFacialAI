@@ -2,6 +2,9 @@
 Description=RF Stream — captura y analisis en directo (shadow por defecto)
 After=network.target mysql.service
 Wants=mysql.service
+# Tope de reintentos por ventana para no entrar en bucle ante un fallo real.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -11,12 +14,17 @@ EnvironmentFile=-/root/reconocimientoFacial/.env
 Environment=PYTHONPATH=/root/reconocimientoFacial
 Environment=RF_STREAM_MODE=shadow
 ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --status-file /root/reconocimientoFacial/motor/logs/stream_status.json
-Restart=on-failure
-RestartSec=5
+# Se reinicia también si el watchdog detiene el proceso por salud crítica
+# (sale con 0), pero con límite de intentos para no entrar en bucle si el
+# problema es persistente (p. ej. todas las cámaras caídas).
+Restart=always
+RestartSec=15
 User=root
 Nice=10
 CPUAffinity=2-7
-MemoryMax=2G
+# Dos modelos (640 y 1280) residentes: ~3 GB. 2G forzaba swap y ralentizaba
+# la carga en frío hasta minutos.
+MemoryMax=6G
 
 [Install]
 WantedBy=multi-user.target
