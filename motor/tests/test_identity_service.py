@@ -244,3 +244,80 @@ def test_stats_shape():
               "reinforce_skipped", "deferred", "discarded",
               "discard_reasons", "sessions_active"):
         assert k in st
+
+
+# -- anti-duplicados: caras pequeñas (2026-12-03) ---------------------------
+
+def test_small_face_with_secure_candidate_does_not_create_identity():
+    """Cara < match_min_side pero con match SEGURO: nunca identidad nueva.
+
+    Era la causa medida del 93 % de los duplicados: la guarda de tamaño
+    impedía el match y el provisional creaba otra identidad.
+    """
+    store = FakeStore({"P1": [_unit(1, 0, 0)]})
+    svc = _service(store=store, cfg=_cfg(identity_min_face_side=30.0))
+    d = svc.decide(_obs(_unit(1, 0, 0.01), side=30.0), local_id=1, camera_id="21")
+    assert d.action == DEFER
+    assert d.reason == "small_face_existing"
+    assert svc.stats()["provisional_created"] == 0
+    assert svc.stats()["small_face_blocked"] == 1
+    # Aunque lleguen más observaciones pequeñas de la misma pista, no nace nada.
+    for _ in range(3):
+        svc.decide(_obs(_unit(1, 0.01, 0), side=30.0), local_id=1, camera_id="21",
+                   session_key="1:21:7")
+    assert svc.close("1:21:7") == []
+    assert svc.stats()["provisional_created"] == 0
+
+
+def test_small_face_with_only_uncertain_candidate_keeps_session():
+    """Sin evidencia segura no se bloquea: la sesión sigue acumulando."""
+    store = FakeStore({"P1": [_unit(1, 0, 0)]})
+    svc = _service(store=store, cfg=_cfg(identity_min_face_side=30.0))
+    # 0.45 contra P1: dentro de la banda de match pero por debajo de secure.
+    obs = _obs(_unit(1, 2.0, 0), side=30.0)
+    d = svc.decide(obs, local_id=1, camera_id="21")
+    assert d.action == DEFER
+    assert d.reason != "small_face_existing"
+    assert svc.stats()["small_face_blocked"] == 0
+
+
+def test_excellent_sharpness_needs_big_enough_face():
+    """El atajo de 'una observación excelente' exige cara >= match_min_side.
+
+    Con caras de 30 px la nitidez no discrimina (medido en producción: mínimo
+    62 y mediana 2206 frente a umbrales 25/60) y creaba identidad con una sola
+    foto.
+    """
+    svc = _service(cfg=_cfg(identity_min_face_side=30.0))
+    d = svc.decide(_obs(_unit(0, 1, 0), sharpness=90.0, side=30.0),
+                   local_id=1, camera_id="17")
+    assert d.action == DEFER
+    assert svc.stats()["provisional_created"] == 0
+    # La misma nitidez con una cara grande sí basta (comportamiento previo).
+    svc2 = _service()
+    d2 = svc2.decide(_obs(_unit(0, 1, 0), sharpness=90.0, side=100.0),
+                     local_id=1, camera_id="17")
+    assert d2.action == PROVISIONAL
+
+
+def test_sharpness_norm_used_for_excellence():
+    svc = _service()
+    obs = Observation(embedding=_unit(0, 1, 0), sharpness=90.0,
+                      sharpness_norm=10.0, face_side=100.0, ts=1000.0)
+    d = svc.decide(obs, local_id=1, camera_id="17")
+    assert d.action == DEFER
+
+
+def test_blocked_session_ready_is_false():
+    store = FakeStore({"P1": [_unit(1, 0, 0)]})
+    svc = _service(store=store, cfg=_cfg(identity_min_face_side=30.0))
+    key = "1:21:9"
+    # 1ª: abre sesión (score en banda, no seguro).
+    svc.decide(_obs(_unit(1, 2.0, 0), side=30.0), local_id=1, camera_id="21",
+               session_key=key)
+    assert svc._sessions.get(key)
+    # 2ª: la misma pista ve un match seguro -> sesión bloqueada.
+    svc.decide(_obs(_unit(1, 0, 0), side=30.0), local_id=1, camera_id="21",
+               session_key=key)
+    assert all(s.blocked for s in svc._sessions.get(key, []))
+    assert not any(s.ready(svc.cfg) for s in svc._sessions.get(key, []))

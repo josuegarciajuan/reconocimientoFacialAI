@@ -35,6 +35,9 @@ from motor.core.identity_service import (
 # Antigüedad máxima (en frames) de una pista para seguir asociando caras.
 TRACK_MAX_AGE = 30
 
+# Raíz del proyecto (no se importa de `stream_runner` para evitar el ciclo).
+PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
 # Listas paralelas por encoding que el store mantiene alineadas (store._FACE_KEYS).
 _FACE_LIST_KEYS = ("encodings", "quality", "poses", "added_at", "sources", "sil")
 
@@ -62,11 +65,11 @@ def _unit(embedding) -> np.ndarray:
 
 
 def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
-                 bootstrap: bool = False) -> tuple[bool, str]:
+                 bootstrap: bool = False, secure: bool = False) -> tuple[bool, str]:
     """¿Debe este embedding entrar en la galería de `person`?
 
     Guardas (en orden), devolviendo la razón de rechazo:
-      - "small"    : cara por debajo de `identity_gallery_min_side`.
+      - "small"    : cara por debajo del lado mínimo de admisión.
       - "blur"     : nitidez por debajo de `identity_min_sharpness`.
       - "dup"      : casi idéntica (cos > `identity_dup_cosine`) a una ya guardada.
       - "low_cos"  : no alcanza `admission_cosine` contra la propia persona.
@@ -74,14 +77,24 @@ def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
       - "capped"   : la persona alcanzó `identity_max_encodings`; el llamador
                      debe SUSTITUIR el encoding de menor calidad (no descartar).
       - "ok"       : admisible.
+
+    `secure=True` (la observación hizo un match SEGURO) baja el lado mínimo de
+    admisión a `identity_match_min_side`: una cara de 40-55 px bien identificada
+    es una plantilla útil. Sin esto la galería no aprende poses nuevas y la
+    mayoría de personas se queda con un único encoding (medido en producción:
+    149 de 162), lo que degrada el centroide y multiplica los fallos de match.
     """
     # El lado mínimo de ADMISIÓN solo protege las identidades que ya existen.
     # En el alta (bootstrap) se usa el suelo de existencia (`identity_min_face_side`):
     # si una cara de 40-55 px creara una identidad SIN ningún encoding, la
     # galería no la vería en la siguiente observación y se crearía otra
     # identidad: justo el duplicado que esta guarda debe evitar.
-    min_side = (cfg.identity_min_face_side if bootstrap
-                else cfg.identity_gallery_min_side)
+    if bootstrap:
+        min_side = cfg.identity_min_face_side
+    elif secure and bool(getattr(cfg, "identity_secure_admission", True)):
+        min_side = cfg.identity_match_min_side
+    else:
+        min_side = cfg.identity_gallery_min_side
     if float(face_side) < float(min_side):
         return False, "small"
     if float(sharpness) < float(cfg.identity_min_sharpness):
@@ -308,8 +321,8 @@ class InferenceWorker:
         self.admitted = 0
         self.admission_skipped = 0
         self.admission_reasons: dict[str, int] = {}
-        # Tracks por cámara: lista de (tid, bbox, last_frame_idx).
-        self._tracks: dict[str, list[tuple[int, tuple, int]]] = {}
+        # Tracks por cámara: lista de (tid, bbox, last_frame_idx, last_ts).
+        self._tracks: dict[str, list[tuple[int, tuple, int, float]]] = {}
         self._next_tid = 0
 
     # -- una unidad -----------------------------------------------------
@@ -374,27 +387,76 @@ class InferenceWorker:
         self._negativas[camera_id] = n
         return []
 
-    def _track_for(self, camera_id: str, bbox, frame_idx: int) -> int:
-        """Asocia la cara a una pista de esa cámara (IoU) o crea una nueva.
+    def _track_for(self, camera_id: str, bbox, frame_idx: int,
+                   ts: float | None = None) -> int:
+        """Asocia la cara a una pista de esa cámara o crea una nueva.
 
-        Mantiene por cámara `(tid, bbox, last_frame_idx)`; solo considera pistas
-        vistas en los últimos `TRACK_MAX_AGE` frames. Devuelve el `tid`.
+        Mantiene por cámara `(tid, bbox, last_frame_idx, last_ts)`. Una pista
+        sigue viva mientras no pasen `TRACK_MAX_AGE` frames SIN procesar ni
+        `identity_track_max_age_s` segundos reales: el stream procesa frames
+        sueltos (13-60 frames de separación entre eventos), así que caducar
+        solo por índice de frame rompía la pista en cada aparición y cada
+        aparición creaba una identidad (medido: 109 de 164 con una sola foto).
+
+        Asociación: primero IoU >= `identity_track_iou`; si no, por distancia
+        de centro (<= `identity_track_center_dist` veces el lado mayor) con
+        tamaño comparable (ratio <= 2). El centro es estable aunque la caja
+        cambie de tamaño al acercarse la persona.
         """
         tracks = self._tracks.setdefault(str(camera_id), [])
-        tracks[:] = [t for t in tracks if frame_idx - t[2] <= TRACK_MAX_AGE]
+        max_age_s = float(getattr(self.cfg, "identity_track_max_age_s", 3.0) or 0.0)
+        center_dist = float(getattr(self.cfg, "identity_track_center_dist", 0.6) or 0.0)
+        if ts is None:
+            ts = self.clock()
+
+        def _alive(t) -> bool:
+            if frame_idx - t[2] <= TRACK_MAX_AGE:
+                return True
+            return bool(max_age_s > 0 and (ts - float(t[3])) <= max_age_s)
+
+        tracks[:] = [t for t in tracks if _alive(t)]
+
+        def _center(b):
+            return ((float(b[0]) + float(b[2])) / 2.0,
+                    (float(b[1]) + float(b[3])) / 2.0)
+
+        def _side(b):
+            return max(abs(float(b[2]) - float(b[0])),
+                       abs(float(b[3]) - float(b[1])))
+
         best = None
         best_iou = 0.0
+        new_side = max(1.0, _side(bbox))
+        nx, ny = _center(bbox)
         for i, t in enumerate(tracks):
             v = iou(bbox, t[1])
             if v > best_iou:
                 best_iou, best = v, i
         if best is not None and best_iou >= float(self.cfg.identity_track_iou):
             tid = tracks[best][0]
-            tracks[best] = (tid, tuple(bbox), frame_idx)
+            tracks[best] = (tid, tuple(bbox), frame_idx, ts)
             return tid
+
+        # Fallback por proximidad de centro (IoU falla al cambiar el tamaño).
+        best = None
+        best_d = 1e9
+        for i, t in enumerate(tracks):
+            side = max(new_side, _side(t[1]))
+            ratio = max(side, 1.0) / max(1.0, min(new_side, _side(t[1])))
+            if ratio > 2.0:
+                continue
+            cx, cy = _center(t[1])
+            d = ((nx - cx) ** 2 + (ny - cy) ** 2) ** 0.5
+            if d <= center_dist * side and d < best_d:
+                best_d, best = d, i
+        if best is not None:
+            tid = tracks[best][0]
+            tracks[best] = (tid, tuple(bbox), frame_idx, ts)
+            return tid
+
         tid = self._next_tid
         self._next_tid += 1
-        tracks.append((tid, tuple(bbox), frame_idx))
+        tracks.append((tid, tuple(bbox), frame_idx, ts))
         return tid
 
     def _display_crop(self, img, face, bbox):
@@ -413,12 +475,12 @@ class InferenceWorker:
         return tight
 
     def _admit(self, person, embedding, sharpness, face_side, *, bootstrap,
-               camera_id, frame_idx) -> None:
+               secure, camera_id, frame_idx) -> None:
         """Aplica la admisión a galería y cuenta el resultado."""
         try:
             ok, reason = should_admit(
                 self.store, person, embedding, sharpness, face_side, self.cfg,
-                bootstrap=bootstrap)
+                bootstrap=bootstrap, secure=secure)
         except Exception:  # noqa: BLE001 — fail-closed: no contaminar la galería
             ok, reason = False, "error"
 
@@ -448,7 +510,7 @@ class InferenceWorker:
         if embedding is None:
             return
         self.faces += 1
-        from motor.core.quality import face_sharpness
+        from motor.core.quality import face_sharpness, face_sharpness_norm
 
         bbox = getattr(face, "bbox", (0, 0, 0, 0))
         side = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]))
@@ -456,20 +518,28 @@ class InferenceWorker:
             sharpness = float(face_sharpness(img, face))
         except Exception:  # noqa: BLE001 — la nitidez nunca debe romper el flujo
             sharpness = 0.0
+        sharpness_norm = None
+        if bool(getattr(self.cfg, "identity_sharpness_normalize", True)):
+            try:
+                sharpness_norm = float(face_sharpness_norm(img, face))
+            except Exception:  # noqa: BLE001 — degradar a la nitidez nativa
+                sharpness_norm = None
 
+        ts = float(candidate.frame_ts or self.clock())
         obs = Observation(
             embedding=embedding,
             sharpness=sharpness,
             det_score=float(getattr(face, "det_score", 1.0) or 0.0),
             face_side=float(side),
             pose=None,
-            ts=float(candidate.frame_ts or self.clock()),
+            ts=ts,
             key=f"{candidate.event_id}:{candidate.frame_idx}:{idx}",
             camera_id=str(candidate.camera_id),
+            sharpness_norm=sharpness_norm,
         )
         camera_id = str(candidate.camera_id)
         frame_idx = int(candidate.frame_idx)
-        tid = self._track_for(camera_id, bbox, frame_idx)
+        tid = self._track_for(camera_id, bbox, frame_idx, ts)
         decision = self.identity.decide(
             obs, local_id=int(candidate.local_id),
             camera_id=camera_id,
@@ -512,9 +582,15 @@ class InferenceWorker:
         # plantilla de la identidad SOLO si supera las guardas de admisión
         # (tamaño/nitidez/duplicado/coseno/margen/tope). Antes cada decisión
         # reinyectaba el embedding idéntico hasta el tope de 500.
+        try:
+            secure_score = float(decision.score) >= float(
+                self.identity.secure_threshold())
+        except Exception:  # noqa: BLE001 — sin umbral no se relaja la admisión
+            secure_score = False
         self._admit(
             person, embedding, sharpness, side,
             bootstrap=(decision.action == PROVISIONAL),
+            secure=secure_score,
             camera_id=camera_id, frame_idx=frame_idx,
         )
 
@@ -522,8 +598,25 @@ class InferenceWorker:
             self.matches += 1
         elif decision.action == PROVISIONAL:
             self.provisional += 1
+            self._enqueue_consolidation(person)
         elif decision.action == REINFORCE:
             self.reinforced += 1
+
+    def _enqueue_consolidation(self, person: str) -> None:
+        """Encola la identidad provisional recién creada para consolidación.
+
+        Sin esto la cola de `motor/consolidar_nacidos.py` queda vacía (solo la
+        alimenta el clasificador clásico), el worker de consolidación no hace
+        nada (`pending=0, ops=0`) y los duplicados solo se corrigen a mano.
+        """
+        if not bool(getattr(self.cfg, "consolidation_enqueue", True)):
+            return
+        try:
+            from motor.consolidar_nacidos import enqueue
+
+            enqueue(PROYECTO, str(self.local_id), person, pose=None)
+        except Exception:  # noqa: BLE001 — la consolidación nunca rompe el flujo
+            pass
 
     # -- bucle ----------------------------------------------------------
 
