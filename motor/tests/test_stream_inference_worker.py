@@ -348,6 +348,76 @@ def test_stats_include_identity_counters(tmp_path):
     assert "reviews" not in st
 
 
+# -- identidad: tracks, calidad y foto de busto ------------------------------
+
+def test_small_face_never_matches_despite_high_gallery_score(tmp_path):
+    """Una cara < identity_match_min_side no hace match aunque el score sea 1."""
+    sink = FakeSink()
+    store = FakeStore({"P1": [_unit([1, 0, 0, 0])]})
+    cfg = _cfg(identity_match_min_side=150.0)
+    face = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100))
+    w = InferenceWorker(
+        broker=FakeBroker([_cand()]), supervisor=FakeSupervisor(),
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None, store=store, cfg=cfg, sink=sink,
+        generation="g1", local_id=1, review_root=str(tmp_path),
+        analyze_fn=lambda img: [face],
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c", encode_fn=lambda i: b"c",
+    )
+    w.process_once()
+    assert w.matches == 0
+    assert sink.calls == []            # low_quality bloquea match; queda en sesión
+    assert w.deferred == 1
+
+
+def test_two_people_same_camera_distinct_tracks_open_sessions(tmp_path):
+    """Sin solape de bbox -> pistas (y sesiones) distintas aunque el embedding sea igual."""
+    emb = _unit([0, 1, 0, 0])
+    faces = [FakeFace(emb, bbox=(0, 0, 100, 100)),
+             FakeFace(emb, bbox=(500, 500, 600, 600))]
+    broker = FakeBroker([_cand("evt:c0", 0), _cand("evt:c1", 1)])
+    w = InferenceWorker(
+        broker=broker, supervisor=FakeSupervisor(),
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None, store=FakeStore({"P1": [_unit([1, 0, 0, 0])]}),
+        cfg=_cfg(), sink=FakeSink(), generation="g1", local_id=1,
+        review_root=str(tmp_path),
+        analyze_fn=lambda img: [faces.pop(0)],
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c", encode_fn=lambda i: b"c",
+    )
+    w.process_once()
+    w.process_once()
+    assert w.stats()["identity"]["sessions_active"] == 2
+    assert w.provisional == 0
+
+
+def test_provisional_reinforce_then_match(tmp_path):
+    """Regresión: provisional -> reinforce -> match sobre la misma identidad."""
+    sink = FakeSink()
+    emb = _unit([0, 1, 0, 0])
+    faces = [
+        FakeFace(emb, bbox=(0, 0, 100, 100), det_score=0.90),
+        FakeFace(emb, bbox=(0, 0, 100, 100), det_score=0.90),
+        FakeFace(emb, bbox=(0, 0, 100, 100), det_score=0.95),
+        FakeFace(emb, bbox=(0, 0, 200, 200), det_score=0.99),
+    ]
+    broker = FakeBroker([_cand(f"evt:c{i}", i) for i in range(4)])
+    w = InferenceWorker(
+        broker=broker, supervisor=FakeSupervisor(),
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None, store=FakeStore({"P1": [_unit([1, 0, 0, 0])]}),
+        cfg=_cfg(identity_match_min_side=150.0), sink=sink,
+        generation="g1", local_id=1, review_root=str(tmp_path),
+        analyze_fn=lambda img: [faces.pop(0)],
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c", encode_fn=lambda i: b"c",
+    )
+    for _ in range(4):
+        w.process_once()
+    verdicts = [c["verdict"] for c in sink.calls]
+    assert verdicts == ["provisional", "reinforce", "match"]
+    assert len({c["person"] for c in sink.calls}) == 1
+
+
 # -- contrato del álbum -----------------------------------------------------
 
 def test_album_filename_is_parseable(tmp_path):

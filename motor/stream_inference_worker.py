@@ -15,9 +15,12 @@ testear sin RTSP ni modelos.
 """
 from __future__ import annotations
 
+import copy
 import os
 import time
 import uuid
+
+import numpy as np
 
 from motor.core.identity_service import (
     DEFER,
@@ -28,6 +31,117 @@ from motor.core.identity_service import (
     AutonomousIdentityService,
     Observation,
 )
+
+# Antigüedad máxima (en frames) de una pista para seguir asociando caras.
+TRACK_MAX_AGE = 30
+
+# Listas paralelas por encoding que el store mantiene alineadas (store._FACE_KEYS).
+_FACE_LIST_KEYS = ("encodings", "quality", "poses", "added_at", "sources", "sil")
+
+
+def iou(a, b) -> float:
+    """Intersection-over-Union de dos bboxes (x1, y1, x2, y2). Pura y acotada."""
+    ax1, ay1, ax2, ay2 = (float(v) for v in a)
+    bx1, by1, bx2, by2 = (float(v) for v in b)
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0.0 else 0.0
+
+
+def _unit(embedding) -> np.ndarray:
+    v = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    n = float(np.linalg.norm(v))
+    return v / n if n > 0 else v
+
+
+def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
+                 bootstrap: bool = False) -> tuple[bool, str]:
+    """¿Debe este embedding entrar en la galería de `person`?
+
+    Guardas (en orden), devolviendo la razón de rechazo:
+      - "small"    : cara por debajo de `identity_gallery_min_side`.
+      - "blur"     : nitidez por debajo de `identity_min_sharpness`.
+      - "dup"      : casi idéntica (cos > `identity_dup_cosine`) a una ya guardada.
+      - "low_cos"  : no alcanza `admission_cosine` contra la propia persona.
+      - "no_margin": no supera a la mejor persona externa por `admission_margin`.
+      - "capped"   : la persona alcanzó `identity_max_encodings`; el llamador
+                     debe SUSTITUIR el encoding de menor calidad (no descartar).
+      - "ok"       : admisible.
+    """
+    # El lado mínimo de ADMISIÓN solo protege las identidades que ya existen.
+    # En el alta (bootstrap) se usa el suelo de existencia (`identity_min_face_side`):
+    # si una cara de 40-55 px creara una identidad SIN ningún encoding, la
+    # galería no la vería en la siguiente observación y se crearía otra
+    # identidad: justo el duplicado que esta guarda debe evitar.
+    min_side = (cfg.identity_min_face_side if bootstrap
+                else cfg.identity_gallery_min_side)
+    if float(face_side) < float(min_side):
+        return False, "small"
+    if float(sharpness) < float(cfg.identity_min_sharpness):
+        return False, "blur"
+
+    emb = _unit(embedding)
+    encs = store.person_encodings(person) if person else None
+    best_this = 0.0
+    if encs is not None and len(encs):
+        sims = np.asarray(encs, dtype=np.float32) @ emb
+        best_this = float(np.max(sims))
+        if best_this > float(cfg.identity_dup_cosine):
+            return False, "dup"
+
+    if encs is not None and len(encs) and not bootstrap:
+        if best_this < float(cfg.admission_cosine):
+            return False, "low_cos"
+        best_other = 0.0
+        for cod in store.persons():
+            if cod == person:
+                continue
+            other = store.person_encodings(cod)
+            if other is None or len(other) == 0:
+                continue
+            sims = np.asarray(other, dtype=np.float32) @ emb
+            best_other = max(best_other, float(np.max(sims)))
+        if (best_this - best_other) < float(cfg.admission_margin):
+            return False, "no_margin"
+
+    if encs is not None and len(encs) >= int(cfg.identity_max_encodings):
+        return True, "capped"
+    return True, "ok"
+
+
+def replace_worst_encoding(store, person, embedding, sharpness,
+                           pose: str = "", source=None) -> bool:
+    """Sustituye el encoding de MENOR calidad de `person` por uno nuevo.
+
+    Se usa al alcanzar `identity_max_encodings`: mantiene el tamaño de la
+    galería acotado sin descartar la observación nueva. Si el store no expone
+    `quality`, cae al más antiguo (índice 0). Nunca lanza por listas cortas.
+    """
+    p = store.person(person) or {}
+    encs = list(p.get("encodings") or [])
+    if not encs:
+        return False
+    quals = p.get("quality") or []
+    if len(quals) == len(encs):
+        idx = min(range(len(encs)), key=lambda i: float(quals[i]))
+    else:
+        idx = 0
+    newp = copy.deepcopy(p)
+    for k in _FACE_LIST_KEYS:
+        lst = newp.get(k)
+        if isinstance(lst, list) and len(lst) > idx:
+            del lst[idx]
+    store.restore_person(person, newp)
+    store.add(person, [embedding], [sharpness], [pose], sources=[source])
+    return True
+
 
 
 def _default_decode(jpeg: bytes):
@@ -190,6 +304,13 @@ class InferenceWorker:
         self.escalated = 0
         self.low_negatives = 0
         self._negativas: dict[str, int] = {}
+        # Admisión a galería (medición).
+        self.admitted = 0
+        self.admission_skipped = 0
+        self.admission_reasons: dict[str, int] = {}
+        # Tracks por cámara: lista de (tid, bbox, last_frame_idx).
+        self._tracks: dict[str, list[tuple[int, tuple, int]]] = {}
+        self._next_tid = 0
 
     # -- una unidad -----------------------------------------------------
 
@@ -253,6 +374,75 @@ class InferenceWorker:
         self._negativas[camera_id] = n
         return []
 
+    def _track_for(self, camera_id: str, bbox, frame_idx: int) -> int:
+        """Asocia la cara a una pista de esa cámara (IoU) o crea una nueva.
+
+        Mantiene por cámara `(tid, bbox, last_frame_idx)`; solo considera pistas
+        vistas en los últimos `TRACK_MAX_AGE` frames. Devuelve el `tid`.
+        """
+        tracks = self._tracks.setdefault(str(camera_id), [])
+        tracks[:] = [t for t in tracks if frame_idx - t[2] <= TRACK_MAX_AGE]
+        best = None
+        best_iou = 0.0
+        for i, t in enumerate(tracks):
+            v = iou(bbox, t[1])
+            if v > best_iou:
+                best_iou, best = v, i
+        if best is not None and best_iou >= float(self.cfg.identity_track_iou):
+            tid = tracks[best][0]
+            tracks[best] = (tid, tuple(bbox), frame_idx)
+            return tid
+        tid = self._next_tid
+        self._next_tid += 1
+        tracks.append((tid, tuple(bbox), frame_idx))
+        return tid
+
+    def _display_crop(self, img, face, bbox):
+        """Recorte de display: busto nativo si aporta más píxeles que el tight."""
+        tight = self.crop(img, face)
+        if not getattr(self.cfg, "busto_enabled", True):
+            return tight
+        try:
+            from motor.core.superres import busto_frame
+
+            busto = busto_frame(img, bbox, self.cfg)
+            if busto is not None and getattr(busto, "size", 0) >= getattr(tight, "size", 0):
+                return busto
+        except Exception:  # noqa: BLE001 — el display nunca rompe el flujo
+            pass
+        return tight
+
+    def _admit(self, person, embedding, sharpness, face_side, *, bootstrap,
+               camera_id, frame_idx) -> None:
+        """Aplica la admisión a galería y cuenta el resultado."""
+        try:
+            ok, reason = should_admit(
+                self.store, person, embedding, sharpness, face_side, self.cfg,
+                bootstrap=bootstrap)
+        except Exception:  # noqa: BLE001 — fail-closed: no contaminar la galería
+            ok, reason = False, "error"
+
+        self.admission_reasons[reason] = self.admission_reasons.get(reason, 0) + 1
+        try:
+            self.identity.record_admission(ok, reason)
+        except Exception:  # noqa: BLE001
+            pass
+
+        if not ok:
+            self.admission_skipped += 1
+            return
+        self.admitted += 1
+        source = f"stream:{camera_id}:{frame_idx}"
+        try:
+            if reason == "capped":
+                replace_worst_encoding(self.store, person, embedding, sharpness,
+                                       source=source)
+            else:
+                self.store.add(person, [embedding], [sharpness], [None],
+                               sources=[source])
+        except Exception:  # noqa: BLE001 — la galería se reintenta en la próxima
+            pass
+
     def _handle(self, candidate, img, face, idx: int) -> None:
         embedding = getattr(face, "embedding", None)
         if embedding is None:
@@ -277,10 +467,13 @@ class InferenceWorker:
             key=f"{candidate.event_id}:{candidate.frame_idx}:{idx}",
             camera_id=str(candidate.camera_id),
         )
+        camera_id = str(candidate.camera_id)
+        frame_idx = int(candidate.frame_idx)
+        tid = self._track_for(camera_id, bbox, frame_idx)
         decision = self.identity.decide(
             obs, local_id=int(candidate.local_id),
-            camera_id=str(candidate.camera_id),
-            session_key=f"{int(candidate.local_id)}:{candidate.camera_id}",
+            camera_id=camera_id,
+            session_key=f"{int(candidate.local_id)}:{camera_id}:{tid}",
         )
 
         if decision.action == DISCARD:
@@ -296,7 +489,7 @@ class InferenceWorker:
 
         # Publicar la evidencia (un único camino para match y provisional).
         key = f"{candidate.event_id}:{candidate.frame_idx}:{idx}"
-        crop = self.encode(self.crop(img, face))
+        crop = self.encode(self._display_crop(img, face, bbox))
         status = "error"
         if self.sink is not None:
             status = self.sink.apply({
@@ -316,14 +509,14 @@ class InferenceWorker:
             return
 
         # Refuerzo de la galería: el embedding con el que se decidió pasa a ser
-        # plantilla de la identidad (match y provisional por igual).
-        try:
-            self.store.add(
-                person, [embedding], [sharpness], [decision.reason],
-                sources=[f"stream:{candidate.camera_id}:{candidate.frame_idx}"],
-            )
-        except Exception:  # noqa: BLE001 — la galería se reintenta en la próxima
-            pass
+        # plantilla de la identidad SOLO si supera las guardas de admisión
+        # (tamaño/nitidez/duplicado/coseno/margen/tope). Antes cada decisión
+        # reinyectaba el embedding idéntico hasta el tope de 500.
+        self._admit(
+            person, embedding, sharpness, side,
+            bootstrap=(decision.action == PROVISIONAL),
+            camera_id=camera_id, frame_idx=frame_idx,
+        )
 
         if decision.action == MATCH:
             self.matches += 1
@@ -354,6 +547,9 @@ class InferenceWorker:
             "high_calls": self.high_calls,
             "escalated": self.escalated,
             "low_negatives": self.low_negatives,
+            "admitted": self.admitted,
+            "admission_skipped": self.admission_skipped,
+            "admission_reasons": dict(self.admission_reasons),
             "pending": self.broker.pending(),
             "identity": self.identity.stats(),
         }
