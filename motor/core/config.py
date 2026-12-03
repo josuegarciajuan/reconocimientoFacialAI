@@ -382,9 +382,14 @@ class Config:
     identity_min_sharpness: float = 25.0      # nitidez mínima (face_sharpness)
     identity_min_face_side: float = 30.0      # lado mínimo del bbox (px originales)
     identity_min_det_score: float = 0.55      # confianza mínima del detector
-    # Coherencia entre observaciones de la MISMA sesión (misma cámara/evento):
-    # dos caras compatibles por encima de esto son la misma persona.
-    identity_session_cos: float = 0.42
+    # Coherencia entre observaciones de la MISMA sesión (misma cámara/pista):
+    # dos caras compatibles por encima de esto son la misma persona. La
+    # comparación se hace contra el CENTROIDE de la sesión, no contra una
+    # observación representante que cambia.
+    # 0.42 -> 0.55 (2026-12-03): el impostor medido en producción alcanza 0.43
+    # entre personas DISTINTAS; con 0.42 la sesión mezclaba personas. 0.55 es
+    # el mismo suelo anti-mezcla que `secure_threshold`/`cluster_confirm`.
+    identity_session_cos: float = 0.55
     identity_session_ttl_s: float = 120.0     # vida de una sesión sin actividad
     identity_session_min_obs: int = 2         # observaciones para crear identidad
     # Una sola observación EXCEPCIONAL (muy nítida) basta para alta provisional,
@@ -393,6 +398,27 @@ class Config:
     # Confirmación por tiempo: una provisional sin pareja segura deja de estar
     # "pendiente de consolidación" tras este plazo (no queda colgando nunca).
     identity_confirm_after_s: float = 900.0
+    # Scoring del camino autónomo de stream. "max" mantiene el comportamiento
+    # histórico (mejor coseno contra cualquier encoding); "centroid" puntúa
+    # contra el centroide de la galería (separación medida genuino 0.402 vs
+    # impostor 0.186 vs 0.363/0.258 del max); "blend" mezcla ambos con
+    # `face_centroid_w`. Un valor inválido degrada a "centroid".
+    identity_score_mode: str = "centroid"     # RF_IDENTITY_SCORE_MODE
+    # Tracks por cámara (IoU bbox): la clave de sesión incluye la pista, de modo
+    # que dos personas en la misma cámara no comparten sesión.
+    identity_track_iou: float = 0.3           # RF_IDENTITY_TRACK_IOU
+    # Encoding casi idéntico a uno ya guardado en la persona -> no se añade.
+    identity_dup_cosine: float = 0.97         # RF_IDENTITY_DUP_COSINE
+    # Lado mínimo de cara para GUARDAR un encoding en galería (distinto de
+    # `identity_min_face_side`, que solo decide si la cara existe).
+    identity_gallery_min_side: float = 56.0   # RF_IDENTITY_GALLERY_MIN_SIDE
+    # Por debajo de este lado la cara NUNCA hace `match` (se trata como
+    # low_quality), pero sí puede acumularse en sesión para reforzar/provisional.
+    identity_match_min_side: float = 40.0     # RF_IDENTITY_MATCH_MIN_SIDE
+    # Tope de encodings por persona para las altas del stream (independiente de
+    # `max_encodings_per_person=500` del store). Al alcanzarlo se sustituye el
+    # encoding de menor calidad en vez de descartar la observación nueva.
+    identity_max_encodings: int = 60          # RF_IDENTITY_MAX_ENCODINGS
     # Interruptor de la bandeja manual en el camino del stream (0 = apagada).
     review_enabled: bool = False              # RF_REVIEW_ENABLED
 
@@ -605,6 +631,22 @@ class Config:
             ruta, "RF_IDENTITY_EXCELLENT_SHARPNESS", cfg.identity_excellent_sharpness)
         cfg.identity_confirm_after_s = get_float(
             ruta, "RF_IDENTITY_CONFIRM_AFTER_S", cfg.identity_confirm_after_s)
+        # Scoring del stream autónomo (max|centroid|blend; inválido -> centroid).
+        identity_mode = get(
+            ruta, "RF_IDENTITY_SCORE_MODE", cfg.identity_score_mode).strip().lower()
+        cfg.identity_score_mode = (
+            identity_mode if identity_mode in ("max", "centroid", "blend")
+            else "centroid")
+        cfg.identity_track_iou = get_float(
+            ruta, "RF_IDENTITY_TRACK_IOU", cfg.identity_track_iou)
+        cfg.identity_dup_cosine = get_float(
+            ruta, "RF_IDENTITY_DUP_COSINE", cfg.identity_dup_cosine)
+        cfg.identity_gallery_min_side = get_float(
+            ruta, "RF_IDENTITY_GALLERY_MIN_SIDE", cfg.identity_gallery_min_side)
+        cfg.identity_match_min_side = get_float(
+            ruta, "RF_IDENTITY_MATCH_MIN_SIDE", cfg.identity_match_min_side)
+        cfg.identity_max_encodings = get_int(
+            ruta, "RF_IDENTITY_MAX_ENCODINGS", cfg.identity_max_encodings)
         cfg.review_enabled = get_bool(
             ruta, "RF_REVIEW_ENABLED", cfg.review_enabled)
         # Invariante anti-inconsistencia (G2): secure SIEMPRE por encima de match.

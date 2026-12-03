@@ -547,6 +547,18 @@ def _busto_crop(img: np.ndarray, bbox, cfg) -> tuple[np.ndarray, tuple]:
     return z, fb
 
 
+def busto_frame(img: np.ndarray, bbox, cfg) -> np.ndarray:
+    """Recorte de BUSTO a resolución nativa, sin SR ni GFPGAN.
+
+    Es el encuadre de `photo_busto` pero SIN super-resolución ni restauración:
+    coste casi nulo (solo slicing). Se usa para la foto de display del stream:
+    publicar el recorte tight (~56 px) daba una foto diminuta; el busto incluye
+    torso/contexto a resolución nativa. Devuelve BGR uint8.
+    """
+    z, _fb = _busto_crop(img, bbox, cfg)
+    return z
+
+
 def _topup_display(z: np.ndarray, cfg) -> np.ndarray:
     """Keep native output dimensions; CSS may enlarge it for layout only.
 

@@ -31,6 +31,13 @@ class FakeStore:
     def persons(self):
         return list(self._p.keys())
 
+    def person(self, cod):
+        enc = self._p.get(cod)
+        if not enc:
+            return None
+        return {"encodings": enc, "poses": [None] * len(enc),
+                "quality": [0.0] * len(enc)}
+
     def person_encodings(self, cod):
         enc = self._p.get(cod)
         return np.asarray(enc, dtype=np.float32) if enc else None

@@ -37,6 +37,7 @@ from typing import Callable
 import numpy as np
 
 from motor.core.classification_engine import ClassificationEngine, DecisionInput
+from motor.core import matching
 
 MATCH = "match"
 PROVISIONAL = "provisional"
@@ -134,10 +135,26 @@ class _Session:
             return None
         return max(self.observations, key=lambda o: o.quality_rank())
 
+    def centroid(self) -> np.ndarray | None:
+        """Centroide L2-normalizado de las observaciones (None si no hay).
+
+        La coherencia de una observación nueva se mide contra el centroide, no
+        contra una representante que cambia: así ninguna observación aislada
+        (ni siquiera la "mejor") arrastra la sesión hacia otra persona.
+        """
+        if not self.observations:
+            return None
+        mat = np.stack([_as_vector(o.embedding) for o in self.observations])
+        c = mat.mean(axis=0)
+        n = float(np.linalg.norm(c))
+        if n <= 1e-12:
+            return None
+        return c / n
+
     def add(self, obs: Observation, cos_threshold: float) -> bool:
-        """Añade si es coherente con el representante actual. False si no."""
-        rep = self.representative()
-        if rep is not None and cosine(rep.embedding, obs.embedding) < cos_threshold:
+        """Añade si es coherente con el centroide actual. False si no."""
+        cent = self.centroid()
+        if cent is not None and cosine(cent, obs.embedding) < cos_threshold:
             return False
         self.observations.append(obs)
         self.last = max(self.last, float(obs.ts or self.last))
@@ -179,6 +196,11 @@ class AutonomousIdentityService:
         self.deferred = 0
         self.discarded = 0
         self.discard_reasons: dict[str, int] = {}
+        # Medición de la admisión a galería (la decide el worker, pero el
+        # servicio centraliza los contadores para exponerlos en stats()).
+        self.admitted = 0
+        self.admission_rejected = 0
+        self.admission_reasons: dict[str, int] = {}
 
     # -- calidad --------------------------------------------------------
 
@@ -215,9 +237,12 @@ class AutonomousIdentityService:
             return IdentityDecision(DISCARD, reason, session_key=key)
 
         # 1) ¿Existe ya una identidad con evidencia suficiente?
-        decision = self.engine.decide(DecisionInput(embeddings=[obs.embedding]))
-        result = decision.result
-        if result.verdict == MATCH and result.person:
+        #    Una cara demasiado pequeña (< identity_match_min_side) NUNCA hace
+        #    match: su embedding no discrimina (cos 0.83-0.85 entre personas
+        #    distintas a 52-85 px). Sí puede acumularse en sesión.
+        low_quality = float(obs.face_side) < float(self.cfg.identity_match_min_side)
+        result = self._score(obs)
+        if result.verdict == MATCH and result.person and not low_quality:
             self.matched += 1
             return IdentityDecision(
                 MATCH, "match", person=result.person, session_key=key,
@@ -238,6 +263,50 @@ class AutonomousIdentityService:
             DEFER, f"accumulating:{session.size}", session_key=key,
             observations=session.size, representative=session.representative(),
         )
+
+    def _score(self, obs: Observation):
+        """Puntúa la observación contra la galería según `identity_score_mode`.
+
+        - "max": camino histórico (ClassificationEngine / mejor coseno).
+        - "centroid"/"blend": puntúa contra el centroide de cada persona. La
+          escala centroid_* se aplica con umbrales EFECTIVOS propios, porque
+          sus valores (0.40/0.50/0.05) no son comparables con los de max.
+        """
+        cfg = self.cfg
+        mode = str(getattr(cfg, "identity_score_mode", "centroid")
+                   or "centroid").strip().lower()
+        if mode == "max":
+            decision = self.engine.decide(DecisionInput(
+                embeddings=[obs.embedding],
+                pose=obs.pose,
+                sharpness=float(obs.sharpness),
+                low_quality=(float(obs.face_side) < float(cfg.identity_match_min_side)),
+            ))
+            return decision.result
+
+        eff = dataclasses.replace(
+            cfg,
+            match_threshold=cfg.centroid_match_threshold,
+            secure_threshold=cfg.centroid_secure_threshold,
+            margin=cfg.centroid_margin,
+            gray_low=cfg.centroid_gray_low,
+            gray_high=cfg.centroid_gray_high,
+            new_low_floor=cfg.centroid_new_low_floor,
+            admission_cosine=cfg.centroid_admission_cosine,
+        )
+        # Invariante G2: el suelo seguro SIEMPRE por encima del match.
+        eff.secure_threshold = max(eff.secure_threshold, eff.match_threshold + 0.03)
+
+        cent = matching.scores_per_person_centroid(obs.embedding, self.store, cfg, None)
+        if mode == "blend":
+            mx = matching.scores_per_person(obs.embedding, self.store)
+            w = min(max(float(getattr(cfg, "face_centroid_w", 0.7)), 0.0), 1.0)
+            scores = {cod: float(w * cent.get(cod, 0.0) + (1.0 - w) * mx.get(cod, 0.0))
+                      for cod in set(cent) | set(mx)}
+        else:
+            scores = cent
+        return matching.decide(scores, eff, sharpness=float(obs.sharpness),
+                               pose=None, store=self.store)
 
     def _route(self, key: str, local_id: int, camera_id: str,
                obs: Observation, now: float) -> _Session:
@@ -342,6 +411,14 @@ class AutonomousIdentityService:
 
     # -- estado ---------------------------------------------------------
 
+    def record_admission(self, accepted: bool, reason: str) -> None:
+        """Registra el resultado de una admisión a galería (la aplica el worker)."""
+        self.admission_reasons[reason] = self.admission_reasons.get(reason, 0) + 1
+        if accepted:
+            self.admitted += 1
+        else:
+            self.admission_rejected += 1
+
     def stats(self) -> dict:
         activas = sum(len(v) for v in self._sessions.values())
         return {
@@ -352,6 +429,9 @@ class AutonomousIdentityService:
             "deferred": self.deferred,
             "discarded": self.discarded,
             "discard_reasons": dict(self.discard_reasons),
+            "encodings_admitted": self.admitted,
+            "encodings_rejected": self.admission_rejected,
+            "admission_reasons": dict(self.admission_reasons),
             "sessions_active": activas,
         }
 
