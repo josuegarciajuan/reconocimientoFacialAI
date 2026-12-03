@@ -149,6 +149,30 @@ run_mail() {
   remote_cmd+="if [ \"\$prj\" = \"ojos\" ]; then echo '[reset-all] ERROR: mail apunta a ojos' >&2; exit 9; fi; "
   remote_cmd+="echo \"[reset-all] mail project=\${prj:-?}\"; "
   remote_cmd+="bash deploy/reset_datos.sh ${remote_args}"
+  # Con el pipeline de stream en 'authority', reset_datos --start vuelve a
+  # habilitar los PRODUCTORES legacy (capturador/detector) y `rf-stream` se
+  # niega a arrancar: "modo authority rechazado: hay procesos legacy del motor
+  # activos" (incidente 2026-12-03). Se restaura el estado de standby que espera
+  # `deploy_prod.sh` y se reinicia solo el stream.
+  if [ "$START" = 1 ]; then
+    remote_cmd+="; mode=\"\$(grep -m1 '^RF_STREAM_MODE=' .env 2>/dev/null | cut -d= -f2- | tr -d ' \\t\\\"')\"; "
+    remote_cmd+="if [ \"\${mode:-shadow}\" = authority ]; then "
+    remote_cmd+="echo '[reset-all] stream authority: dejando productores legacy apagados'; "
+    remote_cmd+="for s in rf-capturador rf-detector rf-pipeline rf-panel-control rf-conciliador rf-vinculador rf-alarmador rf-clasificador-serve; do systemctl disable --now \$s >/dev/null 2>&1 || true; done; "
+    remote_cmd+="systemctl restart rf-stream; sleep 5; systemctl is-active rf-stream; fi"
+  fi
+  if [ "$START" = 1 ]; then
+    # Con el pipeline de stream en `authority` (2026-12), `reset_datos.sh
+    # --start` reenciente los daemons legacy y rf-stream rechaza el arranque
+    # ("hay procesos legacy del motor activos") hasta que se paran a mano.
+    # Aquí se reproduce el estado de `deploy_prod.sh`: solo ingesta PHP, photo,
+    # live y stream.
+    remote_cmd+="; mode=\$(grep -m1 '^RF_STREAM_MODE=' .env 2>/dev/null | cut -d= -f2- | tr -d ' \\t\"'); "
+    remote_cmd+="if [ \"\${mode:-shadow}\" = authority ]; then "
+    remote_cmd+="echo '[reset-all] stream authority: apagando productores legacy'; "
+    remote_cmd+="for s in rf-capturador rf-detector rf-conciliador rf-vinculador rf-alarmador rf-pipeline rf-panel-control rf-clasificador-serve; do systemctl disable --now \$s >/dev/null 2>&1 || true; done; "
+    remote_cmd+="systemctl restart rf-stream; sleep 5; systemctl is-active rf-stream || exit 7; fi"
+  fi
   echo; echo "==> [mail] reset remoto en ${PROD_USER}@${PROD_HOST}"
   "${SSH[@]}" "$remote_cmd"
 }

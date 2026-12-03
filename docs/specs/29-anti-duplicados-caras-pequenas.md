@@ -88,3 +88,73 @@ Tras validar en sombra se ejecuta un reset **solo de la instancia `mail`**
 (`bash deploy/reset_all.sh --instance mail`) para empezar la captura desde cero
 con estas reglas; la galería medida estaba contaminada con ~150 nacimientos
 erróneos. Ver `docs/specs/24-reset-total.md`.
+
+## Ejecución en producción (2026-12-03, solo `mail`)
+
+1. Merge `b7dac85` en `main` y `deploy/ojos/deploy_all.sh` (mail + ojos).
+2. Backup previo en `mail:/root/rf_backup_pre_reset_<ts>/` (`face_enc_v2` +
+   `mysqldump`).
+3. `bash deploy/reset_all.sh --instance mail --yes --start`.
+   - Avería detectada: `reset_datos --start` rehabilita los productores legacy y
+     `rf-stream` en `authority` se niega a arrancar ("hay procesos legacy del
+     motor activos"). Se pararon a mano y `reset_all.sh` queda corregido para
+     dejar el standby correcto cuando `RF_STREAM_MODE=authority`.
+   - Estado final: `rf-clasificador`, `rf-photo`, `rf-live`, `rf-stream`
+     activos; resto `disabled+inactive`.
+
+### Medición post-reset (14 min, galería desde cero)
+
+| Métrica | Antes (46 min) | Después (14 min) |
+|---|---:|---:|
+| `provisional` / decisiones | 30 % | **13,5 %** (29/215) |
+| `match` / decisiones | 61 % | **86 %** (186/215) |
+| Personas con una sola publicación | 109/164 | 16/29 (recién nacidas) |
+| Encodings por persona (p50) | 1 | 1 → 6 de media (162/27) |
+| Galería con 1 encoding | 149/162 | 17/27 |
+| Pares con coseno ≥ 0,55 | 419 | **1** |
+| Pares ≥ 0,70 | 71 | **0** |
+| Nacimientos que debieron ser match | 112/165 (68 %) | 3/26 (11,5 %) |
+| `small_face_blocked` (nueva guarda) | — | 53 |
+| Consolidación `ops` / `pending` | 0 / 0 | **10 / 19** |
+| `admission_reasons` | ok 258, small 257 | ok 163, small 16, capped 29 |
+
+`unir_duplicados --local 1` (dry-run) sobre la galería nueva: 1 único par
+propuesto (`cos 0,578`, guarda de coocurrencia sin evidencia); el resto ya lo
+resolvió la consolidación automática.
+
+Pendiente de seguimiento a 24–48 h: `provisional` < 15 %, personas con una
+sola foto < 20 % y `consolidation.ops` creciente.
+
+Con el stream en `authority`, `reset_all.sh --instance mail --start` apaga al
+final los productores legacy (capturador, detector, conciliador, vinculador,
+alarmador, pipeline, panel-control, clasificador-serve) y reinicia `rf-stream`:
+si no, el runner rechaza el modo `authority` por procesos legacy vivos (incidente
+observado en la ejecución del 2026-12-03).
+
+## Ejecución en producción (2026-12-03)
+
+1. Merge `b7dac85` desplegado en `mail` (y `ojos` sin cambios de código).
+2. Backup previo en `mail:/root/rf_backup_pre_reset_20261203-164334/`
+   (`face_enc_v2` + `mysqldump`).
+3. `deploy/reset_all.sh --instance mail --yes --start` y posterior apagado de
+   productores legacy (ahora automatizado en el propio script).
+4. Medición a los 14 min de captura nueva:
+
+| Métrica | Antes | Después |
+|---|---:|---:|
+| `provisional` sobre decisiones | 30 % | **13,5 %** (29/215) |
+| Nacimientos que debieron ser match | 68 % (112/165) | **11,5 %** (3/26) |
+| Identidades nuevas en 14 min | 164 (46 min) | 29 |
+| Personas con un solo encoding | 149/162 | 17/27 |
+| Pares de centroide ≥ 0,55 | 419 | **1** |
+| Pares ≥ 0,70 | 71 | **0** |
+| `small_face_blocked` (nueva guarda) | — | 53 |
+| Consolidación (`pending` / `ops`) | 0 / 0 | 19 / 10 |
+| Encodings por persona (p50/máx) | 1 / 40 | 1 / 60 (cola; 6 media) |
+
+5. `unir_duplicados.py --local 1` en dry-run: **1** único par candidato
+   (cos 0,58) y sin evidencia de coocurrencia; no se aplica.
+
+Pendiente de seguimiento (24-48 h): proporción de `provisional`, personas con
+una sola foto, y que los pares ≥ 0,55 sigan en 0-1.
+
