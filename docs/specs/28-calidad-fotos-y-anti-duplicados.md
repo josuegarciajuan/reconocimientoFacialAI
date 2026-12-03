@@ -62,6 +62,31 @@ Estado: implementado 2026-12-03
 6. **Herramienta de limpieza** `motor/unir_duplicados.py` (dry-run por defecto,
    guarda de coocurrencia, unión con `merge_undoable` y poda de encodings).
 
+## Ejecución en producción (2026-12-03)
+
+Desplegado `main` y reiniciado `rf-stream` (authority). La foto publicada pasa a
+ser de busto: las primeras capturas nuevas miden 80×134 px donde antes había
+41×54. `rf-photo` se activó (`enable --now`).
+
+Limpieza de la galería con `unir_duplicados.py` (pipeline de stream parado
+durante cada pasada, backups en `motor/backups/<ts>_unir_duplicados/`):
+
+| | Antes | Después |
+|---|---:|---:|
+| Identidades en galería | 606 | 544 |
+| Encodings | 7606 | 2906 |
+| Pares con coseno de centroide ≥ 0.55 | 262 | ~100 |
+| Pares ≥ 0.70 | 42 | 5 |
+| Estancias huérfanas en BD | — | 0 |
+
+Pasadas: 25 uniones (cos ≥ 0.55, margen 0.03), 15, 6, 4 hasta converger y 3 más
+con cos ≥ 0.70 sin margen. Los pares que siguen por encima de 0.55 están
+bloqueados por la guarda de margen (grupos ambiguos); reejecutar el dry-run
+cuando haya más evidencia de coocurrencia (`decisions.jsonl`).
+
+Nota: las fotos ya publicadas no se regeneran; solo las nuevas capturan el
+encuadre de busto y la versión HQ de `rf-photo`.
+
 ## Pendiente / recomendado
 
 - Activar `rf-photo` (SR + GFPGAN) cuando la máquina tenga holgura de CPU: es lo
