@@ -422,6 +422,32 @@ class Config:
     # Interruptor de la bandeja manual en el camino del stream (0 = apagada).
     review_enabled: bool = False              # RF_REVIEW_ENABLED
 
+    # --- anti-duplicados en caras pequeñas (2026-12-03) ---
+    # Medido en producción: 104 de 112 identidades que debieron ser `match` se
+    # crearon de nuevo porque su cara medía < 40 px y la guarda
+    # `identity_match_min_side` impide el match a ese tamaño. Con esta bandera,
+    # una cara pequeña cuyo mejor candidato ya es un match SEGURO no crea
+    # identidad: se descarta la observación y se bloquea la sesión de la pista.
+    # Preferir no publicar a duplicar (y a mezclar).
+    identity_small_face_block: bool = True    # RF_IDENTITY_SMALL_FACE_BLOCK
+    # Nitidez normalizada a un tamaño de referencia (`face_sharpness_norm`): la
+    # varianza del Laplaciano NO es comparable entre caras de 30 px y de 96 px.
+    # El atajo de "una observación excelente basta" pasa a exigir además que la
+    # cara sea lo bastante grande para poder hacer match.
+    identity_sharpness_normalize: bool = True  # RF_IDENTITY_SHARPNESS_NORMALIZE
+    # Pistas: además del IoU, asociar por distancia de centro (en veces el lado
+    # mayor de la caja) y caducar por tiempo real, no solo por nº de frames.
+    identity_track_center_dist: float = 0.6   # RF_IDENTITY_TRACK_CENTER_DIST
+    identity_track_max_age_s: float = 3.0     # RF_IDENTITY_TRACK_MAX_AGE_S
+    # Admisión a galería de caras de 40-55 px cuando el match fue SEGURO: sin
+    # esto la galería se queda con un único encoding por persona (149 de 162 en
+    # producción) y el centroide no aprende poses nuevas.
+    identity_secure_admission: bool = True    # RF_IDENTITY_SECURE_ADMISSION
+    # Encolar cada `provisional` en la consolidación automática
+    # (`motor/consolidar_nacidos.py`). Sin esto la cola queda vacía y los
+    # duplicados solo se corrigen a mano con `unir_duplicados.py`.
+    consolidation_enqueue: bool = True        # RF_CONSOLIDATION_ENQUEUE
+
     # --- pesos-prior (SOLO desempate/reporte; la decisión usa autoridad/veto) ---
     w_cara: float = 0.70                # peso-prior capa cara (L1a)
     w_torso: float = 0.10               # peso-prior capa torso/ropa (L1b, apoyo)
@@ -649,6 +675,19 @@ class Config:
             ruta, "RF_IDENTITY_MAX_ENCODINGS", cfg.identity_max_encodings)
         cfg.review_enabled = get_bool(
             ruta, "RF_REVIEW_ENABLED", cfg.review_enabled)
+        # Anti-duplicados en caras pequeñas / pistas / consolidación (2026-12-03).
+        cfg.identity_small_face_block = get_bool(
+            ruta, "RF_IDENTITY_SMALL_FACE_BLOCK", cfg.identity_small_face_block)
+        cfg.identity_sharpness_normalize = get_bool(
+            ruta, "RF_IDENTITY_SHARPNESS_NORMALIZE", cfg.identity_sharpness_normalize)
+        cfg.identity_track_center_dist = get_float(
+            ruta, "RF_IDENTITY_TRACK_CENTER_DIST", cfg.identity_track_center_dist)
+        cfg.identity_track_max_age_s = get_float(
+            ruta, "RF_IDENTITY_TRACK_MAX_AGE_S", cfg.identity_track_max_age_s)
+        cfg.identity_secure_admission = get_bool(
+            ruta, "RF_IDENTITY_SECURE_ADMISSION", cfg.identity_secure_admission)
+        cfg.consolidation_enqueue = get_bool(
+            ruta, "RF_CONSOLIDATION_ENQUEUE", cfg.consolidation_enqueue)
         # Invariante anti-inconsistencia (G2): secure SIEMPRE por encima de match.
         # Producción llegó a correr secure=0.45 < match=0.48 (el gate s1<match se
         # ejecuta antes y el suelo seguro no rescataba la banda [0.45, 0.48)).

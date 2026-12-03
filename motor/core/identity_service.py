@@ -53,6 +53,9 @@ R_SMALL_FACE = "small_face"
 R_LOW_DET_SCORE = "low_det_score"
 R_NO_EVIDENCE = "no_evidence"
 R_EXPIRED = "expired"
+# Cara demasiado pequeña para hacer match, pero ya existe un match seguro:
+# publicarla como identidad nueva es exactamente el duplicado que se corrige.
+R_SMALL_FACE_EXISTS = "small_face_existing"
 
 
 def _as_vector(embedding) -> np.ndarray:
@@ -84,6 +87,9 @@ class Observation:
     ts: float = 0.0
     key: str = ""
     camera_id: str = ""
+    # Nitidez normalizada a un tamaño de referencia (`quality.face_sharpness_norm`).
+    # None en los llamadores antiguos: se cae a `sharpness`.
+    sharpness_norm: float | None = None
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
@@ -123,6 +129,9 @@ class _Session:
     observations: list[Observation] = dataclasses.field(default_factory=list)
     person: str | None = None
     published_rank: tuple[float, float] = (-1.0, -1.0)
+    # La pista mostró una cara pequeña que ya tenía un match SEGURO contra una
+    # identidad existente: esta sesión NUNCA debe crear una identidad nueva.
+    blocked: bool = False
 
     # -- utilidades ----------------------------------------------------
 
@@ -161,13 +170,24 @@ class _Session:
         return True
 
     def ready(self, cfg) -> bool:
+        if self.blocked:
+            # La pista ya apuntó a una identidad existente con evidencia segura:
+            # crear otra identidad aquí sería un duplicado garantizado.
+            return False
         if self.size >= max(1, int(cfg.identity_session_min_obs)):
             return True
         rep = self.representative()
         if rep is None:
             return False
-        # Una única observación excepcional basta para no perder a quien pasa.
-        return float(rep.sharpness) >= float(cfg.identity_excellent_sharpness)
+        # Una única observación excepcional basta para no perder a quien pasa,
+        # pero SOLO si la cara es lo bastante grande para que su embedding
+        # discrimine (la misma guarda que permite el match). Con una cara de
+        # 30 px el "excelente" no significa nada: la varianza del Laplaciano
+        # depende del tamaño y siempre daba por encima del umbral.
+        if float(rep.face_side) < float(cfg.identity_match_min_side):
+            return False
+        norm = rep.sharpness_norm if rep.sharpness_norm is not None else rep.sharpness
+        return float(norm) >= float(cfg.identity_excellent_sharpness)
 
 
 class AutonomousIdentityService:
@@ -195,6 +215,7 @@ class AutonomousIdentityService:
         self.reinforce_skipped = 0
         self.deferred = 0
         self.discarded = 0
+        self.small_face_blocked = 0
         self.discard_reasons: dict[str, int] = {}
         # Medición de la admisión a galería (la decide el worker, pero el
         # servicio centraliza los contadores para exponerlos en stats()).
@@ -250,6 +271,23 @@ class AutonomousIdentityService:
                 representative=obs,
             )
 
+        # 1b) Cara pequeña con match SEGURO contra una identidad existente:
+        #     no se crea identidad nueva (era la causa del 93 % de los
+        #     duplicados medidos en producción) y la sesión de la pista queda
+        #     bloqueada para que no pueda promover un provisional al cerrarse.
+        if (low_quality and result.person
+                and bool(getattr(self.cfg, "identity_small_face_block", True))
+                and not self._has_person_session(key)
+                and float(result.best_score) >= self.secure_threshold()):
+            self._block_sessions(key)
+            self.small_face_blocked += 1
+            self.deferred += 1
+            return IdentityDecision(
+                DEFER, R_SMALL_FACE_EXISTS, person=result.person, session_key=key,
+                score=float(result.best_score), second=float(result.second_score),
+                representative=obs,
+            )
+
         # 2) Acumular en la sesión compatible (o abrir una nueva).
         session = self._route(key, int(local_id), camera_id, obs, now)
         if session.person is not None:
@@ -263,6 +301,31 @@ class AutonomousIdentityService:
             DEFER, f"accumulating:{session.size}", session_key=key,
             observations=session.size, representative=session.representative(),
         )
+
+    def secure_threshold(self) -> float:
+        """Umbral de match SEGURO en la escala que se está usando para puntuar.
+
+        En modo `centroid`/`blend` los scores viven en la escala `centroid_*`;
+        compararlos con `cfg.secure_threshold` (escala `max`) sobreestimaría la
+        confianza. Se replica el mismo invariante G2 de `_score`.
+        """
+        cfg = self.cfg
+        mode = str(getattr(cfg, "identity_score_mode", "centroid")
+                   or "centroid").strip().lower()
+        if mode == "max":
+            return float(cfg.secure_threshold)
+        return max(float(cfg.centroid_secure_threshold),
+                   float(cfg.centroid_match_threshold) + 0.03)
+
+    def _has_person_session(self, key: str) -> bool:
+        """¿La pista ya tiene una provisional abierta (a la que reforzar)?"""
+        return any(s.person is not None for s in self._sessions.get(key, []))
+
+    def _block_sessions(self, key: str) -> None:
+        """Marca como bloqueadas las sesiones sin identidad de una pista."""
+        for s in self._sessions.get(key, []):
+            if s.person is None:
+                s.blocked = True
 
     def _score(self, obs: Observation):
         """Puntúa la observación contra la galería según `identity_score_mode`.
@@ -317,9 +380,10 @@ class AutonomousIdentityService:
         for s in sessions:
             if s.person is not None and s.add(obs, cos_th):
                 return s
-        # Si no, acumular en una sesión aún sin identidad.
+        # Si no, acumular en una sesión aún sin identidad (nunca una bloqueada:
+        # esa pista ya apuntó a una identidad existente con evidencia segura).
         for s in sessions:
-            if s.person is None and s.add(obs, cos_th):
+            if s.person is None and not s.blocked and s.add(obs, cos_th):
                 return s
         s = _Session(key=key, local_id=local_id, camera_id=camera_id,
                      created=now, last=now)
@@ -374,10 +438,11 @@ class AutonomousIdentityService:
                 out.append(self._create_provisional(s, rep))
             else:
                 self.discarded += 1
-                self.discard_reasons[R_NO_EVIDENCE] = (
-                    self.discard_reasons.get(R_NO_EVIDENCE, 0) + 1)
+                reason = R_SMALL_FACE_EXISTS if s.blocked else R_NO_EVIDENCE
+                self.discard_reasons[reason] = (
+                    self.discard_reasons.get(reason, 0) + 1)
                 out.append(IdentityDecision(
-                    DISCARD, R_NO_EVIDENCE, session_key=session_key,
+                    DISCARD, reason, session_key=session_key,
                     observations=s.size, representative=rep,
                 ))
         return out
@@ -428,6 +493,7 @@ class AutonomousIdentityService:
             "reinforce_skipped": self.reinforce_skipped,
             "deferred": self.deferred,
             "discarded": self.discarded,
+            "small_face_blocked": self.small_face_blocked,
             "discard_reasons": dict(self.discard_reasons),
             "encodings_admitted": self.admitted,
             "encodings_rejected": self.admission_rejected,

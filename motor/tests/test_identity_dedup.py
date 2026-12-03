@@ -176,3 +176,55 @@ def test_busto_frame_is_larger_than_tight_crop():
     busto = busto_frame(img, bbox, Config())
     assert busto.size > tight.size
     assert busto.shape[0] > tight.shape[0] and busto.shape[1] > tight.shape[1]
+
+
+# -- admisión de caras 40-55 px con match seguro (2026-12-03) ---------------
+
+def test_secure_match_admits_medium_face_to_gallery():
+    """Una cara de 45 px bien identificada debe poder entrenar la galería.
+
+    Sin esto las personas se quedan con un único encoding (149 de 162 en
+    producción) y el centroide no aprende poses nuevas.
+    """
+    e0 = _unit([1, 0, 0, 0])
+    store = MiniStore({"P1": [e0]})
+    cfg = _cfg(identity_gallery_min_side=56.0, identity_match_min_side=40.0)
+    q = _unit([1, 0.4, 0, 0])
+    # Sin `secure` la guarda de galería la rechaza.
+    assert should_admit(store, "P1", q, 40.0, 45.0, cfg)[1] == "small"
+    ok, reason = should_admit(store, "P1", q, 40.0, 45.0, cfg, secure=True)
+    assert ok is True and reason == "ok"
+    # Reversible: con la bandera apagada vuelve a rechazarse.
+    cfg.identity_secure_admission = False
+    assert should_admit(store, "P1", q, 40.0, 45.0, cfg, secure=True)[1] == "small"
+
+
+# -- pistas: asociación por centro y caducidad por tiempo -------------------
+
+def _worker(tmp_path, cfg=None):
+    store = FaceStore(str(tmp_path / "face_enc_v2"))
+    return InferenceWorker(
+        broker=_Broker([]), supervisor=_Supervisor(),
+        buffer_for=lambda c: None, release=lambda c: None,
+        store=store, cfg=cfg or _cfg(), generation="g", local_id=1,
+        review_root=str(tmp_path),
+    )
+
+
+def test_track_follows_center_shift_beyond_iou(tmp_path):
+    w = _worker(tmp_path)
+    tid1 = w._track_for("21", (100, 100, 160, 160), 10, ts=1000.0)
+    # La caja se mueve (IoU bajo) pero el centro sigue cerca: misma pista.
+    tid2 = w._track_for("21", (130, 105, 195, 170), 20, ts=1000.5)
+    assert tid2 == tid1
+
+
+def test_track_expires_by_real_time_not_only_frames(tmp_path):
+    w = _worker(tmp_path, _cfg(identity_track_max_age_s=1.0))
+    tid1 = w._track_for("21", (100, 100, 160, 160), 10, ts=1000.0)
+    # Muchos frames después, pero < 1 s real: la pista sigue viva en el centro.
+    tid2 = w._track_for("21", (100, 100, 160, 160), 500, ts=1000.5)
+    assert tid2 == tid1
+    # Más de 1 s real y fuera de la ventana de frames: pista nueva.
+    tid3 = w._track_for("21", (100, 100, 160, 160), 900, ts=1010.0)
+    assert tid3 != tid1

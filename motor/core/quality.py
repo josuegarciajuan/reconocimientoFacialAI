@@ -55,6 +55,44 @@ def is_focused(face: Face, img: np.ndarray, min_sharpness: float) -> bool:
     return face_sharpness(img, face) >= min_sharpness
 
 
+# Lado de referencia de la nitidez normalizada (px). Un recorte se reescala a
+# este tamaño antes de medir el Laplaciano, de modo que una cara de 30 px y una
+# de 96 px sean comparables.
+SHARPNESS_REF_SIDE = 96
+
+
+def face_sharpness_norm(img: np.ndarray, face: Face, pad: int = 0,
+                        ref_side: int = SHARPNESS_REF_SIDE) -> float:
+    """Nitidez COMPARABLE ENTRE TAMAÑOS de cara (varianza del Laplaciano).
+
+    `face_sharpness` mide la varianza del Laplaciano sobre el recorte nativo:
+    ese valor depende del tamaño de la cara (más píxeles, otra respuesta de
+    frecuencia) y en producción resultó estar en otra escala (mínimo 62,
+    mediana 2206), por lo que los umbrales 25/60 nunca filtraban nada y una
+    única observación creaba identidad siempre.
+
+    Aquí el recorte se normaliza al mismo lado (`ref_side`) antes de medir. Una
+    cara pequeña reescalada NO gana detalle (la interpolación suaviza), así que
+    su nitidez normalizada baja de forma realista y deja de considerarse
+    "excelente". Coste: un `cv2.resize` por cara.
+    """
+    x1, y1, x2, y2 = (int(round(v)) for v in face.bbox)
+    h, w = img.shape[:2]
+    x1 = max(0, x1 - pad)
+    y1 = max(0, y1 - pad)
+    x2 = min(w, x2 + pad)
+    y2 = min(h, y2 + pad)
+    crop = img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    side = max(1, int(ref_side))
+    if gray.shape[0] != side or gray.shape[1] != side:
+        interp = cv2.INTER_AREA if min(gray.shape[:2]) > side else cv2.INTER_LINEAR
+        gray = cv2.resize(gray, (side, side), interpolation=interp)
+    return laplacian_variance(gray)
+
+
 def is_frontal(face: Face, yaw_tol: float = 35.0, pitch_tol: float = 25.0) -> bool:
     return abs(face.yaw) <= yaw_tol and abs(face.pitch) <= pitch_tol
 
