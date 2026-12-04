@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import os
+import sys
 import time
 import uuid
 
@@ -391,6 +392,11 @@ class InferenceWorker:
                 self._handle(candidate, img, face, idx)
         except Exception:  # noqa: BLE001
             self.errors += 1
+            # Un error silencioso por cara oculta un fallo real (p. ej. una capa
+            # nueva rota): se registra acotado para diagnosticarlo sin inundar.
+            if self.errors <= 5 or self.errors % 100 == 0:
+                import traceback
+                traceback.print_exc(file=sys.stderr)
         finally:
             self.supervisor.complete_with(self.release, candidate)
             self.processed += 1
