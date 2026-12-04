@@ -141,6 +141,10 @@ RUTAS_BORRAR=(
   "motor/stream_clips"
   "motor/stream_spool"
   "motor/revision_index"
+  # Ledger de publicaciones del stream (2026-12-04): sobrevivía al reset y
+  # arrastraba decisiones y keys de la captura anterior, ensuciando las
+  # auditorías foto↔decisión. Es estado runtime, no configuración.
+  "motor/stream_published"
   # `motor/caras` entero (no solo el local): contiene lotes de crops y metadatos
   # de caras en directorios OCULTOS (.batch_<local>_<cam>_<hash>/, .faces_*.json)
   # que un borrado por-local dejaba atrás. Se recrea `motor/caras/1` después.
