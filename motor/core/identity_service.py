@@ -176,6 +176,10 @@ class _Session:
     observations: list[Observation] = dataclasses.field(default_factory=list)
     person: str | None = None
     published_rank: tuple[float, float] = (-1.0, -1.0)
+    # Confirmación de matches en banda gris (2026-12-04): candidato pendiente y
+    # nº de observaciones de ESTA pista que lo han propuesto.
+    gray_person: str | None = None
+    gray_hits: int = 0
     # La pista mostró una cara pequeña que ya tenía un match SEGURO contra una
     # identidad existente: esta sesión NUNCA debe crear una identidad nueva.
     blocked: bool = False
@@ -274,8 +278,11 @@ class _Session:
         """
         if self.blocked or self.person is not None:
             return False
-        need = max(2, int(getattr(cfg, "identity_profile_min_obs", 2)))
+        need = max(2, int(getattr(cfg, "identity_profile_min_obs", 3)))
         if self.size < need:
+            return False
+        span = self.last - self.created
+        if span < float(getattr(cfg, "identity_profile_min_track_s", 2.0)):
             return False
         return self.frontal_observations(cfg) == 0
 
@@ -368,20 +375,54 @@ class AutonomousIdentityService:
             session = self._route(key, int(local_id), camera_id, obs, now)
             if session.person is not None:
                 return self._reinforce(session, obs)
-            if session.ready_profile(self.cfg):
+            # No crear un fantasma `perfil_only` si la cara, aun de perfil,
+            # tiene ya un candidato plausible: personas 2 y 6 de la captura
+            # del 2026-12-04 eran fantasmas de perfil de alguien ya existente.
+            r = self._score(obs)
+            plausible = bool(r.person) and float(r.best_score) >= self._new_low_floor()
+            if session.ready_profile(self.cfg) and not plausible:
                 return self._create_provisional(session, obs, profile_only=True)
             self.deferred += 1
             return IdentityDecision(
-                DEFER, R_PROFILE_CASCADE, session_key=key,
-                observations=session.size, representative=session.representative(),
+                DEFER, R_PROFILE_CASCADE if not plausible else "profile_known",
+                session_key=key, observations=session.size,
+                representative=session.representative(),
             )
 
         result = self._score(obs)
         if result.verdict == MATCH and result.person and not low_quality:
-            self.matched += 1
+            secure = float(result.best_score) >= self.secure_threshold()
+            if secure or not bool(getattr(self.cfg, "identity_gray_confirm", True)):
+                self.matched += 1
+                return IdentityDecision(
+                    MATCH, "match", person=result.person, session_key=key,
+                    score=float(result.best_score),
+                    second=float(result.second_score), representative=obs,
+                )
+            # Banda gris: exigir confirmación de la MISMA pista antes de publicar
+            # (un único fotograma a 0.45-0.55 produjo infiltraciones reales).
+            session = self._route(key, int(local_id), camera_id, obs, now)
+            if session.person is not None:
+                return self._reinforce(session, obs)
+            if session.gray_person == result.person:
+                session.gray_hits += 1
+            else:
+                session.gray_person = result.person
+                session.gray_hits = 1
+            need = max(2, int(getattr(self.cfg, "identity_gray_min_obs", 2)))
+            if session.gray_hits >= need:
+                self.matched += 1
+                return IdentityDecision(
+                    MATCH, "match_gray_confirmed", person=result.person,
+                    session_key=key, score=float(result.best_score),
+                    second=float(result.second_score), representative=obs,
+                    observations=session.size,
+                )
+            self.deferred += 1
             return IdentityDecision(
-                MATCH, "match", person=result.person, session_key=key,
-                score=float(result.best_score), second=float(result.second_score),
+                DEFER, f"gray_pending:{session.gray_hits}", person=result.person,
+                session_key=key, score=float(result.best_score),
+                second=float(result.second_score), observations=session.size,
                 representative=obs,
             )
 
@@ -498,6 +539,14 @@ class AutonomousIdentityService:
             return None
         canon = matching.canonical_member(self.store, [result.person, second])
         return (canon or result.person), s1
+
+    def _new_low_floor(self) -> float:
+        cfg = self.cfg
+        mode = str(getattr(cfg, "identity_score_mode", "centroid")
+                   or "centroid").strip().lower()
+        if mode == "max":
+            return float(cfg.new_low_floor)
+        return float(cfg.centroid_new_low_floor)
 
     def _thresholds(self) -> tuple[float, float]:
         """(match_threshold, margin) de la ESCALA en la que se puntúa."""

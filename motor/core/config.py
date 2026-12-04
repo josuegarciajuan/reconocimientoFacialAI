@@ -441,6 +441,20 @@ class Config:
     # persona existente, se asigna sin más (decisión de producto 2026-12-04):
     # antes se difería y el pase no se publicaba nunca.
     identity_small_face_match: bool = True    # RF_IDENTITY_SMALL_FACE_MATCH
+    # Confirmación de matches en la BANDA GRIS (score < secure): un solo
+    # fotograma a 0.45-0.55 no basta. Medido en la captura del 2026-12-04: una
+    # persona con gorra (cara casi oculta, embedding basura) entró en el álbum
+    # de otra con 0.446-0.526 en un único frame; al admitirse su encoding,
+    # el error se retroalimentó. Se exige que la MISMA pista (track) confirme
+    # el mismo candidato en >= RF_IDENTITY_GRAY_MIN_OBS observaciones.
+    identity_gray_confirm: bool = True        # RF_IDENTITY_GRAY_CONFIRM
+    identity_gray_min_obs: int = 2            # RF_IDENTITY_GRAY_MIN_OBS
+    # Admisión a galería endurecida (anti-contaminación): un encoding solo
+    # entra si la cara es frontal, lo bastante grande y con score de match
+    # SEGURO. Las altas (bootstrap) mantienen su suelo de existencia.
+    identity_admit_min_score: float = 0.60    # RF_IDENTITY_ADMIT_MIN_SCORE
+    identity_admit_min_side: float = 45.0     # RF_IDENTITY_ADMIT_MIN_SIDE
+    identity_profile_min_track_s: float = 2.0 # RF_IDENTITY_PROFILE_MIN_TRACK_S
 
     # --- anti-duplicados en caras pequeñas (2026-12-03) ---
     # Medido en producción: 104 de 112 identidades que debieron ser `match` se
@@ -523,7 +537,7 @@ class Config:
     # Sesión de pista con >= N observaciones oblicuas coherentes y torso: puede
     # nacer provisional `perfil_only` (sin encoding de cara). Evita perder pases
     # de alguien que solo aparece de perfil.
-    identity_profile_min_obs: int = 2         # RF_IDENTITY_PROFILE_MIN_OBS
+    identity_profile_min_obs: int = 3         # RF_IDENTITY_PROFILE_MIN_OBS
     # Crédito del pase por perfil: publicado en la persona si la escalera
     # confirma; si no, diferido. Nunca descarta la foto por ser perfil.
     # OpenAI como ÚLTIMO escalón, solo en decisiones irreversibles.
@@ -789,6 +803,16 @@ class Config:
             ruta, "RF_IDENTITY_BIRTH_MIN_TRACK_S", cfg.identity_birth_min_track_s)
         cfg.identity_small_face_match = get_bool(
             ruta, "RF_IDENTITY_SMALL_FACE_MATCH", cfg.identity_small_face_match)
+        cfg.identity_gray_confirm = get_bool(
+            ruta, "RF_IDENTITY_GRAY_CONFIRM", cfg.identity_gray_confirm)
+        cfg.identity_gray_min_obs = get_int(
+            ruta, "RF_IDENTITY_GRAY_MIN_OBS", cfg.identity_gray_min_obs)
+        cfg.identity_admit_min_score = get_float(
+            ruta, "RF_IDENTITY_ADMIT_MIN_SCORE", cfg.identity_admit_min_score)
+        cfg.identity_admit_min_side = get_float(
+            ruta, "RF_IDENTITY_ADMIT_MIN_SIDE", cfg.identity_admit_min_side)
+        cfg.identity_profile_min_track_s = get_float(
+            ruta, "RF_IDENTITY_PROFILE_MIN_TRACK_S", cfg.identity_profile_min_track_s)
         cfg.identity_centroid_w = get_float(
             ruta, "RF_IDENTITY_CENTROID_W", cfg.identity_centroid_w)
         cfg.consolidation_groups = get_bool(

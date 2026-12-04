@@ -149,3 +149,43 @@ El descriptor de torso apenas discrimina entre eventos (TPR 2,7 % con umbral
 0,6): solo sirve para continuidad entre fotogramas casi consecutivos. El
 escalón de torso de la escalera de perfiles rara vez confirma; el VLM es el
 que aporta ahí.
+
+## Tercera iteración (2026-12-04, captura de 20 min)
+
+### Síntomas reportados
+- Personas duplicadas: `9ZAt4j…`/`7lplHi…` (2 fragmentos) y
+  `wblr0s…`/`codCx4…`/`S1Vqz6…` (3 fragmentos).
+- 3 fotos de una persona **con gorra** infiltradas en el álbum de otra.
+
+### Medición
+- `7lplHi` tenía 47 encodings y `9ZAt4j` **0** (perfil). `S1Vqz6` también 0
+  (perfil): eran **fantasmas de perfil** de alguien ya existente.
+- `codCx4` y `wblr0s` eran fragmentos del mismo individuo, pero su centroide
+  daba 0,05: la galería de `wblr0s` estaba **contaminada**.
+- Las 3 fotos con gorra se asignaron a `wblr0s` con scores 0,446–0,526 en un
+  único fotograma y **se admitieron en su galería**. A partir de ahí cada nueva
+  foto de esa persona "confirmaba" el error con más fuerza (bucle de
+  retroalimentación).
+- El 35 % de los matches publicados estaban en la banda gris (<0,58).
+
+### Causas y cambios
+1. **Banda gris sin confirmación.** Un solo fotograma a 0,45–0,55 publicaba un
+   match y lo admitía. Ahora `identity_gray_confirm` exige que la MISMA pista
+   confirme el mismo candidato en `identity_gray_min_obs=2` observaciones.
+2. **Admisión demasiado laxa.** `session_verified` saltaba también el margen
+   frente a otras personas, y cualquier match (incluido gris) reinyectaba el
+   embedding. Ahora:
+   - el margen frente a otras personas **siempre** se exige (salvo match seguro);
+   - solo se admite si la cara es frontal, `face_side ≥ identity_admit_min_side=45`
+     y `score ≥ identity_admit_min_score=0,60`; las altas conservan su suelo.
+3. **Fantasmas de perfil.** `profile_only` exige ahora 3 observaciones y 2 s de
+   pista, y **no se crea si la cara de perfil ya tiene un candidato plausible**
+   (`best ≥ new_low_floor`).
+4. Ledger con `second`, `det_score` y `face_side` para auditar el siguiente
+   episodio sin reconstruirlo.
+
+### Efecto esperado
+- Una cara oculta (gorra, perfil) puede publicarse una vez, pero **no contamina
+  la galería**: deja de arrastrar al resto de sus fotos.
+- Menos matches de un solo fotograma (los grises esperan confirmación).
+- Sin identidades fantasma de perfil.

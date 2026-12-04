@@ -134,7 +134,7 @@ def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
         # El margen frente a la mejor persona EXTERNA se mantiene salvo en un
         # match SEGURO o en una pista verificada: es la guarda anti-contaminación
         # (una cara que "se parece a todas" no entra en una galería concreta).
-        if not secure and not session_verified:
+        if not secure:
             best_other = 0.0
             for cod in store.persons():
                 if cod == person:
@@ -524,17 +524,33 @@ class InferenceWorker:
 
     def _admit(self, person, embedding, sharpness, face_side, *, bootstrap,
                secure, camera_id, frame_idx, session_verified=False,
-               frontal=True, sil=None) -> None:
+               frontal=True, sil=None, score=0.0) -> None:
         """Aplica la admisión a galería y cuenta el resultado.
 
         `frontal=False` (oblicua/perfil): la cara NO entra en la galería aunque
         el match sea correcto (su embedding contamina el centroide); sí se
         admite el torso en `_admit_torso`.
         """
-        if not frontal and not secure:
-            self.admission_skipped += 1
-            self._indirect_reasons_note("not_frontal")
-            return
+        # Anti-contaminación (2026-12-04): un MATCH/REINFORCE solo reinyecta su
+        # embedding si es frontal, lo bastante grande y con score SEGURO. Un
+        # match de banda gris a 0.45-0.55 (p. ej. una cara con gorra) admitía
+        # basura en la galería y el error se retroalimentaba: cada nueva foto de
+        # esa persona "confirmaba" el error con más fuerza.
+        if not bootstrap:
+            min_score = float(getattr(self.cfg, "identity_admit_min_score", 0.60))
+            min_side = float(getattr(self.cfg, "identity_admit_min_side", 45.0))
+            if not frontal:
+                self.admission_skipped += 1
+                self._indirect_reasons_note("not_frontal")
+                return
+            if float(score) < min_score:
+                self.admission_skipped += 1
+                self._indirect_reasons_note("gray_score")
+                return
+            if float(face_side) < min_side:
+                self.admission_skipped += 1
+                self._indirect_reasons_note("admit_small")
+                return
         try:
             ok, reason = should_admit(
                 self.store, person, embedding, sharpness, face_side, self.cfg,
@@ -715,6 +731,9 @@ class InferenceWorker:
                     "reason": decision.reason,
                     "person": person,
                     "score": float(decision.score or 0.0),
+                    "second": float(decision.second or 0.0),
+                    "det_score": float(getattr(face, "det_score", 0.0) or 0.0),
+                    "face_side": float(side),
                     "pose": pose_label,
                     "yaw": float(yaw),
                     "pitch": float(pitch),
@@ -759,6 +778,7 @@ class InferenceWorker:
                 camera_id=camera_id, frame_idx=frame_idx,
                 session_verified=(decision.action in (MATCH, REINFORCE)),
                 frontal=frontal, sil=sil,
+                score=float(decision.score or 0.0),
             )
             self._admit_torso(person, torso_desc, frontal=frontal)
 
