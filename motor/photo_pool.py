@@ -22,14 +22,28 @@ from motor.core.instance import mode_file, project_id, returns_dir  # noqa: E402
 from motor.pool_ack import escribir_ack, job_dir_of
 
 PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-MODE_FILE = mode_file(PROYECTO)
 SPOOL_DIR = "/var/lib/taildeck/spool"
-RETURNS_DIR = returns_dir(PROYECTO)
+
+
+def __getattr__(name: str):
+    """Rutas de la instancia resueltas AL LEER, no al importar.
+
+    `RF_SUPERSERVER_PROJECT` puede cambiar de un proceso/test a otro (multi-
+    instancia): fijarlas en el import hacía que el primer import (p. ej. en un
+    test con la instancia `ojos`) contaminara al resto. `from motor.photo_pool
+    import RETURNS_DIR` sigue funcionando y resuelve con el entorno de ese
+    momento; dentro del módulo se usan las funciones, no las constantes.
+    """
+    if name == "MODE_FILE":
+        return mode_file(PROYECTO)
+    if name == "RETURNS_DIR":
+        return returns_dir(PROYECTO)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def modo() -> str:
     try:
-        with open(MODE_FILE, encoding="utf-8") as fh:
+        with open(mode_file(PROYECTO), encoding="utf-8") as fh:
             return "superserver" if fh.read().strip() == "superserver" else "local"
     except OSError:
         return "local"
@@ -64,9 +78,10 @@ def esperar_hq(name: str, timeout_s: float, poll_s: float = 5.0) -> str | None:
     """Busca `result/<name>.hq` en los retornos del proyecto hasta el timeout."""
     t0 = time.time()
     while time.time() - t0 < timeout_s:
-        if os.path.isdir(RETURNS_DIR):
-            for d in sorted(os.listdir(RETURNS_DIR)):
-                p = os.path.join(RETURNS_DIR, d, "result", name)
+        rdir = returns_dir(PROYECTO)
+        if os.path.isdir(rdir):
+            for d in sorted(os.listdir(rdir)):
+                p = os.path.join(rdir, d, "result", name)
                 if os.path.isfile(p):
                     return p
         time.sleep(poll_s)

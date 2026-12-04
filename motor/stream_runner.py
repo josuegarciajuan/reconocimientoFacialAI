@@ -305,6 +305,7 @@ class StreamRunner:
             rt.worker.mark_face_found()
 
     def _build_inference(self) -> None:
+        from motor.core.camara_calib import config_para_camara
         from motor.core.config import Config
         from motor.core.identity_service import AutonomousIdentityService
         from motor.core.store import FaceStore
@@ -315,7 +316,10 @@ class StreamRunner:
         cfg = Config.from_env(PROYECTO)
         store = FaceStore(os.path.join(
             PROYECTO, "motor", "bbdd_reconocimiento", str(local), "face_enc_v2"))
-        identity = AutonomousIdentityService(store, cfg)
+        # Overrides por cámara (docs/specs/31): `camaras.calib` superpuesto sobre
+        # el `.env`. Sin overrides, devuelve el MISMO objeto `cfg`.
+        cfg_for = lambda cam: config_para_camara(cfg, cam, PROYECTO)
+        identity = AutonomousIdentityService(store, cfg, cfg_for=cfg_for)
         self._cfg = cfg
         self._store = store
         self._identity_local = local
@@ -325,7 +329,7 @@ class StreamRunner:
         self.inference_worker = InferenceWorker(
             broker=self.broker, supervisor=self.supervisor,
             buffer_for=self._buffer_for, release=self._release,
-            store=store, cfg=cfg, sink=sink, identity=identity,
+            store=store, cfg=cfg, cfg_for=cfg_for, sink=sink, identity=identity,
             generation=self.generation, local_id=local, review_root=PROYECTO,
             det_size_low=(self.det_size_low, self.det_size_low),
             det_size_high=(int(getattr(cfg, "det_size", 1280)),

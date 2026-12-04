@@ -398,3 +398,124 @@ function calib_deriva_estado(int $local_id): array
     }
     return $out;
 }
+
+/* =====================================================================
+ * Parámetros de RECONOCIMIENTO por cámara (docs/specs/31)
+ * ---------------------------------------------------------------------
+ * Tamaño de cara, pose (pitch/yaw), nitidez y pistas dependen de la
+ * INSTALACIÓN FÍSICA (altura, inclinación, distancia, óptica, fps). No son
+ * columnas: se guardan como JSON en `camaras.calib` y el motor los resuelve
+ * con `Config.for_camera()` (override de cámara > .env > default del código).
+ * Fábrica = default de motor/core/config.py.
+ * ===================================================================== */
+
+/** Metadatos de los overrides de reconocimiento por cámara. */
+function calib_parametros_reconocimiento(): array
+{
+    $g = "reconocimiento";
+    return [
+        // Tamaño de cara (px del bbox en el frame nativo)
+        "face_min_side"              => ["label" => "Cara mínima (px, lado mayor)", "dominio" => $g, "factory" => 52, "rango" => [16, 400], "unidad" => "px", "lore" => "Por debajo, la cara no se admite en matching/galería. Bájalo si la cámara ve las caras lejos."],
+        "match_min_face_side"        => ["label" => "Cara mínima para MATCH (px)", "dominio" => $g, "factory" => 96, "rango" => [16, 400], "unidad" => "px", "lore" => "Por debajo, la cara no puede hacer match con una identidad existente (embedding no discriminativo)."],
+        "identity_min_face_side"     => ["label" => "Cara mínima para existir (px)", "dominio" => $g, "factory" => 30, "rango" => [10, 400], "unidad" => "px", "lore" => "Suelo de existencia de una identidad en el stream autónomo."],
+        "identity_match_min_side"    => ["label" => "Cara mínima para match en stream (px)", "dominio" => $g, "factory" => 40, "rango" => [16, 400], "unidad" => "px", "lore" => "Por debajo, la cara no hace match: solo refuerza sesión o crea provisional."],
+        "identity_gallery_min_side"  => ["label" => "Cara mínima para entrar en galería (px)", "dominio" => $g, "factory" => 56, "rango" => [16, 400], "unidad" => "px", "lore" => "Lado mínimo de la cara para guardar su encoding en la galería."],
+        "identity_admit_min_side"    => ["label" => "Cara mínima para reinyectar en galería (px)", "dominio" => $g, "factory" => 45, "rango" => [16, 400], "unidad" => "px", "lore" => "Un match/refuerzo solo reinyecta su encoding si la cara alcanza este lado."],
+        "identity_birth_min_side"    => ["label" => "Cara mínima para nacer sola (px)", "dominio" => $g, "factory" => 40, "rango" => [16, 400], "unidad" => "px", "lore" => "Por debajo, una cara no crea identidad sin evidencia sostenida (varias observaciones)."],
+        "sr_embed_min_face"          => ["label" => "Super-resolver caras < (px)", "dominio" => $g, "factory" => 96, "rango" => [32, 512], "unidad" => "px", "lore" => "Caras menores que esto se super-resuelven antes de calcular el embedding."],
+        "face_restore_min_side"      => ["label" => "Restaurar cara < (px)", "dominio" => $g, "factory" => 48, "rango" => [16, 512], "unidad" => "px", "lore" => "Umbral de la restauración GFPGAN de la foto de panel."],
+        // Pose (grados)
+        "pitch_frontal"              => ["label" => "Pitch de cara frontal (°)", "dominio" => $g, "factory" => 20, "rango" => [0, 60], "unidad" => "°", "lore" => "Cara frontal si |pitch| <= esto. Cámara alta/techo: el frontal NO es 0°, ajusta al valor real medido."],
+        "identity_max_pitch"         => ["label" => "Pitch máximo admitido (°)", "dominio" => $g, "factory" => 30, "rango" => [5, 80], "unidad" => "°", "lore" => "Por encima, la cara no nace/entra como frontal (perfil/oblicua)."],
+        "pose_valid_pitch"           => ["label" => "Pitch fiable máximo (°)", "dominio" => $g, "factory" => 45, "rango" => [10, 90], "unidad" => "°", "lore" => "Pose no fiable por encima: se trata como desconocida (no enruta ni filtra)."],
+        "pose_valid_yaw"             => ["label" => "Yaw fiable máximo (°)", "dominio" => $g, "factory" => 100, "rango" => [10, 120], "unidad" => "°", "lore" => "Yaw no fiable por encima de este valor."],
+        "pose_valid_roll"            => ["label" => "Roll fiable máximo (°)", "dominio" => $g, "factory" => 60, "rango" => [10, 90], "unidad" => "°", "lore" => "Cabeza inclinada de lado: no fiable por encima."],
+        "yaw_frontal"                => ["label" => "Yaw frontal (°)", "dominio" => $g, "factory" => 15, "rango" => [5, 45], "unidad" => "°", "lore" => "|yaw| <= esto se etiqueta frontal (f)."],
+        "yaw_45"                     => ["label" => "Yaw 45° (°)", "dominio" => $g, "factory" => 22.5, "rango" => [10, 60], "unidad" => "°", "lore" => "Centro de la banda de giro suave."],
+        "yaw_90"                     => ["label" => "Yaw perfil (°)", "dominio" => $g, "factory" => 67.5, "rango" => [30, 100], "unidad" => "°", "lore" => "|yaw| por encima se etiqueta perfil."],
+        "identity_birth_max_yaw"     => ["label" => "Yaw máximo para nacer (°)", "dominio" => $g, "factory" => 35, "rango" => [5, 90], "unidad" => "°", "lore" => "Solo caras más frontales que esto pueden crear identidad."],
+        "identity_match_max_yaw"     => ["label" => "Yaw máximo para match (°)", "dominio" => $g, "factory" => 60, "rango" => [10, 120], "unidad" => "°", "lore" => "Por encima, la cara no hace match (va a escalera perfil)."],
+        // Nitidez / confianza
+        "min_sharpness"              => ["label" => "Nitidez mínima de admisión", "dominio" => $g, "factory" => 70, "rango" => [0, 500], "unidad" => "", "lore" => "Varianza de Laplaciano mínima para admitir la cara en la galería."],
+        "capture_min_sharpness"      => ["label" => "Nitidez mínima de captura", "dominio" => $g, "factory" => 20, "rango" => [0, 500], "unidad" => "", "lore" => "Suelo de captura: solo evita guardar ruido."],
+        "identity_min_sharpness"     => ["label" => "Nitidez mínima de existencia", "dominio" => $g, "factory" => 25, "rango" => [0, 500], "unidad" => "", "lore" => "Por debajo, la observación se descarta en el stream."],
+        "identity_excellent_sharpness" => ["label" => "Nitidez 'excelente'", "dominio" => $g, "factory" => 60, "rango" => [0, 500], "unidad" => "", "lore" => "Una sola observación con esta nitidez (y tamaño suficiente) basta para alta provisional."],
+        "identity_min_det_score"     => ["label" => "Confianza mínima del detector", "dominio" => $g, "factory" => 0.55, "rango" => [0.05, 0.99], "unidad" => "", "lore" => "det_score mínimo de RetinaFace para considerar la cara."],
+        "identity_admit_min_score"   => ["label" => "Score mínimo para reinyectar", "dominio" => $g, "factory" => 0.60, "rango" => [0.05, 1], "unidad" => "", "lore" => "Un match de banda gris no contamina la galería si no alcanza este score."],
+        // Pistas / sesiones
+        "identity_track_iou"         => ["label" => "IoU de pista", "dominio" => $g, "factory" => 0.3, "rango" => [0, 1], "unidad" => "", "lore" => "Solape mínimo para asociar la cara a la misma pista."],
+        "identity_track_center_dist" => ["label" => "Distancia de centro de pista", "dominio" => $g, "factory" => 0.6, "rango" => [0, 3], "unidad" => "·lado", "lore" => "Asocia por proximidad de centro cuando el IoU falla (cambia el tamaño)."],
+        "identity_track_max_age_s"   => ["label" => "Vida máxima de pista", "dominio" => $g, "factory" => 3.0, "rango" => [0, 60], "unidad" => "s", "lore" => "Segundos sin ver la pista antes de caducarla."],
+        "identity_session_ttl_s"     => ["label" => "Vida de sesión", "dominio" => $g, "factory" => 120, "rango" => [0, 3600], "unidad" => "s", "lore" => "Sesión sin actividad que se descarta."],
+    ];
+}
+
+/** Overrides de reconocimiento vigentes de una cámara ([] si no hay). */
+function calib_camara_overrides(int $camara_id): array
+{
+    try {
+        $row = DB::selectOne("SELECT calib FROM camaras WHERE id = ?", [$camara_id]);
+    } catch (Throwable $e) {
+        return []; // columna aún no migrada: el panel sigue funcionando
+    }
+    if (!$row || $row["calib"] === null || $row["calib"] === "") {
+        return [];
+    }
+    $data = json_decode((string) $row["calib"], true);
+    return is_array($data) ? $data : [];
+}
+
+/**
+ * Aplica overrides de reconocimiento a una cámara (JSON) con journal.
+ * Valores no numéricos o fuera de rango se descartan. `null` en un valor
+ * BORRA ese override (vuelve al global).
+ */
+function calib_aplicar_reconocimiento(int $local_id, int $camara_id, array $params): void
+{
+    $meta = calib_parametros_reconocimiento();
+    $actual = calib_camara_overrides($camara_id);
+    $nuevo = $actual;
+    foreach ($params as $k => $v) {
+        if (!isset($meta[$k])) {
+            continue;
+        }
+        if ($v === null || $v === "") {
+            unset($nuevo[$k]);
+            if (array_key_exists($k, $actual)) {
+                calib_journal($local_id, $camara_id, "camara", $k, $actual[$k], null);
+            }
+            continue;
+        }
+        if (!is_numeric($v)) {
+            continue;
+        }
+        $v = (float) $v;
+        $r = $meta[$k]["rango"];
+        if ($v < (float) $r[0] || $v > (float) $r[1]) {
+            continue;
+        }
+        // Enteros sin decimales cuando el parámetro es de px/unidades.
+        $nuevo[$k] = (floor($v) == $v) ? (int) $v : round($v, 3);
+        if (!array_key_exists($k, $actual) || (string) $actual[$k] !== (string) $nuevo[$k]) {
+            calib_journal($local_id, $camara_id, "camara", $k,
+                $actual[$k] ?? null, $nuevo[$k]);
+        }
+    }
+    $json = $nuevo ? json_encode($nuevo, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null;
+    try {
+        DB::execute("UPDATE camaras SET calib = ? WHERE id = ? AND local_id = ?",
+            [$json, $camara_id, $local_id]);
+    } catch (Throwable $e) {
+        // BD sin la columna (migración pendiente): no romper el guardado de la cámara.
+    }
+}
+
+/** Borra TODOS los overrides de reconocimiento de una cámara (vuelve al global). */
+function calib_restaurar_reconocimiento(int $local_id, int $camara_id): void
+{
+    foreach (calib_camara_overrides($camara_id) as $k => $v) {
+        calib_journal($local_id, $camara_id, "camara", $k, $v, null);
+    }
+    DB::execute("UPDATE camaras SET calib = NULL WHERE id = ? AND local_id = ?",
+        [$camara_id, $local_id]);
+}

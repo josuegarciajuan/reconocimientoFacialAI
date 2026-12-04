@@ -10,9 +10,91 @@ son los acordados: cara=0.60, torso=0.15, llm=0.25 (la capa LLM agrupa vlm_local
 """
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 from .env import get, get_bool, get_float, get_int
+
+# ---------------------------------------------------------------------------
+# Parámetros de reconocimiento AJUSTABLES POR CÁMARA (docs/specs/31)
+# ---------------------------------------------------------------------------
+# Estos umbrales dependen de la INSTALACIÓN FÍSICA (altura, inclinación/pitch,
+# distancia, óptica, fps, iluminación), no del modelo: una cámara en el techo
+# ve las caras con pitch alto y una cámara lejana las ve de 30 px. Se guardan
+# por cámara en `camaras.calib` (JSON) y `Config.for_camera()` los superpone
+# sobre la configuración global (override de cámara > .env > default código).
+#
+# Los umbrales de COSENO (match/secure/margin/gray/centroid) NO están aquí: se
+# calibran sobre el modelo/población con el ritual E y siguen siendo globales.
+CALIB_CAMARA_TIPOS: dict[str, type] = {
+    # Tamaño de cara (px del bbox en el frame nativo)
+    "face_min_side": int,
+    "match_min_face_side": int,
+    "identity_min_face_side": float,
+    "identity_match_min_side": float,
+    "identity_gallery_min_side": float,
+    "identity_admit_min_side": float,
+    "identity_birth_min_side": float,
+    "sr_embed_min_face": int,
+    "face_restore_min_side": int,
+    # Pose (grados). El "frontal" de una cámara alta NO es 0°: depende del montaje.
+    "pitch_frontal": float,
+    "identity_max_pitch": float,
+    "pose_valid_pitch": float,
+    "pose_valid_yaw": float,
+    "pose_valid_roll": float,
+    "yaw_frontal": float,
+    "yaw_45": float,
+    "yaw_90": float,
+    "identity_birth_max_yaw": float,
+    "identity_match_max_yaw": float,
+    # Nitidez / confianza del detector (óptica, enfoque, luz, compresión)
+    "min_sharpness": float,
+    "capture_min_sharpness": float,
+    "identity_min_sharpness": float,
+    "identity_excellent_sharpness": float,
+    "identity_min_det_score": float,
+    "identity_admit_min_score": float,
+    # Pistas / sesiones (fps y flujo de gente de esa cámara)
+    "identity_track_iou": float,
+    "identity_track_center_dist": float,
+    "identity_track_max_age_s": float,
+    "identity_session_ttl_s": float,
+}
+
+# Rango admitido de cada override (un valor fuera de rango se descarta, nunca se
+# aplica "tal cual": una errata no puede dejar el motor sin identidades).
+CALIB_CAMARA_RANGOS: dict[str, tuple[float, float]] = {
+    "face_min_side": (16, 400),
+    "match_min_face_side": (16, 400),
+    "identity_min_face_side": (10, 400),
+    "identity_match_min_side": (16, 400),
+    "identity_gallery_min_side": (16, 400),
+    "identity_admit_min_side": (16, 400),
+    "identity_birth_min_side": (16, 400),
+    "sr_embed_min_face": (32, 512),
+    "face_restore_min_side": (16, 512),
+    "pitch_frontal": (0, 60),
+    "identity_max_pitch": (5, 80),
+    "pose_valid_pitch": (10, 90),
+    "pose_valid_yaw": (10, 120),
+    "pose_valid_roll": (10, 90),
+    "yaw_frontal": (5, 45),
+    "yaw_45": (10, 60),
+    "yaw_90": (30, 100),
+    "identity_birth_max_yaw": (5, 90),
+    "identity_match_max_yaw": (10, 120),
+    "min_sharpness": (0, 500),
+    "capture_min_sharpness": (0, 500),
+    "identity_min_sharpness": (0, 500),
+    "identity_excellent_sharpness": (0, 500),
+    "identity_min_det_score": (0.05, 0.99),
+    "identity_admit_min_score": (0.05, 1.0),
+    "identity_track_iou": (0.0, 1.0),
+    "identity_track_center_dist": (0.0, 3.0),
+    "identity_track_max_age_s": (0.0, 60.0),
+    "identity_session_ttl_s": (0.0, 3600.0),
+}
 
 
 @dataclass
@@ -684,6 +766,35 @@ class Config:
     # --- VLM override desde .env ---
     vlm_base_url_env: str = ""
     vlm_model_env: str = ""
+
+    def for_camera(self, calib: dict | None) -> "Config":
+        """Copia de esta config con los overrides por cámara de `camaras.calib`.
+
+        Reglas (docs/specs/31):
+        - Solo se aceptan claves de `CALIB_CAMARA_TIPOS`; el resto se ignora.
+        - El valor se coacciona al tipo y se exige dentro de `CALIB_CAMARA_RANGOS`;
+          un valor inválido se descarta (nunca se aplica una errata).
+        - Sin overrides válidos devuelve `self` (mismo objeto, cero coste y
+          comportamiento idéntico al global).
+        """
+        if not isinstance(calib, dict) or not calib:
+            return self
+        cambios: dict[str, object] = {}
+        for clave, valor in calib.items():
+            tipo = CALIB_CAMARA_TIPOS.get(str(clave))
+            if tipo is None:
+                continue
+            try:
+                val = tipo(valor)
+            except (TypeError, ValueError):
+                continue
+            rango = CALIB_CAMARA_RANGOS.get(str(clave))
+            if rango is not None and not (rango[0] <= float(val) <= rango[1]):
+                continue
+            cambios[str(clave)] = val
+        if not cambios:
+            return self
+        return dataclasses.replace(self, **cambios)
 
     @classmethod
     def from_env(cls, ruta: str) -> "Config":

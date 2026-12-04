@@ -98,6 +98,7 @@ CREATE TABLE `camaras` (
   `dilate` int DEFAULT NULL,
   `seg_antes` int DEFAULT NULL,
   `seg_despues` int DEFAULT NULL,
+  `calib` json DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_camaras_local_orden` (`local_id`,`orden`)
 ) ENGINE=InnoDB AUTO_INCREMENT=35 DEFAULT CHARSET=latin1;

@@ -201,6 +201,75 @@ $deriva_alertas_local = calib_deriva_alertas((int) ($_SESSION["local_id"] ?? 0))
         </div>
     <?php endforeach; ?>
 
+    <!-- ---------- Reconocimiento por cámara (depende de la instalación) ---------- -->
+    <?php
+    $reco_params = calib_parametros_reconocimiento();
+    $reco_actual = $camara_sel ? calib_camara_overrides((int) $camara_sel["id"]) : [];
+    $reco_dominios = [
+        "tamaño"  => ["📏", "Tamaño de cara", "Distancia y óptica de ESTA cámara: cuántos píxeles mide una cara a la distancia de paso."],
+        "pose"    => ["🧭", "Pose (pitch / yaw / roll)", "Altura e inclinación del montaje. Una cámara en el techo ve caras con pitch alto: el «frontal» no es 0°."],
+        "calidad" => ["🔎", "Nitidez y confianza", "Enfoque, luz y compresión del sensor de ESTA cámara."],
+        "pistas"  => ["🧵", "Pistas y sesiones", "Cadencia (fps) y densidad de gente de esa zona."],
+    ];
+    $reco_grupo_de = function (string $k): string {
+        foreach (["face_min_side", "match_min_face_side", "identity_min_face_side",
+                  "identity_match_min_side", "identity_gallery_min_side",
+                  "identity_admit_min_side", "identity_birth_min_side",
+                  "sr_embed_min_face", "face_restore_min_side"] as $p) {
+            if ($k === $p) { return "tamaño"; }
+        }
+        foreach (["pitch_frontal", "identity_max_pitch", "pose_valid_pitch",
+                  "pose_valid_yaw", "pose_valid_roll", "yaw_frontal", "yaw_45",
+                  "yaw_90", "identity_birth_max_yaw", "identity_match_max_yaw"] as $p) {
+            if ($k === $p) { return "pose"; }
+        }
+        if (strpos($k, "shar") !== false || strpos($k, "score") !== false) { return "calidad"; }
+        return "pistas";
+    };
+    ?>
+    <div class="form-section__title mt-8">
+        <span class="form-section__emoji" aria-hidden="true">🧠</span>
+        Reconocimiento (por cámara)
+    </div>
+    <p class="text-xs text-gray-500 dark:text-gray-600 mb-4">
+        Umbrales que dependen de la <strong>instalación física</strong> de esta cámara (altura,
+        inclinación, distancia, óptica, fps). Vacío = usa el valor global del sistema.
+        Ver <code>docs/specs/31-calibracion-por-local.md</code>.
+    </p>
+    <?php if (!$camara_sel): ?>
+        <p class="text-xs text-gray-500 dark:text-gray-600 mb-4">Selecciona una cámara para editar sus parámetros de reconocimiento.</p>
+    <?php else: ?>
+    <?php foreach ($reco_dominios as $g => $gd): ?>
+        <div class="form-section__title mt-4" style="font-size:0.9rem">
+            <span class="form-section__emoji" aria-hidden="true"><?= $gd[0]; ?></span>
+            <?= htmlspecialchars($gd[1]); ?>
+        </div>
+        <p class="text-xs text-gray-500 dark:text-gray-600 mb-2"><?= htmlspecialchars($gd[2]); ?></p>
+        <div class="form-grid">
+            <?php foreach ($reco_params as $k => $meta): if ($reco_grupo_de($k) !== $g) { continue; } ?>
+                <div>
+                    <label for="calib_<?= $k; ?>" class="field-label">
+                        <?= htmlspecialchars($meta["label"]); ?>
+                        <span class="text-xs text-gray-400">(global: <?= htmlspecialchars((string)$meta["factory"]); ?><?= $meta["unidad"] !== "" ? " " . htmlspecialchars($meta["unidad"]) : ""; ?>)</span>
+                    </label>
+                    <input type="number" step="any" name="calib_<?= $k; ?>" id="calib_<?= $k; ?>"
+                           class="input border w-full"
+                           min="<?= (float)$meta["rango"][0]; ?>" max="<?= (float)$meta["rango"][1]; ?>"
+                           placeholder="<?= htmlspecialchars((string)$meta["factory"]); ?>"
+                           value="<?= array_key_exists($k, $reco_actual) ? htmlspecialchars((string)$reco_actual[$k], ENT_QUOTES) : ""; ?>">
+                    <p class="text-xs text-gray-500 dark:text-gray-600 mt-1"><?= htmlspecialchars($meta["lore"]); ?></p>
+                </div>
+            <?php endforeach; ?>
+        </div>
+    <?php endforeach; ?>
+    <?php if ($reco_actual): ?>
+        <p class="mt-4">
+            <a href="?page=config&tab=camaras&sub=editar&accion=calibrar_restaurar_reconocimiento&camara=<?= (int)$camara_sel["id"]; ?>"
+               class="button button--sm bg-gray-700 text-white">↺ Volver todo al global</a>
+        </p>
+    <?php endif; ?>
+    <?php endif; ?>
+
     <!-- ---------- Vigilancia (alarmas de inactividad) ---------- -->
     <div class="form-section__title mt-6">
         <span class="form-section__emoji" aria-hidden="true">🚨</span>

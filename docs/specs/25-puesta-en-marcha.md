@@ -141,6 +141,13 @@ limita el log a 1/min por fichero y mueve a
 fallos no reconexionables. Una BD caída **no** cuenta para la cuarentena: solo
 backoff, para no vaciar `motor/caras/` durante un reinicio de MySQL.
 
+## Calibración por instalación (obligatorio en cada local nuevo)
+
+Antes de dar por buena una instalación, calibra las cámaras a su geometría real:
+tamaño de cara, pose (pitch), nitidez y pistas **por cámara**. Ver
+`docs/specs/31-calibracion-por-local.md` (ficha física por cámara, orden de
+rituales A→F y medición pasiva con `motor/audit/medir_calibracion_camaras.py`).
+
 ## Limitaciones conocidas
 
 - El sink real de galería/BD y el aplicador de artefactos se conectarán sobre la
