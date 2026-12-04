@@ -94,3 +94,58 @@ otra persona en álbumes existentes.
 
 `bash deploy/reset_all.sh --instance mail --yes --start` (solo `mail`), con
 backup previo. Ver `docs/specs/24-reset-total.md`.
+
+## Segunda iteración (2026-12-04, tras la primera captura)
+
+### Hallazgo principal: las infiltraciones eran de INGESTA, no de reconocimiento
+
+Re-embediendo los 281 crops publicados (204 con una sola cara): **19 (9,3 %)**
+eran de otra persona. Con otra cara publicada en el mismo fotograma la tasa
+subía al 22,7 % (5,6 % sin compañía). Las galerías de embeddings estaban
+limpias (0 encodings ajenos), así que el clasificador asignaba bien y el fallo
+estaba en dónde se colgaba la foto.
+
+Causa: `clasificadorV2.php` buscaba la estancia **solo por cámara y ventana de
+10 s**, sin `persona_id`. Con dos personas en la misma cámara, la foto de una
+se colgaba de la estancia de la otra (y el borrado de duplicados podía eliminar
+la correcta). Arreglado con `AND persona_id = ?` y test de regresión
+(`motor/tests/test_infiltracion_ingesta.py`).
+
+### Duplicados: caras diminutas y poses homogéneas
+
+- El 42 % de las personas nacieron con una cara de ≤ 26 px de ancho y otro
+  27 % de 27-36 px (cámaras 17/18/21). La guarda de match empieza a los 40 px,
+  así que esas caras no podían hacer match pero sí crear identidad con 2
+  observaciones (casos kenia 20 vs 6 con 0,49; nuevo 22 vs 3 con 0,47).
+- Las galerías son casi homogéneas en pose (josue 60/60 `m45d`). La similitud
+  del mismo individuo cae a 0,34 (p10 0,04) entre frontal y `m45d`.
+
+### Cambios de esta iteración
+
+- `identity_birth_min_side=40`: una cara menor no crea identidad sola; exige
+  `identity_birth_min_obs_small=4` observaciones y `identity_birth_min_track_s=3`
+  segundos de pista.
+- `identity_small_face_match`: una cara pequeña con match **seguro** se asigna
+  a la persona (antes se difería y el pase se perdía). El embedding no entra en
+  galería (lo impide el tamaño), pero la foto sí llega a su álbum.
+- `identity_score_mode=blend` (0,5·centroide + 0,5·max), `identity_centroid_w=0,5`:
+  simulación sobre 297 encodings etiquetados → 95,9 % de acierto y **0 falsos
+  match** (centroide 94,5 %; max 95,2 % con más falsos).
+- `identity_pose_aware=False`: el filtro pose-consciente empeoraba el acierto
+  (90 % vs 96 %) con galerías de una sola pose.
+- `identity_dup_group_cos=0,45` (impostor entre individuos distintos: p95 0,19,
+  máx 0,33).
+- Ledger con `foto_id/bbox/pose/score/reason`: permite auditar foto↔decisión
+  de forma exacta.
+- `motor/audit/auditar_fotos_vs_persona.py`: mide infiltración global y por
+  pose/verdict tras cada captura.
+- Corregido un typo propio (`indirect_reasons_note` → `_indirect_reasons_note`)
+  que lanzaba `AttributeError` en cada cara oblicua no segura (52 errores).
+- `RF_VLM_ENABLED=1` en producción (Ollama `qwen2.5vl:3b`).
+
+### Limitación conocida
+
+El descriptor de torso apenas discrimina entre eventos (TPR 2,7 % con umbral
+0,6): solo sirve para continuidad entre fotogramas casi consecutivos. El
+escalón de torso de la escalera de perfiles rara vez confirma; el VLM es el
+que aporta ahí.

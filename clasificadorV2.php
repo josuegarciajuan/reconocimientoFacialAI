@@ -267,14 +267,22 @@ function procesa_foto($ruta, $elemento) {
 
         $fecha_ultima = date("Y-m-d H:i:s", strtotime("-" . CONFIG_UMBRAL_ESTANCIA . " second", strtotime($datos["entrada"]["fecha_completa_consegs"])));
 
+        // 2026-12-04: el filtro por `persona_id` es IMPRESCINDIBLE. Sin él,
+        // con dos personas delante de la misma cámara la foto de una se
+        // colgaba de la estancia de la otra (y el borrado de duplicados de
+        // abajo podía eliminar la foto correcta): era la causa de las caras
+        // infiltradas en álbumes ajenos (cam 16 juanra/josue, etc.).
         $est = DB::selectOne(
             "SELECT id, fecha_fin FROM estancias
-             WHERE camara_id = ? AND fecha_fin >= ? AND fecha_fin <= ?
+             WHERE persona_id = ? AND camara_id = ?
+               AND fecha_fin >= ? AND fecha_fin <= ?
              ORDER BY id ASC LIMIT 1",
-            [$camara_id, $fecha_ultima, $datos["entrada"]["fecha_completa_consegs"]]
+            [$persona_id, $camara_id, $fecha_ultima, $datos["entrada"]["fecha_completa_consegs"]]
         );
         if ($est) {
-            // ampliar estancia existente y descartar fotos duplicadas (conserva la 1ª)
+            // Ampliar la estancia (ya filtrada por persona) y conservar SOLO una
+            // foto por estancia. Se mantiene la PRIMERA, por decisión de
+            // producto: "borrar todas para empezar de cero" = una foto por visita.
             DB::execute("UPDATE estancias SET fecha_fin = ? WHERE id = ?", [$datos["salida"]["fecha_completa_consegs"], $est["id"]]);
             $estancia_id = $est["id"];
 
