@@ -37,9 +37,27 @@ def _status(ruta: str) -> dict:
 
 
 def recall_pases(ruta: str, local_id: str) -> dict:
+    """Recall exacto: clips de evidencia con cara vs eventos publicados.
+
+    El contador `events.kept_evidence` del status y el ledger no comparten
+    ventana temporal (el status se reinicia con el servicio), así que la razón
+    podía salir >100%. La fuente exacta son los sidecars de `stream_clips`, que
+    llevan `reasons=["face"]` y `created`, cruzados con el ledger por evento.
+    """
+    import glob
     st = _status(ruta)
-    ev = st.get("events") or {}
-    con_cara = int(ev.get("kept_evidence") or 0)
+    arranque = float(st.get("started_at") or 0.0)
+    eventos_cara = set()
+    for j in glob.glob(f"{ruta}/motor/stream_clips/{local_id}/*/*.json"):
+        try:
+            m = json.load(open(j, encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if "face" not in (m.get("reasons") or []):
+            continue
+        if arranque and float(m.get("created") or 0) < arranque:
+            continue
+        eventos_cara.add(m.get("event_id"))
     published = set()
     try:
         with open(f"{ruta}/motor/stream_published/{local_id}.jsonl", encoding="utf-8") as fh:
@@ -52,6 +70,13 @@ def recall_pases(ruta: str, local_id: str) -> dict:
                     published.add(r.get("event_id"))
     except OSError:
         pass
+    if eventos_cara:
+        ok = len(eventos_cara & published)
+        return {"pases_con_cara": len(eventos_cara),
+                "pases_publicados": ok,
+                "recall": round(ok / len(eventos_cara), 3)}
+    ev = st.get("events") or {}
+    con_cara = int(ev.get("kept_evidence") or 0)
     return {"pases_con_cara": con_cara, "pases_publicados": len(published),
             "recall": round(len(published) / con_cara, 3) if con_cara else None}
 
