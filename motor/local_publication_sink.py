@@ -92,6 +92,17 @@ class PublicationSink:
             "camera_id": decision.get("camera_id", ""),
             "verdict": decision.get("verdict", ""),
             "person": decision.get("person"),
+            # Auditoría foto<->decisión (2026-12-04): sin esto había que cruzar
+            # por tiempo y no se podía distinguir un fallo de la ingesta de uno
+            # del clasificador.
+            "foto_id": decision.get("foto_id", ""),
+            "reason": decision.get("reason", ""),
+            "score": decision.get("score", 0.0),
+            "pose": decision.get("pose"),
+            "yaw": decision.get("yaw"),
+            "pitch": decision.get("pitch"),
+            "bbox": decision.get("bbox"),
+            "profile_only": bool(decision.get("profile_only", False)),
         }
         os.makedirs(os.path.dirname(self.ledger_path) or ".", exist_ok=True)
         with self._lock():

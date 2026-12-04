@@ -533,7 +533,7 @@ class InferenceWorker:
         """
         if not frontal and not secure:
             self.admission_skipped += 1
-            self.indirect_reasons_note("not_frontal")
+            self._indirect_reasons_note("not_frontal")
             return
         try:
             ok, reason = should_admit(
@@ -700,8 +700,11 @@ class InferenceWorker:
             # Publicar la evidencia (un único camino para match y provisional).
             key = f"{candidate.event_id}:{candidate.frame_idx}:{idx}"
             crop = self.encode(self._display_crop(img, face, bbox))
+            foto_id = uuid.uuid4().hex[:10]
             status = "error"
             if self.sink is not None:
+                # B3 (2026-12-04): el ledger guarda foto_id, bbox, pose, score y
+                # motivo para poder auditar foto<->decisión sin cruzar por tiempo.
                 status = self.sink.apply({
                     "key": key,
                     "generation": self.generation,
@@ -709,11 +712,17 @@ class InferenceWorker:
                     "camera_id": candidate.camera_id,
                     "local_id": candidate.local_id,
                     "verdict": decision.action,
+                    "reason": decision.reason,
                     "person": person,
+                    "score": float(decision.score or 0.0),
+                    "pose": pose_label,
+                    "yaw": float(yaw),
+                    "pitch": float(pitch),
                     "crop": crop,
-                    "bbox": list(bbox),
+                    "bbox": [float(v) for v in bbox],
                     "ts": candidate.frame_ts,
-                    "foto_id": uuid.uuid4().hex[:10],
+                    "foto_id": foto_id,
+                    "profile_only": bool(profile_only),
                 })
             if status != "applied":
                 # A3: si el alta falló, la sesión no puede seguir apuntando a

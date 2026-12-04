@@ -248,24 +248,38 @@ def test_stats_shape():
 
 # -- anti-duplicados: caras pequeñas (2026-12-03) ---------------------------
 
-def test_small_face_with_secure_candidate_does_not_create_identity():
-    """Cara < match_min_side pero con match SEGURO: nunca identidad nueva.
+def test_small_face_with_secure_candidate_matches_and_creates_nothing():
+    """Cara < match_min_side con match CONTUNDENTE: se asigna a la persona.
 
-    Era la causa medida del 93 % de los duplicados: la guarda de tamaño
-    impedía el match y el provisional creaba otra identidad.
+    2026-12-04 (decisión de producto): antes se difería y el pase se perdía.
+    Sigue sin crear identidad nueva (era la causa del 93 % de los duplicados).
     """
     store = FakeStore({"P1": [_unit(1, 0, 0)]})
     svc = _service(store=store, cfg=_cfg(identity_min_face_side=30.0))
     d = svc.decide(_obs(_unit(1, 0, 0.01), side=30.0), local_id=1, camera_id="21")
-    assert d.action == DEFER
-    assert d.reason == "small_face_existing"
+    assert d.action == MATCH
+    assert d.reason == "match_small_secure"
+    assert d.person == "P1"
     assert svc.stats()["provisional_created"] == 0
-    assert svc.stats()["small_face_blocked"] == 1
+    assert svc.stats()["small_face_matched"] == 1
     # Aunque lleguen más observaciones pequeñas de la misma pista, no nace nada.
     for _ in range(3):
         svc.decide(_obs(_unit(1, 0.01, 0), side=30.0), local_id=1, camera_id="21",
                    session_key="1:21:7")
     assert svc.close("1:21:7") == []
+    assert svc.stats()["provisional_created"] == 0
+
+
+def test_small_face_block_legacy_flag_still_blocks_creation():
+    """Con RF_IDENTITY_SMALL_FACE_MATCH=0 se conserva el comportamiento previo:
+    el match seguro en cara pequeña NO se publica y la pista queda bloqueada."""
+    store = FakeStore({"P1": [_unit(1, 0, 0)]})
+    svc = _service(store=store, cfg=_cfg(identity_min_face_side=30.0,
+                                        identity_small_face_match=False))
+    d = svc.decide(_obs(_unit(1, 0, 0.01), side=30.0), local_id=1, camera_id="21")
+    assert d.action == DEFER
+    assert d.reason == "small_face_existing"
+    assert svc.stats()["small_face_blocked"] == 1
     assert svc.stats()["provisional_created"] == 0
 
 
@@ -316,8 +330,10 @@ def test_blocked_session_ready_is_false():
     svc.decide(_obs(_unit(1, 2.0, 0), side=30.0), local_id=1, camera_id="21",
                session_key=key)
     assert svc._sessions.get(key)
-    # 2ª: la misma pista ve un match seguro -> sesión bloqueada.
-    svc.decide(_obs(_unit(1, 0, 0), side=30.0), local_id=1, camera_id="21",
-               session_key=key)
-    assert all(s.blocked for s in svc._sessions.get(key, []))
-    assert not any(s.ready(svc.cfg) for s in svc._sessions.get(key, []))
+    # 2ª: la misma pista ve un match seguro -> se asigna (no crea identidad) y
+    # la sesión no puede promover nada.
+    d = svc.decide(_obs(_unit(1, 0, 0), side=30.0), local_id=1, camera_id="21",
+                   session_key=key)
+    assert d.action == MATCH and d.person == "P1"
+    assert not any(s.person is None and s.ready(svc.cfg)
+                   for s in svc._sessions.get(key, []))

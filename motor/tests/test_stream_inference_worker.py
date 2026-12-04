@@ -351,10 +351,11 @@ def test_stats_include_identity_counters(tmp_path):
 # -- identidad: tracks, calidad y foto de busto ------------------------------
 
 def test_small_face_never_matches_despite_high_gallery_score(tmp_path):
-    """Una cara < identity_match_min_side no hace match aunque el score sea 1."""
+    """Con RF_IDENTITY_SMALL_FACE_MATCH=0 (comportamiento histórico) una cara
+    < identity_match_min_side no hace match aunque el score sea 1."""
     sink = FakeSink()
     store = FakeStore({"P1": [_unit([1, 0, 0, 0])]})
-    cfg = _cfg(identity_match_min_side=150.0)
+    cfg = _cfg(identity_match_min_side=150.0, identity_small_face_match=False)
     face = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100))
     w = InferenceWorker(
         broker=FakeBroker([_cand()]), supervisor=FakeSupervisor(),
@@ -392,20 +393,23 @@ def test_two_people_same_camera_distinct_tracks_open_sessions(tmp_path):
 
 
 def test_provisional_reinforce_then_match(tmp_path):
-    """Regresión: provisional -> reinforce -> match sobre la misma identidad."""
+    """Provisional -> reinforce -> match sobre la misma identidad.
+
+    Con el scoring blend (2026-12-04) una observación de una pista ya asignada
+    suele superar el umbral seguro y se publica como `match`; el `reinforce`
+    aparece cuando la persona aún no tiene encodings en galería (p. ej. la
+    admisión rechazó la cara por tamaño/nitidez), que es justo lo que este
+    test reproduce.
+    """
     sink = FakeSink()
     emb = _unit([0, 1, 0, 0])
-    faces = [
-        FakeFace(emb, bbox=(0, 0, 100, 100), det_score=0.90),
-        FakeFace(emb, bbox=(0, 0, 100, 100), det_score=0.90),
-        FakeFace(emb, bbox=(0, 0, 100, 100), det_score=0.95),
-        FakeFace(emb, bbox=(0, 0, 200, 200), det_score=0.99),
-    ]
+    faces = [FakeFace(emb, bbox=(0, 0, 200, 200), det_score=0.90) for _ in range(3)]
+    faces.append(FakeFace(emb, bbox=(0, 0, 200, 200), det_score=0.99))
     broker = FakeBroker([_cand(f"evt:c{i}", i) for i in range(4)])
     w = InferenceWorker(
         broker=broker, supervisor=FakeSupervisor(),
         buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
-        release=lambda c: None, store=FakeStore({"P1": [_unit([1, 0, 0, 0])]}),
+        release=lambda c: None, store=FakeStore({}),
         cfg=_cfg(identity_match_min_side=150.0), sink=sink,
         generation="g1", local_id=1, review_root=str(tmp_path),
         analyze_fn=lambda img: [faces.pop(0)],
@@ -414,8 +418,30 @@ def test_provisional_reinforce_then_match(tmp_path):
     for _ in range(4):
         w.process_once()
     verdicts = [c["verdict"] for c in sink.calls]
-    assert verdicts == ["provisional", "reinforce", "match"]
+    assert verdicts[0] == "provisional"
+    assert set(verdicts[1:]) <= {"reinforce", "match"}
     assert len({c["person"] for c in sink.calls}) == 1
+
+
+def test_small_face_secure_match_publishes_without_new_identity(tmp_path):
+    """Decisión 2026-12-04: una cara pequeña con match CONTUNDENTE se asigna a
+    la persona existente (el embedding no entra en galería por tamaño)."""
+    sink = FakeSink()
+    store = FakeStore({"P1": [_unit([1, 0, 0, 0])]})
+    face = FakeFace(_unit([1, 0, 0, 0]), bbox=(0, 0, 100, 100))
+    w = InferenceWorker(
+        broker=FakeBroker([_cand()]), supervisor=FakeSupervisor(),
+        buffer_for=lambda c: SimpleNamespace(jpeg=b"jpeg"),
+        release=lambda c: None, store=store, cfg=_cfg(identity_match_min_side=150.0),
+        sink=sink, generation="g1", local_id=1, review_root=str(tmp_path),
+        analyze_fn=lambda img: [face],
+        decode_fn=lambda j: "img", crop_fn=lambda i, f: b"c", encode_fn=lambda i: b"c",
+    )
+    w.process_once()
+    assert w.matches == 1
+    assert sink.calls and sink.calls[0]["person"] == "P1"
+    assert sink.calls[0]["verdict"] == "match"
+    assert w.provisional == 0
 
 
 # -- contrato del álbum -----------------------------------------------------

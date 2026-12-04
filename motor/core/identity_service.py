@@ -234,6 +234,19 @@ class _Session:
             if (bool(getattr(cfg, "identity_pose_gate", True))
                     and self.frontal_observations(cfg) == 0):
                 return False
+            # Caras pequeñas (2026-12-04): no crean identidad con la evidencia
+            # mínima. Con 30-40 px el embedding no discrimina y era el origen
+            # del 42 % de las personas duplicadas; se exige evidencia
+            # SOSTENIDA (más observaciones y más segundos de pista).
+            rep0 = self.representative()
+            if rep0 is not None:
+                min_side = float(getattr(cfg, "identity_birth_min_side", 40.0))
+                if float(rep0.face_side) < min_side:
+                    need = max(2, int(getattr(cfg, "identity_birth_min_obs_small", 4)))
+                    span = self.last - self.created
+                    keep = float(getattr(cfg, "identity_birth_min_track_s", 3.0))
+                    if self.size < need or span < keep:
+                        return False
             return True
         rep = self.representative()
         if rep is None:
@@ -294,6 +307,7 @@ class AutonomousIdentityService:
         self.discarded = 0
         self.small_face_blocked = 0
         self.dup_group_matches = 0
+        self.small_face_matched = 0
         self.profile_created = 0
         self.profile_confirmed = 0
         self.reverted = 0
@@ -384,6 +398,22 @@ class AutonomousIdentityService:
             return IdentityDecision(
                 MATCH, "dup_group", person=person, session_key=key,
                 score=float(score), second=float(result.second_score),
+                representative=obs,
+            )
+
+        # 1b-bis) Cara pequeña con match CONTUNDENTE contra una identidad
+        #     existente: se ASIGNA a esa persona (decisión de producto
+        #     2026-12-04). Antes se difería y el pase no se publicaba nunca.
+        #     El embedding no entra en la galería (su tamaño lo impide en
+        #     `should_admit`), pero la foto sí va al álbum correcto.
+        if (low_quality and result.person
+                and bool(getattr(self.cfg, "identity_small_face_match", True))
+                and float(result.best_score) >= self.secure_threshold()):
+            self.matched += 1
+            self.small_face_matched += 1
+            return IdentityDecision(
+                MATCH, "match_small_secure", person=result.person, session_key=key,
+                score=float(result.best_score), second=float(result.second_score),
                 representative=obs,
             )
 
@@ -530,7 +560,7 @@ class AutonomousIdentityService:
             mx = (matching.scores_per_person_pose_aware(obs.embedding, self.store, cfg, pose)
                   if cfg.zones_enabled and pose is not None
                   else matching.scores_per_person(obs.embedding, self.store))
-            w = min(max(float(getattr(cfg, "face_centroid_w", 0.7)), 0.0), 1.0)
+            w = min(max(float(getattr(cfg, "identity_centroid_w", 0.5)), 0.0), 1.0)
             scores = {cod: float(w * cent.get(cod, 0.0) + (1.0 - w) * mx.get(cod, 0.0))
                       for cod in set(cent) | set(mx)}
         else:
@@ -700,6 +730,7 @@ class AutonomousIdentityService:
             "discarded": self.discarded,
             "small_face_blocked": self.small_face_blocked,
             "dup_group_matches": self.dup_group_matches,
+            "small_face_matched": self.small_face_matched,
             "profile_created": self.profile_created,
             "provisional_reverted": self.reverted,
             "profile_confirmed": self.profile_confirmed,

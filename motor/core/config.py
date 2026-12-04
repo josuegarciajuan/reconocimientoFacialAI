@@ -403,7 +403,11 @@ class Config:
     # contra el centroide de la galería (separación medida genuino 0.402 vs
     # impostor 0.186 vs 0.363/0.258 del max); "blend" mezcla ambos con
     # `face_centroid_w`. Un valor inválido degrada a "centroid".
-    identity_score_mode: str = "centroid"     # RF_IDENTITY_SCORE_MODE
+    # "blend" (2026-12-04): 0.5*centroide + 0.5*mejor coseno. Simulación sobre
+    # el banco etiquetado: 95.9 % de acierto y 0 falsos match (centroide puro
+    # 94.5 %; max puro 95.2 % con más falsos). Peso en `identity_centroid_w`.
+    identity_score_mode: str = "blend"        # RF_IDENTITY_SCORE_MODE
+    identity_centroid_w: float = 0.5          # RF_IDENTITY_CENTROID_W
     # Tracks por cámara (IoU bbox): la clave de sesión incluye la pista, de modo
     # que dos personas en la misma cámara no comparten sesión.
     identity_track_iou: float = 0.3           # RF_IDENTITY_TRACK_IOU
@@ -421,6 +425,22 @@ class Config:
     identity_max_encodings: int = 60          # RF_IDENTITY_MAX_ENCODINGS
     # Interruptor de la bandeja manual en el camino del stream (0 = apagada).
     review_enabled: bool = False              # RF_REVIEW_ENABLED
+
+    # --- nacimiento de caras pequeñas (2026-12-04) ---
+    # El 42 % de las personas de la captura anterior nacieron con una cara de
+    # <= 26 px de ancho (cámaras 17/18/21) y otro 27 % de 27-36 px. La guarda
+    # de match empieza a los 40 px, así que esas caras NO podían hacer match
+    # pero SÍ crear identidad con 2 observaciones: origen de los fragmentos
+    # (kenia 20 vs 6 con 0.49; nuevo 22 vs 3 con 0.47).
+    # Regla: una cara < identity_birth_min_side no crea identidad sola; solo
+    # con evidencia sostenida (nº de observaciones y segundos de pista).
+    identity_birth_min_side: float = 40.0     # RF_IDENTITY_BIRTH_MIN_SIDE
+    identity_birth_min_obs_small: int = 4     # RF_IDENTITY_BIRTH_MIN_OBS_SMALL
+    identity_birth_min_track_s: float = 3.0   # RF_IDENTITY_BIRTH_MIN_TRACK_S
+    # Pero si una cara pequeña hace un match CONTUNDENTE (seguro) con una
+    # persona existente, se asigna sin más (decisión de producto 2026-12-04):
+    # antes se difería y el pase no se publicaba nunca.
+    identity_small_face_match: bool = True    # RF_IDENTITY_SMALL_FACE_MATCH
 
     # --- anti-duplicados en caras pequeñas (2026-12-03) ---
     # Medido en producción: 104 de 112 identidades que debieron ser `match` se
@@ -458,7 +478,10 @@ class Config:
     # (más encodings, luego más antiguo) y se encola la fusión. Nunca se crea
     # una copia más. Reversible con RF_IDENTITY_DUP_GROUP=0.
     identity_dup_group: bool = True           # RF_IDENTITY_DUP_GROUP
-    identity_dup_group_cos: float = 0.50      # RF_IDENTITY_DUP_GROUP_COS
+    # 0.50 -> 0.45 (2026-12-04): con galerías de 1-2 encodings y poses casi
+    # homogéneas, las copias del mismo individuo pueden quedar a 0.44-0.48.
+    # El impostor medido entre individuos distintos es p95 0.19 (máx 0.33).
+    identity_dup_group_cos: float = 0.45      # RF_IDENTITY_DUP_GROUP_COS
     # Barrido periódico de grupos de duplicados en la galería (la consolidación
     # por nacimiento no los ve si ya existen). Respeta la guarda de coocurrencia.
     consolidation_groups: bool = True         # RF_CONSOLIDATION_GROUPS
@@ -471,7 +494,12 @@ class Config:
     # de su persona. La pose se propaga, se guarda y gobierna la escalera de
     # decisión (no el descarte: un perfil sigue publicándose).
     identity_pose_gate: bool = True           # RF_IDENTITY_POSE_GATE
-    identity_pose_aware: bool = True          # RF_IDENTITY_POSE_AWARE
+    # 2026-12-04: medido sobre 297 encodings etiquetados, el scoring
+    # pose-consciente EMPEORA el acierto (90 % vs 96 % del centroide/blend):
+    # con galerías de una sola pose (p. ej. 60/60 m45d) el filtro esconde la
+    # galería y obliga al fallback. Default OFF; el pose se sigue usando para
+    # la escalera y para decidir qué entra en la galería.
+    identity_pose_aware: bool = False         # RF_IDENTITY_POSE_AWARE
     identity_birth_max_yaw: float = 35.0      # RF_IDENTITY_BIRTH_MAX_YAW
     identity_match_max_yaw: float = 60.0      # RF_IDENTITY_MATCH_MAX_YAW
     identity_max_pitch: float = 30.0          # RF_IDENTITY_MAX_PITCH
@@ -753,6 +781,16 @@ class Config:
             ruta, "RF_IDENTITY_DUP_GROUP", cfg.identity_dup_group)
         cfg.identity_dup_group_cos = get_float(
             ruta, "RF_IDENTITY_DUP_GROUP_COS", cfg.identity_dup_group_cos)
+        cfg.identity_birth_min_side = get_float(
+            ruta, "RF_IDENTITY_BIRTH_MIN_SIDE", cfg.identity_birth_min_side)
+        cfg.identity_birth_min_obs_small = get_int(
+            ruta, "RF_IDENTITY_BIRTH_MIN_OBS_SMALL", cfg.identity_birth_min_obs_small)
+        cfg.identity_birth_min_track_s = get_float(
+            ruta, "RF_IDENTITY_BIRTH_MIN_TRACK_S", cfg.identity_birth_min_track_s)
+        cfg.identity_small_face_match = get_bool(
+            ruta, "RF_IDENTITY_SMALL_FACE_MATCH", cfg.identity_small_face_match)
+        cfg.identity_centroid_w = get_float(
+            ruta, "RF_IDENTITY_CENTROID_W", cfg.identity_centroid_w)
         cfg.consolidation_groups = get_bool(
             ruta, "RF_CONSOLIDATION_GROUPS", cfg.consolidation_groups)
         cfg.consolidation_sweep_s = get_float(

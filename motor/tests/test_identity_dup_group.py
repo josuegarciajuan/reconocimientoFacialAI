@@ -314,3 +314,76 @@ def test_admision_verificada_salta_low_cos_y_margen():
     assert ok and reason == "ok"
     ok2, reason2 = should_admit(store, "P1", emb, 200.0, 120.0, cfg)
     assert not ok2 and reason2 in ("low_cos", "no_margin")
+
+
+# --------------------------------------------------------------------------
+# 2026-12-04: nacimiento de caras pequeñas y match contundente
+# --------------------------------------------------------------------------
+
+def test_cara_pequena_no_nace_con_evidencia_minima():
+    """Una cara < birth_min_side no crea identidad con 2 observaciones: era el
+    origen del 42 % de las personas duplicadas (cámaras 17/18/21)."""
+    store = FakeStore({})
+    cfg = _cfg(identity_session_min_obs=2, identity_birth_min_side=40.0,
+               identity_birth_min_obs_small=4, identity_birth_min_track_s=3.0)
+    svc = _svc(store, cfg)
+    q = _e(4)
+    for i in range(3):
+        d = svc.decide(_obs(q, side=33.0, ts=1000.0 + i), local_id=1,
+                       camera_id="18")
+        assert d.action == DEFER
+    assert svc.provisional_created == 0
+
+
+def test_cara_pequena_nace_con_evidencia_sostenida():
+    store = FakeStore({})
+    cfg = _cfg(identity_session_min_obs=2, identity_birth_min_side=40.0,
+               identity_birth_min_obs_small=4, identity_birth_min_track_s=3.0)
+    svc = _svc(store, cfg)
+    q = _e(4)
+    acts = [svc.decide(_obs(q, side=33.0, ts=1000.0 + i), local_id=1,
+                       camera_id="18").action for i in range(5)]
+    assert PROVISIONAL in acts
+    assert svc.provisional_created == 1
+
+
+def test_cara_pequena_con_match_seguro_se_asigna():
+    """Decisión de producto: si la cara pequeña hace un match CONTUNDENTE con
+    una persona existente, la foto va a su álbum (antes se difería y se perdía)."""
+    base = _e(0)
+    store = FakeStore({"P1": [base]})
+    cfg = _cfg(identity_birth_min_side=40.0)
+    svc = _svc(store, cfg)
+    d = svc.decide(_obs(_mix(base, _e(1), 0.95), side=33.0),
+                   local_id=1, camera_id="21")
+    assert d.action == MATCH
+    assert d.reason == "match_small_secure"
+    assert d.person == "P1"
+    assert svc.small_face_matched == 1
+
+
+def test_modo_blend_usa_peso_de_identidad():
+    """El modo por defecto es blend con `identity_centroid_w` (0.5 medido)."""
+    cfg = Config()
+    assert cfg.identity_score_mode == "blend"
+    assert cfg.identity_centroid_w == 0.5
+    assert cfg.identity_pose_aware is False
+
+
+def test_admision_oblicua_no_segura_no_rompe(caplog):
+    """Regresión: `_admit(frontal=False, secure=False)` no debe lanzar (el
+    typo `indirect_reasons_note` abortaba el resto de `_handle`)."""
+    cfg = _cfg()
+    store = FakeStore({"P1": [_e(0)]})
+    w = InferenceWorker.__new__(InferenceWorker)  # sin modelo ni broker
+    w.store = store
+    w.cfg = cfg
+    w.admission_reasons = {}
+    w.admission_skipped = 0
+    w.admitted = 0
+    w._pose_cache = {}
+    w._sil_cache = {}
+    w.torso_admitted = 0
+    w._admit("P1", _e(0), 200.0, 60.0, bootstrap=False, secure=False,
+             camera_id="16", frame_idx=1, frontal=False)
+    assert w.admission_reasons.get("not_frontal") == 1
