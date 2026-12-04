@@ -144,7 +144,25 @@ def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
     if best_max < cfg.consolidate_min_cos:
         return None
     if len(ranked) > 1 and (best_max - ranked[1][0]) < cfg.consolidate_min_margin:
-        return None
+        # A2 (2026-12-04): con 3+ copias del MISMO individuo el margen nunca se
+        # cumple y la consolidación no reparaba nada. Si el 2º candidato es otra
+        # copia (centroides >= identity_dup_group_cos), el destino es el canónico
+        # del grupo y SÍ se fusiona. Si es una persona DISTINTA, se mantiene el
+        # `uncertain` (precisión sobre recall).
+        if not bool(getattr(cfg, "consolidation_groups", True)):
+            return None
+        cands = [best_cod] + [t[2] for t in ranked[1:]
+                              if best_max - t[0] < cfg.consolidate_min_margin]
+        cos = float(getattr(cfg, "identity_dup_group_cos", 0.50))
+        try:
+            from motor.core.matching import canonical_member, same_individual
+            if not all(same_individual(store, best_cod, other, cos=cos)
+                       for other in cands[1:]):
+                return None
+            canon = canonical_member(store, cands)
+        except Exception:  # noqa: BLE001
+            return None
+        return canon or best_cod
     if best_rob < cfg.consolidate_min_cos - 0.05:
         return None
     return best_cod
@@ -194,6 +212,76 @@ def _distinct_poses(store: FaceStore, cod: str) -> int:
 # ---------------------------------------------------------------------------
 # worker
 # ---------------------------------------------------------------------------
+
+def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
+                log=print, op: str = "merge") -> bool:
+    """Fusiona `src` en `dst` con snapshot reversible + journal (una unidad)."""
+    try:
+        from motor.core.backup import new_backup_dir  # noqa: E402
+        out_dir = new_backup_dir(ruta, "consolidar")
+        store.save_snapshot_bytes(os.path.join(out_dir, "face_enc_v2.bak"))
+        merged = store.merge_undoable(dst, src)
+        _merge_folders(ruta, local_id, src, dst)
+        _merge_bd(ruta, src, dst)
+        with open(os.path.join(out_dir, "journal.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": time.time(), "op": op, "src": src, "dst": dst,
+                "encodings_moved": merged.get("encodings_moved", 0),
+                "snapshot": "face_enc_v2.bak"}) + "\n")
+        log(f"[consolidar] {src} FUSIONADA en {dst} "
+            f"({merged.get('encodings_moved', 0)} encodings)")
+        return True
+    except Exception as exc:  # noqa: BLE001 — una fusión fallida no rompe el barrido
+        log(f"[consolidar] fallo fusionando {src}->{dst}: {exc}")
+        return False
+
+
+def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
+                 log=print, apply: bool = True) -> int:
+    """Barrido de grupos de duplicados ya existentes en la galería (A2).
+
+    La consolidación por nacimiento no ve duplicados que llevan tiempo creados:
+    con 3+ copias del mismo individuo el margen top1-top2 nunca se cumple.
+    Este barrido agrupa por enlace COMPLETO (sin arrastrar individuos distintos
+    por transitividad) y respeta la guarda de coocurrencia (misma cámara a la
+    vez = personas distintas). Devuelve el nº de fusiones (o propuestas si
+    `apply=False`).
+    """
+    if not bool(getattr(cfg, "consolidation_groups", True)):
+        return 0
+    from motor.core.feedback import cooccurring_pairs  # noqa: E402
+    from motor.core.matching import canonical_member, dup_groups  # noqa: E402
+
+    try:
+        blocked = cooccurring_pairs(ruta, local_id, cfg.cooccur_window_s)
+    except Exception:  # noqa: BLE001
+        blocked = set()
+    groups = dup_groups(store, cos=float(getattr(
+        cfg, "identity_dup_group_cos", 0.50)))
+    ops = 0
+    for group in groups:
+        members = [c for c in group if store.person(c) is not None]
+        if len(members) < 2:
+            continue
+        canon = canonical_member(store, members)
+        if canon is None:
+            continue
+        for other in members:
+            if other == canon:
+                continue
+            if frozenset((canon, other)) in blocked:
+                log(f"[consolidar] grupo: {other} co-ocurre con {canon} "
+                    f"(personas distintas), no se fusiona")
+                continue
+            if not apply:
+                log(f"[consolidar] grupo: se fusionaría {other} -> {canon}")
+                ops += 1
+                continue
+            if _merge_pair(ruta, local_id, store, other, canon, log=log,
+                           op="merge_group"):
+                ops += 1
+    return ops
+
 
 def pending_count(ruta: str, local_id: str) -> int:
     """Nº de identidades provisionales esperando consolidación."""

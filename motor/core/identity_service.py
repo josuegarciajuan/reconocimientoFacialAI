@@ -56,6 +56,14 @@ R_EXPIRED = "expired"
 # Cara demasiado pequeña para hacer match, pero ya existe un match seguro:
 # publicarla como identidad nueva es exactamente el duplicado que se corrige.
 R_SMALL_FACE_EXISTS = "small_face_existing"
+# Pose de perfil: la cara NO decide por sí sola y el pase se resuelve por la
+# escalera (torso/atributos/VLM/OpenAI) en el worker. Nunca se descarta.
+R_PROFILE_CASCADE = "profile_cascade"
+
+# Clases de pose para la escalera de decisión (2026-12-04).
+POSE_FRONTAL = "frontal"
+POSE_OBLIQUE = "oblique"
+POSE_PROFILE = "profile"
 
 
 def _as_vector(embedding) -> np.ndarray:
@@ -64,6 +72,37 @@ def _as_vector(embedding) -> np.ndarray:
     if n > 0:
         v = v / n
     return v
+
+
+def pose_class(obs: "Observation", cfg) -> str:
+    """Clase de pose de una observación: frontal / oblicua / perfil.
+
+    Gobierna la escalera de decisión (nunca el descarte):
+      - frontal: |yaw| <= identity_birth_max_yaw and |pitch| <= identity_max_pitch.
+      - oblicua: por encima del frontal pero dentro de identity_match_max_yaw (o
+        pitch grande, que también resta fiabilidad al embedding).
+      - perfil : |yaw| > identity_match_max_yaw (o etiqueta pi/pd).
+
+    Con `identity_pose_gate=0` todo se trata como frontal (comportamiento
+    histórico, para medir el delta).
+    """
+    if not bool(getattr(cfg, "identity_pose_gate", True)):
+        return POSE_FRONTAL
+    yaw = float(getattr(obs, "yaw", 0.0) or 0.0)
+    pitch = float(getattr(obs, "pitch", 0.0) or 0.0)
+    if yaw != yaw or pitch != pitch:      # NaN -> no fiable
+        return POSE_PROFILE
+    birth = float(getattr(cfg, "identity_birth_max_yaw", 35.0))
+    match = float(getattr(cfg, "identity_match_max_yaw", 60.0))
+    max_pitch = float(getattr(cfg, "identity_max_pitch", 30.0))
+    label = getattr(obs, "pose", None)
+    if label in ("pi", "pd"):
+        return POSE_PROFILE
+    if abs(yaw) > match:
+        return POSE_PROFILE
+    if abs(yaw) <= birth and abs(pitch) <= max_pitch:
+        return POSE_FRONTAL
+    return POSE_OBLIQUE
 
 
 def cosine(a, b) -> float:
@@ -90,6 +129,11 @@ class Observation:
     # Nitidez normalizada a un tamaño de referencia (`quality.face_sharpness_norm`).
     # None en los llamadores antiguos: se cae a `sharpness`.
     sharpness_norm: float | None = None
+    # Pose (2026-12-04): el stream no la propagaba. `pose` es la etiqueta de
+    # quality.pose_label (f/m45i/pi/…); yaw/pitch en grados para la escalera.
+    # Valores por defecto = cara frontal (compatibilidad con llamadores viejos).
+    yaw: float = 0.0
+    pitch: float = 0.0
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
@@ -107,6 +151,9 @@ class IdentityDecision:
     score: float = 0.0
     second: float = 0.0
     representative: Observation | None = None
+    # Perfil sin cara fiable: la identidad nace/refuerza por torso/apariencia y
+    # NO debe admitir el embedding de perfil en la galería de cara.
+    profile_only: bool = False
 
     @property
     def should_publish(self) -> bool:
@@ -169,12 +216,24 @@ class _Session:
         self.last = max(self.last, float(obs.ts or self.last))
         return True
 
+    def frontal_observations(self, cfg) -> int:
+        """Nº de observaciones con pose frontal (las que pueden generar cara)."""
+        return sum(1 for o in self.observations
+                   if pose_class(o, cfg) == POSE_FRONTAL)
+
     def ready(self, cfg) -> bool:
         if self.blocked:
             # La pista ya apuntó a una identidad existente con evidencia segura:
             # crear otra identidad aquí sería un duplicado garantizado.
             return False
         if self.size >= max(1, int(cfg.identity_session_min_obs)):
+            # Con pose gate, una identidad de CARA necesita al menos una
+            # observación frontal: un grupo de perfiles coherentes no puede
+            # crear una galería de cara contaminada. El perfil tiene su propio
+            # camino (`ready_profile`).
+            if (bool(getattr(cfg, "identity_pose_gate", True))
+                    and self.frontal_observations(cfg) == 0):
+                return False
             return True
         rep = self.representative()
         if rep is None:
@@ -186,8 +245,26 @@ class _Session:
         # depende del tamaño y siempre daba por encima del umbral.
         if float(rep.face_side) < float(cfg.identity_match_min_side):
             return False
+        if (bool(getattr(cfg, "identity_pose_gate", True))
+                and pose_class(rep, cfg) != POSE_FRONTAL):
+            return False
         norm = rep.sharpness_norm if rep.sharpness_norm is not None else rep.sharpness
         return float(norm) >= float(cfg.identity_excellent_sharpness)
+
+    def ready_profile(self, cfg) -> bool:
+        """¿Puede nacer una identidad `perfil_only` desde esta sesión?
+
+        Solo con observaciones NO frontales coherentes (la coherencia ya la
+        garantiza `add`) y suficiente evidencia para no crear un fantasma:
+        `identity_profile_min_obs` observaciones y la mejor lo bastante grande
+        para que su descriptor de torso sea útil.
+        """
+        if self.blocked or self.person is not None:
+            return False
+        need = max(2, int(getattr(cfg, "identity_profile_min_obs", 2)))
+        if self.size < need:
+            return False
+        return self.frontal_observations(cfg) == 0
 
 
 class AutonomousIdentityService:
@@ -216,6 +293,10 @@ class AutonomousIdentityService:
         self.deferred = 0
         self.discarded = 0
         self.small_face_blocked = 0
+        self.dup_group_matches = 0
+        self.profile_created = 0
+        self.profile_confirmed = 0
+        self.reverted = 0
         self.discard_reasons: dict[str, int] = {}
         # Medición de la admisión a galería (la decide el worker, pero el
         # servicio centraliza los contadores para exponerlos en stats()).
@@ -262,12 +343,47 @@ class AutonomousIdentityService:
         #    match: su embedding no discrimina (cos 0.83-0.85 entre personas
         #    distintas a 52-85 px). Sí puede acumularse en sesión.
         low_quality = float(obs.face_side) < float(self.cfg.identity_match_min_side)
+        klass = pose_class(obs, self.cfg)
+
+        # 1a) PERFIL: la cara de perfil no decide por sí sola (su embedding no
+        #     discrimina y contaminaba la galería). El pase NO se descarta: el
+        #     worker intenta la escalera (torso/atributos/VLM/OpenAI) con
+        #     `R_PROFILE_CASCADE` y, si no confirma, la sesión puede nacer como
+        #     `perfil_only` al reunir evidencia coherente.
+        if klass == POSE_PROFILE and not low_quality:
+            session = self._route(key, int(local_id), camera_id, obs, now)
+            if session.person is not None:
+                return self._reinforce(session, obs)
+            if session.ready_profile(self.cfg):
+                return self._create_provisional(session, obs, profile_only=True)
+            self.deferred += 1
+            return IdentityDecision(
+                DEFER, R_PROFILE_CASCADE, session_key=key,
+                observations=session.size, representative=session.representative(),
+            )
+
         result = self._score(obs)
         if result.verdict == MATCH and result.person and not low_quality:
             self.matched += 1
             return IdentityDecision(
                 MATCH, "match", person=result.person, session_key=key,
                 score=float(result.best_score), second=float(result.second_score),
+                representative=obs,
+            )
+
+        # 1c) GRUPO DE DUPLICADOS (2026-12-04): si el mejor candidato NO gana
+        #     por margen porque el 2º es OTRA COPIA del mismo individuo, no se
+        #     crea una copia más: se asigna al canónico y se encola la fusión.
+        #     Medido: 115 de 202 nacimientos tenían candidato >= match y casi
+        #     todos fallaban por esto (58: 0.46 vs 0.46; 187: 0.49 vs 0.49).
+        dup = self._dup_group_match(result, low_quality)
+        if dup is not None:
+            person, score = dup
+            self.matched += 1
+            self.dup_group_matches += 1
+            return IdentityDecision(
+                MATCH, "dup_group", person=person, session_key=key,
+                score=float(score), second=float(result.second_score),
                 representative=obs,
             )
 
@@ -317,6 +433,51 @@ class AutonomousIdentityService:
         return max(float(cfg.centroid_secure_threshold),
                    float(cfg.centroid_match_threshold) + 0.03)
 
+    def _dup_group_match(self, result, low_quality: bool):
+        """¿El `uncertain` es en realidad el mismo individuo dos veces?
+
+        Devuelve (persona_canónica, score) si el top1 y el top2 están ambos por
+        encima del umbral de match, sin margen entre ellos, y sus galerías se
+        parecen >= `identity_dup_group_cos` (mismo individuo). None en caso
+        contrario. Nunca se aplica a caras de baja calidad (no discriminan).
+        """
+        cfg = self.cfg
+        if low_quality or not result.person:
+            return None
+        if not bool(getattr(cfg, "identity_dup_group", True)):
+            return None
+        if result.verdict == MATCH:
+            return None
+        th, margin = self._thresholds()
+        s1 = float(result.best_score)
+        if s1 < th:
+            return None
+        ranked = sorted(result.scores.items(), key=lambda kv: kv[1], reverse=True)
+        if len(ranked) < 2:
+            return None
+        second = ranked[1][0]
+        if second == result.person or ranked[1][1] < th:
+            return None
+        if float(result.second_score) < s1 - margin:
+            return None
+        cos = float(getattr(cfg, "identity_dup_group_cos", 0.50))
+        try:
+            if not matching.same_individual(self.store, result.person, second, cos=cos):
+                return None
+        except Exception:  # noqa: BLE001 — nunca romper la decisión por la galería
+            return None
+        canon = matching.canonical_member(self.store, [result.person, second])
+        return (canon or result.person), s1
+
+    def _thresholds(self) -> tuple[float, float]:
+        """(match_threshold, margin) de la ESCALA en la que se puntúa."""
+        cfg = self.cfg
+        mode = str(getattr(cfg, "identity_score_mode", "centroid")
+                   or "centroid").strip().lower()
+        if mode == "max":
+            return float(cfg.match_threshold), float(cfg.margin)
+        return float(cfg.centroid_match_threshold), float(cfg.centroid_margin)
+
     def _has_person_session(self, key: str) -> bool:
         """¿La pista ya tiene una provisional abierta (a la que reforzar)?"""
         return any(s.person is not None for s in self._sessions.get(key, []))
@@ -338,10 +499,11 @@ class AutonomousIdentityService:
         cfg = self.cfg
         mode = str(getattr(cfg, "identity_score_mode", "centroid")
                    or "centroid").strip().lower()
+        pose = obs.pose if bool(getattr(cfg, "identity_pose_aware", True)) else None
         if mode == "max":
             decision = self.engine.decide(DecisionInput(
                 embeddings=[obs.embedding],
-                pose=obs.pose,
+                pose=pose,
                 sharpness=float(obs.sharpness),
                 low_quality=(float(obs.face_side) < float(cfg.identity_match_min_side)),
             ))
@@ -360,9 +522,14 @@ class AutonomousIdentityService:
         # Invariante G2: el suelo seguro SIEMPRE por encima del match.
         eff.secure_threshold = max(eff.secure_threshold, eff.match_threshold + 0.03)
 
-        cent = matching.scores_per_person_centroid(obs.embedding, self.store, cfg, None)
+        # B3: con la pose conocida, el ranking es pose-consciente (siempre con
+        # fallback global a la galería completa, ver matching.py).
+        cent = matching.scores_per_person_centroid(
+            obs.embedding, self.store, cfg, pose if cfg.zones_enabled else None)
         if mode == "blend":
-            mx = matching.scores_per_person(obs.embedding, self.store)
+            mx = (matching.scores_per_person_pose_aware(obs.embedding, self.store, cfg, pose)
+                  if cfg.zones_enabled and pose is not None
+                  else matching.scores_per_person(obs.embedding, self.store))
             w = min(max(float(getattr(cfg, "face_centroid_w", 0.7)), 0.0), 1.0)
             scores = {cod: float(w * cent.get(cod, 0.0) + (1.0 - w) * mx.get(cod, 0.0))
                       for cod in set(cent) | set(mx)}
@@ -391,18 +558,56 @@ class AutonomousIdentityService:
         sessions.append(s)
         return s
 
-    def _create_provisional(self, session: _Session,
-                            obs: Observation) -> IdentityDecision:
+    def _create_provisional(self, session: _Session, obs: Observation,
+                            profile_only: bool = False) -> IdentityDecision:
         cod = str(self.code_factory())
         session.person = cod
         rep = session.representative() or obs
         session.published_rank = rep.quality_rank()
         self.provisional_created += 1
+        if profile_only:
+            self.profile_created += 1
+        reason = "profile_only" if profile_only else (
+            "bootstrap" if not self.store.persons() else "new")
         return IdentityDecision(
-            PROVISIONAL, "bootstrap" if not self.store.persons() else "new",
+            PROVISIONAL, reason,
             person=cod, session_key=session.key, observations=session.size,
-            representative=rep,
+            representative=rep, profile_only=profile_only,
         )
+
+    def confirm_profile_session(self, session_key: str, person: str) -> None:
+        """La escalera confirmó una persona para una pista de perfil.
+
+        Fija `person` en las sesiones sin identidad de esa pista para que las
+        siguientes observaciones se REFUERCEN (no repitan la escalera) y no
+        puedan promover una identidad nueva al cerrarse.
+        """
+        hit = False
+        for s in self._sessions.get(session_key, []):
+            if s.person is None:
+                hit = True
+                s.person = person
+                rep = s.representative()
+                if rep is not None:
+                    s.published_rank = rep.quality_rank()
+        if hit:
+            self.profile_confirmed += 1
+
+    def revert_provisional(self, session_key: str, person: str) -> None:
+        """Deshace una provisional cuya publicación FALLÓ.
+
+        `_create_provisional` fija `session.person` antes de publicar. Si el
+        sink no aplica la foto, la sesión quedaría apuntando a un código que no
+        existe en la galería ni en la BD y arrastraría esas observaciones. Se
+        revierte para que la pista pueda volver a decidir limpiamente.
+        """
+        for s in self._sessions.get(session_key, []):
+            if s.person == person:
+                s.person = None
+                s.published_rank = (-1.0, -1.0)
+                self.provisional_created = max(0, self.provisional_created - 1)
+                self.reverted += 1
+                return
 
     def _reinforce(self, session: _Session,
                    obs: Observation) -> IdentityDecision:
@@ -494,6 +699,10 @@ class AutonomousIdentityService:
             "deferred": self.deferred,
             "discarded": self.discarded,
             "small_face_blocked": self.small_face_blocked,
+            "dup_group_matches": self.dup_group_matches,
+            "profile_created": self.profile_created,
+            "provisional_reverted": self.reverted,
+            "profile_confirmed": self.profile_confirmed,
             "discard_reasons": dict(self.discard_reasons),
             "encodings_admitted": self.admitted,
             "encodings_rejected": self.admission_rejected,
