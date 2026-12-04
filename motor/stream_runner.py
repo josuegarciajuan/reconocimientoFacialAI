@@ -48,7 +48,7 @@ from motor.core.pipeline_contracts import (
 from motor.core.stream_buffer import StreamRingBuffer
 from motor.core.stream_health import evaluate as evaluate_health
 from motor.evidence_clip_writer import ClipWriter
-from motor.stream_camera_worker import CameraWorker
+from motor.stream_camera_worker import CameraWorker, sanitize_error
 from motor.stream_service import StreamSupervisor
 
 PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -403,7 +403,13 @@ class StreamRunner:
                 try:
                     rt.worker.run(stop=stop.is_set)
                 except Exception as exc:  # noqa: BLE001
-                    rt.error = f"{type(exc).__name__}: {exc}"
+                    rt.error = sanitize_error(exc, rt.spec.url)
+                else:
+                    # El hilo murió (p. ej. captura sin timeouts agotada). Si
+                    # no fue una parada pedida, la cámara debe contar como
+                    # caída: antes el runner la seguía viendo "viva".
+                    if not stop.is_set():
+                        rt.error = rt.worker.last_error or "lector detenido"
             rt.thread = threading.Thread(target=target, name=f"cam-{rt.spec.camera_id}",
                                          daemon=True)
             rt.thread.start()
@@ -498,13 +504,20 @@ class StreamRunner:
 
     def status(self) -> dict:
         cameras = []
+        now = time.time()
         for rt in self.runtimes:
+            last_frame_ts = float(getattr(rt.worker, "last_frame_ts", 0.0) or 0.0)
             cameras.append({
                 **rt.spec.public(),
                 "frames": rt.worker.frames,
                 "events": rt.worker.events,
                 "buffer": rt.buffer.stats(),
                 "error": rt.error,
+                "last_frame_ts": last_frame_ts or None,
+                "frame_age_s": (round(now - last_frame_ts, 1)
+                                if last_frame_ts > 0 else None),
+                "reconnects": int(getattr(rt.worker, "reconnects", 0)),
+                "last_error": getattr(rt.worker, "last_error", ""),
             })
         spool_stats = self.spool.stats()
         status = {

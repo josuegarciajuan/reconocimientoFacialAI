@@ -1,9 +1,32 @@
 """Tests del worker de cámara (sin RTSP ni modelos)."""
 from __future__ import annotations
 
+import time
+
 from motor.core.candidate_selector import CandidateSelector, SelectorConfig
 from motor.core.stream_buffer import StreamRingBuffer
 from motor.stream_camera_worker import CameraWorker
+
+
+class FakeCapture:
+    """Captura falsa: consume resultados y luego entrega frames buenos."""
+
+    def __init__(self, results=None):
+        # Referencia compartida a propósito: varias capturas seguidas pueden
+        # consumir la misma secuencia de fallos (simula reconexiones).
+        self.results = results if results is not None else []
+        self.released = False
+
+    def isOpened(self):  # noqa: N802 — imita la API de cv2
+        return True
+
+    def read(self):
+        if self.results:
+            return self.results.pop(0)
+        return (True, "frame")
+
+    def release(self):
+        self.released = True
 
 
 class FakeMotion:
@@ -28,7 +51,7 @@ class Clock:
         self.t += d
 
 
-def _worker(clock: Clock):
+def _worker(clock: Clock, **kwargs):
     buf = StreamRingBuffer(max_seconds=60, max_bytes=10_000_000)
     sel = CandidateSelector(SelectorConfig(bucket_ms=500))
     motion = FakeMotion()
@@ -41,6 +64,7 @@ def _worker(clock: Clock):
         resize=lambda f: f,
         quality_fn=lambda f: 0.0,
         clock=clock, event_end_grace_s=1.5,
+        **kwargs,
     )
     return w, buf, motion, emitted, closed
 
@@ -155,3 +179,75 @@ def test_run_requires_url():
         assert "RTSP" in str(exc)
     else:
         raise AssertionError("se esperaba RuntimeError sin url")
+
+
+def test_run_reconnects_forever_until_frames():
+    """Tras N lecturas fallidas reconecta y sigue; no se rinde."""
+    clock = Clock()
+    w, *_ = _worker(clock, url="rtsp://u:p@cam/stream",
+                    reconnect_backoff_s=0.001, reconnect_backoff_max_s=0.002,
+                    reconnect_attempts=1)  # obsoleto: no debe limitar
+
+    resultados = [(False, None), (False, None), (False, None)]
+
+    def opener(url, open_ms, read_ms):
+        return FakeCapture(resultados)
+
+    processed = w.run(max_frames=3, open_capture=opener)
+    assert processed == 3
+    assert w.frames == 3
+    assert w.reconnects >= 3
+    assert w.last_frame_ts > 0
+    assert w.last_error == "límite de fotogramas alcanzado"
+
+
+def test_run_passes_timeouts_to_opener():
+    clock = Clock()
+    w, *_ = _worker(clock, url="rtsp://cam/stream",
+                    open_timeout_ms=1234, read_timeout_ms=5678,
+                    reconnect_backoff_s=0.001)
+    seen = {}
+
+    def opener(url, open_ms, read_ms):
+        seen.update(url=url, open_ms=open_ms, read_ms=read_ms)
+        return FakeCapture()
+
+    assert w.run(max_frames=1, open_capture=opener) == 1
+    assert seen == {"url": "rtsp://cam/stream", "open_ms": 1234, "read_ms": 5678}
+    assert w.open_timeout_ms == 1234 and w.read_timeout_ms == 5678
+
+
+def test_stop_during_backoff_cuts_fast():
+    clock = Clock()
+    w, *_ = _worker(clock, url="rtsp://cam/stream",
+                    reconnect_backoff_s=30.0, reconnect_backoff_max_s=30.0)
+    checks = {"n": 0}
+
+    def stop():
+        checks["n"] += 1
+        return checks["n"] > 4
+
+    def opener(url, open_ms, read_ms):
+        return FakeCapture([(False, None)] * 50)
+
+    t0 = time.monotonic()
+    processed = w.run(stop=stop, open_capture=opener)
+    elapsed = time.monotonic() - t0
+    assert processed == 0
+    assert elapsed < 5.0          # no espera los 30 s de backoff
+    assert w.last_error            # conserva el motivo de la última lectura
+
+
+def test_open_error_never_leaks_credentials():
+    clock = Clock()
+    w, *_ = _worker(clock, url="rtsp://user:secret@cam/stream",
+                    reconnect_backoff_s=0.001)
+
+    def opener(url, open_ms, read_ms):
+        raise RuntimeError(f"fallo abriendo {url}")
+
+    processed = w.run(max_frames=1, stop=lambda: w.reconnects >= 1,
+                      open_capture=opener)
+    assert processed == 0
+    assert "secret" not in w.last_error
+    assert "rtsp://" not in w.last_error
