@@ -189,3 +189,63 @@ que aporta ahí.
   la galería**: deja de arrastrar al resto de sus fotos.
 - Menos matches de un solo fotograma (los grises esperan confirmación).
 - Sin identidades fantasma de perfil.
+
+## Cuarta iteración (2026-12-04): no se pierde ninguna cara
+
+### Diagnóstico que la motiva
+- **Recall de pases 29 %**: 68 eventos con cara detectada, solo 20 publicaron.
+  Replay de 24 pases perdidos: 10 `gray_pending` (la confirmación exigía 2
+  observaciones de una pista que caduca a los 3 s), 7 `accumulating`, 3
+  `small_face`, 1 `profile_known`.
+- **Galerías congeladas**: 8 personas con 1 encoding y 3 con 0; la admisión
+  pedía frontal + ≥45 px + score ≥0,60 y con cámaras cenitales solo el 39 % de
+  las caras cumplía.
+- **Galería imán**: persona 7 atrajo 21 fotos ajenas (scores 0,52-0,79); el
+  término `max` del blend hace match con cualquier galería contaminada.
+- **Herramientas inertes**: VLM nunca instanciado, `find_person_photos(limit=)`
+  (el parámetro es `max_n`), OpenAI solo con galería vacía, escalera no usada en
+  `profile_known`, torso no discrimina (FPR 38-76 %).
+
+### Cambios
+1. **Resolución tardía** (`identity_service`): una sesión que caduca o se cierra
+   ya no se descarta. Se encola en `pending` y el worker la publica con el mejor
+   recorte guardado: primero match por el **centroide de la sesión**, si no
+   `late_new` (provisional de la pista) con sus 3 mejores encodings. El worker
+   drena `pending` tras cada cara.
+2. **Cada cara utilizable se publica**: la banda gris se publica si el margen
+   frente al 2º es ≥ `identity_publish_margin=0,10`; si no, se resuelve al
+   caducar. Se guardan hasta 3 recortes por sesión (`attach_crop`).
+3. **Memoria corta por cámara** (`identity_cam_memory`): una cara coherente
+   (≥0,58) con un match reciente de la misma cámara (≤90 s) hereda la persona,
+   sobreviviendo a la caducidad de la pista.
+4. **Pose cenital**: `identity_max_pitch` 30 → 45 (39 % → 53 % de caras
+   frontales y ≥45 px).
+5. **Admisión**: `identity_admit_min_score` 0,60 → 0,55; el margen frente a
+   otras personas se sigue exigiendo siempre. Alta con los 3 mejores embeddings
+   de la sesión (no 1).
+6. **Anti-imán**: el término `max` del blend pasa a **media top-k** (k=3) y las
+   galerías con coherencia < `identity_gallery_min_coherence=0,30` se excluyen
+   del ranking (`motor/core/gallery_health.py`, con outliers y plan de división).
+7. **Caras pequeñas**: umbral propio `RF_SMALL_FACE_SECURE_THRESHOLD=0,65` y
+   `RF_SMALL_FACE_MARGIN=0,10` (estudio sobre 398 fotos: falso match 0,8-1,6 %
+   frente al 4-7 % con 0,52).
+8. **Consolidación**: el parecido combina max, media top-k y centroide (los
+   fragmentos en poses distintas no superaban 0,13-0,30 con el max).
+9. **Herramientas arregladas**: VLM/OpenAI instanciados en `StreamCascade`,
+   `find_person_photos(max_n=1)`, escalera de perfil con `irreversible=True`,
+   torso como capa de decisión apagado.
+10. **Reset**: con `RF_STREAM_MODE=authority` el reset ya no reenciende los
+    productores legacy antes que `rf-stream` (fallaba con rc=1).
+11. **Herramientas nuevas**: `audit/banco.py` (etiquetas), `audit/metricas_ronda.py`
+    (recall de pases, galerías, duplicados, infiltración), `audit/replay_pases.py`
+    (replay rápido sobre clips), `audit/auditar_galerias.py` (salud + purga).
+
+### Verificación
+- `pytest motor/tests`: 1074 passed, 1 skipped.
+- Tras desplegar: `metricas_ronda` debe dar recall de pases ≥95 %, encodings
+  por persona p50 ≥5 y 0 galerías sospechosas.
+
+### Limitación conocida
+La división de galerías contaminadas en dos identidades con movimiento exacto de
+fotos queda pendiente: `sources` aún no incluye el `foto_id`. De momento la
+galería sospechosa se excluye del ranking y se pueden purgar outliers.

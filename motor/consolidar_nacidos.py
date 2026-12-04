@@ -136,7 +136,15 @@ def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
             continue
         mx = float(np.max(enc @ g.T))
         r = best_cosine_robust(enc[0], g, k=k)
-        ranked.append((mx, r, other))
+        # 2026-12-04: con fragmentos en poses distintas el `max` par puede ser
+        # bajo (0,13-0,30) aunque sea la misma persona. Se combina con el
+        # centroide y la media top-k, que son más estables con galerías ricas.
+        c1 = enc.mean(axis=0); c1 /= max(1e-9, float(np.linalg.norm(c1)))
+        c2 = g.mean(axis=0); c2 /= max(1e-9, float(np.linalg.norm(c2)))
+        cent = float(c1 @ c2)
+        tk = float(np.sort(enc @ g.T, axis=None)[-3:].mean())
+        score = max(mx, r, cent, tk)
+        ranked.append((score, r, other))
     if not ranked:
         return None
     ranked.sort(key=lambda t: -t[0])

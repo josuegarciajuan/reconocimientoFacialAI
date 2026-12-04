@@ -663,7 +663,25 @@ if [[ ${NO_START} -eq 1 ]]; then
 fi
 
 log "FASE D: rearrancando servicios y timers..."
+# 2026-12-04: con el pipeline de stream en `authority`, rf-stream RECHAZA
+# arrancar si hay productores legacy vivos ("modo authority rechazado: hay
+# procesos legacy del motor activos"). El reset los reencendía y el arranque
+# fallaba (rc=1, dos veces corregido a mano). Se consulta el `.env` y se dejan
+# apagados y deshabilitados.
+STREAM_MODE="$(grep -E "^RF_STREAM_MODE=" "${ENV_FILE}" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+LEGACY=(rf-capturador rf-detector rf-clasificador rf-conciliador rf-vinculador \
+        rf-alarmador rf-pipeline rf-panel-control rf-clasificador-serve)
 for svc in "${SERVICIOS[@]}"; do
+  if [[ "${STREAM_MODE}" == "authority" ]]; then
+    skip=0
+    for legacy in "${LEGACY[@]}"; do
+      [[ "${svc}" == "${legacy}" ]] && skip=1 && break
+    done
+    if [[ ${skip} -eq 1 ]]; then
+      cmd "Standby ${svc} (authority: producer legacy off)" systemctl disable --now "${svc}" 2>/dev/null || true
+      continue
+    fi
+  fi
   cmd "Habilitar ${svc}" systemctl enable "${svc}" 2>/dev/null || true
   cmd "Arrancar ${svc}" systemctl restart "${svc}" 2>/dev/null || true
 done

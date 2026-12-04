@@ -441,20 +441,50 @@ class Config:
     # persona existente, se asigna sin más (decisión de producto 2026-12-04):
     # antes se difería y el pase no se publicaba nunca.
     identity_small_face_match: bool = True    # RF_IDENTITY_SMALL_FACE_MATCH
+    # Estudio 2026-12-04 sobre 398 fotos etiquetadas: para caras menores que
+    # `identity_match_min_side`, secure 0,65 + margen 0,10 deja el falso match
+    # en 0,8-1,6% (con 0,52 era 4-7%). Se aplica SOLO a caras pequeñas.
+    identity_small_face_secure: float = 0.65  # RF_SMALL_FACE_SECURE_THRESHOLD
+    identity_small_face_margin: float = 0.10  # RF_SMALL_FACE_MARGIN
     # Confirmación de matches en la BANDA GRIS (score < secure): un solo
     # fotograma a 0.45-0.55 no basta. Medido en la captura del 2026-12-04: una
     # persona con gorra (cara casi oculta, embedding basura) entró en el álbum
     # de otra con 0.446-0.526 en un único frame; al admitirse su encoding,
     # el error se retroalimentó. Se exige que la MISMA pista (track) confirme
     # el mismo candidato en >= RF_IDENTITY_GRAY_MIN_OBS observaciones.
+    # 2026-12-04 (2): exigir 2 observaciones de la MISMA pista perdía el 42% de
+    # los pases (la pista caduca a los 3 s). Ahora la banda gris se publica si
+    # el MARGEN frente al 2º candidato es claro; si no, la sesión se resuelve
+    # al caducar/cerrar (nunca se descarta una cara utilizable).
     identity_gray_confirm: bool = True        # RF_IDENTITY_GRAY_CONFIRM
     identity_gray_min_obs: int = 2            # RF_IDENTITY_GRAY_MIN_OBS
+    identity_publish_margin: float = 0.10     # RF_IDENTITY_PUBLISH_MARGIN
     # Admisión a galería endurecida (anti-contaminación): un encoding solo
     # entra si la cara es frontal, lo bastante grande y con score de match
     # SEGURO. Las altas (bootstrap) mantienen su suelo de existencia.
-    identity_admit_min_score: float = 0.60    # RF_IDENTITY_ADMIT_MIN_SCORE
+    # 0,60 -> 0,55 (2026-12-04): con cámaras cenitales y poses dispares el
+    # umbral 0,60 congelaba la galería (8 personas con 1 encoding, 3 con 0).
+    # La anti-contaminación la da el MARGEN (que se exige siempre), no el nivel.
+    identity_admit_min_score: float = 0.55    # RF_IDENTITY_ADMIT_MIN_SCORE
     identity_admit_min_side: float = 45.0     # RF_IDENTITY_ADMIT_MIN_SIDE
     identity_profile_min_track_s: float = 2.0 # RF_IDENTITY_PROFILE_MIN_TRACK_S
+    # --- resolución de sesiones y memoria de cámara (2026-12-04) ---
+    # Nada utilizable se descarta: al caducar/cerrar una sesión sin identidad se
+    # resuelve por el centroide de la sesión, luego VLM, luego provisional de la
+    # propia pista (con sus fotos). `identity_session_crops` recortes por sesión.
+    identity_session_crops: int = 3           # RF_IDENTITY_SESSION_CROPS
+    identity_session_resolve: bool = True     # RF_IDENTITY_SESSION_RESOLVE
+    identity_session_resolve_min_side: float = 24.0   # RF_IDENTITY_SESSION_MIN_SIDE
+    # Memoria corta por cámara: una cara coherente con un match reciente de la
+    # misma cámara hereda la persona (sobrevive a la caducidad de la pista).
+    identity_cam_memory: bool = True          # RF_IDENTITY_CAM_MEMORY
+    identity_cam_memory_ttl_s: float = 90.0   # RF_IDENTITY_CAM_MEMORY_TTL_S
+    identity_cam_memory_cos: float = 0.58     # RF_IDENTITY_CAM_MEMORY_COS
+    # Galerías "imán": coherencia interna por debajo de esto deja de ser
+    # objetivo de match hasta limpiarse (ver motor/core/gallery_health.py).
+    identity_gallery_min_coherence: float = 0.30  # RF_IDENTITY_GALLERY_MIN_COH
+    # Anti-imán en el scoring: el término "max" pasa a media de los top-k.
+    identity_score_topk: int = 3              # RF_IDENTITY_SCORE_TOPK
 
     # --- anti-duplicados en caras pequeñas (2026-12-03) ---
     # Medido en producción: 104 de 112 identidades que debieron ser `match` se
@@ -516,7 +546,10 @@ class Config:
     identity_pose_aware: bool = False         # RF_IDENTITY_POSE_AWARE
     identity_birth_max_yaw: float = 35.0      # RF_IDENTITY_BIRTH_MAX_YAW
     identity_match_max_yaw: float = 60.0      # RF_IDENTITY_MATCH_MAX_YAW
-    identity_max_pitch: float = 30.0          # RF_IDENTITY_MAX_PITCH
+    # 30 -> 45 (2026-12-04): cámaras cenitales. Con 30 solo el 50% de las caras
+    # eran "frontales" y solo el 39% frontales+>=45px: la admisión se bloqueaba
+    # y las galerías se quedaban en 1 encoding, multiplicando duplicados.
+    identity_max_pitch: float = 45.0          # RF_IDENTITY_MAX_PITCH
 
     # --- cascada en el stream (2026-12-04) ---
     # Con RF_STREAM_MODE=authority decide AutonomousIdentityService. Hasta ahora
@@ -526,10 +559,13 @@ class Config:
     # torso/atributos/VLM en vez de perderse, y solo el último escalón (OpenAI)
     # se reserva para decisiones irreversibles.
     stream_cascade: bool = True               # RF_STREAM_CASCADE
-    stream_torso_enabled: bool = True         # RF_STREAM_TORSO_ENABLED
+    # Medido 2026-12-04 sobre 13 personas: el descriptor de color no separa
+    # individuos (FPR 38-76% en todas sus variantes). Se apaga como capa de
+    # decisión; se conserva el flag por si se cambia el descriptor.
+    stream_torso_enabled: bool = False        # RF_STREAM_TORSO_ENABLED
     # Descriptor de torso en cada match frontal seguro: mantiene viva la
     # galería de ropa (ttl torso_ttl_days) para resolver perfiles posteriores.
-    stream_torso_admit: bool = True           # RF_STREAM_TORSO_ADMIT
+    stream_torso_admit: bool = False          # RF_STREAM_TORSO_ADMIT
     # Umbral mínimo de acuerdo de torso para confirmar un candidato en la
     # escalera de perfil (apoyo, nunca autoridad de cara).
     stream_torso_confirm: float = 0.62        # RF_STREAM_TORSO_CONFIRM
@@ -537,6 +573,8 @@ class Config:
     # Sesión de pista con >= N observaciones oblicuas coherentes y torso: puede
     # nacer provisional `perfil_only` (sin encoding de cara). Evita perder pases
     # de alguien que solo aparece de perfil.
+    # 2026-12-04: el perfil ya no crea identidades fantasma; se resuelve al
+    # caducar la sesión (match por centroide / VLM / provisional de pista).
     identity_profile_min_obs: int = 3         # RF_IDENTITY_PROFILE_MIN_OBS
     # Crédito del pase por perfil: publicado en la persona si la escalera
     # confirma; si no, diferido. Nunca descarta la foto por ser perfil.
@@ -813,6 +851,28 @@ class Config:
             ruta, "RF_IDENTITY_ADMIT_MIN_SIDE", cfg.identity_admit_min_side)
         cfg.identity_profile_min_track_s = get_float(
             ruta, "RF_IDENTITY_PROFILE_MIN_TRACK_S", cfg.identity_profile_min_track_s)
+        cfg.identity_publish_margin = get_float(
+            ruta, "RF_IDENTITY_PUBLISH_MARGIN", cfg.identity_publish_margin)
+        cfg.identity_small_face_secure = get_float(
+            ruta, "RF_SMALL_FACE_SECURE_THRESHOLD", cfg.identity_small_face_secure)
+        cfg.identity_small_face_margin = get_float(
+            ruta, "RF_SMALL_FACE_MARGIN", cfg.identity_small_face_margin)
+        cfg.identity_session_crops = get_int(
+            ruta, "RF_IDENTITY_SESSION_CROPS", cfg.identity_session_crops)
+        cfg.identity_session_resolve = get_bool(
+            ruta, "RF_IDENTITY_SESSION_RESOLVE", cfg.identity_session_resolve)
+        cfg.identity_session_resolve_min_side = get_float(
+            ruta, "RF_IDENTITY_SESSION_MIN_SIDE", cfg.identity_session_resolve_min_side)
+        cfg.identity_cam_memory = get_bool(
+            ruta, "RF_IDENTITY_CAM_MEMORY", cfg.identity_cam_memory)
+        cfg.identity_cam_memory_ttl_s = get_float(
+            ruta, "RF_IDENTITY_CAM_MEMORY_TTL_S", cfg.identity_cam_memory_ttl_s)
+        cfg.identity_cam_memory_cos = get_float(
+            ruta, "RF_IDENTITY_CAM_MEMORY_COS", cfg.identity_cam_memory_cos)
+        cfg.identity_gallery_min_coherence = get_float(
+            ruta, "RF_IDENTITY_GALLERY_MIN_COH", cfg.identity_gallery_min_coherence)
+        cfg.identity_score_topk = get_int(
+            ruta, "RF_IDENTITY_SCORE_TOPK", cfg.identity_score_topk)
         cfg.identity_centroid_w = get_float(
             ruta, "RF_IDENTITY_CENTROID_W", cfg.identity_centroid_w)
         cfg.consolidation_groups = get_bool(
