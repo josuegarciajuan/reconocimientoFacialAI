@@ -31,12 +31,14 @@ aplica la decisión con `PublicationSink` y `FaceStore`.
 from __future__ import annotations
 
 import dataclasses
+import threading
 import time
 from typing import Callable
 
 import numpy as np
 
 from motor.core.classification_engine import ClassificationEngine, DecisionInput
+from motor.core.camara_calib import ContextoCamara
 from motor.core import matching
 
 MATCH = "match"
@@ -287,6 +289,15 @@ class _Session:
         return self.frontal_observations(cfg) == 0
 
 
+class _CamaraCfg(ContextoCamara):
+    """Compat: fija la config por cámara en el hilo actual durante el bloque."""
+
+    __slots__ = ()
+
+    def __init__(self, svc: "AutonomousIdentityService", camera_id):
+        super().__init__(svc, camera_id)
+
+
 class AutonomousIdentityService:
     """Decide identidad sin intervención humana y sin bandeja de revisión."""
 
@@ -298,9 +309,16 @@ class AutonomousIdentityService:
         engine: ClassificationEngine | None = None,
         clock: Callable[[], float] = time.time,
         code_factory: Callable[[], str] | None = None,
+        cfg_for: Callable[[str], object] | None = None,
     ):
         self.store = store
-        self.cfg = cfg
+        # Config GLOBAL + resolver por cámara (docs/specs/31). El cfg efectivo
+        # se expone con la property `cfg`, que lee un thread-local: este
+        # servicio lo comparte el pool de inferencia (varios hilos) y cada
+        # fotograma puede venir de una cámara con su propia instalación.
+        self._base_cfg = cfg
+        self._cfg_for = cfg_for or (lambda _cam: self._base_cfg)
+        self._tls = threading.local()
         self.engine = engine or ClassificationEngine(store, cfg)
         self.clock = clock
         self.code_factory = code_factory or _default_code
@@ -325,6 +343,23 @@ class AutonomousIdentityService:
         self.admission_rejected = 0
         self.admission_reasons: dict[str, int] = {}
 
+    # -- configuración efectiva -----------------------------------------
+
+    @property
+    def cfg(self):
+        """Config efectiva del hilo actual (global o de la cámara en curso)."""
+        return getattr(getattr(self, "_tls", None), "cfg",
+                       getattr(self, "_base_cfg", None))
+
+    @cfg.setter
+    def cfg(self, value) -> None:
+        # Compatibilidad: asignar `service.cfg` cambia la base global.
+        self._base_cfg = value
+
+    def usar_camara(self, camera_id: str | int | None):
+        """Context manager: fija la config de `camera_id` solo en este hilo."""
+        return _CamaraCfg(self, camera_id)
+
     # -- calidad --------------------------------------------------------
 
     def quality_reject(self, obs: Observation) -> str | None:
@@ -341,6 +376,19 @@ class AutonomousIdentityService:
     # -- decisión -------------------------------------------------------
 
     def decide(
+        self,
+        obs: Observation,
+        *,
+        local_id: int,
+        camera_id: str,
+        session_key: str | None = None,
+    ) -> IdentityDecision:
+        """Evalúa una observación con la config de SU cámara (docs/specs/31)."""
+        with self.usar_camara(camera_id):
+            return self._decide(
+                obs, local_id=local_id, camera_id=camera_id, session_key=session_key)
+
+    def _decide(
         self,
         obs: Observation,
         *,

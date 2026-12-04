@@ -19,12 +19,14 @@ import copy
 import dataclasses
 import os
 import sys
+import threading
 import time
 import uuid
 
 import numpy as np
 
 from motor.core.stream_cascade import StreamCascade
+from motor.core.camara_calib import ContextoCamara
 from motor.core.identity_service import (
     DEFER,
     DISCARD,
@@ -289,18 +291,25 @@ class InferenceWorker:
         clock=time.time,
         idle_sleep: float = 0.05,
         on_face_found=None,
+        cfg_for=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
         self.buffer_for = buffer_for
         self.release = release
         self.store = store
-        self.cfg = cfg
+        # Config GLOBAL + overrides por cámara (docs/specs/31). `cfg` es una
+        # property sobre un thread-local: el pool procesa fotogramas de varias
+        # cámaras en hilos distintos sin pisarse la configuración.
+        self._base_cfg = cfg
+        self._cfg_for = cfg_for or (lambda _cam: self._base_cfg)
+        self._tls = threading.local()
         self.sink = sink
         # `review_store`/`review_root` quedan por compatibilidad con llamadores
         # antiguos, pero el camino del stream YA NO escribe una bandeja manual.
         self.review_store = review_store
-        self.identity = identity or AutonomousIdentityService(store, cfg)
+        self.identity = identity or AutonomousIdentityService(
+            store, cfg, cfg_for=self._cfg_for)
         self.generation = str(generation)
         self.local_id = int(local_id)
         self.review_root = review_root or os.getcwd()
@@ -348,7 +357,6 @@ class InferenceWorker:
         self._tracks: dict[str, list[tuple[int, tuple, int, float]]] = {}
         self._next_tid = 0
         # A3: candado de decisión (3 hilos comparten worker y servicio).
-        import threading
         self._decision_lock = threading.RLock()
         self.lock_wait_s = 0.0
         # Metadatos por persona para la admisión (pose/silueta del encoding).
@@ -368,6 +376,22 @@ class InferenceWorker:
             except Exception:  # noqa: BLE001 — sin escalera se degrada a DEFER
                 self.cascade = None
 
+    # -- configuración efectiva -----------------------------------------
+
+    @property
+    def cfg(self):
+        """Config efectiva del hilo actual (global o de la cámara en curso)."""
+        return getattr(getattr(self, "_tls", None), "cfg",
+                       getattr(self, "_base_cfg", None))
+
+    @cfg.setter
+    def cfg(self, value) -> None:
+        self._base_cfg = value
+
+    def usar_camara(self, camera_id):
+        """Context manager: fija la config de `camera_id` solo en este hilo."""
+        return ContextoCamara(self, camera_id)
+
     # -- una unidad -----------------------------------------------------
 
     def process_once(self) -> int:
@@ -382,14 +406,15 @@ class InferenceWorker:
             img = self.decode(frame.jpeg)
             if img is None:
                 return 0
-            faces = self._detect(img, candidate.camera_id)
-            if faces and self.on_face_found is not None:
-                try:
-                    self.on_face_found(candidate.camera_id, candidate.event_id)
-                except Exception:  # noqa: BLE001
-                    pass
-            for idx, face in enumerate(faces):
-                self._handle(candidate, img, face, idx)
+            with self.usar_camara(candidate.camera_id):
+                faces = self._detect(img, candidate.camera_id)
+                if faces and self.on_face_found is not None:
+                    try:
+                        self.on_face_found(candidate.camera_id, candidate.event_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                for idx, face in enumerate(faces):
+                    self._handle(candidate, img, face, idx)
         except Exception:  # noqa: BLE001
             self.errors += 1
             # Un error silencioso por cara oculta un fallo real (p. ej. una capa

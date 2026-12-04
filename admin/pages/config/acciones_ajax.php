@@ -53,6 +53,17 @@ switch ($_GET["a"]) {
         echo "ok";
         break;
 
+    case "12": // overrides de reconocimiento por cámara (columna calib, docs/specs/31)
+        $cam_id = (int)($_GET["camara"] ?? 0);
+        try {
+            $row = DB::selectOne("SELECT calib FROM camaras WHERE id = ?", [$cam_id]);
+            $data = $row && $row["calib"] ? json_decode((string)$row["calib"], true) : [];
+        } catch (Throwable $e) {
+            $data = [];
+        }
+        echo json_encode(is_array($data) ? $data : [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+
     case "4": // líneas de una cámara (para el lienzo en modo foto, sin recargar)
         $cam_id = (int)($_GET["camara"] ?? 0);
         $lineas = DB::select(

@@ -134,6 +134,33 @@ switch ($accion) {
         echo json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         exit;
 
+    case "calib_camaras":
+        // Overrides de reconocimiento POR CÁMARA (columna `camaras.calib`,
+        // docs/specs/31). Lo consume el motor (motor/core/camara_calib.py) para
+        // resolver tamaño de cara, pose (pitch), nitidez y pistas de cada cámara.
+        // Solo lectura; devuelve {camera_id: {clave: valor}} de las cámaras activas.
+        $rows = [];
+        try {
+            $rows = DB::select(
+                "SELECT id, calib FROM camaras WHERE encendida = 1 ORDER BY id"
+            );
+        } catch (Throwable $e) {
+            // Columna aún no migrada en esta BD: sin overrides (todo global).
+            $rows = [];
+        }
+        $out = [];
+        foreach ($rows as $r) {
+            if ($r["calib"] === null || $r["calib"] === "") {
+                continue;
+            }
+            $data = json_decode((string) $r["calib"], true);
+            if (is_array($data) && $data) {
+                $out[(string) $r["id"]] = $data;
+            }
+        }
+        echo json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        exit;
+
     case "lineas_identificadorunico":
         echo generar_codigo_unico("cruces_lineas", "identificador");
         exit;

@@ -83,6 +83,14 @@ switch ($_GET["accion"] ?? "") {
                 (int)$_GET["camara"],
             ]
         );
+        // Overrides de reconocimiento por cámara (docs/specs/31): van en la
+        // columna JSON `calib`, no en columnas. Un campo vacío borra el override.
+        $reco = [];
+        foreach (calib_parametros_reconocimiento() as $k => $meta) {
+            $reco[$k] = isset($_GET["calib_" . $k]) && $_GET["calib_" . $k] !== ""
+                ? $_GET["calib_" . $k] : null;
+        }
+        calib_aplicar_reconocimiento((int)$_SESSION["local_id"], (int)$_GET["camara"], $reco);
         break;
 
     case "plano":
@@ -347,6 +355,16 @@ switch ($_GET["accion"] ?? "") {
     case "calibrar_restaurar_globales":
         $tocadas = calib_restaurar_globales($local_id);
         header("Location: ?page=config&tab=camaras&sub=calibrar&modo=general");
+        exit;
+
+    /* Restaura los parámetros de RECONOCIMIENTO de una cámara (columna calib). */
+    case "calibrar_restaurar_reconocimiento":
+        $camara_id = (int)($_GET["camara"] ?? 0);
+        $camara = DB::selectOne("SELECT id, local_id FROM camaras WHERE id = ? AND local_id = ?", [$camara_id, $local_id]);
+        if ($camara) {
+            calib_restaurar_reconocimiento($local_id, $camara_id);
+        }
+        header("Location: ?page=config&tab=camaras&sub=editar&camara=" . $camara_id);
         exit;
 
     /* Restaura UNA variable global del .env a fábrica (borra solo esa línea). */

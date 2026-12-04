@@ -916,6 +916,12 @@ function guardar() {
         + "&alarma_heredar=" + alarma_heredar + "&alarma_24h=" + alarma_24h
         + "&alarma_hora_inicio=" + encodeURIComponent(alarma_hora_inicio)
         + "&alarma_hora_fin=" + encodeURIComponent(alarma_hora_fin);
+    /* Reconocimiento por cámara (docs/specs/31): input vacío = usa el global. */
+    document.querySelectorAll('input[name^="calib_"]').forEach(function (el) {
+        if (el.value !== "") {
+            uri += "&" + el.name + "=" + encodeURIComponent(el.value);
+        }
+    });
     location.href = uri;
 }
 
@@ -947,6 +953,19 @@ function seleccionar_camara() {
                 document.getElementById("alarma_hora_inicio").value = res[20] || "";
                 document.getElementById("alarma_hora_fin").value = res[21] || "";
             }
+            /* Reconocimiento por cámara: overrides vigentes (vacío = global). */
+            var ajaxCalib = nuevoAjax();
+            ajaxCalib.open("GET", "pages/config/acciones_ajax.php?a=12&camara=" + camara, true);
+            ajaxCalib.onreadystatechange = function () {
+                if (ajaxCalib.readyState != 4) return;
+                var ov = {};
+                try { ov = JSON.parse(ajaxCalib.responseText) || {}; } catch (e) { ov = {}; }
+                document.querySelectorAll('input[name^="calib_"]').forEach(function (el) {
+                    var k = el.name.substring(6);
+                    el.value = (ov && ov[k] !== undefined && ov[k] !== null) ? ov[k] : "";
+                });
+            };
+            ajaxCalib.send(null);
         }
     };
     ajax.send(null);
