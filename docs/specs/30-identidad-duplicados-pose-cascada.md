@@ -262,3 +262,14 @@ timeout). Usarlo en el camino síncrono bloquearía las decisiones del worker.
 - `RF_VLM_ENABLED=0` en producción para no consumir CPU en balde.
 - La confirmación de perfiles en el stream se apoya en la **resolución tardía**
   (centroide de sesión) y en la memoria de cámara, no en el VLM.
+
+### Reset: dos arreglos más (2026-12-04)
+
+- `reset_all.sh` reportaba `rc=1` con todo correcto porque la última sentencia
+  de `reset_datos.sh` era un `[[ DRY_RUN -eq 1 ]] && log ...` que devuelve 1.
+  Ahora termina con `exit 0`.
+- Con `RF_STREAM_MODE=authority` se dejan apagados los productores legacy
+  (capturador, detector, conciliador, vinculador, alarmador, pipeline,
+  panel-control, clasificador-serve). **`rf-clasificador` NO se apaga**: es el
+  ingestor a BD (`clasificadorV2.php`) que crea personas/estancias/fotos a
+  partir de los crops que publica rf-stream. Apagarlo dejaba el panel vacío.
