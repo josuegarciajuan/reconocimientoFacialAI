@@ -170,19 +170,33 @@ def test_dup_group_se_puede_desactivar():
 # --------------------------------------------------------------------------
 
 def test_perfil_no_hace_match_ni_contamina_y_puede_nacer_perfil_only():
+    """Un perfil NO hace match por cara, pero tampoco se descarta: con evidencia
+    sostenida nace `perfil_only` (sin encoding de cara)."""
+    store = FakeStore({})
+    cfg = _cfg(identity_profile_min_obs=3, identity_profile_min_track_s=2.0)
+    svc = _svc(store, cfg)
+    q = _e(3)
+    acts = []
+    for i in range(4):
+        acts.append(svc.decide(_obs(q, yaw=85.0, ts=1000.0 + i), local_id=1,
+                               camera_id="21").action)
+    assert acts[0] == DEFER
+    assert PROVISIONAL in acts
+    assert svc.profile_created == 1
+
+
+def test_perfil_con_candidato_plausible_no_crea_fantasma():
+    """Personas 2 y 6 de la captura del 2026-12-04 eran fantasmas de perfil de
+    alguien ya existente: si la cara tiene candidato plausible, no se crea."""
     base = _e(0)
     store = FakeStore({"P1": [base]})
-    cfg = _cfg(identity_profile_min_obs=2)
+    cfg = _cfg(identity_profile_min_obs=3, identity_profile_min_track_s=2.0)
     svc = _svc(store, cfg)
-    # Perfil que se parece MUCHO a P1: aun así la cara no decide.
-    q = _mix(base, _e(1), 0.90)
-    d1 = svc.decide(_obs(q, yaw=85.0), local_id=1, camera_id="21")
-    assert d1.action == DEFER
-    assert d1.reason == "profile_cascade"
-    d2 = svc.decide(_obs(q, yaw=-85.0, ts=1001.0), local_id=1, camera_id="21")
-    assert d2.action == PROVISIONAL
-    assert d2.profile_only is True
-    assert svc.profile_created == 1
+    q = _mix(base, _e(1), 0.55)
+    acts = [svc.decide(_obs(q, yaw=85.0, ts=1000.0 + i), local_id=1,
+                       camera_id="21").action for i in range(6)]
+    assert svc.profile_created == 0
+    assert PROVISIONAL not in acts
 
 
 def test_perfil_no_genera_identidad_de_cara_sin_observaciones_suficientes():
@@ -301,19 +315,28 @@ def test_candado_evita_dos_provisionales_de_la_misma_pista(tmp_path):
 # A4 — admisión de refuerzos
 # --------------------------------------------------------------------------
 
-def test_admision_verificada_salta_low_cos_y_margen():
+def test_admision_verificada_salta_low_cos_pero_no_el_margen():
+    """2026-12-04: la pista verificada salta el coseno contra la propia persona
+    (poses nuevas) pero NO el margen frente a otras personas: era la puerta por
+    la que una cara gris contaminaba una galería y el error se retroalimentaba."""
     cfg = _cfg()
     base = _e(0)
     other = _e(1)
     store = FakeStore({"P1": [base], "P2": [other]})
-    # Embedding ortogonal a la propia persona y casi igual a otra: rechazaría
-    # `low_cos`/`no_margin` en un alta suelta, pero es una pista verificada.
-    emb = other
-    ok, reason = should_admit(store, "P1", emb, 200.0, 120.0, cfg,
+    # Casi idéntica a OTRA persona: el margen debe bloquearla aunque la pista
+    # esté verificada.
+    ok, reason = should_admit(store, "P1", other, 200.0, 120.0, cfg,
                               session_verified=True)
-    assert ok and reason == "ok"
-    ok2, reason2 = should_admit(store, "P1", emb, 200.0, 120.0, cfg)
-    assert not ok2 and reason2 in ("low_cos", "no_margin")
+    assert not ok and reason == "no_margin"
+    # Ortogonal a ambas: `low_cos` se salta por ser pista verificada y el margen
+    # se cumple (0.0 - 0.0 = 0 >= margin? no) -> usamos un embedding con algo de
+    # parecido propio y nada con el resto.
+    near_own = _mix(base, _e(5), 0.10)
+    ok2, reason2 = should_admit(store, "P1", near_own, 200.0, 120.0, cfg,
+                                session_verified=True)
+    assert ok2 and reason2 == "ok"
+    ok3, reason3 = should_admit(store, "P1", near_own, 200.0, 120.0, cfg)
+    assert not ok3 and reason3 == "low_cos"
 
 
 # --------------------------------------------------------------------------
