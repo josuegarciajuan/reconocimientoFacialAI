@@ -669,7 +669,12 @@ log "FASE D: rearrancando servicios y timers..."
 # fallaba (rc=1, dos veces corregido a mano). Se consulta el `.env` y se dejan
 # apagados y deshabilitados.
 STREAM_MODE="$(grep -E "^RF_STREAM_MODE=" "${ENV_FILE}" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
-LEGACY=(rf-capturador rf-detector rf-clasificador rf-conciliador rf-vinculador \
+# OJO: `rf-clasificador` NO es legacy: es el INGESTOR a BD
+# (clasificadorV2.php) que crea personas/estancias/fotos a partir de los crops
+# que publica rf-stream. Debe seguir activo. Los productores legacy que el
+# guard de `authority` rechaza son guarda_movimientosV3.py / procesa_video.py /
+# clasificador.py, que corren bajo rf-capturador/rf-detector/rf-clasificador-serve.
+LEGACY=(rf-capturador rf-detector rf-conciliador rf-vinculador \
         rf-alarmador rf-pipeline rf-panel-control rf-clasificador-serve)
 for svc in "${SERVICIOS[@]}"; do
   if [[ "${STREAM_MODE}" == "authority" ]]; then
