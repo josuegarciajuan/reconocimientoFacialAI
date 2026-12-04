@@ -107,6 +107,40 @@ instancia. `rf_stop.sh` no toca `taildeck.service` ni otros proyectos.
 Cada UI (`/rf` en mail, `/ojos` en liveyourdre2) ejecuta el script de su propio
 checkout y usa su propio `RF_SUPERSERVER_PROJECT`.
 
+## Salud y watchdog de captura
+
+El estado del runner (`motor/logs/stream_status.json`) incluye por cámara
+`last_frame_ts`, `frame_age_s`, `reconnects` y `last_error`. `stream_health` usa
+la frescura del último fotograma, no solo `frames > 0`:
+
+- una cámara con `frame_age_s` > 30 s → `degraded` ("cámara X sin frames Ns");
+- todas las cámaras con `frame_age_s` > 60 s → `critical`.
+
+En modo `authority` una salud `critical` detiene el runner y `systemd`
+(`Restart=always`) lo relanza: el fallo deja de ser silencioso. `rf-stream.service`
+sube `StartLimitBurst` a 10 (ventana 600 s) para que el watchdog pueda reiniciar
+varias veces mientras la red de cámaras vuelve, en lugar de quedar en
+`start-limit-hit` hasta una intervención manual.
+
+La lectura RTSP abre con timeouts reales (`CAP_PROP_OPEN_TIMEOUT_MSEC` /
+`CAP_PROP_READ_TIMEOUT_MSEC`, 5 s) y reconecta con backoff exponencial 1→30 s
+sin límite de intentos. Los mensajes de error se sanean: nunca incluyen la URL
+RTSP (puede llevar credenciales).
+
+Casos cubiertos por tests: `motor/tests/test_stream_camera_worker.py`
+(reconexión infinita, timeouts al opener, corte de `stop()` durante el backoff,
+sin fuga de credenciales) y `motor/tests/test_stream_health.py` (cámara
+estancada, todas estancadas, warmup, `frame_age_s=None`).
+
+### Ingesta (`clasificadorV2.php`)
+
+`libs/db.php` reconecta ante `2006`/`2013` fuera de transacción (también en
+`select`/`selectOne`). El daemon aplica backoff de 5 s por fichero fallido,
+limita el log a 1/min por fichero y mueve a
+`motor/caras/sinclasificar/<local>/fallidos/` (ignorado por el escáner) tras 5
+fallos no reconexionables. Una BD caída **no** cuenta para la cuarentena: solo
+backoff, para no vaciar `motor/caras/` durante un reinicio de MySQL.
+
 ## Limitaciones conocidas
 
 - El sink real de galería/BD y el aplicador de artefactos se conectarán sobre la
