@@ -15,6 +15,17 @@ final class DB
     /** Reintentos ante deadlock de InnoDB (SQLSTATE 40001 / error 1213). */
     public const DEADLOCK_RETRIES = 4;
 
+    /**
+     * Errores que indican que la conexión TCP se perdió y hay que reconectar
+     * (el PDO cacheado queda inservible hasta crear uno nuevo):
+     *  - 2006 MySQL server has gone away (p. ej. tras `wait_timeout`)
+     *  - 2013 Lost connection to MySQL server during query
+     */
+    public const RECONNECT_ERRORS = [2006, 2013];
+
+    /** Nº máximo de reconexiones por operación (no consumen DEADLOCK_RETRIES). */
+    public const RECONNECT_RETRIES = 2;
+
     private static function conn(): PDO
     {
         if (self::$pdo === null) {
@@ -31,12 +42,14 @@ final class DB
     /** SELECT → array de filas asociativas. */
     public static function select(string $sql, array $params = []): array
     {
-        $st = self::conn()->prepare($sql);
-        $st->execute($params);
-        return $st->fetchAll();
+        return self::conReintento(static function () use ($sql, $params): array {
+            $st = self::conn()->prepare($sql);
+            $st->execute($params);
+            return $st->fetchAll();
+        });
     }
 
-    /** SELECT → primera fila o null. */
+    /** SELECT → primera fila o null. (Hereda el reintento/reconexión de select().) */
     public static function selectOne(string $sql, array $params = []): ?array
     {
         $rows = self::select($sql, $params);
@@ -58,23 +71,65 @@ final class DB
     }
 
     /**
-     * Ejecuta `$fn` reintentando ante deadlock con backoff aleatorio.
+     * ¿El error indica que la conexión se perdió y hace falta reconectar?
+     * Revisa el código de error de MySQL (errorInfo[1]): 2006 / 2013.
+     */
+    public static function esReconexionable(?array $errorInfo): bool
+    {
+        if (!$errorInfo) {
+            return false;
+        }
+        $code = (int) ($errorInfo[1] ?? 0);
+        return in_array($code, self::RECONNECT_ERRORS, true);
+    }
+
+    /**
+     * Descarta el PDO cacheado para forzar una conexión nueva en el próximo
+     * `conn()`. NO se descarta si hay una transacción abierta: se perdería el
+     * estado y el llamador no podría hacer rollback (misma cautela que en
+     * `conReintento` con los deadlocks).
+     */
+    public static function reset(): void
+    {
+        if (self::enTransaccion()) {
+            return;
+        }
+        self::$pdo = null;
+    }
+
+    /**
+     * Ejecuta `$fn` reintentando ante:
+     *  - deadlock de InnoDB (40001 / 1213): backoff aleatorio;
+     *  - conexión perdida (2006 / 2013): descarta el PDO y reintenta.
      *
      * No reintenta dentro de una transacción explícita: el deadlock deja la
-     * transacción abortada por MySQL y hay que rehacerla entera (el llamador
-     * debe capturar y decidir). Fuera de transacción (autocommit, que es como
-     * escriben los daemons) el reintento de la sentencia es seguro.
+     * transacción abortada y una reconexión perdería el contexto de la
+     * transacción, así que el llamador debe capturar y decidir. Fuera de
+     * transacción (autocommit, como escriben los daemons) es seguro.
      */
     public static function conReintento(callable $fn)
     {
         $intento = 0;
+        $reconexiones = 0;
         while (true) {
             try {
                 return $fn();
             } catch (PDOException $e) {
+                if (self::enTransaccion()) {
+                    throw $e;
+                }
+                // Conexión perdida: reconectar y reintentar sin gastar el
+                // presupuesto de deadlocks (son fallos independientes).
+                if (self::esReconexionable($e->errorInfo)) {
+                    if ($reconexiones >= self::RECONNECT_RETRIES) {
+                        throw $e;
+                    }
+                    $reconexiones++;
+                    self::reset();
+                    continue;
+                }
                 $intento++;
-                if (!self::esReintentable($e->errorInfo) || self::enTransaccion()
-                        || $intento >= self::DEADLOCK_RETRIES) {
+                if (!self::esReintentable($e->errorInfo) || $intento >= self::DEADLOCK_RETRIES) {
                     throw $e;
                 }
                 // Backoff exponencial suave con jitter (20-100 ms).

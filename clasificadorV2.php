@@ -15,6 +15,7 @@ require_once("libs/photo_audit.php");
 require_once("libs/photo_ingest.php");
 require_once("libs/photo_images.php");
 require_once("libs/embudo.php");
+require_once("libs/clasificador_backoff.php");
 
 /**
  * Asegura el directorio runtime donde el panel sirve las fotos publicadas
@@ -43,6 +44,14 @@ while (true) {
 }
 
 function recorre_dir($path, $nivel) {
+    // Estado por fichero (persistente entre pasadas del while(true)):
+    //  - $fallos[ruta]       fallos consecutivos
+    //  - $ultimo_fallo[ruta] ts del último fallo (backoff)
+    //  - $ultimo_log[ruta]   ts del último error_log (rate-limit 1/min)
+    static $fallos = [];
+    static $ultimo_fallo = [];
+    static $ultimo_log = [];
+
     if (!is_dir($path)) {
         return;
     }
@@ -74,17 +83,99 @@ function recorre_dir($path, $nivel) {
                     break;
             }
         } else {
+            $ahora = time();
+            // Backoff: no reintentar en bucle caliente un fichero que acaba de
+            // fallar (evita ~925 errores/min con la BD caída).
+            if (!clasificador_debe_reintentar($ultimo_fallo[$ruta] ?? 0, $ahora)) {
+                continue;
+            }
             try {
                 procesa_foto($ruta, $elemento);
+                unset($fallos[$ruta], $ultimo_fallo[$ruta]);
             } catch (Throwable $e) {
                 // Un deadlock/error transitorio NO debe tumbar el daemon: el
                 // fichero origen permanece (el rename no ocurrió) y se reintenta
-                // en la siguiente pasada; sin esto, un 40001 mataba el servicio.
-                error_log("[clasificadorV2] error procesando {$ruta}: " . $e->getMessage());
+                // tras el backoff; sin esto, un 40001 mataba el servicio.
+                $ultimo_fallo[$ruta] = $ahora;
+
+                // Fallo de CONEXIÓN (2006/2013): es infraestructura, no un
+                // fichero irrecuperable. DB::conReintento ya intentó reconectar;
+                // si aun así falla, la BD está caída. Se aplica backoff (evita
+                // el bucle caliente) pero NO se cuenta para cuarentena: si no,
+                // una caída global vaciaría motor/caras/ entera a fallidos.
+                if ($e instanceof PDOException && DB::esReconexionable($e->errorInfo)) {
+                    clasificador_log_throttled(
+                        $ultimo_log,
+                        $ruta,
+                        "[clasificadorV2] BD no disponible, reintento diferido de {$ruta}: " . $e->getMessage()
+                    );
+                    continue;
+                }
+
+                $decision = clasificador_decision_fallo($fallos[$ruta] ?? 0);
+                $fallos[$ruta] = $decision["fallos"];
+
+                if ($decision["accion"] === "cuarentena") {
+                    // Tras N fallos el fichero deja de ser reintentable: se mueve
+                    // a motor/caras/sinclasificar/<local>/fallidos/ (ignorado por
+                    // el escáner) para no bloquear la ingesta del resto.
+                    if (clasificador_cuarentena($ruta)) {
+                        unset($fallos[$ruta], $ultimo_fallo[$ruta]);
+                        clasificador_log_throttled(
+                            $ultimo_log,
+                            $ruta,
+                            "[clasificadorV2] fichero en cuarentena tras {$decision['fallos']} fallos: {$ruta}"
+                        );
+                    } else {
+                        clasificador_log_throttled(
+                            $ultimo_log,
+                            $ruta,
+                            "[clasificadorV2] no se pudo mover a cuarentena {$ruta}: " . $e->getMessage()
+                        );
+                    }
+                } else {
+                    clasificador_log_throttled(
+                        $ultimo_log,
+                        $ruta,
+                        "[clasificadorV2] fallo {$decision['fallos']}/" . CLASIF_MAX_FALLOS
+                        . " procesando {$ruta}: " . $e->getMessage()
+                    );
+                }
             }
         }
     }
     closedir($dir);
+}
+
+/** Mueve un fichero irrecuperable a la cuarentena del escáner. */
+function clasificador_cuarentena(string $ruta): bool {
+    $dir = clasificador_dir_cuarentena($ruta, RUTA_PROYECTO);
+    if ($dir === null) {
+        return false;
+    }
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        return false;
+    }
+    // $ruta suele ser relativa ("motor/caras/..."): se resuelve contra el cwd
+    // del daemon (raíz del proyecto). Si no existe, se prueba con RUTA_PROYECTO.
+    $origen = $ruta;
+    if (!is_file($origen)) {
+        $abs = rtrim(RUTA_PROYECTO, "/") . "/" . ltrim($ruta, "/");
+        if (is_file($abs)) {
+            $origen = $abs;
+        }
+    }
+    return @rename($origen, rtrim($dir, "/") . "/" . basename($ruta));
+}
+
+/** error_log como mucho una vez por fichero y ventana (anti-spam). */
+function clasificador_log_throttled(array &$ultimoLog, string $clave, string $mensaje): void {
+    $ahora = time();
+    if (!clasificador_log_permitido($ultimoLog[$clave] ?? 0, $ahora)) {
+        return;
+    }
+    $ultimoLog[$clave] = $ahora;
+    error_log($mensaje);
 }
 
 function procesa_foto_hq($ruta, $elemento) {

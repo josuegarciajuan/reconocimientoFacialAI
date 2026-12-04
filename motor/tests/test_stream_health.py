@@ -78,3 +78,32 @@ def test_consolidation_pending_degrades():
     assert any("sin consolidar" in r for r in out["reasons"])
     # Durante el calentamiento no penaliza.
     assert evaluate(_status(consolidation={"pending": 60}, elapsed_s=5))["state"] == "ok"
+
+
+def _cam(camera_id, frame_age_s, frames=100):
+    return {"camera_id": camera_id, "frames": frames, "error": "",
+            "frame_age_s": frame_age_s}
+
+
+def test_one_stale_camera_is_degraded():
+    cams = [_cam("17", 5.0), _cam("24", 45.0)]
+    out = evaluate(_status(cameras=cams))
+    assert out["state"] == "degraded"
+    assert any("cámara 24 sin frames" in r for r in out["reasons"])
+
+
+def test_all_stale_cameras_is_critical():
+    cams = [_cam("17", 70.0), _cam("24", 90.0)]
+    out = evaluate(_status(cameras=cams))
+    assert out["state"] == "critical"
+    assert any("todas las cámaras sin frames" in r for r in out["reasons"])
+
+
+def test_stale_camera_not_penalized_during_warmup():
+    cams = [_cam("17", 500.0)]
+    assert evaluate(_status(cameras=cams, elapsed_s=5))["state"] == "ok"
+
+
+def test_none_frame_age_does_not_penalize():
+    cams = [_cam("17", None), _cam("24", None)]
+    assert evaluate(_status(cameras=cams))["state"] == "ok"

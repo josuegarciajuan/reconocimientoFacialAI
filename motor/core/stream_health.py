@@ -18,6 +18,8 @@ def evaluate(
     pending_critical_s: float = 120.0,
     warmup_s: float = 60.0,
     consolidation_pending_degraded: int = 50,
+    camera_stale_degraded_s: float = 30.0,
+    camera_stale_critical_s: float = 60.0,
 ) -> dict:
     state = "ok"
     reasons: list[str] = []
@@ -80,5 +82,30 @@ def evaluate(
                 mark("critical", "todas las cámaras con error")
             if not vivas:
                 mark("critical", "ninguna cámara entrega frames")
+
+            # Frescura: `frames > 0` solo dice que alguna vez hubo fotograma.
+            # Un lector puede quedarse bloqueado y seguir "vivo" con frames
+            # históricos (incidente de captura congelada). Solo puntúan las
+            # cámaras con `frame_age_s` conocido: None = aún sin frame, no se
+            # penaliza (arranque y compatibilidad con estados antiguos).
+            edades: list[tuple[dict, float]] = []
+            for c in cameras:
+                edad = c.get("frame_age_s")
+                if edad is None:
+                    continue
+                try:
+                    edades.append((c, float(edad)))
+                except (TypeError, ValueError):
+                    continue
+            if edades:
+                todas_criticas = all(
+                    edad > camera_stale_critical_s for _, edad in edades)
+                if todas_criticas:
+                    mark("critical", "todas las cámaras sin frames")
+                else:
+                    for c, edad in edades:
+                        if edad > camera_stale_degraded_s:
+                            mark("degraded",
+                                 f"cámara {c.get('camera_id')} sin frames {edad:.0f}s")
 
     return {"state": state, "reasons": reasons}

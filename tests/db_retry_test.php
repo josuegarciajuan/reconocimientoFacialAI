@@ -2,10 +2,20 @@
 declare(strict_types=1);
 
 /*
- * Contrato del reintento ante deadlock de libs/db.php.
+ * Contrato del reintento de libs/db.php:
+ *  - deadlock de InnoDB (40001 / 1213) -> reintento con backoff;
+ *  - conexión perdida (2006 / 2013)    -> reset() + reconexión + reintento.
  *
- * Importante: NO se conecta a la BD. `esReintentable()` y `conReintento()` con
- * $pdo sin inicializar son puros, así que el test corre sin MySQL.
+ * Importante: NO se conecta a la BD. `esReintentable()`, `esReconexionable()` y
+ * `conReintento()` con $pdo sin inicializar son puros, así que el test corre
+ * sin MySQL.
+ *
+ * Caso NO cubierto aquí (por imposibilidad sin BD): "no reconectar dentro de
+ * una transacción". Requiere un PDO real con `beginTransaction()` activo, y
+ * crear un mock de PDO con inTransaction()=true sería frágil. Está garantizado
+ * por lectura de código: en `conReintento()` se comprueba `enTransaccion()`
+ * ANTES de reconectar, y `reset()` también se niega a descartar el PDO si hay
+ * transacción abierta.
  */
 require_once __DIR__ . '/../libs/db.php';
 
@@ -20,6 +30,53 @@ $casos = [
 foreach ($casos as $i => [$info, $esperado]) {
     if (DB::esReintentable($info) !== $esperado) {
         throw new RuntimeException("esReintentable incorrecto en caso {$i}: " . json_encode($info));
+    }
+}
+
+// --- esReconexionable (2006 gone away / 2013 lost connection) ---
+$casosRecon = [
+    [['HY000', 2006, 'MySQL server has gone away'], true],
+    [['HY000', 2013, 'Lost connection to MySQL server during query'], true],
+    [['40001', 1213, 'Deadlock'], false],
+    [['23000', 1062, 'Duplicate entry'], false],
+    [null, false],
+];
+foreach ($casosRecon as $i => [$info, $esperado]) {
+    if (DB::esReconexionable($info) !== $esperado) {
+        throw new RuntimeException("esReconexionable incorrecto en caso {$i}: " . json_encode($info));
+    }
+}
+
+// --- conReintento: ante 2006 reconecta (reset) y reintenta, devolviendo el valor ---
+$llamadasRecon = 0;
+$outRecon = DB::conReintento(function () use (&$llamadasRecon) {
+    $llamadasRecon++;
+    if ($llamadasRecon < 2) {
+        $e = new PDOException('SQLSTATE[HY000]: General error: 2006 MySQL server has gone away');
+        $e->errorInfo = ['HY000', 2006, 'MySQL server has gone away'];
+        throw $e;
+    }
+    return 'reconectado';
+});
+if ($outRecon !== 'reconectado' || $llamadasRecon !== 2) {
+    throw new RuntimeException("conReintento no reconectó bien (out={$outRecon}, llamadas={$llamadasRecon})");
+}
+
+// --- conReintento: agotar las reconexiones (2006 persistente) propaga el error ---
+$llamadasRecon2 = 0;
+try {
+    DB::conReintento(function () use (&$llamadasRecon2) {
+        $llamadasRecon2++;
+        $e = new PDOException('MySQL server has gone away');
+        $e->errorInfo = ['HY000', 2006, 'MySQL server has gone away'];
+        throw $e;
+    });
+    throw new RuntimeException('debería haber propagado tras agotar reconexiones');
+} catch (PDOException $e) {
+    if ($llamadasRecon2 !== DB::RECONNECT_RETRIES + 1) {
+        throw new RuntimeException(
+            "reconexiones inesperadas: {$llamadasRecon2} (esperado " . (DB::RECONNECT_RETRIES + 1) . ")"
+        );
     }
 }
 

@@ -3,8 +3,11 @@ Description=RF Stream — captura y analisis en directo (shadow por defecto)
 After=network.target mysql.service
 Wants=mysql.service
 # Tope de reintentos por ventana para no entrar en bucle ante un fallo real.
+# 10 (antes 5) en la misma ventana de 600 s: si la red de cámaras tarda en
+# volver, el watchdog reinicia el proceso por salud crítica y con 5 llegaba a
+# `start-limit-hit`, dejando la captura parada hasta una intervención manual.
 StartLimitIntervalSec=600
-StartLimitBurst=5
+StartLimitBurst=10
 
 [Service]
 Type=simple

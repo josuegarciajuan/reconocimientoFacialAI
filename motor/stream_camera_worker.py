@@ -9,12 +9,44 @@ importan de forma perezosa, de modo que la lógica sea testeable sin cámara.
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Callable
 
 from motor.core.candidate_selector import CandidateSelector
 from motor.core.pipeline_contracts import FrameCandidate
 from motor.core.stream_buffer import StreamRingBuffer
+
+_RTSP_URL_RE = re.compile(r"rtsp://\S+", re.IGNORECASE)
+
+
+def sanitize_error(exc: BaseException, url: str | None = None) -> str:
+    """Texto corto de error sin URL ni credenciales RTSP.
+
+    `cv2` suele incluir la URL completa (con usuario:contraseña) en el mensaje
+    de error; esa cadena nunca debe acabar en logs ni en el estado público.
+    """
+    msg = str(exc or "").strip()
+    prefix = type(exc).__name__
+    text = f"{prefix}: {msg}" if msg else prefix
+    if url:
+        text = text.replace(url, "<url>")
+    text = _RTSP_URL_RE.sub("<url>", text)
+    return " ".join(text.split())[:200]
+
+
+def _ffmpeg_opener(url: str, open_timeout_ms: int, read_timeout_ms: int):
+    """Abre RTSP con timeouts reales de apertura y lectura (backend FFMPEG).
+
+    Sin estos parámetros `cv2.VideoCapture(url)` puede quedarse bloqueado
+    indefinidamente en `open()` o `read()` (incidente de captura congelada).
+    """
+    import cv2
+
+    return cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(open_timeout_ms),
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(read_timeout_ms),
+    ])
 
 
 def _default_resize(scale: float) -> Callable:
@@ -62,6 +94,10 @@ class CameraWorker:
         max_event_s: float = 180.0,
         resize_scale: float = 0.5,
         fps: int = 12,
+        open_timeout_ms: int = 5000,
+        read_timeout_ms: int = 5000,
+        reconnect_backoff_s: float = 1.0,
+        reconnect_backoff_max_s: float = 30.0,
         reconnect_attempts: int = 5,
     ):
         self.local_id = int(local_id)
@@ -84,7 +120,19 @@ class CameraWorker:
         self.max_event_s = float(max_event_s)
         self._event_started_ts = 0.0
         self.fps = max(1, int(fps))
+        self.open_timeout_ms = max(1, int(open_timeout_ms))
+        self.read_timeout_ms = max(1, int(read_timeout_ms))
+        self.reconnect_backoff_s = max(0.0, float(reconnect_backoff_s))
+        self.reconnect_backoff_max_s = max(
+            self.reconnect_backoff_s, float(reconnect_backoff_max_s))
+        # Obsoleto: se conserva por compatibilidad con llamadas antiguas, pero
+        # ya NO limita los reintentos (la reconexión es infinita con backoff).
         self.reconnect_attempts = max(1, int(reconnect_attempts))
+
+        # Métricas públicas para la salud/frescura del stream.
+        self.reconnects = 0
+        self.last_error = ""
+        self.last_frame_ts = 0.0
 
         self.frame_idx = 0
         self.frames = 0
@@ -117,6 +165,7 @@ class CameraWorker:
         """Procesa un fotograma y devuelve los candidatos emitidos."""
         ts = self.clock() if ts is None else float(ts)
         self.frames += 1
+        self.last_frame_ts = ts
 
         motion_frame = self.resize(frame)
         motion, hay = self.motion.process(motion_frame)
@@ -201,45 +250,114 @@ class CameraWorker:
 
     # -- bucle real ----------------------------------------------------
 
+    def _sleep_backoff(self, stop: Callable[[], bool] | None, seconds: float) -> bool:
+        """Duerme de forma interrumpible. Devuelve True si se pidió parar.
+
+        Se duerme en tramos cortos para que `stop()` corte el backoff (hasta
+        30 s) sin esperar a que termine la ventana completa.
+        """
+        if seconds <= 0:
+            return bool(stop()) if stop is not None else False
+        deadline = time.monotonic() + seconds
+        while True:
+            if stop is not None and stop():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.1, remaining))
+
     def run(self, *, max_frames: int | None = None, stop: Callable[[], bool] | None = None,
             open_capture: Callable | None = None) -> int:
-        """Bucle de lectura RTSP. Devuelve los fotogramas procesados."""
-        import cv2
+        """Bucle de lectura RTSP. Devuelve los fotogramas procesados.
 
+        Reconexión INFINITA con backoff exponencial. `open_capture`, si se
+        inyecta, recibe `(url, open_timeout_ms, read_timeout_ms)`.
+        """
         if not self.url:
             raise RuntimeError("CameraWorker.run requiere una fuente RTSP (url)")
-        opener = open_capture or cv2.VideoCapture
-        cap = opener(self.url)
+        opener = open_capture or _ffmpeg_opener
         processed = 0
-        fallos = 0
         intervalo = 1.0 / self.fps
         ultimo = 0.0
+        backoff = self.reconnect_backoff_s
+        cap = None
+        stopped = False
         try:
             while True:
                 if stop is not None and stop():
+                    stopped = True
                     break
-                ok, frame = cap.read()
+
+                if cap is None:
+                    try:
+                        cap = opener(self.url, self.open_timeout_ms, self.read_timeout_ms)
+                        if cap is None or not getattr(cap, "isOpened", lambda: True)():
+                            raise RuntimeError("no se pudo abrir la fuente RTSP")
+                    except Exception as exc:  # noqa: BLE001
+                        self.last_error = sanitize_error(exc, self.url)
+                        self.reconnects += 1
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        cap = None
+                        if self._sleep_backoff(stop, backoff):
+                            stopped = True
+                            break
+                        backoff = min(max(backoff * 2.0, self.reconnect_backoff_s),
+                                      self.reconnect_backoff_max_s)
+                        continue
+
+                try:
+                    ok, frame = cap.read()
+                except Exception as exc:  # noqa: BLE001
+                    ok, frame = False, None
+                    self.last_error = sanitize_error(exc, self.url)
+
                 if not ok or frame is None:
-                    fallos += 1
-                    if fallos > self.reconnect_attempts:
-                        break
+                    if not self.last_error:
+                        self.last_error = "lectura RTSP vacía"
+                    self.reconnects += 1
                     try:
                         cap.release()
                     except Exception:  # noqa: BLE001
                         pass
-                    time.sleep(1.0)
-                    cap = opener(self.url)
+                    cap = None
+                    if self._sleep_backoff(stop, backoff):
+                        stopped = True
+                        break
+                    backoff = min(max(backoff * 2.0, self.reconnect_backoff_s),
+                                  self.reconnect_backoff_max_s)
                     continue
-                fallos = 0
+
+                # Fotograma bueno: se resetea el backoff y la frescura.
+                backoff = self.reconnect_backoff_s
+                self.last_error = ""
                 now = time.time()
                 espera = intervalo - (now - ultimo)
-                if espera > 0:
-                    time.sleep(espera)
+                if espera > 0 and self._sleep_backoff(stop, espera):
+                    stopped = True
+                    break
                 ultimo = time.time()
                 self.process_frame(frame)
                 processed += 1
                 if max_frames is not None and processed >= max_frames:
                     break
         finally:
-            cap.release()
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if stopped:
+            return processed
+        # Cualquier salida que no sea una parada explícita debe dejar motivo
+        # para que la salud no considere el lector vivo.
+        if max_frames is not None and processed >= max_frames:
+            self.last_error = self.last_error or "límite de fotogramas alcanzado"
+        elif not self.last_error:
+            self.last_error = "lector detenido"
         return processed
