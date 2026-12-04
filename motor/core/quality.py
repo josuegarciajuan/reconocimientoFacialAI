@@ -107,6 +107,27 @@ def pose_label(face: Face, yaw_frontal: float = 15.0, yaw_45: float = 22.5,
     pose degenerada (y pose_compatible la trata como ambigua: nunca descarta).
     """
     yaw, pitch, _ = face.pose
+    return pose_label_from(yaw, pitch, yaw_frontal=yaw_frontal, yaw_45=yaw_45,
+                           yaw_90=yaw_90, pitch_frontal=pitch_frontal)
+
+
+def pose_label_from(yaw: float, pitch: float, yaw_frontal: float = 15.0,
+                    yaw_45: float = 22.5, yaw_90: float = 67.5,
+                    pitch_frontal: float = 20.0) -> str:
+    """Etiqueta de pose a partir de yaw/pitch ya calculados (sin objeto Face).
+
+    Misma lógica que `pose_label`; existe para que el stream (que tiene
+    `face.pose` pero también puede recibir ángulos sueltos en tests o en la
+    capa de decisión) no dependa de construir un `Face`. Una pose no finita se
+    trata como `other` (ambigua: nunca descarta).
+    """
+    try:
+        yaw = float(yaw)
+        pitch = float(pitch)
+    except (TypeError, ValueError):
+        return "other"
+    if not (yaw == yaw and pitch == pitch):        # NaN
+        return "other"
     if abs(pitch) <= pitch_frontal and abs(yaw) <= yaw_frontal:
         return "f"
     if yaw > yaw_90:
