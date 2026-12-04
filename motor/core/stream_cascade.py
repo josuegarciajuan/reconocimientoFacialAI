@@ -162,7 +162,10 @@ class StreamCascade:
                 return os.path.join(d, files[-1])
         try:
             from .photos import find_person_photos
-            photos = find_person_photos(self.ruta, str(self.local_id), cod, limit=1)
+            # 2026-12-04: el parámetro se llama `max_n`; con `limit=` lanzaba
+            # TypeError y una excepción silenciosa dejaba SIEMPRE sin foto de
+            # candidato (VLM/OpenAI nunca podían comparar).
+            photos = find_person_photos(self.ruta, str(self.local_id), cod, max_n=1)
             if photos:
                 return photos[0]
         except Exception:  # noqa: BLE001

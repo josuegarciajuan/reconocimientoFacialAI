@@ -189,13 +189,18 @@ def test_close_promotes_ready_session():
     assert out == []          # ya se había promovido al llegar la 2ª
 
 
-def test_close_discards_without_evidence():
+def test_close_resolves_instead_of_discarding():
+    """2026-12-04: cerrar una sesión ya no descarta la cara. Se resuelve por
+    centroide (match) o nace la provisional de la pista (late_new): el pase se
+    publica. Antes se perdía el 70 % de los pases."""
     svc = _service()
     svc.decide(_obs(_unit(1, 0, 0), sharpness=26.0), local_id=1, camera_id="17")
     out = svc.close("1:17")
-    assert len(out) == 1 and out[0].action == DISCARD
-    assert out[0].reason == "no_evidence"
-    assert svc.stats()["discarded"] == 1
+    assert len(out) == 1
+    assert out[0].action == PROVISIONAL
+    assert out[0].reason == "late_new"
+    assert svc.stats()["late_resolved"] == 1
+    assert svc.stats()["discarded"] == 0
 
 
 def test_close_promotes_excellent_single():
@@ -206,18 +211,18 @@ def test_close_promotes_excellent_single():
     assert len(out) == 1 and out[0].action == PROVISIONAL
 
 
-def test_expired_session_is_discarded():
+def test_expired_session_is_resolved_not_lost():
+    """Una sesión que caduca se resuelve y queda en `pending` para publicar."""
     clock = Clock()
     svc = _service(clock=clock)
-    # Una sola observación mediocre no basta para existir: al expirar la sesión
-    # se descarta (sin identidad ni foto pendiente).
     svc.decide(_obs(_unit(1, 0, 0), sharpness=30.0, ts=1000.0),
                local_id=1, camera_id="17")
     clock.advance(500)
     svc.decide(_obs(_unit(0, 1, 0), ts=clock.t), local_id=1, camera_id="17")
     st = svc.stats()
-    assert st["provisional_created"] == 0
-    assert st["discard_reasons"].get("expired") == 1
+    assert st["late_resolved"] == 1
+    assert st["pending_publications"] == 1
+    assert st["discard_reasons"].get("expired") is None
     assert st["sessions_active"] == 1
 
 

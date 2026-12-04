@@ -266,6 +266,38 @@ def top_scores(scores: dict[str, float], n: int = 5) -> list[dict]:
     return [{"person": cod, "score": round(float(s), 4)} for cod, s in ranked[:n]]
 
 
+def best_cosine_topk(query: np.ndarray, gallery: np.ndarray,
+                     qualities: np.ndarray | None = None, k: int = 3,
+                     min_quality: float = 0.0) -> float:
+    """Media de los k mejores cosenos (anti-imán).
+
+    El `max` deja que UN encoding ajeno contamine la decisión: una galería que
+    contiene una cara de cada persona hace match con todas. La media top-k
+    exige que varias plantillas coincidan (2026-12-04).
+    """
+    if gallery is None or len(gallery) == 0:
+        return 0.0
+    sims = np.asarray(gallery @ np.asarray(query, dtype=np.float32))
+    if qualities is not None and min_quality > 0:
+        sims = sims[np.asarray(qualities) >= min_quality]
+    if sims.size == 0:
+        return 0.0
+    sims = np.sort(sims)[::-1][:max(1, int(k))]
+    return float(np.mean(sims))
+
+
+def scores_per_person_topk(query: np.ndarray, store: FaceStore,
+                           k: int = 3) -> dict[str, float]:
+    """Similitud por persona con la media top-k (en vez del máximo)."""
+    out: dict[str, float] = {}
+    for cod in store.persons():
+        g = store.person_encodings(cod)
+        if g is None or len(g) == 0:
+            continue
+        out[cod] = best_cosine_topk(query, g, k=k)
+    return out
+
+
 def person_centroid(store: FaceStore, cod: str,
                     pose: str | None = None) -> np.ndarray | None:
     """Centroide L2-normalizado de la galería de `cod` (None si no hay encodings).

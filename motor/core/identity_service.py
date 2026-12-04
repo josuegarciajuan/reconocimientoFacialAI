@@ -134,6 +134,10 @@ class Observation:
     # Valores por defecto = cara frontal (compatibilidad con llamadores viejos).
     yaw: float = 0.0
     pitch: float = 0.0
+    # JPEG del recorte de display (2026-12-04). Solo se guarda en la sesión
+    # para poder PUBLICAR al resolver una sesión tardía: ninguna cara
+    # utilizable se pierde por caducar la pista.
+    crop: object = None
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
@@ -154,6 +158,9 @@ class IdentityDecision:
     # Perfil sin cara fiable: la identidad nace/refuerza por torso/apariencia y
     # NO debe admitir el embedding de perfil en la galería de cara.
     profile_only: bool = False
+    # Encodings a admitir en el alta de una identidad tardía (los mejores de la
+    # sesión), para no crear personas con una sola plantilla.
+    embeddings: list = dataclasses.field(default_factory=list)
 
     @property
     def should_publish(self) -> bool:
@@ -180,6 +187,9 @@ class _Session:
     # nº de observaciones de ESTA pista que lo han propuesto.
     gray_person: str | None = None
     gray_hits: int = 0
+    # Recortes JPEG de las mejores observaciones (para publicar en la resolución
+    # tardía). Se ordenan por quality_rank y se recortan a N.
+    crops: list = dataclasses.field(default_factory=list)
     # La pista mostró una cara pequeña que ya tenía un match SEGURO contra una
     # identidad existente: esta sesión NUNCA debe crear una identidad nueva.
     blocked: bool = False
@@ -218,7 +228,20 @@ class _Session:
             return False
         self.observations.append(obs)
         self.last = max(self.last, float(obs.ts or self.last))
+        if obs.crop:
+            self.crops.append(obs.crop)
+            self.crops = self.crops[-8:]
         return True
+
+    def best_crops(self, n: int = 3) -> list:
+        """Recortes de las n mejores observaciones (por calidad)."""
+        obs = sorted(self.observations, key=lambda o: o.quality_rank(), reverse=True)
+        out = [o.crop for o in obs if o.crop][:max(1, int(n))]
+        return out
+
+    def best_embeddings(self, n: int = 3) -> list:
+        obs = sorted(self.observations, key=lambda o: o.quality_rank(), reverse=True)
+        return [o.embedding for o in obs][:max(1, int(n))]
 
     def frontal_observations(self, cfg) -> int:
         """Nº de observaciones con pose frontal (las que pueden generar cara)."""
@@ -311,6 +334,7 @@ class AutonomousIdentityService:
         self.reinforced = 0
         self.reinforce_skipped = 0
         self.deferred = 0
+        self.defer_reasons: dict[str, int] = {}
         self.discarded = 0
         self.small_face_blocked = 0
         self.dup_group_matches = 0
@@ -319,11 +343,21 @@ class AutonomousIdentityService:
         self.profile_confirmed = 0
         self.reverted = 0
         self.discard_reasons: dict[str, int] = {}
+        # Decisiones tardías a publicar (sesión caducada/cerrada). El worker
+        # las drena con `take_pending()`: ninguna cara utilizable se pierde.
+        self.pending: list[IdentityDecision] = []
+        self.late_resolved = 0
+        # Memoria corta por cámara: (ts, person, embedding).
+        self._cam_memory: dict[tuple[int, str], tuple[float, str, object]] = {}
         # Medición de la admisión a galería (la decide el worker, pero el
         # servicio centraliza los contadores para exponerlos en stats()).
         self.admitted = 0
         self.admission_rejected = 0
         self.admission_reasons: dict[str, int] = {}
+
+    def _defer(self, reason: str) -> None:
+        self.deferred += 1
+        self.defer_reasons[reason] = self.defer_reasons.get(reason, 0) + 1
 
     # -- calidad --------------------------------------------------------
 
@@ -382,18 +416,27 @@ class AutonomousIdentityService:
             plausible = bool(r.person) and float(r.best_score) >= self._new_low_floor()
             if session.ready_profile(self.cfg) and not plausible:
                 return self._create_provisional(session, obs, profile_only=True)
-            self.deferred += 1
+            self._defer("profile_known" if plausible else R_PROFILE_CASCADE)
             return IdentityDecision(
                 DEFER, R_PROFILE_CASCADE if not plausible else "profile_known",
                 session_key=key, observations=session.size,
                 representative=session.representative(),
             )
 
+        # Memoria corta por cámara: sobrevive a la caducidad de la pista. Solo
+        # con coherencia alta y sin ambigüedad (una sola persona reciente).
+        mem = self._cam_match(obs, camera_id, int(local_id), now)
+        if mem is not None:
+            self.matched += 1
+            return IdentityDecision(MATCH, "camera_memory", person=mem,
+                                    session_key=key, representative=obs)
+
         result = self._score(obs)
         if result.verdict == MATCH and result.person and not low_quality:
             secure = float(result.best_score) >= self.secure_threshold()
             if secure or not bool(getattr(self.cfg, "identity_gray_confirm", True)):
                 self.matched += 1
+                self._remember_cam(int(local_id), camera_id, obs, result.person)
                 return IdentityDecision(
                     MATCH, "match", person=result.person, session_key=key,
                     score=float(result.best_score),
@@ -409,16 +452,22 @@ class AutonomousIdentityService:
             else:
                 session.gray_person = result.person
                 session.gray_hits = 1
+            # 2026-12-04: la confirmación por nº de observaciones de la MISMA
+            # pista perdía el 42% de los pases (la pista vive 3 s). Se publica
+            # si el margen es claro; si no, la sesión se resolverá al caducar.
+            margin_ok = (float(result.best_score) - float(result.second_score)
+                         >= float(getattr(self.cfg, "identity_publish_margin", 0.10)))
             need = max(2, int(getattr(self.cfg, "identity_gray_min_obs", 2)))
-            if session.gray_hits >= need:
+            if margin_ok or session.gray_hits >= need:
                 self.matched += 1
+                self._remember_cam(int(local_id), camera_id, obs, result.person)
                 return IdentityDecision(
                     MATCH, "match_gray_confirmed", person=result.person,
                     session_key=key, score=float(result.best_score),
                     second=float(result.second_score), representative=obs,
                     observations=session.size,
                 )
-            self.deferred += 1
+            self._defer("gray_pending")
             return IdentityDecision(
                 DEFER, f"gray_pending:{session.gray_hits}", person=result.person,
                 session_key=key, score=float(result.best_score),
@@ -436,6 +485,7 @@ class AutonomousIdentityService:
             person, score = dup
             self.matched += 1
             self.dup_group_matches += 1
+            self._remember_cam(int(local_id), camera_id, obs, person)
             return IdentityDecision(
                 MATCH, "dup_group", person=person, session_key=key,
                 score=float(score), second=float(result.second_score),
@@ -449,9 +499,13 @@ class AutonomousIdentityService:
         #     `should_admit`), pero la foto sí va al álbum correcto.
         if (low_quality and result.person
                 and bool(getattr(self.cfg, "identity_small_face_match", True))
-                and float(result.best_score) >= self.secure_threshold()):
+                and float(result.best_score) >= float(getattr(
+                    self.cfg, "identity_small_face_secure", 0.65))
+                and (float(result.best_score) - float(result.second_score))
+                >= float(getattr(self.cfg, "identity_small_face_margin", 0.10))):
             self.matched += 1
             self.small_face_matched += 1
+            self._remember_cam(int(local_id), camera_id, obs, result.person)
             return IdentityDecision(
                 MATCH, "match_small_secure", person=result.person, session_key=key,
                 score=float(result.best_score), second=float(result.second_score),
@@ -468,7 +522,7 @@ class AutonomousIdentityService:
                 and float(result.best_score) >= self.secure_threshold()):
             self._block_sessions(key)
             self.small_face_blocked += 1
-            self.deferred += 1
+            self._defer(R_SMALL_FACE_EXISTS)
             return IdentityDecision(
                 DEFER, R_SMALL_FACE_EXISTS, person=result.person, session_key=key,
                 score=float(result.best_score), second=float(result.second_score),
@@ -483,7 +537,7 @@ class AutonomousIdentityService:
         if session.ready(self.cfg):
             return self._create_provisional(session, obs)
 
-        self.deferred += 1
+        self._defer("accumulating")
         return IdentityDecision(
             DEFER, f"accumulating:{session.size}", session_key=key,
             observations=session.size, representative=session.representative(),
@@ -539,6 +593,121 @@ class AutonomousIdentityService:
             return None
         canon = matching.canonical_member(self.store, [result.person, second])
         return (canon or result.person), s1
+
+    # -- memoria de cámara ----------------------------------------------
+
+    def _remember_cam(self, local_id: int, camera_id: str, obs: Observation,
+                      person: str) -> None:
+        if not bool(getattr(self.cfg, "identity_cam_memory", True)) or not person:
+            return
+        self._cam_memory[(int(local_id), str(camera_id))] = (
+            float(obs.ts or self.clock()), person, obs.embedding)
+
+    def _cam_match(self, obs: Observation, camera_id: str, local_id: int,
+                   now: float) -> str | None:
+        """Persona recordada en esta cámara si la cara es coherente."""
+        cfg = self.cfg
+        if not bool(getattr(cfg, "identity_cam_memory", True)):
+            return None
+        item = self._cam_memory.get((int(local_id), str(camera_id)))
+        if not item:
+            return None
+        ts, person, emb = item
+        if (now - ts) > float(getattr(cfg, "identity_cam_memory_ttl_s", 90.0)):
+            return None
+        if float(obs.face_side) < float(cfg.identity_match_min_side):
+            return None
+        if cosine(emb, obs.embedding) < float(getattr(cfg, "identity_cam_memory_cos", 0.58)):
+            return None
+        return person
+
+    # -- resolución tardía ----------------------------------------------
+
+    def attach_crop(self, session_key: str, obs_key: str, crop) -> None:
+        """Guarda el JPEG del recorte en la observación de la sesión."""
+        if not crop:
+            return
+        for s in self._sessions.get(session_key, []):
+            for i, o in enumerate(s.observations):
+                if o.key == obs_key:
+                    s.observations[i] = dataclasses.replace(o, crop=crop)
+                    if crop not in s.crops:
+                        s.crops.append(crop)
+                        s.crops = s.crops[-8:]
+                    return
+
+    def take_pending(self) -> list[IdentityDecision]:
+        out = self.pending
+        self.pending = []
+        return out
+
+    def _drop_magnet(self, scores: dict[str, float]) -> dict[str, float]:
+        """Quita del ranking las galerías incoherentes (imán).
+
+        Solo se mide la coherencia de los candidatos que están en la banda del
+        top-1 (coste acotado): una galería contaminada atrae a cualquier cara
+        y debe dejar de ser objetivo hasta limpiarse.
+        """
+        min_coh = float(getattr(self.cfg, "identity_gallery_min_coherence", 0.0))
+        if min_coh <= 0.0 or len(scores) < 2:
+            return scores
+        top = max(scores.values())
+        band = [c for c, s in scores.items() if s >= top - 0.20]
+        out = dict(scores)
+        try:
+            from motor.core.gallery_health import coherence
+            for c in band:
+                if len(self.store.person_encodings(c) or []) < 4:
+                    continue          # galería pequeña: no hay evidencia de imán
+                if coherence(self.store, c) < min_coh:
+                    out.pop(c, None)
+        except Exception:  # noqa: BLE001 — la salud nunca rompe la decisión
+            return scores
+        return out
+
+    def _late_decision(self, session: _Session) -> IdentityDecision | None:
+        """Resuelve una sesión que caduca/cierra: ninguna cara se descarta.
+
+        Orden: centroide de la sesión contra la galería -> provisional de la
+        propia pista. El worker publica con el mejor recorte guardado.
+        """
+        cfg = self.cfg
+        if not bool(getattr(cfg, "identity_session_resolve", True)):
+            return None
+        rep = session.representative()
+        cent = session.centroid()
+        if rep is None or cent is None:
+            return None
+        if float(rep.face_side) < float(getattr(
+                cfg, "identity_session_resolve_min_side", 24.0)):
+            return None
+        emb = session.best_embeddings(int(getattr(cfg, "identity_session_crops", 3)))
+        rep = dataclasses.replace(rep, crop=session.best_crops(1)[0]
+                                  if session.best_crops(1) else rep.crop)
+        session.person = None if session.person is None else session.person
+        res = self._score_centroid(cent)
+        th, margin = self._thresholds()
+        if (res.person and float(res.best_score) >= th
+                and float(res.best_score) - float(res.second_score) >= margin):
+            self.matched += 1
+            self.late_resolved += 1
+            return IdentityDecision(
+                MATCH, "late_match", person=res.person, session_key=session.key,
+                score=float(res.best_score), second=float(res.second_score),
+                observations=session.size, representative=rep)
+        cod = str(self.code_factory())
+        session.person = cod
+        self.provisional_created += 1
+        self.late_resolved += 1
+        return IdentityDecision(
+            PROVISIONAL, "late_new", person=cod, session_key=session.key,
+            observations=session.size, representative=rep, embeddings=emb)
+
+    def _score_centroid(self, centroid):
+        """Puntúa un embedding (centroide de sesión) como una observación."""
+        fake = Observation(embedding=centroid, sharpness=999.0, det_score=1.0,
+                           face_side=999.0)
+        return self._score(fake)
 
     def _new_low_floor(self) -> float:
         cfg = self.cfg
@@ -606,14 +775,17 @@ class AutonomousIdentityService:
         cent = matching.scores_per_person_centroid(
             obs.embedding, self.store, cfg, pose if cfg.zones_enabled else None)
         if mode == "blend":
-            mx = (matching.scores_per_person_pose_aware(obs.embedding, self.store, cfg, pose)
-                  if cfg.zones_enabled and pose is not None
-                  else matching.scores_per_person(obs.embedding, self.store))
+            # Anti-imán: media top-k en vez de máximo. Una galería con una cara
+            # de cada persona ya no hace match con todas (2026-12-04).
+            mx = matching.scores_per_person_topk(
+                obs.embedding, self.store,
+                k=int(getattr(cfg, "identity_score_topk", 3)))
             w = min(max(float(getattr(cfg, "identity_centroid_w", 0.5)), 0.0), 1.0)
             scores = {cod: float(w * cent.get(cod, 0.0) + (1.0 - w) * mx.get(cod, 0.0))
                       for cod in set(cent) | set(mx)}
         else:
             scores = cent
+        scores = self._drop_magnet(scores)
         return matching.decide(scores, eff, sharpness=float(obs.sharpness),
                                pose=None, store=self.store)
 
@@ -720,15 +892,19 @@ class AutonomousIdentityService:
                 continue
             if s.ready(self.cfg):
                 out.append(self._create_provisional(s, rep))
-            else:
-                self.discarded += 1
-                reason = R_SMALL_FACE_EXISTS if s.blocked else R_NO_EVIDENCE
-                self.discard_reasons[reason] = (
-                    self.discard_reasons.get(reason, 0) + 1)
-                out.append(IdentityDecision(
-                    DISCARD, reason, session_key=session_key,
-                    observations=s.size, representative=rep,
-                ))
+                continue
+            late = self._late_decision(s)
+            if late is not None:
+                out.append(late)
+                continue
+            self.discarded += 1
+            reason = R_SMALL_FACE_EXISTS if s.blocked else R_NO_EVIDENCE
+            self.discard_reasons[reason] = (
+                self.discard_reasons.get(reason, 0) + 1)
+            out.append(IdentityDecision(
+                DISCARD, reason, session_key=session_key,
+                observations=s.size, representative=rep,
+            ))
         return out
 
     def _expire(self, now: float, *, local_id: int | None = None) -> None:
@@ -750,6 +926,13 @@ class AutonomousIdentityService:
                     keep.append(s)
                     continue
                 if s.person is None:
+                    # 2026-12-04: una sesión que caduca NO se tira. Se resuelve
+                    # (match por centroide / provisional de la pista) y se
+                    # publica desde el worker con el mejor recorte guardado.
+                    late = self._late_decision(s)
+                    if late is not None:
+                        self.pending.append(late)
+                        continue
                     self.discarded += 1
                     self.discard_reasons[R_EXPIRED] = (
                         self.discard_reasons.get(R_EXPIRED, 0) + 1)
@@ -783,6 +966,9 @@ class AutonomousIdentityService:
             "profile_created": self.profile_created,
             "provisional_reverted": self.reverted,
             "profile_confirmed": self.profile_confirmed,
+            "late_resolved": self.late_resolved,
+            "defer_reasons": dict(self.defer_reasons),
+            "pending_publications": len(self.pending),
             "discard_reasons": dict(self.discard_reasons),
             "encodings_admitted": self.admitted,
             "encodings_rejected": self.admission_rejected,
