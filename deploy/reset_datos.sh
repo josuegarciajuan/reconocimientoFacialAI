@@ -706,3 +706,7 @@ fi
 
 log "Reset completado. Verificar con: systemctl status rf-* y el panel web."
 [[ ${DRY_RUN} -eq 1 ]] && log "DRY-RUN: nada se ha modificado."
+# 2026-12-04: el script terminaba con un `[[ ... ]] && log ...` que, cuando
+# DRY_RUN=0, devuelve 1 y hacía que reset_all.sh reportara "ALGUN RESET FALLÓ"
+# con todo correcto. El éxito se declara explícitamente.
+exit 0
