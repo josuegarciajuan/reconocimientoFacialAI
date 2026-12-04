@@ -117,6 +117,8 @@ class StreamCascade:
         def _f(cod: str) -> LayerScore:
             if not cfg.vlm_enabled:
                 return LayerScore(available=False, reason="vlm_off")
+            if not bool(getattr(cfg, "stream_vlm_inline", False)):
+                return LayerScore(available=False, reason="vlm_offline_only")
             if self._vlm is None or not query_crop_path:
                 return LayerScore(available=False)
             cand = self._candidate_photo(cod)

@@ -249,3 +249,16 @@ que aporta ahí.
 La división de galerías contaminadas en dos identidades con movimiento exacto de
 fotos queda pendiente: `sources` aún no incluye el `foto_id`. De momento la
 galería sospechosa se excluye del ranking y se pueden purgar outliers.
+
+### VLM en el stream: medido y descartado (2026-12-04)
+
+Con la máquina en producción (loadavg 21-26, 10 cores, 12 cámaras), `qwen2.5vl:3b`
+en CPU **no responde ni en 5 minutos** (la llamada del cliente agota los 90 s de
+timeout). Usarlo en el camino síncrono bloquearía las decisiones del worker.
+
+- `RF_STREAM_VLM_INLINE=0` (default): la escalera **no** llama al VLM; el VLM
+  queda para tareas OFFLINE (consolidación y auditoría), donde la latencia no
+  importa.
+- `RF_VLM_ENABLED=0` en producción para no consumir CPU en balde.
+- La confirmación de perfiles en el stream se apoya en la **resolución tardía**
+  (centroide de sesión) y en la memoria de cámara, no en el VLM.

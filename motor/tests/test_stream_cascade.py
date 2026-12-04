@@ -108,6 +108,7 @@ def test_perfil_se_resuelve_con_torso_y_vlm_sin_descartar():
     store = FakeStore({"P1": [_e(0)]}, appearance={
         "P1": {"desc": [desc], "ts": [1e12], "src": ["x"]}})
     cfg = _cfg()
+    cfg.stream_vlm_inline = True        # en producción está OFF (CPU saturada)
     cascade = StreamCascade(store, cfg, ruta=".", vlm=FakeVLM(), clock=lambda: 1e12)
     cascade._candidate_photo = lambda cod: "/tmp/cand.jpg"
     # Cara de perfil: s1 ~0.35 (banda baja, por debajo de match 0.48).

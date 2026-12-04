@@ -584,6 +584,12 @@ class Config:
     openai_extreme_min_obs: int = 2           # RF_OPENAI_EXTREME_MIN_OBS
     # Confianza mínima de la capa VLM local para confirmar en la escalera.
     stream_vlm_confirm: float = 0.75          # RF_STREAM_VLM_CONFIRM
+    # 2026-12-04: medido en producción (loadavg 21-26 con 10 cores), qwen2.5vl:3b
+    # en CPU no responde ni en 5 min (timeout de 90 s agotado). Usarlo en el
+    # camino síncrono bloquearía las decisiones. OFF por defecto: el VLM queda
+    # para tareas OFFLINE (consolidación/auditoría). Reversible si se libera CPU
+    # o se usa un modelo menor.
+    stream_vlm_inline: bool = False           # RF_STREAM_VLM_INLINE
     # Espera máxima del candado de decisión antes de degradar a DEFER (nunca
     # bloquea el hilo del stream indefinidamente).
     decision_lock_timeout_s: float = 2.0      # RF_DECISION_LOCK_TIMEOUT_S
@@ -911,6 +917,8 @@ class Config:
             ruta, "RF_OPENAI_EXTREME_MIN_OBS", cfg.openai_extreme_min_obs)
         cfg.stream_vlm_confirm = get_float(
             ruta, "RF_STREAM_VLM_CONFIRM", cfg.stream_vlm_confirm)
+        cfg.stream_vlm_inline = get_bool(
+            ruta, "RF_STREAM_VLM_INLINE", cfg.stream_vlm_inline)
         cfg.decision_lock_timeout_s = get_float(
             ruta, "RF_DECISION_LOCK_TIMEOUT_S", cfg.decision_lock_timeout_s)
         # Invariante anti-inconsistencia (G2): secure SIEMPRE por encima de match.
