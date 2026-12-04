@@ -467,7 +467,7 @@ class StreamRunner:
             try:
                 from filelock import FileLock
 
-                from motor.consolidar_nacidos import run_once
+                from motor.consolidar_nacidos import run_once, sweep_groups
 
                 os.makedirs(os.path.dirname(lock_path), exist_ok=True)
                 with FileLock(lock_path, timeout=10):
@@ -477,6 +477,15 @@ class StreamRunner:
                         confirm_after_s=float(
                             getattr(cfg, "identity_confirm_after_s", 900.0)),
                     )
+                    # A2: barrido de grupos de duplicados ya existentes (con 3+
+                    # copias el margen por nacimiento nunca se cumple).
+                    now = time.time()
+                    if now >= float(getattr(self, "_next_sweep", 0.0) or 0.0):
+                        n += sweep_groups(
+                            PROYECTO, str(local), cfg, store,
+                            log=lambda *a: print(*a, file=sys.stderr))
+                        self._next_sweep = now + max(
+                            60.0, float(getattr(cfg, "consolidation_sweep_s", 900.0)))
                 if n:
                     self._consolidation_ops += int(n)
                 self._consolidation_last = time.time()

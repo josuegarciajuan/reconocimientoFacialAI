@@ -266,6 +266,104 @@ def top_scores(scores: dict[str, float], n: int = 5) -> list[dict]:
     return [{"person": cod, "score": round(float(s), 4)} for cod, s in ranked[:n]]
 
 
+def person_centroid(store: FaceStore, cod: str,
+                    pose: str | None = None) -> np.ndarray | None:
+    """Centroide L2-normalizado de la galería de `cod` (None si no hay encodings).
+
+    Con `pose`, se restringe a poses comparables; si la persona no tiene NINGUNA
+    comparable se usa el centroide global (mismo fallback anti-fragmentación que
+    el matcher pose-consciente).
+    """
+    p = store.person(cod)
+    if not p or not p.get("encodings"):
+        return None
+    encs = np.asarray(p["encodings"], dtype=np.float32)
+    if pose is not None:
+        poses = p.get("poses") or [None] * len(encs)
+        mask = np.asarray([pose_compatible(pose, po) for po in poses], dtype=bool)
+        if mask.any():
+            encs = encs[mask]
+    c = encs.mean(axis=0)
+    n = float(np.linalg.norm(c))
+    if n <= 1e-12:
+        return None
+    return c / n
+
+
+def same_individual(store: FaceStore, cod_a: str, cod_b: str,
+                    cos: float = 0.50) -> bool:
+    """¿Dos identidades de la galería son el mismo individuo (duplicado)?
+
+    Se compara el CENTROIDE de sus galerías (media L2-normalizada), no el mejor
+    par: el `max` se deja engañar por un único encoding contaminado. Medido en
+    producción, el coseno de centroide entre personas DISTINTAS es máx ~0.33 y
+    entre copias del mismo individuo mediana ~0.35-0.74.
+    """
+    ca = person_centroid(store, cod_a)
+    cb = person_centroid(store, cod_b)
+    if ca is None or cb is None:
+        return False
+    return float(np.dot(ca, cb)) >= float(cos)
+
+
+def dup_groups(store: FaceStore, cos: float = 0.50,
+               max_persons: int | None = None) -> list[list[str]]:
+    """Grupos de identidades que son el mismo individuo (complete-linkage).
+
+    Enlace COMPLETO (todos los pares del grupo cumplen >= `cos`) para no
+    arrastrar personas distintas por transitividad: con enlace simple un par
+    puente funde dos individuos (el cruce real medido fue 0.43). Devuelve solo
+    grupos de tamaño >= 2, ordenados por tamaño descendente.
+    """
+    cods = list(store.persons())
+    if max_persons is not None:
+        cods = cods[:int(max_persons)]
+    cents = {}
+    for c in cods:
+        v = person_centroid(store, c)
+        if v is not None:
+            cents[c] = v
+    keys = list(cents)
+    n = len(keys)
+    if n < 2:
+        return []
+    mat = np.stack([cents[k] for k in keys]) @ np.stack([cents[k] for k in keys]).T
+    seen: set[int] = set()
+    groups: list[list[str]] = []
+    for i in range(n):
+        if i in seen:
+            continue
+        # candidatos compatibles con i (>= cos)
+        cand = [j for j in range(n) if j != i and mat[i, j] >= cos and j not in seen]
+        if not cand:
+            seen.add(i)
+            continue
+        g = [i]
+        for j in cand:
+            if all(mat[j, k] >= cos for k in g):   # enlace completo
+                g.append(j)
+        if len(g) >= 2:
+            for j in g:
+                seen.add(j)
+            groups.append([keys[j] for j in g])
+        else:
+            seen.add(i)
+    groups.sort(key=len, reverse=True)
+    return groups
+
+
+def canonical_member(store: FaceStore, group: list[str]) -> str | None:
+    """Miembro canónico de un grupo de duplicados: más encodings; luego el más
+    antiguo (menor `added_at`); luego orden estable por código."""
+    def key(cod: str):
+        p = store.person(cod) or {}
+        encs = p.get("encodings") or []
+        added = p.get("added_at") or []
+        first = min((float(t) for t in added), default=0.0)
+        return (-len(encs), first, cod)
+    return min(group, key=key) if group else None
+
+
 def exact_band_persons(embs: list[np.ndarray], store: FaceStore,
                        cos: float = 0.999) -> tuple[list[str], float]:
     """Personas con un encoding idéntico/casi idéntico a ALGÚN embedding del query.

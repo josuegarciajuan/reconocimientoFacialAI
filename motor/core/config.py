@@ -448,6 +448,66 @@ class Config:
     # duplicados solo se corrigen a mano con `unir_duplicados.py`.
     consolidation_enqueue: bool = True        # RF_CONSOLIDATION_ENQUEUE
 
+    # --- grupos de duplicados (2026-12-04) ---
+    # Medido en producción: 115 de 202 nacimientos tenían un candidato con
+    # coseno >= match, y casi todos fallaban por MARGEN porque el 2º candidato
+    # era OTRA COPIA del mismo individuo. Con dos copias en la galería el
+    # margen top1-top2 nunca se cumple y cada aparición creaba una tercera.
+    # Si top1 y top2 están a menos de `margin` y sus galerías se parecen >=
+    # `identity_dup_group_cos`, son el mismo individuo: se asigna al canónico
+    # (más encodings, luego más antiguo) y se encola la fusión. Nunca se crea
+    # una copia más. Reversible con RF_IDENTITY_DUP_GROUP=0.
+    identity_dup_group: bool = True           # RF_IDENTITY_DUP_GROUP
+    identity_dup_group_cos: float = 0.50      # RF_IDENTITY_DUP_GROUP_COS
+    # Barrido periódico de grupos de duplicados en la galería (la consolidación
+    # por nacimiento no los ve si ya existen). Respeta la guarda de coocurrencia.
+    consolidation_groups: bool = True         # RF_CONSOLIDATION_GROUPS
+    consolidation_sweep_s: float = 900.0      # RF_CONSOLIDATION_SWEEP_S
+
+    # --- poses (2026-12-04) ---
+    # El stream no propagaba la pose (Observation.pose=None y store.add(...,[None]))
+    # y una cara de perfil entraba en la galería como si fuera frontal: las 5
+    # coladas revisadas eran perfiles/oblicuas y varias eran el ÚNICO encoding
+    # de su persona. La pose se propaga, se guarda y gobierna la escalera de
+    # decisión (no el descarte: un perfil sigue publicándose).
+    identity_pose_gate: bool = True           # RF_IDENTITY_POSE_GATE
+    identity_pose_aware: bool = True          # RF_IDENTITY_POSE_AWARE
+    identity_birth_max_yaw: float = 35.0      # RF_IDENTITY_BIRTH_MAX_YAW
+    identity_match_max_yaw: float = 60.0      # RF_IDENTITY_MATCH_MAX_YAW
+    identity_max_pitch: float = 30.0          # RF_IDENTITY_MAX_PITCH
+
+    # --- cascada en el stream (2026-12-04) ---
+    # Con RF_STREAM_MODE=authority decide AutonomousIdentityService. Hasta ahora
+    # solo usaba la cara: torso/atributos/silueta/VLM/OpenAI estaban activos en
+    # .env pero INERTES en el stream (0 de 210 personas con descriptor de torso).
+    # Con la cascada activa, una cara oblicua o de perfil se resuelve con
+    # torso/atributos/VLM en vez de perderse, y solo el último escalón (OpenAI)
+    # se reserva para decisiones irreversibles.
+    stream_cascade: bool = True               # RF_STREAM_CASCADE
+    stream_torso_enabled: bool = True         # RF_STREAM_TORSO_ENABLED
+    # Descriptor de torso en cada match frontal seguro: mantiene viva la
+    # galería de ropa (ttl torso_ttl_days) para resolver perfiles posteriores.
+    stream_torso_admit: bool = True           # RF_STREAM_TORSO_ADMIT
+    # Umbral mínimo de acuerdo de torso para confirmar un candidato en la
+    # escalera de perfil (apoyo, nunca autoridad de cara).
+    stream_torso_confirm: float = 0.62        # RF_STREAM_TORSO_CONFIRM
+    stream_torso_min_conf: float = 0.50       # RF_STREAM_TORSO_MIN_CONF
+    # Sesión de pista con >= N observaciones oblicuas coherentes y torso: puede
+    # nacer provisional `perfil_only` (sin encoding de cara). Evita perder pases
+    # de alguien que solo aparece de perfil.
+    identity_profile_min_obs: int = 2         # RF_IDENTITY_PROFILE_MIN_OBS
+    # Crédito del pase por perfil: publicado en la persona si la escalera
+    # confirma; si no, diferido. Nunca descarta la foto por ser perfil.
+    # OpenAI como ÚLTIMO escalón, solo en decisiones irreversibles.
+    openai_extreme_only: bool = True          # RF_OPENAI_EXTREME_ONLY
+    openai_extreme_daily: int = 20            # RF_OPENAI_EXTREME_DAILY
+    openai_extreme_min_obs: int = 2           # RF_OPENAI_EXTREME_MIN_OBS
+    # Confianza mínima de la capa VLM local para confirmar en la escalera.
+    stream_vlm_confirm: float = 0.75          # RF_STREAM_VLM_CONFIRM
+    # Espera máxima del candado de decisión antes de degradar a DEFER (nunca
+    # bloquea el hilo del stream indefinidamente).
+    decision_lock_timeout_s: float = 2.0      # RF_DECISION_LOCK_TIMEOUT_S
+
     # --- pesos-prior (SOLO desempate/reporte; la decisión usa autoridad/veto) ---
     w_cara: float = 0.70                # peso-prior capa cara (L1a)
     w_torso: float = 0.10               # peso-prior capa torso/ropa (L1b, apoyo)
@@ -688,6 +748,49 @@ class Config:
             ruta, "RF_IDENTITY_SECURE_ADMISSION", cfg.identity_secure_admission)
         cfg.consolidation_enqueue = get_bool(
             ruta, "RF_CONSOLIDATION_ENQUEUE", cfg.consolidation_enqueue)
+        # Grupos de duplicados y barrido periódico (2026-12-04).
+        cfg.identity_dup_group = get_bool(
+            ruta, "RF_IDENTITY_DUP_GROUP", cfg.identity_dup_group)
+        cfg.identity_dup_group_cos = get_float(
+            ruta, "RF_IDENTITY_DUP_GROUP_COS", cfg.identity_dup_group_cos)
+        cfg.consolidation_groups = get_bool(
+            ruta, "RF_CONSOLIDATION_GROUPS", cfg.consolidation_groups)
+        cfg.consolidation_sweep_s = get_float(
+            ruta, "RF_CONSOLIDATION_SWEEP_S", cfg.consolidation_sweep_s)
+        # Poses (2026-12-04).
+        cfg.identity_pose_gate = get_bool(
+            ruta, "RF_IDENTITY_POSE_GATE", cfg.identity_pose_gate)
+        cfg.identity_pose_aware = get_bool(
+            ruta, "RF_IDENTITY_POSE_AWARE", cfg.identity_pose_aware)
+        cfg.identity_birth_max_yaw = get_float(
+            ruta, "RF_IDENTITY_BIRTH_MAX_YAW", cfg.identity_birth_max_yaw)
+        cfg.identity_match_max_yaw = get_float(
+            ruta, "RF_IDENTITY_MATCH_MAX_YAW", cfg.identity_match_max_yaw)
+        cfg.identity_max_pitch = get_float(
+            ruta, "RF_IDENTITY_MAX_PITCH", cfg.identity_max_pitch)
+        # Cascada en el stream (2026-12-04).
+        cfg.stream_cascade = get_bool(
+            ruta, "RF_STREAM_CASCADE", cfg.stream_cascade)
+        cfg.stream_torso_enabled = get_bool(
+            ruta, "RF_STREAM_TORSO_ENABLED", cfg.stream_torso_enabled)
+        cfg.stream_torso_admit = get_bool(
+            ruta, "RF_STREAM_TORSO_ADMIT", cfg.stream_torso_admit)
+        cfg.stream_torso_confirm = get_float(
+            ruta, "RF_STREAM_TORSO_CONFIRM", cfg.stream_torso_confirm)
+        cfg.stream_torso_min_conf = get_float(
+            ruta, "RF_STREAM_TORSO_MIN_CONF", cfg.stream_torso_min_conf)
+        cfg.identity_profile_min_obs = get_int(
+            ruta, "RF_IDENTITY_PROFILE_MIN_OBS", cfg.identity_profile_min_obs)
+        cfg.openai_extreme_only = get_bool(
+            ruta, "RF_OPENAI_EXTREME_ONLY", cfg.openai_extreme_only)
+        cfg.openai_extreme_daily = get_int(
+            ruta, "RF_OPENAI_EXTREME_DAILY", cfg.openai_extreme_daily)
+        cfg.openai_extreme_min_obs = get_int(
+            ruta, "RF_OPENAI_EXTREME_MIN_OBS", cfg.openai_extreme_min_obs)
+        cfg.stream_vlm_confirm = get_float(
+            ruta, "RF_STREAM_VLM_CONFIRM", cfg.stream_vlm_confirm)
+        cfg.decision_lock_timeout_s = get_float(
+            ruta, "RF_DECISION_LOCK_TIMEOUT_S", cfg.decision_lock_timeout_s)
         # Invariante anti-inconsistencia (G2): secure SIEMPRE por encima de match.
         # Producción llegó a correr secure=0.45 < match=0.48 (el gate s1<match se
         # ejecuta antes y el suelo seguro no rescataba la banda [0.45, 0.48)).

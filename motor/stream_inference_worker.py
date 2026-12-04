@@ -16,12 +16,14 @@ testear sin RTSP ni modelos.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import os
 import time
 import uuid
 
 import numpy as np
 
+from motor.core.stream_cascade import StreamCascade
 from motor.core.identity_service import (
     DEFER,
     DISCARD,
@@ -65,7 +67,8 @@ def _unit(embedding) -> np.ndarray:
 
 
 def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
-                 bootstrap: bool = False, secure: bool = False) -> tuple[bool, str]:
+                 bootstrap: bool = False, secure: bool = False,
+                 session_verified: bool = False) -> tuple[bool, str]:
     """¿Debe este embedding entrar en la galería de `person`?
 
     Guardas (en orden), devolviendo la razón de rechazo:
@@ -109,20 +112,39 @@ def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
         if best_this > float(cfg.identity_dup_cosine):
             return False, "dup"
 
+    # `session_verified`: la observación viene de una sesión/pista ya asignada
+    # (REINFORCE, o un match confirmado por la cascada). La coherencia de la
+    # pista ya garantiza que es la misma persona, así que las guardas de
+    # coseno/margen (pensadas para altas sueltas) NO deben bloquear el
+    # aprendizaje de poses nuevas: eran la causa de que 149 de 162 personas se
+    # quedaran con un único encoding y de que el centroide no mejorara.
     if encs is not None and len(encs) and not bootstrap:
-        if best_this < float(cfg.admission_cosine):
+        # El umbral de coseno contra la PROPIA persona no se exige si la
+        # observación viene de una pista ya verificada: una pose nueva legítima
+        # puede quedar por debajo de admission_cosine y aun así ser la misma
+        # persona (era lo que congelaba las galerías en 1 encoding).
+        if session_verified:
+            # Pista ya verificada: la coherencia la garantiza la sesión (y el
+            # `dup` de arriba sigue vigente). Ni el coseno contra la propia
+            # persona ni el margen externo deben congelar la galería.
+            best_this = max(best_this, float(cfg.admission_cosine))
+        elif best_this < float(cfg.admission_cosine):
             return False, "low_cos"
-        best_other = 0.0
-        for cod in store.persons():
-            if cod == person:
-                continue
-            other = store.person_encodings(cod)
-            if other is None or len(other) == 0:
-                continue
-            sims = np.asarray(other, dtype=np.float32) @ emb
-            best_other = max(best_other, float(np.max(sims)))
-        if (best_this - best_other) < float(cfg.admission_margin):
-            return False, "no_margin"
+        # El margen frente a la mejor persona EXTERNA se mantiene salvo en un
+        # match SEGURO o en una pista verificada: es la guarda anti-contaminación
+        # (una cara que "se parece a todas" no entra en una galería concreta).
+        if not secure and not session_verified:
+            best_other = 0.0
+            for cod in store.persons():
+                if cod == person:
+                    continue
+                other = store.person_encodings(cod)
+                if other is None or len(other) == 0:
+                    continue
+                sims = np.asarray(other, dtype=np.float32) @ emb
+                best_other = max(best_other, float(np.max(sims)))
+            if (best_this - best_other) < float(cfg.admission_margin):
+                return False, "no_margin"
 
     if encs is not None and len(encs) >= int(cfg.identity_max_encodings):
         return True, "capped"
@@ -324,6 +346,26 @@ class InferenceWorker:
         # Tracks por cámara: lista de (tid, bbox, last_frame_idx, last_ts).
         self._tracks: dict[str, list[tuple[int, tuple, int, float]]] = {}
         self._next_tid = 0
+        # A3: candado de decisión (3 hilos comparten worker y servicio).
+        import threading
+        self._decision_lock = threading.RLock()
+        self.lock_wait_s = 0.0
+        # Metadatos por persona para la admisión (pose/silueta del encoding).
+        self._pose_cache: dict[str, str] = {}
+        self._sil_cache: dict[str, object] = {}
+        self._torso_cache: dict[str, object] = {}
+        self.torso_admitted = 0
+        self.profile_resolved = 0
+        # C1/C3: escalera de decisión para perfiles/oblicuas.
+        self.cascade = None
+        if bool(getattr(cfg, "stream_cascade", True)):
+            try:
+                from motor.core.stream_cascade import StreamCascade
+                self.cascade = StreamCascade(
+                    store, cfg, self.review_root,
+                    local_id=local_id)
+            except Exception:  # noqa: BLE001 — sin escalera se degrada a DEFER
+                self.cascade = None
 
     # -- una unidad -----------------------------------------------------
 
@@ -475,12 +517,23 @@ class InferenceWorker:
         return tight
 
     def _admit(self, person, embedding, sharpness, face_side, *, bootstrap,
-               secure, camera_id, frame_idx) -> None:
-        """Aplica la admisión a galería y cuenta el resultado."""
+               secure, camera_id, frame_idx, session_verified=False,
+               frontal=True, sil=None) -> None:
+        """Aplica la admisión a galería y cuenta el resultado.
+
+        `frontal=False` (oblicua/perfil): la cara NO entra en la galería aunque
+        el match sea correcto (su embedding contamina el centroide); sí se
+        admite el torso en `_admit_torso`.
+        """
+        if not frontal and not secure:
+            self.admission_skipped += 1
+            self.indirect_reasons_note("not_frontal")
+            return
         try:
             ok, reason = should_admit(
                 self.store, person, embedding, sharpness, face_side, self.cfg,
-                bootstrap=bootstrap, secure=secure)
+                bootstrap=bootstrap, secure=secure,
+                session_verified=session_verified)
         except Exception:  # noqa: BLE001 — fail-closed: no contaminar la galería
             ok, reason = False, "error"
 
@@ -498,11 +551,32 @@ class InferenceWorker:
         try:
             if reason == "capped":
                 replace_worst_encoding(self.store, person, embedding, sharpness,
+                                       pose=self._pose_cache.get(person, ""),
                                        source=source)
             else:
-                self.store.add(person, [embedding], [sharpness], [None],
-                               sources=[source])
+                self.store.add(person, [embedding], [sharpness],
+                               [self._pose_cache.get(person, "")],
+                               sources=[source], sils=[sil])
         except Exception:  # noqa: BLE001 — la galería se reintenta en la próxima
+            pass
+
+    def _indirect_reasons_note(self, reason: str) -> None:
+        """Contador de rechazos que no pasan por `should_admit`."""
+        self.admission_reasons[reason] = self.admission_reasons.get(reason, 0) + 1
+
+    def _admit_torso(self, person, torso_desc, *, frontal: bool) -> None:
+        """Guarda el descriptor de ropa del query en la persona (L1b).
+
+        Solo con match fiable: el torso es una galería de APOYO, nunca debe
+        contaminarse con la ropa de otra persona.
+        """
+        if torso_desc is None or not bool(getattr(self.cfg, "stream_torso_admit", True)):
+            return
+        try:
+            self.store.add_appearance(person, torso_desc, ts=self.clock(),
+                                      src=f"stream:{self.local_id}")
+            self.torso_admitted += 1
+        except Exception:  # noqa: BLE001
             pass
 
     def _handle(self, candidate, img, face, idx: int) -> None:
@@ -510,7 +584,7 @@ class InferenceWorker:
         if embedding is None:
             return
         self.faces += 1
-        from motor.core.quality import face_sharpness, face_sharpness_norm
+        from motor.core.quality import face_sharpness, face_sharpness_norm, pose_label_from
 
         bbox = getattr(face, "bbox", (0, 0, 0, 0))
         side = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]))
@@ -525,13 +599,34 @@ class InferenceWorker:
             except Exception:  # noqa: BLE001 — degradar a la nitidez nativa
                 sharpness_norm = None
 
+        # B1 (2026-12-04): la pose SÍ se propaga. Antes Observation.pose=None y
+        # el store guardaba [None]: una cara de perfil entraba como si fuera
+        # frontal y contaminaba la galería (las 5 coladas revisadas eran
+        # perfiles; varias eran el ÚNICO encoding de su persona).
+        yaw = pitch = 0.0
+        raw_pose = getattr(face, "pose", None)
+        if raw_pose is not None:
+            try:
+                yaw, pitch = float(raw_pose[0]), float(raw_pose[1])
+            except (TypeError, ValueError, IndexError):
+                yaw = pitch = 0.0
+        try:
+            pose_label = pose_label_from(
+                yaw, pitch,
+                yaw_frontal=self.cfg.yaw_frontal, yaw_45=self.cfg.yaw_45,
+                yaw_90=self.cfg.yaw_90, pitch_frontal=self.cfg.pitch_frontal)
+        except Exception:  # noqa: BLE001
+            pose_label = None
+
         ts = float(candidate.frame_ts or self.clock())
         obs = Observation(
             embedding=embedding,
             sharpness=sharpness,
             det_score=float(getattr(face, "det_score", 1.0) or 0.0),
             face_side=float(side),
-            pose=None,
+            pose=pose_label,
+            yaw=yaw,
+            pitch=pitch,
             ts=ts,
             key=f"{candidate.event_id}:{candidate.frame_idx}:{idx}",
             camera_id=str(candidate.camera_id),
@@ -539,68 +634,171 @@ class InferenceWorker:
         )
         camera_id = str(candidate.camera_id)
         frame_idx = int(candidate.frame_idx)
-        tid = self._track_for(camera_id, bbox, frame_idx, ts)
-        decision = self.identity.decide(
-            obs, local_id=int(candidate.local_id),
-            camera_id=camera_id,
-            session_key=f"{int(candidate.local_id)}:{camera_id}:{tid}",
-        )
+        session_key = None
+        person = None
+        decision = None
+        profile_only = False
 
-        if decision.action == DISCARD:
-            self.discarded += 1
-            return
-        if decision.action == DEFER:
+        # A3 (2026-12-04): 3 hilos comparten este worker y el servicio de
+        # identidad (sesiones/tracks) sin protección. Con dos frames de la
+        # misma persona en paralelo se creaban DOS provisionales. La sección
+        # crítica cubre pista -> decisión -> publicación -> admisión; el
+        # decode/embedding/encode del crop queda FUERA del candado.
+        locked = self._decision_lock.acquire(timeout=float(
+            getattr(self.cfg, "decision_lock_timeout_s", 2.0)))
+        if not locked:
             self.deferred += 1
+            self._indirect_reasons_note("lock_timeout")
             return
-
-        person = decision.person
-        if not person:
-            return
-
-        # Publicar la evidencia (un único camino para match y provisional).
-        key = f"{candidate.event_id}:{candidate.frame_idx}:{idx}"
-        crop = self.encode(self._display_crop(img, face, bbox))
-        status = "error"
-        if self.sink is not None:
-            status = self.sink.apply({
-                "key": key,
-                "generation": self.generation,
-                "event_id": candidate.event_id,
-                "camera_id": candidate.camera_id,
-                "local_id": candidate.local_id,
-                "verdict": decision.action,
-                "person": person,
-                "crop": crop,
-                "bbox": list(bbox),
-                "ts": candidate.frame_ts,
-                "foto_id": uuid.uuid4().hex[:10],
-            })
-        if status != "applied":
-            return
-
-        # Refuerzo de la galería: el embedding con el que se decidió pasa a ser
-        # plantilla de la identidad SOLO si supera las guardas de admisión
-        # (tamaño/nitidez/duplicado/coseno/margen/tope). Antes cada decisión
-        # reinyectaba el embedding idéntico hasta el tope de 500.
         try:
-            secure_score = float(decision.score) >= float(
-                self.identity.secure_threshold())
-        except Exception:  # noqa: BLE001 — sin umbral no se relaja la admisión
-            secure_score = False
-        self._admit(
-            person, embedding, sharpness, side,
-            bootstrap=(decision.action == PROVISIONAL),
-            secure=secure_score,
-            camera_id=camera_id, frame_idx=frame_idx,
-        )
+            t0 = time.time()
+            tid = self._track_for(camera_id, bbox, frame_idx, ts)
+            session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
+            decision = self.identity.decide(
+                obs, local_id=int(candidate.local_id),
+                camera_id=camera_id, session_key=session_key)
+            self.lock_wait_s += time.time() - t0
 
-        if decision.action == MATCH:
-            self.matches += 1
-        elif decision.action == PROVISIONAL:
-            self.provisional += 1
-            self._enqueue_consolidation(person)
-        elif decision.action == REINFORCE:
-            self.reinforced += 1
+            # C3 (2026-12-04): perfil/oblicua -> escalera (torso/atributos/
+            # VLM/OpenAI). El pase NUNCA se descarta por ser perfil.
+            torso_desc = None
+            if bool(getattr(self.cfg, "stream_torso_enabled", True)):
+                torso_desc = StreamCascade.query_torso(img, face, self.cfg)
+            if (decision.action == DEFER
+                    and decision.reason == "profile_cascade"
+                    and self.cascade is not None):
+                resolved = self._resolve_profile(
+                    obs, decision, face, img, bbox, torso_desc)
+                if resolved is not None:
+                    person = resolved
+                    profile_only = True
+                    # El pase queda PUBLICADO como match (la escalera confirmó);
+                    # el vertido `defer` en el sink lo dejaría sin evidencia.
+                    decision = dataclasses.replace(
+                        decision, action=MATCH, reason="match_profile",
+                        person=resolved)
+                else:
+                    self.deferred += 1
+                    return
+            elif decision.action == DISCARD:
+                self.discarded += 1
+                return
+            elif decision.action == DEFER:
+                self.deferred += 1
+                return
+
+            person = person or decision.person
+            if not person:
+                return
+
+            # Publicar la evidencia (un único camino para match y provisional).
+            key = f"{candidate.event_id}:{candidate.frame_idx}:{idx}"
+            crop = self.encode(self._display_crop(img, face, bbox))
+            status = "error"
+            if self.sink is not None:
+                status = self.sink.apply({
+                    "key": key,
+                    "generation": self.generation,
+                    "event_id": candidate.event_id,
+                    "camera_id": candidate.camera_id,
+                    "local_id": candidate.local_id,
+                    "verdict": decision.action,
+                    "person": person,
+                    "crop": crop,
+                    "bbox": list(bbox),
+                    "ts": candidate.frame_ts,
+                    "foto_id": uuid.uuid4().hex[:10],
+                })
+            if status != "applied":
+                # A3: si el alta falló, la sesión no puede seguir apuntando a
+                # un código que no existe en galería/BD (sesión fantasma).
+                if decision.action == PROVISIONAL and session_key:
+                    try:
+                        self.identity.revert_provisional(session_key, person)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+
+            # Refuerzo de la galería: el embedding con el que se decidió pasa a
+            # ser plantilla SOLO si supera las guardas de admisión.
+            try:
+                secure_score = float(decision.score) >= float(
+                    self.identity.secure_threshold())
+            except Exception:  # noqa: BLE001 — sin umbral no se relaja la admisión
+                secure_score = False
+            # Pose: un perfil/oblicua NO entra en la galería de cara salvo
+            # match seguro (sigue aportando la foto y el torso).
+            from motor.core.identity_service import POSE_FRONTAL, pose_class
+            frontal = pose_class(obs, self.cfg) == POSE_FRONTAL
+            self._pose_cache[person] = pose_label or ""
+            try:
+                from motor.core.zones import silhouette_descriptor
+                sil = silhouette_descriptor(face)
+                sil = sil if getattr(sil, "size", 0) else None
+            except Exception:  # noqa: BLE001
+                sil = None
+            self._admit(
+                person, embedding, sharpness, side,
+                bootstrap=(decision.action == PROVISIONAL and not profile_only),
+                secure=secure_score,
+                camera_id=camera_id, frame_idx=frame_idx,
+                session_verified=(decision.action in (MATCH, REINFORCE)),
+                frontal=frontal, sil=sil,
+            )
+            self._admit_torso(person, torso_desc, frontal=frontal)
+
+            if decision.action == MATCH:
+                self.matches += 1
+            elif decision.action == PROVISIONAL:
+                self.provisional += 1
+                self._enqueue_consolidation(person)
+            elif decision.action == REINFORCE:
+                self.reinforced += 1
+        finally:
+            self._decision_lock.release()
+
+    def _resolve_profile(self, obs, decision, face, img, bbox, torso_desc=None):
+        """Escalera para una observación de perfil: devuelve persona o None.
+
+        Tolera que exista un candidato plausible (la sesión lo lista). Si la
+        escalera confirma, fija la persona en la pista (`confirm_profile_session`)
+        para que los siguientes frames se refuercen sin repetir VLM/OpenAI.
+        """
+        try:
+            from motor.core.matching import scores_per_person
+            from motor.core.zones import silhouette_descriptor
+            scores = scores_per_person(
+                np.asarray(obs.embedding, dtype=np.float32).reshape(-1), self.store)
+            if not scores:
+                return None
+            torso = torso_desc
+            try:
+                sil = silhouette_descriptor(face)
+            except Exception:  # noqa: BLE001
+                sil = None
+            res = self.cascade.resolve(
+                face_scores=scores,
+                pose_label=obs.pose,
+                sharpness=obs.sharpness,
+                torso_desc=torso,
+                silueta=sil if getattr(sil, "size", 0) else None,
+                face_crop=self._crop_for_cascade(img, face, bbox),
+                session_size=int(decision.observations or 1),
+                irreversible=not self.identity.store.persons(),
+            )
+            if res.person and res.confident:
+                self.identity.confirm_profile_session(decision.session_key, res.person)
+                self.profile_resolved += 1
+                return res.person
+        except Exception:  # noqa: BLE001 — la escalera nunca rompe el stream
+            pass
+        return None
+
+    def _crop_for_cascade(self, img, face, bbox):
+        try:
+            return self.crop(img, face)
+        except Exception:  # noqa: BLE001
+            return None
 
     def _enqueue_consolidation(self, person: str) -> None:
         """Encola la identidad provisional recién creada para consolidación.
@@ -643,6 +841,10 @@ class InferenceWorker:
             "admitted": self.admitted,
             "admission_skipped": self.admission_skipped,
             "admission_reasons": dict(self.admission_reasons),
+            "torso_admitted": self.torso_admitted,
+            "profile_resolved": self.profile_resolved,
+            "lock_wait_s": round(float(self.lock_wait_s), 3),
+            "cascade": self.cascade.stats() if self.cascade is not None else {},
             "pending": self.broker.pending(),
             "identity": self.identity.stats(),
         }

@@ -73,9 +73,15 @@ def test_consolidar_no_fusiona_personas_distintas(tmp_path):
 
 
 def test_consolidar_requiere_margen_top1_top2(tmp_path):
-    """M4: dos candidatos con parecido alto y SIN margen entre ellos -> no
-    se decide (riesgo de confundir personas parecidas)."""
-    cfg = _cfg()
+    """A2: sin margen top1-top2, el resultado depende de si el 2º es del
+    mismo individuo.
+
+    - Con `consolidation_groups=0` se conserva el comportamiento histórico:
+      sin margen NO se decide (riesgo de confundir personas parecidas).
+    - Con grupos activados, dos candidatos que son COPIAS del mismo individuo
+      (centroides >= identity_dup_group_cos) sí se fusionan: era el caso real
+      que dejaba 3+ copias sin consolidar nunca.
+    """
     base = _e(0, noise=0.02, seed=1)
     rng = np.random.default_rng(7)
     near1 = base + 0.005 * rng.standard_normal(512)
@@ -87,9 +93,32 @@ def test_consolidar_requiere_margen_top1_top2(tmp_path):
         "A": [near1],
         "B": [near2],
     })
-    # sin margen (A y B casi iguales entre sí y con NUEVA) -> None
+    # Comportamiento histórico (sin grupos): sin margen -> None.
+    cfg_old = _cfg()
+    cfg_old.consolidation_groups = False
+    assert choose_merge_candidate(store, cfg_old, "NUEVA", exclude=set()) is None
+    # Con grupos: A y B son el mismo individuo (copias) -> se fusiona.
+    cfg = _cfg()
+    cfg.consolidation_groups = True
+    cfg.identity_dup_group_cos = 0.50
     cand = choose_merge_candidate(store, cfg, "NUEVA", exclude=set())
-    assert cand is None
+    assert cand in ("A", "B")
+
+
+def test_consolidar_no_fusiona_sin_margen_entre_individuos_distintos(tmp_path):
+    """Con grupos activos, si el 2º candidato es un individuo DISTINTO no se
+    fusiona: la precisión manda (dos personas parecidas no se unen)."""
+    cfg = _cfg()
+    cfg.consolidation_groups = True
+    cfg.identity_dup_group_cos = 0.50
+    base = _e(0)
+    off = float(np.sqrt(1.0 - 0.55 ** 2))
+    # A y B se parecen a NUEVA (~0.55 cada uno, sin margen entre ellos) pero son
+    # individuos DISTINTOS entre sí (coseno ~0.30): no deben fusionarse.
+    a = 0.55 * base + off * _e(1)
+    b = 0.55 * base + off * _e(2)
+    store = _store(tmp_path, {"NUEVA": [base], "A": [a], "B": [b]})
+    assert choose_merge_candidate(store, cfg, "NUEVA", exclude=set()) is None
 
 
 def test_pending_queue_enqueue_y_lee(tmp_path):
