@@ -547,7 +547,10 @@ class Config:
     # 0,60 -> 0,55 (2026-12-04): con cámaras cenitales y poses dispares el
     # umbral 0,60 congelaba la galería (8 personas con 1 encoding, 3 con 0).
     # La anti-contaminación la da el MARGEN (que se exige siempre), no el nivel.
-    identity_admit_min_score: float = 0.55    # RF_IDENTITY_ADMIT_MIN_SCORE
+    # 0,55 -> 0,48 (2026-12-04): con el blend, matches legítimos caen en
+    # 0,48-0,55 y no entraban; el margen (siempre exigido) sigue siendo la
+    # guarda anti-contaminación.
+    identity_admit_min_score: float = 0.48    # RF_IDENTITY_ADMIT_MIN_SCORE
     identity_admit_min_side: float = 45.0     # RF_IDENTITY_ADMIT_MIN_SIDE
     identity_profile_min_track_s: float = 2.0 # RF_IDENTITY_PROFILE_MIN_TRACK_S
     # --- resolución de sesiones y memoria de cámara (2026-12-04) ---

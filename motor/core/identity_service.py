@@ -868,10 +868,15 @@ class AutonomousIdentityService:
             self.profile_created += 1
         reason = "profile_only" if profile_only else (
             "bootstrap" if not self.store.persons() else "new")
+        # Alta con los 3 mejores embeddings de la sesión, no solo 1: nacer con
+        # una sola plantilla congelaba las galerías (p50=1 encoding) y cada
+        # pose nueva creaba otra persona.
         return IdentityDecision(
             PROVISIONAL, reason,
             person=cod, session_key=session.key, observations=session.size,
             representative=rep, profile_only=profile_only,
+            embeddings=[] if profile_only else session.best_embeddings(
+                int(getattr(self.cfg, "identity_session_crops", 3))),
         )
 
     def confirm_profile_session(self, session_key: str, person: str) -> None:
