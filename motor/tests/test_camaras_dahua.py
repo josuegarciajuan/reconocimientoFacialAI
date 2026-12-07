@@ -292,3 +292,10 @@ def test_run_error_saneado_sin_url(tmp_path, capsys):
 
 def test_sanitize_elimina_urls():
     assert cam._sanitize("x rtsp://u:p@h/s y") == "x <url> y"
+
+
+def test_cgi_url_incluye_cgi_bin_y_no_expone_host_en_errores():
+    # Regresión: sin el prefijo /cgi-bin/ la cámara responde 404.
+    url = cam._cgi_url("rtsp://u:p@10.0.0.5:554/cam/realmonitor?channel=1", cam.CGI_ENCODE)
+    assert "/cgi-bin/configManager.cgi?action=getConfig&name=Encode" in url
+    assert url.startswith("http://u:p@10.0.0.5/")
