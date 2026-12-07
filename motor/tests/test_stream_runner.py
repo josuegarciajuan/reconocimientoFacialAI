@@ -178,9 +178,12 @@ def test_invalid_mode_rejected():
 
 
 def test_on_candidate_counts_accept_and_duplicate(tmp_path):
+    import time as _t
+
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    now = _t.time()
     buf = StreamRingBuffer()
-    buf.push(0, 1000.0, b"j" * 10, quality=0.0)
+    buf.push(0, now, b"j" * 10, quality=0.0)
     buf.pin(0)
 
     class W:
@@ -190,7 +193,7 @@ def test_on_candidate_counts_accept_and_duplicate(tmp_path):
 
     from motor.core.pipeline_contracts import FrameCandidate
     c = FrameCandidate(candidate_id="evt:c0", event_id="evt", local_id=1,
-                       camera_id="17", frame_idx=0, frame_ts=1000.0, bucket_idx=0)
+                       camera_id="17", frame_idx=0, frame_ts=now, bucket_idx=0)
     w = W()
     runner._on_candidate(w, c)
     runner._on_candidate(w, c)          # duplicado
@@ -199,10 +202,13 @@ def test_on_candidate_counts_accept_and_duplicate(tmp_path):
 
 
 def test_shadow_candidates_are_completed_and_released(tmp_path):
+    import time as _t
+
+    now = _t.time()
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
     buf = StreamRingBuffer()
     for i in range(2):
-        buf.push(i, 1000.0 + i, b"j" * 10)
+        buf.push(i, now + i, b"j" * 10)
         buf.pin(i)
 
     class W:
@@ -216,7 +222,7 @@ def test_shadow_candidates_are_completed_and_released(tmp_path):
     w = W()
     for i in range(2):
         c = FrameCandidate(candidate_id=f"evt:c{i}", event_id="evt", local_id=1,
-                           camera_id="17", frame_idx=i, frame_ts=1000.0 + i, bucket_idx=i)
+                           camera_id="17", frame_idx=i, frame_ts=now + i, bucket_idx=i)
         runner._on_candidate(w, c)
     assert runner.accepted == 2
     assert sorted(w.released) == ["evt:c0", "evt:c1"]
