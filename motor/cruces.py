@@ -3,24 +3,38 @@
 """Detección de cruces de línea — motor/cruces.py
 
 Motor puro y testeable extraído de `procesa_videosV6.py`, con correcciones:
+
   P1. Falsos positivos por luz: filtro de área mín/máx + ratio de aspecto + persistencia.
-  P2. Duplicados: seguimiento ligero (IoU) + histéresis + ventana de dedup por línea.
+  P2. Duplicados: tracking + histéresis por lado estable (un evento por transición).
   P3. Foto exacta: el evento guarda el frame del instante del cruce.
   P4. Config centralizada (dataclass), sin parámetros mágicos.
+  P5. Segmento finito: solo cuenta el cruce ENTRE los extremos dibujados (con
+      margen), no la prolongación infinita de la recta.
+  P6. Un único MOG2/tracking por cámara para todas sus líneas (`CrossingEngine`).
+
+Coordenadas:
+- Las líneas se guardan en el lienzo del panel (`CANVAS_WIDTH × CANVAS_HEIGHT`).
+- `scale_line_to_frame()` las lleva a la resolución del fotograma que se procesa.
+- `point_to_canvas()` devuelve el punto del evento al sistema del panel (el que
+  espera `cruces_lineas` y la UI).
 
 Usa `cv2.createBackgroundSubtractorMOG2` (disponible en opencv-python-headless;
 el legacy usaba `cv2.bgsegm.createBackgroundSubtractorMOG` que NO está en headless).
 
-Sin acoplamiento a BD/PHP: devuelve objetos `CrossingEvent`; la persistencia la hace
-el orquestador (integración con `cruces_lineas` en Fase 4).
+Sin acoplamiento a BD/PHP: devuelve objetos `CrossingEvent`; la persistencia la
+hace el orquestador (`procesa_video.py` o `core/stream_crossings.py`).
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
+
+# Sistema de coordenadas canónico del panel (lienzo del trazador).
+CANVAS_WIDTH = 750
+CANVAS_HEIGHT = 562
 
 
 @dataclass
@@ -51,33 +65,76 @@ class CrossingConfig:
     min_track_frames: int = 3             # persistencia mínima del objeto (anti-parpadeo)
     track_ttl: int = 20                   # frames sin ver al objeto antes de olvidarlo
     iou_threshold: float = 0.25           # solape para asociar el mismo objeto entre frames
-    hysteresis: float = 10.0              # px de distancia a la línea para considerar "cruzado"
-    dedup_seconds: float = 3.0            # ventana mínima entre cruces de la misma línea
+    hysteresis: float = 10.0              # px a cada lado para fijar el lado ESTABLE
+    dedup_seconds: float = 0.0            # 0 = permitir varios cruces simultáneos
     history: int = 150
     var_threshold: float = 25.0           # MOG2 (más bajo = más sensible)
     detect_shadows: bool = False
+    # Cruce solo dentro del segmento dibujado (+ margen en px a cada extremo).
+    segment_margin_px: float = 20.0
+    # Asociación entre frames cuando el IoU es bajo (pocos fps / personas rápidas).
+    gate_dist_min_px: float = 40.0        # desplazamiento mínimo admitido
+    gate_dist_factor: float = 1.5         # × tamaño de la caja del track
+    gate_size_ratio: float = 0.5          # similitud de área mínima entre cajas
+    ref_dt: float = 0.125                 # dt de referencia (8 fps)
 
     @classmethod
     def from_env(cls, ruta: str | None = None) -> "CrossingConfig":
-        """Config con los overrides del `.env` (RF_CRUCE_*), usados por el calibrador
-        (ritual D) y por procesa_video.py. Si faltan, se usan los defaults de la clase."""
+        """Config con los overrides del `.env` (RF_CRUCE_*)."""
         from .core.env import get_float, get_int  # import tardío: mantiene el módulo puro
 
         cfg = cls()
         cfg.area_min = get_float(ruta, "RF_CRUCE_AREA_MIN", cfg.area_min)
         cfg.min_track_frames = get_int(ruta, "RF_CRUCE_MIN_TRACK_FRAMES", cfg.min_track_frames)
         cfg.var_threshold = get_float(ruta, "RF_CRUCE_VAR_THRESHOLD", cfg.var_threshold)
+        cfg.segment_margin_px = get_float(ruta, "RF_CRUCE_SEGMENT_MARGIN", cfg.segment_margin_px)
         return cfg
 
 
+def scale_line_to_frame(line: Line, frame_w: int, frame_h: int) -> Line:
+    """Lleva una línea del lienzo del panel a la resolución del fotograma."""
+    sx = (frame_w / CANVAS_WIDTH) if frame_w > 0 else 1.0
+    sy = (frame_h / CANVAS_HEIGHT) if frame_h > 0 else 1.0
+    return Line(line.x1 * sx, line.y1 * sy, line.x2 * sx, line.y2 * sy,
+                line_id=line.line_id)
+
+
+def point_to_canvas(x: float, y: float, frame_w: int, frame_h: int) -> tuple[float, float]:
+    """Lleva un punto del fotograma al lienzo del panel."""
+    sx = (frame_w / CANVAS_WIDTH) if CANVAS_WIDTH else 1.0
+    sy = (frame_h / CANVAS_HEIGHT) if CANVAS_HEIGHT else 1.0
+    return (x / sx if sx else x, y / sy if sy else y)
+
+
 def signed_distance(line: Line, p: tuple[float, float]) -> float:
-    """Distancia perpendicular con signo (px) del punto a la línea."""
+    """Distancia perpendicular con signo (px) del punto a la recta de la línea."""
     dx = line.x2 - line.x1
     dy = line.y2 - line.y1
     length = math.hypot(dx, dy)
     if length == 0:
         return 0.0
     return (dx * (p[1] - line.y1) - dy * (p[0] - line.x1)) / length
+
+
+def project_param(line: Line, p: tuple[float, float]) -> float:
+    """Parámetro `t` de la proyección del punto sobre el segmento.
+
+    t < 0: antes del primer extremo; 0..1: dentro; t > 1: después del segundo.
+    """
+    dx = line.x2 - line.x1
+    dy = line.y2 - line.y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 0:
+        return 0.0
+    return ((p[0] - line.x1) * dx + (p[1] - line.y1) * dy) / l2
+
+
+def distance_to_segment(line: Line, p: tuple[float, float]) -> float:
+    """Distancia euclídea al segmento (no a la recta infinita)."""
+    t = max(0.0, min(1.0, project_param(line, p)))
+    x = line.x1 + t * (line.x2 - line.x1)
+    y = line.y1 + t * (line.y2 - line.y1)
+    return math.hypot(p[0] - x, p[1] - y)
 
 
 def iou(b1, b2) -> float:
@@ -92,22 +149,24 @@ def iou(b1, b2) -> float:
 
 
 class _Track:
-    __slots__ = ("tid", "bbox", "centroid", "frames", "prev_dist", "armed", "stale")
+    __slots__ = ("tid", "bbox", "centroid", "frames", "stale", "last_ts",
+                 "stable", "last_cross")
 
-    def __init__(self, tid, bbox, centroid):
+    def __init__(self, tid, bbox, centroid, ts: float):
         self.tid = tid
         self.bbox = bbox
         self.centroid = centroid
         self.frames = 1
-        self.prev_dist = 0.0
-        self.armed = True
         self.stale = 0
+        self.last_ts = ts
+        self.stable: dict[str, int] = {}      # lado estable por línea
+        self.last_cross: dict[str, float] = {}
 
 
 class PersonDetector:
     """Detector de PERSONAS completas (F7) — MOG2 + filtro de área/aspecto.
 
-    Reutiliza la maquinaria MOG2 de CrossingDetector pero SIN lógica de línea:
+    Reutiliza la maquinaria MOG2 de CrossingEngine pero SIN lógica de línea:
     devuelve los bounding boxes de los objetos en movimiento en cada frame
     (personas), aunque NO tengan cara visible (identificar "de espaldas").
     """
@@ -144,14 +203,7 @@ class PersonDetector:
 
 def bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
     """IoU entre dos bboxes (x, y, w, h) — para dedup de crops de cuerpo."""
-    x1, y1, w1, h1 = a
-    x2, y2, w2, h2 = b
-    ix1, iy1 = max(x1, x2), max(y1, y2)
-    ix2, iy2 = min(x1 + w1, x2 + w2), min(y1 + h1, y2 + h2)
-    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
-    inter = iw * ih
-    union = (w1 * h1) + (w2 * h2) - inter
-    return inter / union if union > 0 else 0.0
+    return iou(a, b)
 
 
 def bbox_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
@@ -161,9 +213,16 @@ def bbox_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> 
     return not (x1 + w1 < x2 or x2 + w2 < x1 or y1 + h1 < y2 or y2 + h2 < y1)
 
 
-class CrossingDetector:
-    def __init__(self, line: Line, cfg: CrossingConfig | None = None):
-        self.line = line
+class CrossingEngine:
+    """Detección de cruces para TODAS las líneas de una cámara.
+
+    Un único MOG2 y un único tracking por fotograma; después evalúa cada track
+    contra cada línea. Con varias líneas por cámara evita repetir el trabajo
+    (antes había un MOG2 por línea).
+    """
+
+    def __init__(self, lines: list[Line], cfg: CrossingConfig | None = None):
+        self.lines = list(lines)
         self.cfg = cfg or CrossingConfig()
         self.fgbg = cv2.createBackgroundSubtractorMOG2(
             history=self.cfg.history,
@@ -173,18 +232,22 @@ class CrossingDetector:
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self.tracks: list[_Track] = []
         self._next_id = 0
-        self._last_cross_time: dict[str, float] = {}
+        self.frames = 0
+        self.crossings = 0
+        self.rejected_outside_segment = 0
+        self.by_line: dict[str, int] = {}
+        self._last_cross: dict[str, float] = {}
 
-    def process(self, frame: np.ndarray, timestamp: float) -> list[CrossingEvent]:
-        """Procesa un frame y devuelve los cruces detectados (normalmente 0 o 1)."""
+    # -- detección de objetos ------------------------------------------
+
+    def _candidates(self, frame: np.ndarray) -> list[tuple[tuple, tuple]]:
         fg = self.fgbg.apply(frame)
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.kernel)
         fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self.kernel)
         fg = cv2.dilate(fg, None, iterations=2)
 
         contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        cands = []  # (bbox, centroid)
+        cands = []
         for c in contours:
             area = cv2.contourArea(c)
             if area < self.cfg.area_min or area > self.cfg.area_max:
@@ -193,62 +256,155 @@ class CrossingDetector:
             ar = h / max(1, w)
             if not (self.cfg.aspect_min <= ar <= self.cfg.aspect_max):
                 continue
-            cands.append(((x, y, w, h), (x + w / 2, y + h / 2)))
+            cands.append(((x, y, w, h), (x + w / 2.0, y + h / 2.0)))
+        return cands
 
-        # envejecer todos los tracks; se resetea al emparejar
+    # -- asociación entre frames ---------------------------------------
+
+    def _pair_cost(self, t: _Track, bb, centroid, ts: float) -> float | None:
+        """Coste de asociar una detección con un track; None si no es plausible."""
+        solape = iou(t.bbox, bb)
+        if solape >= self.cfg.iou_threshold:
+            # Coincidencia por IoU: se prioriza (coste negativo).
+            return -1.0 - solape
+
+        w1, h1 = t.bbox[2], t.bbox[3]
+        w2, h2 = bb[2], bb[3]
+        a1, a2 = max(1, w1 * h1), max(1, w2 * h2)
+        if min(a1, a2) / max(a1, a2) < self.cfg.gate_size_ratio:
+            return None
+
+        d = math.hypot(centroid[0] - t.centroid[0], centroid[1] - t.centroid[1])
+        dt = max(1e-3, ts - t.last_ts)
+        factor = min(4.0, max(1.0, dt / max(1e-3, self.cfg.ref_dt)))
+        allowed = max(self.cfg.gate_dist_min_px,
+                      self.cfg.gate_dist_factor * max(w1, h1)) * factor
+        if d > allowed:
+            return None
+        return d / allowed
+
+    def _match(self, cands, ts: float) -> dict[int, _Track]:
+        pares: list[tuple[float, int, _Track]] = []
+        for i, (bb, centroid) in enumerate(cands):
+            for t in self.tracks:
+                cost = self._pair_cost(t, bb, centroid, ts)
+                if cost is not None:
+                    pares.append((cost, i, t))
+        pares.sort(key=lambda p: p[0])
+
+        matched: dict[int, _Track] = {}
+        usados: set[int] = set()
+        for _cost, i, t in pares:
+            if i in matched or t.tid in usados:
+                continue
+            matched[i] = t
+            usados.add(t.tid)
+        return matched
+
+    # -- evaluación de líneas ------------------------------------------
+
+    def _eval_line(self, track: _Track, line: Line, frame, ts: float,
+                   events: list[CrossingEvent]) -> None:
+        dist = signed_distance(line, track.centroid)
+        if dist >= self.cfg.hysteresis:
+            side = 1
+        elif dist <= -self.cfg.hysteresis:
+            side = -1
+        else:
+            return                      # dentro de la franja: lado sin confirmar
+
+        prev = track.stable.get(line.line_id, 0)
+        if prev == 0:
+            track.stable[line.line_id] = side
+            return
+        if side == prev:
+            return
+
+        # Cambio de lado estable: comprobar el segmento dibujado.
+        t = project_param(line, track.centroid)
+        length = math.hypot(line.x2 - line.x1, line.y2 - line.y1) or 1.0
+        margen = self.cfg.segment_margin_px / length
+        if not (-margen <= t <= 1.0 + margen):
+            self.rejected_outside_segment += 1
+            track.stable[line.line_id] = side
+            return
+
+        track.stable[line.line_id] = side
+        if track.frames < self.cfg.min_track_frames:
+            return
+        last = track.last_cross.get(line.line_id, -float("inf"))
+        if ts - last < self.cfg.dedup_seconds:
+            return
+
+        # Compatibilidad con el panel/legacy: dirección 1 = de distancia
+        # positiva a negativa (A -> B en el sentido del trazado).
+        direction = 1 if (prev > 0 > side) else 2
+        events.append(CrossingEvent(
+            line_id=line.line_id,
+            direction=direction,
+            x=track.centroid[0], y=track.centroid[1],
+            timestamp=ts, frame=frame.copy(),
+        ))
+        self.crossings += 1
+        self.by_line[line.line_id] = self.by_line.get(line.line_id, 0) + 1
+        track.last_cross[line.line_id] = ts
+        self._last_cross[line.line_id] = ts
+
+    def process(self, frame: np.ndarray, ts: float) -> list[CrossingEvent]:
+        """Procesa un frame y devuelve los cruces de TODAS las líneas."""
+        self.frames += 1
+        cands = self._candidates(frame)
+
         for t in self.tracks:
             t.stale += 1
 
-        # emparejar por IoU (greedy)
-        matched: dict[int, _Track] = {}  # índice de cand -> track
-        used_tracks = set()
-        for i, (bb, _) in enumerate(cands):
-            best_t, best_iou = None, 0.0
-            for t in self.tracks:
-                if t.tid in used_tracks:
-                    continue
-                v = iou(t.bbox, bb)
-                if v > best_iou:
-                    best_iou, best_t = v, t
-            if best_t is not None and best_iou >= self.cfg.iou_threshold:
-                matched[i] = best_t
-                used_tracks.add(best_t.tid)
-
+        matched = self._match(cands, ts)
         events: list[CrossingEvent] = []
+
         for i, t in matched.items():
             bb, centroid = cands[i]
             t.stale = 0
             t.bbox = bb
-            t.frames += 1
-            dist = signed_distance(self.line, centroid)
-            # cruce = cambio de signo de la distancia (paso de un lado al otro)
-            if t.frames >= self.cfg.min_track_frames and t.armed:
-                if (t.prev_dist > 0 > dist) or (t.prev_dist < 0 < dist):
-                    last = self._last_cross_time.get(self.line.line_id, -float("inf"))
-                    if timestamp - last >= self.cfg.dedup_seconds:
-                        direction = 1 if (t.prev_dist > 0 and dist < 0) else 2
-                        events.append(CrossingEvent(
-                            line_id=self.line.line_id,
-                            direction=direction,
-                            x=centroid[0], y=centroid[1],
-                            timestamp=timestamp,
-                            frame=frame.copy(),
-                        ))
-                        self._last_cross_time[self.line.line_id] = timestamp
-                        t.armed = False
-            # re-armar solo cuando el objeto se aleja claramente de la línea (anti-jitter)
-            if abs(dist) > self.cfg.hysteresis:
-                t.armed = True
-            t.prev_dist = dist
             t.centroid = centroid
+            t.frames += 1
+            t.last_ts = ts
+            for line in self.lines:
+                self._eval_line(t, line, frame, ts, events)
 
-        # tracks nuevos
         for i, (bb, centroid) in enumerate(cands):
             if i not in matched:
-                self.tracks.append(_Track(self._next_id, bb, centroid))
+                self.tracks.append(_Track(self._next_id, bb, centroid, ts))
                 self._next_id += 1
 
-        # olvidar tracks obsoletos
         self.tracks = [t for t in self.tracks if t.stale <= self.cfg.track_ttl]
-
         return events
+
+    def stats(self) -> dict:
+        return {
+            "frames": self.frames,
+            "tracks": len(self.tracks),
+            "crossings": self.crossings,
+            "rejected_outside_segment": self.rejected_outside_segment,
+            "by_line": dict(self.by_line),
+        }
+
+
+class CrossingDetector:
+    """Compatibilidad: un detector por línea sobre un `CrossingEngine`.
+
+    El motor clásico y el stream usan `CrossingEngine` directamente cuando hay
+    varias líneas; esta clase mantiene la API histórica (`process(frame, ts)`)
+    para tests, harness y calibración.
+    """
+
+    def __init__(self, line: Line, cfg: CrossingConfig | None = None):
+        self.line = line
+        self.cfg = cfg or CrossingConfig()
+        self.engine = CrossingEngine([line], self.cfg)
+
+    def process(self, frame: np.ndarray, timestamp: float) -> list[CrossingEvent]:
+        return self.engine.process(frame, timestamp)
+
+    @property
+    def tracks(self):
+        return self.engine.tracks

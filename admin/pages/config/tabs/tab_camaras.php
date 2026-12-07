@@ -37,6 +37,7 @@ $globales_ui = [
     "RF_CRUCE_AREA_MIN"   => ["label" => "Área mínima de cruce (px²)", "factory" => "800", "desc" => "Contorno mínimo (MOG2) para considerar un cruce de línea."],
     "RF_CRUCE_MIN_TRACK_FRAMES" => ["label" => "Persistencia mínima de cruce", "factory" => "3", "desc" => "Frames seguidos que debe verse el objeto antes de contar el cruce (anti-parpadeo)."],
     "RF_CRUCE_VAR_THRESHOLD" => ["label" => "Sensibilidad MOG2 de cruce", "factory" => "25", "desc" => "varThreshold del fondo: más bajo = más sensible a cambios."],
+    "RF_CRUCE_SEGMENT_MARGIN" => ["label" => "Margen de los extremos de la línea (px)", "factory" => "20", "desc" => "Tolerancia en los extremos del segmento dibujado para aceptar un cruce (px del lienzo 750×562)."],
 ];
 $reco_glob = $camara_sel ? calib_recomendaciones((int) $camara_sel["id"]) : [];
 

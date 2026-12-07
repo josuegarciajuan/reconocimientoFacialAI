@@ -2,13 +2,20 @@
 import cv2
 import numpy as np
 
-from motor.cruces import CrossingConfig, CrossingDetector, Line, signed_distance
+from motor.cruces import (
+    CrossingConfig,
+    CrossingDetector,
+    Line,
+    point_to_canvas,
+    scale_line_to_frame,
+    signed_distance,
+)
 
 
-def _frame(obj_x, w=640, h=480):
+def _frame(obj_x, w=640, h=480, y=200):
     f = np.zeros((h, w, 3), dtype=np.uint8)
     if obj_x is not None:
-        cv2.rectangle(f, (obj_x, 200), (obj_x + 40, 240), (255, 255, 255), -1)
+        cv2.rectangle(f, (obj_x, y), (obj_x + 40, y + 40), (255, 255, 255), -1)
     return f
 
 
@@ -68,6 +75,54 @@ def test_dedup_single_event_for_slow_pass():
     # paso lento con pasos pequeños -> no debe duplicar el cruce
     events = _run_sequence(det, range(100, 500, 2), step_ts=0.05)
     assert len(events) == 1
+
+
+def test_crossing_outside_drawn_segment_is_rejected():
+    # Segmento corto arriba; el objeto cruza la RECTA por debajo del extremo.
+    line = Line(320, 0, 320, 100, "L1")
+    det = CrossingDetector(line, CrossingConfig())
+    for _ in range(20):
+        det.process(_frame(None), 0.0)
+    events = _run_sequence(det, range(100, 500, 8))
+    assert events == []
+    assert det.engine.rejected_outside_segment >= 1
+
+
+def test_jitter_within_hysteresis_does_not_cross():
+    line = Line(320, 0, 320, 480, "L1")
+    det = CrossingDetector(line, CrossingConfig())
+    for _ in range(20):
+        det.process(_frame(None), 0.0)
+    # Centro entre x=320 y x=328: siempre dentro de ±10 px de la línea.
+    events = []
+    ts = 0.0
+    for x in [300, 306, 300, 308, 300, 306, 300]:
+        events.extend(det.process(_frame(x), ts))
+        ts += 0.1
+    assert events == []
+
+
+def test_fast_object_without_iou_is_still_tracked():
+    line = Line(320, 0, 320, 480, "L1")
+    det = CrossingDetector(line, CrossingConfig())
+    for _ in range(20):
+        det.process(_frame(None), 0.0)
+    # 2 fps: saltos de 160-200 px (sin solape entre cajas). Un frame fija el
+    # lado estable y otro completa el cruce: debe emitir una sola vez.
+    events = []
+    for i, x in enumerate((100, 140, 300, 500)):
+        events.extend(det.process(_frame(x), i * 0.5))
+    assert len(events) == 1
+
+
+def test_canvas_frame_roundtrip():
+    line = Line(199, 171, 448, 427, "L1")
+    for fw, fh in ((1920, 1080), (1280, 720), (960, 540)):
+        esc = scale_line_to_frame(line, fw, fh)
+        cx1, cy1 = point_to_canvas(esc.x1, esc.y1, fw, fh)
+        cx2, cy2 = point_to_canvas(esc.x2, esc.y2, fw, fh)
+        assert abs(cx1 - line.x1) < 1 and abs(cy1 - line.y1) < 1
+        assert abs(cx2 - line.x2) < 1 and abs(cy2 - line.y2) < 1
 
 
 def test_full_frame_flash_does_not_cross():

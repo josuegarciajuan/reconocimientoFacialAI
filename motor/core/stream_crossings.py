@@ -2,28 +2,26 @@
 
 El pipeline clásico (`motor/procesa_video.py`) detecta cruces al analizar cada
 clip grabado. En el modo `authority` del stream (`motor/stream_runner.py`) ya no
-hay clips que analizar, así que el detector tiene que correr sobre los
-fotogramas que llegan de la cámara. Este módulo lo conecta:
+hay clips que analizar, así que el detector corre sobre los fotogramas que llegan
+de la cámara. Este módulo lo conecta:
 
 - carga las líneas de la cámara (vía `ws.php`, sin drivers de BD en Python),
-- mantiene un `CrossingDetector` (MOG2 + tracking de `motor/cruces.py`) por
-  línea sobre un fotograma reducido (mismo factor que usa el worker),
-- devuelve los cruces en coordenadas del fotograma ORIGINAL (las que espera el
-  panel y `cruces_lineas`),
+- mantiene UN `CrossingEngine` por cámara (un MOG2 y un tracking común para
+  todas sus líneas) sobre el fotograma reducido,
+- transforma las líneas del lienzo del panel (`750×562`) al fotograma y los
+  cruces de vuelta al lienzo,
 - persiste foto + registro en `cruces_lineas` con el mismo contrato que el
-  pipeline clásico (`motor/fotos_lineas/<linea>/<uid>.jpg` + `ws.php
-  guarda_cruce`).
+  pipeline clásico, desde una cola dedicada para no bloquear la captura.
 
 Reglas:
-- La detección es barata comparada con la inferencia, pero nunca debe tumbar la
-  captura: todos los errores se aíslan en el worker.
-- Los umbrales (`RF_CRUCE_*`) se escalan con la resolución del fotograma
-  procesado: `area_min` está expresado en píxeles del fotograma completo, y el
-  stream trabaja sobre una copia reducida.
+- La detección nunca debe tumbar la captura: todos los errores se aíslan.
+- Todas las líneas se evalúan en cada fotograma (tiempo real); el refresco
+  periódico solo actualiza la configuración de líneas.
 """
 from __future__ import annotations
 
 import os
+import queue
 import random
 import subprocess
 import threading
@@ -34,10 +32,16 @@ from typing import Callable, Sequence
 
 import cv2
 
-from motor.cruces import CrossingConfig, CrossingDetector, Line
+from motor.cruces import (
+    CANVAS_HEIGHT,
+    CANVAS_WIDTH,
+    CrossingConfig,
+    CrossingEngine,
+    Line,
+)
 
 ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-_REFRESH_S = 300.0
+REFRESH_S = 30.0
 
 
 def _project_root() -> str:
@@ -61,11 +65,7 @@ def _php_ws(ruta: str, *args: object) -> tuple[bool, str]:
 
 
 def load_lineas_from_ws(camara_id: str | int, ruta: str | None = None) -> list[Line]:
-    """Líneas de una cámara con el mismo contrato que `procesa_video.cargar_lineas`.
-
-    No importa `motor.procesa_video` a propósito: ese módulo arrastra la
-    inferencia (torch/insightface) y este código corre en el hilo de captura.
-    """
+    """Líneas de una cámara (coordenadas del lienzo del panel)."""
     raiz = os.path.abspath(ruta or _project_root())
     ok, ids = _php_ws(raiz, "listado_lineas", camara_id)
     if not ok:
@@ -90,7 +90,7 @@ def load_lineas_from_ws(camara_id: str | int, ruta: str | None = None) -> list[L
 
 @dataclass(frozen=True)
 class StreamCrossing:
-    """Un cruce detectado, en coordenadas del fotograma original."""
+    """Un cruce detectado, en coordenadas del lienzo del panel."""
 
     camera_id: str
     line: Line
@@ -109,7 +109,7 @@ def _line_signature(lineas: Sequence[Line]) -> tuple:
 
 
 class CameraCrossingTracker:
-    """Detectores de cruce de una cámara, alimentados fotograma a fotograma."""
+    """Motor de cruces de una cámara alimentado fotograma a fotograma."""
 
     def __init__(
         self,
@@ -118,7 +118,7 @@ class CameraCrossingTracker:
         cfg: CrossingConfig | None = None,
         *,
         lines_provider: Callable[[str], Sequence[Line]] | None = None,
-        refresh_s: float = _REFRESH_S,
+        refresh_s: float = REFRESH_S,
         clock: Callable[[], float] = time.time,
     ):
         self.camera_id = str(camera_id)
@@ -134,8 +134,7 @@ class CameraCrossingTracker:
         self._dims: tuple[int, int, int, int] | None = None
         self._sx = 1.0
         self._sy = 1.0
-        self._detectors: list[CrossingDetector] = []
-        self._lines_scaled: list[Line] = []
+        self._engine: CrossingEngine | None = None
 
     # -- líneas ---------------------------------------------------------
 
@@ -156,29 +155,31 @@ class CameraCrossingTracker:
             if sig != self._signature:
                 self.lineas = nuevas
                 self._signature = sig
+                self._engine = None
                 self._dims = None   # fuerza reconstrucción en el próximo frame
 
-    # -- construcción de detectores ------------------------------------
+    # -- construcción del motor ----------------------------------------
 
     def _rebuild(self, proc_w: int, proc_h: int, orig_w: int, orig_h: int) -> None:
-        sx = (proc_w / orig_w) if orig_w > 0 else 1.0
-        sy = (proc_h / orig_h) if orig_h > 0 else 1.0
-        # `area_min`/`area_max` están en px² del fotograma COMPLETO; al procesar
-        # una copia reducida el área del contorno cae con sx*sy. Sin este ajuste
-        # un objeto válido quedaría por debajo del mínimo y no habría cruces.
-        escala_area = max(sx * sy, 1e-6)
-        escala_dist = max((sx + sy) / 2.0, 1e-6)
+        # Lienzo del panel -> fotograma procesado.
+        sx = (proc_w / CANVAS_WIDTH) if CANVAS_WIDTH else 1.0
+        sy = (proc_h / CANVAS_HEIGHT) if CANVAS_HEIGHT else 1.0
+        # `area_min/max` están en px² del fotograma completo; el stream procesa
+        # una copia reducida cuyo contorno tiene area * (proc/orig)².
+        factor_area = max(1e-6, (proc_w / orig_w if orig_w else 1.0)
+                          * (proc_h / orig_h if orig_h else 1.0))
         cfg = replace(
             self.base_cfg,
-            area_min=self.base_cfg.area_min * escala_area,
-            area_max=self.base_cfg.area_max * escala_area,
-            hysteresis=self.base_cfg.hysteresis * escala_dist,
+            area_min=self.base_cfg.area_min * factor_area,
+            area_max=self.base_cfg.area_max * factor_area,
+            # El margen del segmento se configura en px del lienzo.
+            segment_margin_px=self.base_cfg.segment_margin_px * ((sx + sy) / 2.0),
         )
-        self._lines_scaled = [
+        lineas_frame = [
             Line(l.x1 * sx, l.y1 * sy, l.x2 * sx, l.y2 * sy, line_id=l.line_id)
             for l in self.lineas
         ]
-        self._detectors = [CrossingDetector(l, cfg) for l in self._lines_scaled]
+        self._engine = CrossingEngine(lineas_frame, cfg)
         self._sx, self._sy = sx, sy
         self._dims = (proc_w, proc_h, orig_w, orig_h)
 
@@ -203,30 +204,32 @@ class CameraCrossingTracker:
             return []
         orig_w, orig_h = original_size or (proc_w, proc_h)
         with self._lock:
-            if self._dims != (proc_w, proc_h, orig_w, orig_h):
+            if self._engine is None or self._dims != (proc_w, proc_h, orig_w, orig_h):
                 self._rebuild(proc_w, proc_h, orig_w, orig_h)
-            detectores = list(self._detectors)
-            lineas = list(self.lineas)
+            engine = self._engine
 
+        lineas_por_id = {str(l.line_id): l for l in self.lineas}
         eventos: list[StreamCrossing] = []
-        for det, linea in zip(detectores, lineas):
-            for ev in det.process(frame, ts):
-                eventos.append(StreamCrossing(
-                    camera_id=self.camera_id,
-                    line=linea,
-                    direction=int(ev.direction),
-                    x=float(ev.x) / self._sx if self._sx else float(ev.x),
-                    y=float(ev.y) / self._sy if self._sy else float(ev.y),
-                    ts=float(ts),
-                ))
+        for ev in engine.process(frame, ts):
+            eventos.append(StreamCrossing(
+                camera_id=self.camera_id,
+                line=lineas_por_id.get(str(ev.line_id), Line(0, 0, 0, 0,
+                                                             line_id=ev.line_id)),
+                direction=int(ev.direction),
+                x=float(ev.x) / self._sx if self._sx else float(ev.x),
+                y=float(ev.y) / self._sy if self._sy else float(ev.y),
+                ts=float(ts),
+            ))
         self.total += len(eventos)
         return eventos
 
     def stats(self) -> dict:
+        stats = self._engine.stats() if self._engine is not None else {}
         return {
             "camera_id": self.camera_id,
             "lines": len(self.lineas),
             "total": int(self.total),
+            **stats,
         }
 
 
@@ -235,8 +238,9 @@ def persist_crossing(ruta: str, crossing: StreamCrossing, frame) -> bool:
 
     Mismo contrato que `procesa_video.guardar_cruce`: JPEG en
     `motor/fotos_lineas/<linea_id>/<uid>.jpg` y `ws.php guarda_cruce` con
-    (linea_id, fecha, direccion, x, y, uid). Devuelve True si el registro se
-    pudo escribir; si el INSERT falla, se retira la foto para no dejar huérfanos.
+    (linea_id, fecha, direccion, x, y, uid) en coordenadas del lienzo.
+    Devuelve True si el registro se pudo escribir; si el INSERT falla, se retira
+    la foto para no dejar huérfanos.
     """
     if frame is None:
         return False
@@ -265,3 +269,98 @@ def persist_crossing(ruta: str, crossing: StreamCrossing, frame) -> bool:
         except OSError:
             pass
     return ok
+
+
+class CrossingWriter:
+    """Cola acotada que persiste cruces fuera del hilo de captura.
+
+    El hilo RTSP solo copia el fotograma y encola. Si la cola está llena se
+    descarta el evento (y se contabiliza): perder un cruce es preferible a
+    bloquear la captura y arrastrar todas las cámaras.
+    """
+
+    def __init__(self, ruta: str, persist: Callable | None = None,
+                 max_queue: int = 8, workers: int = 1):
+        self.ruta = os.path.abspath(ruta)
+        self.persist = persist or persist_crossing
+        self.max_queue = max(1, int(max_queue))
+        self._q: queue.Queue = queue.Queue(maxsize=self.max_queue)
+        self._workers = max(1, int(workers))
+        self._threads: list[threading.Thread] = []
+        self._lock = threading.Lock()
+        self._started = False
+        self.saved = 0
+        self.errors = 0
+        self.dropped = 0
+        self.enqueued = 0
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            for i in range(self._workers):
+                th = threading.Thread(target=self._loop, name=f"crossing-writer-{i}",
+                                      daemon=True)
+                th.start()
+                self._threads.append(th)
+            self._started = True
+
+    def submit(self, crossing: StreamCrossing, frame) -> bool:
+        if frame is None:
+            return False
+        self.start()
+        try:
+            copia = frame.copy() if hasattr(frame, "copy") else frame
+        except Exception:  # noqa: BLE001
+            copia = frame
+        try:
+            self._q.put_nowait((crossing, copia))
+        except queue.Full:
+            with self._lock:
+                self.dropped += 1
+            return False
+        with self._lock:
+            self.enqueued += 1
+        return True
+
+    def _loop(self) -> None:
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    return
+                crossing, frame = item
+                try:
+                    ok = bool(self.persist(self.ruta, crossing, frame))
+                except Exception:  # noqa: BLE001 — un cruce no puede tumbar el hilo
+                    ok = False
+                with self._lock:
+                    if ok:
+                        self.saved += 1
+                    else:
+                        self.errors += 1
+            finally:
+                self._q.task_done()
+
+    def stop(self, timeout: float = 10.0) -> None:
+        """Vacía la cola y detiene los hilos."""
+        with self._lock:
+            if not self._started:
+                return
+            self._started = False
+            threads = list(self._threads)
+            self._threads = []
+        for _ in threads:
+            self._q.put(None)
+        for th in threads:
+            th.join(timeout=timeout)
+
+    def stats(self) -> dict:
+        return {
+            "pending": self._q.qsize(),
+            "enqueued": self.enqueued,
+            "saved": self.saved,
+            "errors": self.errors,
+            "dropped": self.dropped,
+            "max_queue": self.max_queue,
+        }

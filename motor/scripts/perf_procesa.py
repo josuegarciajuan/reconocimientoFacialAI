@@ -32,6 +32,7 @@ from motor.core.config import Config            # noqa: E402
 from motor.core.model import analyze, get_app    # noqa: E402
 from motor.core.quality import face_sharpness   # noqa: E402
 from motor.cruces import (CrossingConfig, CrossingDetector, Line,  # noqa: E402
+                          scale_line_to_frame,
                           PersonDetector)
 
 
@@ -63,9 +64,15 @@ def main() -> int:
 
     lineas: list[Line] = []
     if args.lineas:
+        sonda = cv2.VideoCapture(tmp)
+        fw = int(sonda.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        fh = int(sonda.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        sonda.release()
         for i, ln in enumerate([x for x in args.lineas.split(";") if x.strip()]):
             x1, y1, x2, y2 = (float(v) for v in ln.split(","))
-            lineas.append(Line(x1, y1, x2, y2, line_id=str(i)))
+            # Las coordenadas del CLI son del lienzo del panel (750×562).
+            lineas.append(scale_line_to_frame(Line(x1, y1, x2, y2, line_id=str(i)),
+                                              fw, fh))
     detectores = [CrossingDetector(l, CrossingConfig()) for l in lineas]
     persona = PersonDetector(CrossingConfig())
 

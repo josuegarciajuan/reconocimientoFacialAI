@@ -54,26 +54,39 @@ Cuando `RF_STREAM_MODE=authority`, el motor no analiza clips: `rf-stream`
 ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`:
 
 - **Líneas**: se cargan por cámara con `ws.php listado_lineas` +
-  `coordenadas_linea`, igual que el pipeline clásico. Se refrescan cada 5 min
-  (una línea dibujada en el panel empieza a detectar sin reiniciar el servicio).
-- **Detección**: un `CrossingDetector` (MOG2 + tracking) por línea sobre el
-  fotograma reducido del stream (`--resize`, 0.5 por defecto). `area_min`,
-  `area_max` y `hysteresis` se escalan con la resolución para conservar el
-  mismo criterio que a resolución completa.
-- **Coordenadas**: el evento se devuelve en píxeles del fotograma ORIGINAL, de
-  modo que `x_cruce`/`y_cruce` y la foto coinciden con lo dibujado en el panel.
+  `coordenadas_linea`. Se refrescan cada 30 s; una línea nueva/editada empieza a
+  detectar sin reiniciar el servicio y **todas las líneas se evalúan en cada
+  fotograma** (no cada 30 s: el refresco es solo de configuración).
+- **Detección**: un único `CrossingEngine` por cámara (un MOG2 y un tracking
+  comunes) evalúa todas sus líneas. Antes había un MOG2 por línea.
+- **Coordenadas canónicas**: las líneas viven en el lienzo del panel
+  (`CANVAS_WIDTH × CANVAS_HEIGHT` = 750×562). `scale_line_to_frame()` las lleva
+  a la resolución del fotograma y `point_to_canvas()` devuelve el cruce al
+  lienzo. Así `x_cruce`/`y_cruce`, la foto y el segmento dibujado coinciden.
+- **Segmento finito**: el cruce solo cuenta si ocurre entre los extremos
+  dibujados (con `RF_CRUCE_SEGMENT_MARGIN`, por defecto 20 px de lienzo). Ya no
+  se acepta la prolongación infinita de la recta.
+- **Histéresis por lado estable**: se fija el lado cuando el objeto supera
+  `hysteresis` a cada lado; un cruce exige cambiar de lado estable. El ruido
+  alrededor de la línea ya no genera eventos alternos.
+- **Tracking con pocos fps**: además del IoU, se asocia por distancia entre
+  centroides y similitud de tamaño, con tolerancia proporcional al tiempo entre
+  frames. Personas rápidas con cajas sin solape siguen siendo el mismo track.
 - **Efectos** (solo `authority`): foto en
   `motor/fotos_lineas/<linea_id>/<uid>.jpg` y registro en `cruces_lineas` vía
-  `ws.php guarda_cruce`, con el mismo contrato que `procesa_video.py`. En
-  `shadow` solo se cuentan (no se escribe evidencia).
+  `ws.php guarda_cruce`, desde una cola dedicada (`CrossingWriter`) para no
+  bloquear la captura. En `shadow` solo se cuentan.
 - **Marcas**: cada cruce llama a `CameraWorker.mark_crossing()`, así el evento
   de movimiento conserva evidencia y clip aunque la cara llegue después.
-- **Calibración**: `RF_CRUCE_AREA_MIN`, `RF_CRUCE_MIN_TRACK_FRAMES` y
-  `RF_CRUCE_VAR_THRESHOLD` se aplican también en el pipeline clásico
-  (`CrossingConfig.from_env`).
-- **Control**: `--no-crossings` desactiva la detección en `rf-stream` (ahorro de
-  CPU); el estado del runner publica `crossings.total/saved/errors/by_camera`.
+- **Calibración**: `RF_CRUCE_AREA_MIN`, `RF_CRUCE_MIN_TRACK_FRAMES`,
+  `RF_CRUCE_VAR_THRESHOLD` y `RF_CRUCE_SEGMENT_MARGIN` se aplican también en el
+  pipeline clásico (`CrossingConfig.from_env`).
+- **Métricas**: `stream_status.json` publica `crossings` con `total`, `saved`,
+  `errors`, `pending`, `dropped`, `rejected_outside_segment`, `by_camera` y
+  `by_line`.
+- **Control**: `--no-crossings` desactiva la detección en `rf-stream`.
 
-Estado en producción (2026-12-07): con `authority` activo y 8 líneas
-configuradas, los cruces quedaban a 0 porque el detector solo estaba conectado
-al pipeline clásico. Esta sección documenta la conexión que lo corrige.
+Estado en producción (2026-12-07): con `authority` activo y 8 líneas, el primer
+conector detectaba sobre coordenadas incorrectas (lienzo tratado como frame) y
+sobre la recta infinita; producía falsos cruces fuera del segmento y no veía los
+pasos reales. Esta sección documenta la corrección completa.

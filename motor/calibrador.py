@@ -498,10 +498,14 @@ def main() -> int:
         detector = MotionDetector(cfg_mov)
 
         # Cruces (ritual D) con los parámetros actuales (RF_CRUCE_*).
-        from motor.cruces import CrossingConfig, CrossingDetector  # noqa: E402
+        from dataclasses import replace as _replace  # noqa: PLC0415
+
+        from motor.cruces import (CANVAS_HEIGHT, CANVAS_WIDTH,  # noqa: E402
+                                  CrossingConfig, CrossingEngine,
+                                  point_to_canvas, scale_line_to_frame)
         cruce_cfg = CrossingConfig.from_env(ruta)
         lineas = _cargar_lineas(ruta, args.camara_id) if args.ritual == "D" else []
-        cruce_dets = [CrossingDetector(l, cruce_cfg) for l in lineas]
+        cruce_engine = None
         cruces_detectados = []
 
         usar_caras = args.ritual in ("A", "B", "F")
@@ -557,12 +561,21 @@ def main() -> int:
 
             # ---- Cruces de línea (ritual D) ----
             if args.ritual == "D":
-                for det_linea, linea in zip(cruce_dets, lineas):
+                fh, fw = frame.shape[:2]
+                if cruce_engine is None and lineas:
+                    escala_m = ((fw / CANVAS_WIDTH) + (fh / CANVAS_HEIGHT)) / 2.0
+                    cfg_frame = _replace(
+                        cruce_cfg,
+                        segment_margin_px=cruce_cfg.segment_margin_px * escala_m)
+                    cruce_engine = CrossingEngine(
+                        [scale_line_to_frame(l, fw, fh) for l in lineas], cfg_frame)
+                if cruce_engine is not None:
                     ts = (time.time() - t0)
-                    for ev in det_linea.process(frame, ts):
+                    for ev in cruce_engine.process(frame, ts):
+                        cx, cy = point_to_canvas(ev.x, ev.y, fw, fh)
                         cruces_detectados.append({
-                            "linea": linea.line_id, "direccion": ev.direction,
-                            "x": round(ev.x), "y": round(ev.y), "t": round(ev.timestamp, 1),
+                            "linea": ev.line_id, "direccion": ev.direction,
+                            "x": round(cx), "y": round(cy), "t": round(ev.timestamp, 1),
                         })
 
             # ---- Caras (rituales A, B, F) ----

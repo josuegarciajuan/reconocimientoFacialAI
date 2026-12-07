@@ -28,6 +28,7 @@ import random
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import cv2
@@ -38,8 +39,9 @@ from motor.core.config import Config                       # noqa: E402
 from motor.core.embudo import log_evento, log_latencia      # noqa: E402
 from motor.core.model import analyze                       # noqa: E402
 from motor.core.quality import face_sharpness              # noqa: E402
-from motor.cruces import (CrossingConfig, CrossingDetector, Line,  # noqa: E402
-                          PersonDetector, bbox_iou, bbox_overlap)
+from motor.cruces import (CANVAS_HEIGHT, CANVAS_WIDTH, CrossingConfig,  # noqa: E402
+                          CrossingEngine, Line, PersonDetector, bbox_iou,
+                          bbox_overlap, point_to_canvas)
 
 ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
@@ -360,14 +362,43 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
     # el worker no habla con `ws.php`.
     if lineas is None:
         lineas = cargar_lineas(camara_id)
-    cruce_cfg = CrossingConfig.from_env(ruta)
-    detectores = [CrossingDetector(l, cruce_cfg) for l in lineas]
-    persona_det = PersonDetector(cruce_cfg)
+
     fecha_base = fecha_base_video(fichero)
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return 0
+
+    # Resolución real del vídeo: las líneas viven en el lienzo del panel
+    # (CANVAS_WIDTH×CANVAS_HEIGHT) y hay que llevarlas al fotograma.
+    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if frame_w <= 0 or frame_h <= 0:
+        probe_ok, probe = cap.read()
+        if probe_ok and probe is not None:
+            frame_h, frame_w = probe.shape[:2]
+        else:
+            frame_w, frame_h = CANVAS_WIDTH, CANVAS_HEIGHT
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_ini or 0))
+        except Exception:  # noqa: BLE001
+            pass
+    sx_linea = (frame_w / CANVAS_WIDTH) if CANVAS_WIDTH else 1.0
+    sy_linea = (frame_h / CANVAS_HEIGHT) if CANVAS_HEIGHT else 1.0
+    cruce_cfg = CrossingConfig.from_env(ruta)
+    # El margen del segmento se define en px del lienzo: se escala al vídeo.
+    cruce_cfg = replace(
+        cruce_cfg,
+        segment_margin_px=cruce_cfg.segment_margin_px * ((sx_linea + sy_linea) / 2.0),
+    )
+    lineas_frame = [
+        Line(l.x1 * sx_linea, l.y1 * sy_linea, l.x2 * sx_linea, l.y2 * sy_linea,
+             line_id=l.line_id)
+        for l in lineas
+    ]
+    lineas_por_id = {str(l.line_id): l for l in lineas}
+    cruce_engine = CrossingEngine(lineas_frame, cruce_cfg) if lineas_frame else None
+    persona_det = PersonDetector(cruce_cfg)
 
     # Gate de caras (opt-in): si el clip no tiene ninguna cara, se evita la inferencia.
     gate_sin_cara = False
@@ -400,9 +431,13 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
             break
         ts = frame_idx / fps
 
-        # cruces de línea
-        for det, linea in zip(detectores, lineas):
-            for ev in det.process(frame, ts):
+        # cruces de línea (un motor común para todas las líneas de la cámara)
+        if cruce_engine is not None:
+            for ev in cruce_engine.process(frame, ts):
+                # El evento sale en px del vídeo; BD y panel usan el lienzo.
+                ev.x, ev.y = point_to_canvas(ev.x, ev.y, frame_w, frame_h)
+                linea = lineas_por_id.get(str(ev.line_id),
+                                          Line(0, 0, 0, 0, line_id=ev.line_id))
                 guardar_cruce(ruta, ev, linea, fecha_base, efectos=efectos, eventos=eventos)
                 if collector is not None:
                     try:
