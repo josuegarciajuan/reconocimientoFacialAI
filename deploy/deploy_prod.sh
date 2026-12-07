@@ -224,6 +224,8 @@ want '^motor/(pipeline_service|pipeline_dispatcher|pipeline_collector|pipeline_r
 # Pipeline de stream: un cambio en sus módulos DEBE reiniciar rf-stream (si no,
 # el proceso sigue con el código viejo hasta el siguiente reinicio manual).
 want '^motor/(stream_runner|stream_inference_worker|stream_camera_worker|stream_service|local_publication_sink|evidence_clip_writer|consolidar_nacidos)\.py$' 'rf-stream'
+# El detector de cruces es compartido por el pipeline clásico y el stream.
+want '^motor/cruces\.py$' 'rf-stream'
 # Cambios transversales -> todos los daemons (core compartido, db, config, units, apache, deps).
 if printf '%s\n' "$CHANGED" | grep -qE '^(motor/core/|libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
     SVC="$SVC $ALL_SERVICES"
