@@ -262,10 +262,11 @@ Devuelve SOLO JSON con esta forma exacta (metros, numeros, sin comentarios):
       "cota": 0,
       "alto": 2.7,
       "contorno": [[0,0],[20,0],[20,14],[0,14]],
+      "huecos": [[[12,4],[14,4],[14,9],[12,9]]],
       "salas": [{{"codigo":"SA","nombre":"Archivo","contorno":[[0,0],[4,0],[4,4],[0,4]]}}],
       "muros": [{{"x1":0,"z1":0,"x2":20,"z2":0,"alto":2.7,"grosor":0.14}}],
       "puertas": [{{"x":10,"z":0,"ancho":0.9,"eje":"x"}}],
-      "escaleras": [{{"x0":12,"z0":4,"x1":14,"z1":9,"cota_ini":0,"cota_fin":2.7,"peldaños":14}}],
+      "escaleras": [{{"x0":12,"z0":4,"x1":14,"z1":9,"cota_ini":0,"cota_fin":2.7,"peldaños":14,"sube":"n"}}],
       "mobiliario": [
         {{"tipo":"mesa","x":6,"z":8,"w":1.6,"d":0.8,"alto":0.74,"giro":0,
           "sillas":[{{"x":6,"z":7.2,"giro":0}},{{"x":6,"z":8.8,"giro":180}}]}},
@@ -284,6 +285,11 @@ Devuelve SOLO JSON con esta forma exacta (metros, numeros, sin comentarios):
 Reglas:
 - Coordenadas: x crece hacia la derecha y z hacia abajo, igual que en el croquis.
 - rumbo de cada camara en grados: 0 = +x (derecha), 90 = +z (abajo), 180 = -x, 270 = -z.
+- "huecos": poligonos SIN forjado (hueco de escalera, patios o zonas que no existen).
+- En "escaleras", "sube" es la direccion de subida: n (hacia menos z), s, e u o.
+  Los peldaños son rectos y paralelos a los lados del rectangulo.
+- Las coordenadas de las "sillas" son ABSOLUTAS (las mismas unidades que su mesa).
+- Los tabiques interiores suelen ser de 1.5 m de alto; las fachadas de 2.7 m.
 - Los ids de camara son OBLIGATORIOS y deben ser exactamente los de la lista dada.
 - Todas las salas del croquis deben aparecer; los muros deben cerrar el local.
 - Si el croquis tiene dos plantas (una zona marcada aparte que se ve desde una

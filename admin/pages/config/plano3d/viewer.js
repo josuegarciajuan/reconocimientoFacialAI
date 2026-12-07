@@ -55,8 +55,8 @@ function caja(w, h, d, color, opacidad) {
   return mesh;
 }
 
-/** Polígono (x,z) -> ShapeGeometry tumbada en el plano XZ. */
-function forjadoDePuntos(puntos, color, alturaRecorte) {
+/** Polígono (x,z) -> ShapeGeometry tumbada en el plano XZ. Admite huecos. */
+function forjadoDePuntos(puntos, color, alturaRecorte, huecos) {
   const shape = new THREE.Shape();
   puntos.forEach((p, i) => {
     const x = p[0];
@@ -65,8 +65,20 @@ function forjadoDePuntos(puntos, color, alturaRecorte) {
     else shape.lineTo(x, y);
   });
   shape.closePath();
+  (huecos || []).forEach((pts) => {
+    if (!Array.isArray(pts) || pts.length < 3) return;
+    const hole = new THREE.Path();
+    pts.forEach((p, i) => {
+      const x = p[0];
+      const y = -p[1];
+      if (i === 0) hole.moveTo(x, y);
+      else hole.lineTo(x, y);
+    });
+    hole.closePath();
+    shape.holes.push(hole);
+  });
   const geo = new THREE.ShapeGeometry(shape);
-  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.95, metalness: 0.0 });
+  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.95, metalness: 0.0, side: THREE.DoubleSide });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = alturaRecorte || 0;
@@ -129,58 +141,72 @@ function montarSilla(x, z, giro) {
   return g;
 }
 
-/** Escalera ascendente dentro del rectángulo indicado. */
+/** Escalera recta: peldaños paralelos a los lados del rectángulo dado. */
 function montarEscalera(e) {
   const g = new THREE.Group();
-  const dx = e.x1 - e.x0;
-  const dz = e.z1 - e.z0;
-  const largo = Math.hypot(dx, dz);
+  const xmin = Math.min(e.x0, e.x1);
+  const xmax = Math.max(e.x0, e.x1);
+  const zmin = Math.min(e.z0, e.z1);
+  const zmax = Math.max(e.z0, e.z1);
   const n = Math.max(3, Math.min(40, e.peldaños || 14));
-  const ancho = Math.min(Math.abs(dx), Math.abs(dz)) || 1.0;
   const altoTotal = (e.cota_fin || 0) - (e.cota_ini || 0);
-  const ang = -Math.atan2(dz, dx);
+  const altoPeldano = Math.max(0.08, altoTotal / n);
+  const anchoX = xmax - xmin;
+  const anchoZ = zmax - zmin;
+
+  // "sube" indica hacia dónde asciende; por defecto hacia el lado de menor z.
+  const sube = e.sube || (anchoZ >= anchoX ? 'n' : 'o');
+  const aLoLargoDeZ = sube === 'n' || sube === 's';
+  const bajo = sube === 'n' ? zmax : (sube === 's' ? zmin : (sube === 'e' ? xmin : xmax));
+  const paso = aLoLargoDeZ ? anchoZ / n : anchoX / n;
+
   for (let i = 0; i < n; i++) {
     const t = (i + 0.5) / n;
-    const paso = caja(Math.max(0.12, largo / n), Math.max(0.08, altoTotal / n), ancho, COLORES.escalera);
-    paso.position.set(
-      e.x0 + dx * t,
-      (e.cota_ini || 0) + altoTotal * ((i + 1) / n) - Math.max(0.08, altoTotal / n) / 2,
-      e.z0 + dz * t
-    );
-    paso.rotation.y = ang;
-    g.add(paso);
+    const altoPaso = altoPeldano;
+    const fw = aLoLargoDeZ ? anchoX : paso;
+    const fd = aLoLargoDeZ ? paso : anchoZ;
+    const cajaPaso = caja(Math.max(0.12, fw), altoPaso, Math.max(0.12, fd), COLORES.escalera);
+    let px, pz;
+    if (aLoLargoDeZ) {
+      px = (xmin + xmax) / 2;
+      pz = sube === 'n' ? bajo - xstep(i) : bajo + xstep(i);
+    } else {
+      pz = (zmin + zmax) / 2;
+      px = sube === 'e' ? bajo + xstep(i) : bajo - xstep(i);
+    }
+    cajaPaso.position.set(px, (e.cota_ini || 0) + altoTotal * ((i + 1) / n) - altoPaso / 2, pz);
+    g.add(cajaPaso);
   }
   return g;
+
+  function xstep(i) {
+    return (i + 0.5) * paso;
+  }
 }
 
-/** Cámara: cuerpo + haz (sector) de cobertura orientado según el rumbo. */
+/** Cámara: cono negro colgado (punta en el anclaje, base hacia donde enfoca). */
 function montarCamara(cam, plantaAlto, onClic) {
   const g = new THREE.Group();
   const y = (cam.alto || 2.4);
-
-  const cuerpo = new THREE.Mesh(
-    new THREE.SphereGeometry(0.12, 16, 12),
-    new THREE.MeshStandardMaterial({ color: COLORES.camara, emissive: 0x5a0f2c, emissiveIntensity: 0.6 })
-  );
-  cuerpo.position.y = y;
-  g.add(cuerpo);
-
-  // Lente: cono corto apuntando al rumbo.
+  const rumbo = cam.rumbo || 0;
+  const rad = rumbo * Math.PI / 180;
   const fov = Math.max(20, Math.min(150, cam.fov || 68));
   const alcance = Math.max(1.5, Math.min(40, cam.alcance || 6.5));
-  const lente = new THREE.Mesh(
-    new THREE.ConeGeometry(0.1, 0.34, 12),
-    new THREE.MeshStandardMaterial({ color: 0x2a1a22, metalness: 0.4, roughness: 0.4 })
+
+  // Cono: punta en el anclaje (colgada de pared/techo), base ancha hacia el foco.
+  const altoCono = 0.42;
+  const conoGeo = new THREE.ConeGeometry(0.15, altoCono, 18);
+  conoGeo.translate(0, -altoCono / 2, 0); // punta en el origen local, base en -Y local
+  const cono = new THREE.Mesh(
+    conoGeo,
+    new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.5, metalness: 0.2 })
   );
-  lente.rotation.z = -Math.PI / 2; // apunta a +X
-  lente.position.set(0.16, y, 0);
-  const soporte = new THREE.Group();
-  soporte.rotation.y = -((cam.rumbo || 0) * Math.PI / 180);
-  soporte.add(lente);
-  g.add(soporte);
+  const foco = new THREE.Vector3(Math.cos(rad), -0.35, Math.sin(rad)).normalize();
+  cono.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), foco);
+  cono.position.y = y;
+  g.add(cono);
 
   // Haz de cobertura: sector plano sobre el suelo.
-  const rad = (cam.rumbo || 0) * Math.PI / 180;
   const medio = (fov * Math.PI) / 360;
   const sector = new THREE.Mesh(
     new THREE.CircleGeometry(alcance, 24, -(rad + medio), medio * 2),
@@ -196,21 +222,6 @@ function montarCamara(cam, plantaAlto, onClic) {
   sector.position.y = 0.06;
   g.add(sector);
 
-  // Hilo del haz desde la cámara al suelo (para leer el volumen).
-  const linea = new THREE.Line(
-    new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(0, y, 0),
-      new THREE.Vector3(Math.cos(rad) * 0.6, y, Math.sin(rad) * 0.6),
-    ]),
-    new THREE.LineBasicMaterial({ color: COLORES.camaraCono, transparent: true, opacity: 0.8 })
-  );
-  g.add(linea);
-
-  // Mástil hasta el suelo (deja claro de dónde cuelga la cámara).
-  const mastil = caja(0.05, y, 0.05, 0x6e7681);
-  mastil.position.y = y / 2;
-  g.add(mastil);
-
   const et = etiquetaCamara(cam.nombre || (cam.num ? String(cam.num) : ''), y + 0.32);
   et.element.dataset.camaraId = String(cam.id);
   et.element.title = cam.nombre || '';
@@ -223,7 +234,7 @@ function montarCamara(cam, plantaAlto, onClic) {
   zona.position.y = y;
   g.add(zona);
 
-  [cuerpo, zona].forEach((m) => {
+  [cono, zona].forEach((m) => {
     m.userData.camaraId = cam.id;
     m.userData.onClic = onClic;
   });
@@ -235,7 +246,6 @@ function montarMobiliario(item) {
   const tipo = item.tipo || 'mesa';
   if (tipo === 'mesa') {
     g.add(montarMesa(item));
-    (item.sillas || []).forEach((s) => g.add(montarSilla(s.x, s.z, s.giro)));
   } else if (tipo === 'armario' || tipo === 'estanteria') {
     const m = caja(item.w, item.alto || 2.0, item.d, COLORES.armario);
     m.position.y = (item.alto || 2.0) / 2;
@@ -262,18 +272,25 @@ function montarMobiliario(item) {
   return g;
 }
 
+/** Sillas de un mueble. Sus coordenadas ya son absolutas (no van en el grupo girado). */
+function montarSillas(item) {
+  const g = new THREE.Group();
+  (item.sillas || []).forEach((s) => g.add(montarSilla(s.x, s.z, s.giro)));
+  return g;
+}
+
 function montarPlanta(pl, onClic, recorte) {
-  const corte = recorte === undefined ? 1.45 : recorte;
+  const corte = recorte === undefined ? 2.3 : recorte;
   const g = new THREE.Group();
   g.name = 'planta-' + pl.id;
   g.position.y = pl.cota || 0;
 
   const alto = pl.alto || 2.7;
 
-  // Forjado exterior.
+  // Forjado exterior (con huecos: escalera y zona sin suelo).
   if (Array.isArray(pl.contorno) && pl.contorno.length >= 3) {
-    g.add(forjadoDePuntos(pl.contorno, COLORES.forjado, 0));
-    g.add(forjadoDePuntos(pl.contorno, COLORES.forjadoArriba, -0.06));
+    g.add(forjadoDePuntos(pl.contorno, COLORES.forjado, 0, pl.huecos));
+    g.add(forjadoDePuntos(pl.contorno, COLORES.forjadoArriba, -0.06, pl.huecos));
 
     // Suelo de cada sala (ligeramente elevado para que se lea).
     (pl.salas || []).forEach((s) => {
@@ -315,8 +332,11 @@ function montarPlanta(pl, onClic, recorte) {
   // Escaleras.
   (pl.escaleras || []).forEach((e) => g.add(montarEscalera(e)));
 
-  // Mobiliario.
-  (pl.mobiliario || []).forEach((item) => g.add(montarMobiliario(item)));
+  // Mobiliario (con sus sillas en coordenadas absolutas).
+  (pl.mobiliario || []).forEach((item) => {
+    g.add(montarMobiliario(item));
+    g.add(montarSillas(item));
+  });
 
   // Cámaras (cada una en su posición del plano).
   (pl.camaras || []).forEach((cam) => {
