@@ -34,7 +34,8 @@ def test_camera_spec_from_dict_and_public():
     })
     assert spec.camera_id == "24" and spec.fps == 10 and spec.dontCare == 150
     pub = spec.public()
-    assert "url" not in pub and pub["url_publica"] == "rtsp://h/s"
+    assert "url" not in pub and "url_publica" not in pub
+    assert pub["stream_profile"] == {"channel": "", "subtype": ""}
 
 
 def test_load_specs_from_json(tmp_path):
@@ -248,3 +249,79 @@ def test_on_event_closed_counts_kept_evidence(tmp_path):
                                   "reasons": ("face",), "candidates": [c]})
     assert runner.events == 1
     assert runner.events_kept == 1
+
+
+# --------------------------------------------------- backend de captura
+
+def test_perfil_del_stream_sin_host_ni_credenciales():
+    spec = CameraSpec(
+        local_id=1, camera_id="22",
+        url="rtsp://user:secret@10.0.0.9:554/cam/realmonitor?channel=1&subtype=1",
+    )
+    perfil = spec.stream_profile()
+    assert perfil == {"channel": "1", "subtype": "1"}
+    assert "10.0.0.9" not in str(spec.public())
+    assert "secret" not in str(spec.public())
+
+
+def test_backend_thread_por_defecto(tmp_path):
+    runner = StreamRunner([_spec("17")], mode="shadow", spool_root=str(tmp_path))
+    assert runner.capture_backend == "thread"
+    assert runner.usa_captura_aislada("17") is False
+
+
+def test_backend_hybrid_aisla_solo_las_indicadas(tmp_path, monkeypatch):
+    import motor.core.stream_capture as sc
+    import motor.stream_capture_isolated as iso
+
+    class FakeIso:
+        def __init__(self, url, **kw):
+            self.kind = "isolated"
+            self.rtsp_transport = kw.get("rtsp_transport")
+            self.n_threads = kw.get("n_threads")
+
+        def stop(self):
+            pass
+
+    class FakeLast:
+        def __init__(self, url, **kw):
+            self.kind = "thread"
+            self.rtsp_transport = kw.get("rtsp_transport")
+            self.n_threads = kw.get("n_threads")
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(iso, "IsolatedFrameCapture", FakeIso)
+    monkeypatch.setattr(sc, "LatestFrameCapture", FakeLast)
+    runner = StreamRunner(
+        [_spec("17"), _spec("24")], mode="shadow", spool_root=str(tmp_path),
+        capture_backend="hybrid", isolated_cameras=["17"])
+    assert runner.usa_captura_aislada("17") is True
+    assert runner.usa_captura_aislada("24") is False
+    f17 = runner._make_capture_factory(runner.runtimes[0].spec)
+    f24 = runner._make_capture_factory(runner.runtimes[1].spec)
+    assert f17("rtsp://h/1", 1000, 1000).kind == "isolated"
+    assert f24("rtsp://h/2", 1000, 1000).kind == "thread"
+
+
+def test_backend_invalido_rechazado(tmp_path):
+    with pytest.raises(ValueError):
+        StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path),
+                     capture_backend="turbo")
+
+
+def test_arranque_escalonado_reparte_y_es_estable(tmp_path):
+    specs = [_spec(str(i)) for i in (15, 16, 17, 18, 19, 20, 21, 22, 23, 24)]
+    runner = StreamRunner(specs, mode="shadow", spool_root=str(tmp_path),
+                          startup_spread_s=10.0)
+    offsets = [runner._startup_offset(str(i)) for i in (15, 16, 17)]
+    offsets2 = [runner._startup_offset(str(i)) for i in (15, 16, 17)]
+    assert offsets == offsets2
+    assert all(0.0 <= o <= 10.0 for o in offsets)
+
+
+def test_status_incluye_metricas_de_captura(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    cam = runner.status()["cameras"][0]
+    assert "capture" in cam and isinstance(cam["capture"], dict)

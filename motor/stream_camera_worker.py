@@ -162,6 +162,9 @@ class CameraWorker:
         self.capture_dropped = 0
         self.capture_lag_s = 0.0
         self.capture = None
+        # Snapshot completo de métricas del capturador (tasas, motivos de
+        # reconexión, percentiles, tiempos...). Lo expone el runner en status().
+        self.capture_stats: dict = {}
 
         self.frame_idx = 0
         self.frames = 0
@@ -370,6 +373,12 @@ class CameraWorker:
         lfts = float(getattr(capture, "last_frame_ts", 0.0) or 0.0)
         if lfts > self.last_frame_ts:
             self.last_frame_ts = lfts
+        try:
+            stats = capture.stats()
+        except Exception:  # noqa: BLE001 — el estado nunca rompe la captura
+            stats = None
+        if isinstance(stats, dict):
+            self.capture_stats = stats
 
     def _run_with_capture(self, capture_factory: Callable,
                           max_frames: int | None,

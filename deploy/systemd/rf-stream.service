@@ -36,8 +36,15 @@ User=root
 Nice=10
 CPUAffinity=2-7
 # Dos modelos (640 y 1280) residentes: ~3 GB. 2G forzaba swap y ralentizaba
-# la carga en frío hasta minutos.
+# la carga en frío hasta minutos. Con captura aislada se añade el doble búfer
+# en memoria compartida de cada cámara (~0,2-0,3 GB para 11 cámaras).
 MemoryMax=8G
+# Captura aislada por cámara: cada cámara es un proceso hijo. Al parar el
+# servicio deben morir TODOS (hijos incluidos) y el padre tiene su propio
+# apagado ordenado; TimeoutStopSec debe superar read_timeout (5 s) + margen.
+KillMode=control-group
+TimeoutStopSec=25
+TasksMax=512
 
 [Install]
 WantedBy=multi-user.target
