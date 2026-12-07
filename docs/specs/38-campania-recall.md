@@ -43,7 +43,8 @@ PRODUCCIÓN (mail)                          DESARROLLO (liveyourdre2)
 - **Aislado por cámara**: un hilo por cámara; la caída de una no afecta a las
   demás ni reinicia el servicio.
 - **Barato**: en `mail` la lectura a 3 fps sobre el substream (704×576) se midió
-  en ~0,4–0,9 núcleos para las 11 cámaras. La cámara 19 no expone substream y
+  en ~0,4–0,9 núcleos para las 11 cámaras; la codificación XVID a ese ritmo es
+  despreciable frente a ella. La cámara 19 no expone substream y
   cae al stream principal automáticamente.
 
 ### Formato en disco
@@ -140,15 +141,17 @@ tabla o ruta de identidad reciente deja de estar en el reset.
 |---|---|
 | `RF_CAMPANIA_FPS` | 3 |
 | `RF_CAMPANIA_SEGMENT_S` | 60 |
+| `RF_CAMPANIA_FOURCC` | XVID |
 | `RF_CAMPANIA_MAX_LONG_SIDE` | 1280 |
 | `RF_CAMPANIA_RETENTION_H` | 12 |
 | `RF_CAMPANIA_MIN_FREE_GB` | 20 |
 | `RF_CAMPANIA_SPOOL_MAX_GB` | 2 |
 | `RF_CAMPANIA_DRAIN_FRAMES` | 1 |
 
-Consumo estimado a 3 fps y resolución nativa del substream: **~6–8 GB/h** para
-11 cámaras (≈80–90 GB por anillo de 12 h), compatible con los 156 GB libres de
-`liveyourdre2`. El puller se **detiene** si el disco libre baja de
+Consumo medido a 3 fps y 704×576: **~14 KB/fotograma** con el códec por defecto
+**XVID (MPEG-4)** → ≈0,46 MB/s para 11 cámaras, ≈**20 GB por anillo de 12 h**
+(compatible con los 156 GB libres de `liveyourdre2`). `RF_CAMPANIA_FOURCC=MJPG`
+da mejor calidad intra-fotograma a ~6× disco (≈110 GB/12 h). El puller se **detiene** si el disco libre baja de
 `MIN_FREE_GB` y registra `low_disk`; el spool de producción se autolimita y deja
 constancia (`spool_pruned`) si el puller se retrasa.
 

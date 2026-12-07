@@ -162,17 +162,12 @@ class CameraSegmentWriter:
         alto, ancho = frame.shape[:2]
         if self._writer is None:
             os.makedirs(os.path.dirname(self._tmp), exist_ok=True)
-            fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+            fourcc = cv2.VideoWriter_fourcc(*(self.cfg.fourcc or "XVID")[:4].ljust(4))
             writer = cv2.VideoWriter(self._tmp, fourcc, float(self.cfg.fps),
                                      (int(ancho), int(alto)))
             if not writer.isOpened():
                 self._failures.append({"error": "writer_no_abre", "ts": round(ts, 3)})
                 return False
-            try:
-                writer.set(cv2.VIDEOWRITER_PROP_QUALITY,
-                           max(10, min(100, int(self.cfg.jpeg_quality))))
-            except Exception:
-                pass
             self._writer = writer
             self._width, self._height = int(ancho), int(alto)
         try:
