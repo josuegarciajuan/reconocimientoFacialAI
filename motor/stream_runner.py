@@ -178,7 +178,7 @@ class StreamRunner:
         broker_max_items: int = 2000,
         legacy_check: Callable[[], bool] | None = None,
         inference: bool = False,
-        det_size_low: int = 640,
+        det_size_low: int | None = None,
         inference_workers: int = 3,
         warmup_s: float = 240.0,
         prewarm: bool = True,
@@ -217,7 +217,7 @@ class StreamRunner:
         self.resize = float(resize)
         self.buffer_seconds = float(buffer_seconds)
         self.buffer_max_mb = int(buffer_max_mb)
-        self.det_size_low = int(det_size_low)
+        self.det_size_low = int(det_size_low) if det_size_low else None
         self.inference_workers = max(1, int(inference_workers))
         # Ventana de calentamiento: durante N segundos no se penaliza la cola
         # (la primera inferencia puede tardar en cargar el modelo en frío).
@@ -405,6 +405,11 @@ class StreamRunner:
 
         local = self.runtimes[0].spec.local_id if self.runtimes else 1
         cfg = Config.from_env(PROYECTO)
+        # A2 (spec 34): `--det-low` explícito gana; si no, `RF_STREAM_DET_LOW`
+        # del `.env` (default 640). El worker de inferencia recibe el valor ya
+        # resuelto (compatibilidad con la API previa).
+        if self.det_size_low is None:
+            self.det_size_low = int(getattr(cfg, "stream_det_low", 640) or 640)
         store = FaceStore(os.path.join(
             PROYECTO, "motor", "bbdd_reconocimiento", str(local), "face_enc_v2"))
         # Overrides por cámara (docs/specs/31): `camaras.calib` superpuesto sobre
@@ -437,7 +442,17 @@ class StreamRunner:
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
             facezones_for=zones_for, facezones_save=zones_save,
+            candidates_path=os.path.join(
+                PROYECTO, "motor", "pending", "candidates", f"{local}.json"),
         )
+        # Candidatos sin identidad de la ejecución anterior: sobreviven al
+        # reinicio del servicio (antes se perdían y el pase no se publicaba).
+        try:
+            n = self.inference_worker.load_candidates()
+            if n:
+                print(f"[stream] candidatos restaurados: {n}", file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
         self._prewarm_inference(cfg)
         self._prewarm_inference(cfg)
 
@@ -772,8 +787,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="no detenerse aunque la salud sea crítica (solo authority)")
     ap.add_argument("--no-inference", action="store_true",
                     help="en authority, no consumir candidatos (solo captura/clips)")
-    ap.add_argument("--det-low", type=int, default=640,
-                    help="resolución de la primera etapa de detección")
+    ap.add_argument("--det-low", type=int, default=None,
+                    help="resolución de la primera etapa de detección "
+                         "(por defecto RF_STREAM_DET_LOW del .env, 640)")
     ap.add_argument("--inf-workers", type=int, default=3,
                     help="hilos de inferencia en authority")
     ap.add_argument("--max-fps", type=float,

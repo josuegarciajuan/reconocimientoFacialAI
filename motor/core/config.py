@@ -117,6 +117,29 @@ class Config:
     # det_size para CROPS de cara ya recortados (clasificador + re-embedding):
     # la imagen es pequeña (~85-130 px), subirla a 1280 solo desperdicia CPU.
     crop_det_size: int = 640
+    # A2 (spec 34): det_size de la PRIMERA pasada del worker de stream. 640 es
+    # el default medido (~460 ms/frame); el `.env` puede bajarlo (448-512) para
+    # ganar ritmo sin tocar el resto del motor. Solo lo usa `stream_runner`.
+    stream_det_low: int = 640                 # RF_STREAM_DET_LOW
+
+    # --- A1 (spec 34): escalado sobre el RECORTE de la cara ---
+    # Una cara que necesita la segunda pasada (lado < escalate_face_side o
+    # det_score < escalate_score) ya no re-analiza el frame completo a 1280
+    # (~1573 ms): se recorta a su alrededor, se amplía hasta que la cara mida
+    # ~`escalate_target_side` px y se analiza a 640 (~460 ms). Ahorro medido:
+    # ~1573 - 2*460 ≈ 640 ms por escalado.
+    # Margen relativo por lado sobre el bbox: 1.2 => caja de 3.4x el lado.
+    escalate_margin: float = 1.2              # RF_ESCALATE_MARGIN
+    # Lado objetivo (px) de la cara DENTRO del recorte (ArcFace alinea a 112).
+    escalate_target_side: float = 112.0       # RF_ESCALATE_TARGET_SIDE
+    # Tope del lado mayor del recorte para no encarecer resize/memoria.
+    escalate_max_crop: int = 640              # RF_ESCALATE_MAX_CROP
+
+    # --- A3 (spec 34): perfilado barato por etapa del worker ---
+    # Con RF_PROFILE=1 el worker acumula tiempos por etapa (decode, detección,
+    # embed, decide, admit, encode, publish) y los expone en
+    # `stats()["profile_ms"]`. Desactivado no mide nada (ni perf_counter).
+    profile_enabled: bool = False             # RF_PROFILE
 
     # --- F2: zonas de caras autocalibradas (spec 34) ---
     # Cada cámara aprende DÓNDE aparecen las caras (mapa de calor) y el detector
@@ -920,6 +943,19 @@ class Config:
         cfg.sr_embed_enabled = get_bool(ruta, "RF_SR_EMBED_ENABLED", cfg.sr_embed_enabled)
         cfg.min_display_side = get_int(ruta, "RF_MIN_DISPLAY_SIDE", cfg.min_display_side)
         cfg.det_size = get_int(ruta, "RF_DET_SIZE", cfg.det_size)
+        # A2 (spec 34): pasada baja del stream. Solo se acota a un rango sano;
+        # el default sigue siendo 640.
+        cfg.stream_det_low = min(1920, max(160, get_int(
+            ruta, "RF_STREAM_DET_LOW", cfg.stream_det_low)))
+        # A1 (spec 34): escalado sobre el recorte de la cara.
+        cfg.escalate_margin = max(0.0, get_float(
+            ruta, "RF_ESCALATE_MARGIN", cfg.escalate_margin))
+        cfg.escalate_target_side = max(32.0, get_float(
+            ruta, "RF_ESCALATE_TARGET_SIDE", cfg.escalate_target_side))
+        cfg.escalate_max_crop = min(1920, max(64, get_int(
+            ruta, "RF_ESCALATE_MAX_CROP", cfg.escalate_max_crop)))
+        # A3 (spec 34): perfilado por etapa (off = sin coste).
+        cfg.profile_enabled = get_bool(ruta, "RF_PROFILE", cfg.profile_enabled)
         cfg.face_gate = get_bool(ruta, "RF_FACE_GATE", cfg.face_gate)
         cfg.face_gate_det_size = get_int(ruta, "RF_FACE_GATE_DET_SIZE", cfg.face_gate_det_size)
         cfg.face_gate_samples = get_int(ruta, "RF_FACE_GATE_SAMPLES", cfg.face_gate_samples)
