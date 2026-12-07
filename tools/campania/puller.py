@@ -102,6 +102,25 @@ def _write_state(cfg: CampaniaConfig, **kw) -> None:
         pass
 
 
+def rsync_args(p: dict, src: str, dst: str, *, rsh: str | None = None) -> list[str]:
+    """Argumentos de rsync que copian SOLO segmentos completos.
+
+    `.part.avi` es el segmento en escritura: si se copia con
+    `--remove-source-files`, rsync falla (rc 23) y puede borrar un fichero que
+    el grabador está escribiendo. Se excluye explícitamente antes de incluirlo.
+    """
+    return [
+        "rsync", "-a", "--remove-source-files",
+        "--exclude=state.json", "--exclude=STOP",
+        "--exclude=*.part.avi",
+        "--include=*/",
+        "--include=*.avi", "--include=*.json",
+        "--exclude=*",
+        "-e", rsh if rsh is not None else _rsync_rsh(p),
+        src, dst,
+    ]
+
+
 def pull_once(cfg: CampaniaConfig, *, db: bool = True) -> dict:
     """Un ciclo de traída. Devuelve un dict con lo que ha pasado."""
     data = ring_dir(cfg)
@@ -120,15 +139,7 @@ def pull_once(cfg: CampaniaConfig, *, db: bool = True) -> dict:
     if p["pass"]:
         env["SSHPASS"] = p["pass"]
     src = f"{p['user']}@{p['host']}:{p['path'].rstrip('/')}/motor/campania/spool/"
-    cmd = [
-        "rsync", "-a", "--remove-source-files",
-        "--exclude=state.json", "--exclude=STOP",
-        "--include=*/",
-        "--include=*.avi", "--include=*.json",
-        "--exclude=*",
-        "-e", _rsync_rsh(p),
-        src, data.rstrip("/") + "/",
-    ]
+    cmd = rsync_args(p, src, data.rstrip("/") + "/")
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
     except (subprocess.SubprocessError, OSError) as exc:
