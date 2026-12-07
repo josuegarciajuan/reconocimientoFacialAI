@@ -47,9 +47,17 @@ ERROR_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("hevc_missing_ref", re.compile(
         r"could not find ref with poc|ref with poc|reference frame",
         re.IGNORECASE)),
+    # Anomalías de secuencia HEVC que preceden a un cuelgue del decoder:
+    # la cámara reordena/duplica POC o pierde la primera slice del frame.
+    ("hevc_poc_duplicate", re.compile(
+        r"duplicate poc|poc .* in a sequence", re.IGNORECASE)),
+    ("hevc_slice_missing", re.compile(
+        r"first slice in a frame missing|slice in a frame missing",
+        re.IGNORECASE)),
     ("hevc_cu_qp", re.compile(r"cu_qp", re.IGNORECASE)),
     ("rtp_sequence", re.compile(
-        r"rtp bad cseq|rtp: missed|rtp: too short|wrong rtp", re.IGNORECASE)),
+        r"bad cseq|rtp:\s*missed|rtp:\s*too short|wrong rtp|rtp:\s*pt=",
+        re.IGNORECASE)),
     ("connection_refused", re.compile(
         r"connection refused|no route to host", re.IGNORECASE)),
     ("connection_reset", re.compile(
@@ -74,6 +82,8 @@ KNOWN_CATEGORIES = (
     "hevc_split_nal",
     "hevc_missing_ref",
     "hevc_cu_qp",
+    "hevc_poc_duplicate",
+    "hevc_slice_missing",
     "decode_error",
     "child_exit",
     "open_failed",

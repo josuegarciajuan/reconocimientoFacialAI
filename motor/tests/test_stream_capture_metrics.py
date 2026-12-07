@@ -197,3 +197,15 @@ def test_disconnect_puede_no_recontar_categoria():
     assert snap["read_failures"] == 1
     assert snap["errors_by_category"]["empty_read"] == 1
     assert snap["reconnect_count"] == 1
+
+
+def test_classify_anomalias_hevc_y_rtp_de_camara():
+    # Mensajes reales observados (2026-12-07) en las cámaras 17 y 19.
+    assert classify_error("[hevc @ 0x1] First slice in a frame missing.") == \
+        "hevc_slice_missing"
+    assert classify_error("[hevc @ 0x1] Duplicate POC in a sequence: 15.") == \
+        "hevc_poc_duplicate"
+    assert classify_error("[rtsp @ 0x1] RTP: PT=62: bad cseq 2a03 expected=1ad9") == \
+        "rtp_sequence"
+    assert classify_error(
+        "Stream timeout triggered after 5039.5 ms") == "read_timeout"
