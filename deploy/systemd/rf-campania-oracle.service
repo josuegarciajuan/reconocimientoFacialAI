@@ -1,0 +1,14 @@
+[Unit]
+Description=RF Campaña — oráculo de pases sobre la evidencia (resumible)
+Documentation=docs/specs/38-campania-recall.md
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/reconocimientoFacial
+EnvironmentFile=-/root/reconocimientoFacial/.env
+Environment=PYTHONPATH=/root/reconocimientoFacial
+Environment=RF_PROFILE=0
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m tools.campania oracle --max-segments 200
+Nice=10
+TimeoutStartSec=3600

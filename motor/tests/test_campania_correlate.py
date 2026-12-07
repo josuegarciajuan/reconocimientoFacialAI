@@ -1,0 +1,89 @@
+"""Tests de correlación: pases, cruces, estados y gates."""
+from __future__ import annotations
+
+from tools.campania.config import CampaniaConfig
+from tools.campania.correlate import (
+    correlate_crossings,
+    correlate_pases,
+    crossings_from_points,
+    dedup_crossings,
+)
+
+
+def _cfg() -> CampaniaConfig:
+    return CampaniaConfig(root=".", crossing_canvas=(750, 562),
+                          crossing_margin_px=10.0, match_window_s=2.5,
+                          crossing_window_s=3.0)
+
+
+def test_cruce_direccion_y_punto():
+    line = {"id": 2, "x1": 375, "y1": 0, "x2": 375, "y2": 562}
+    pts = [[10.0, 300, 281], [11.0, 450, 281]]
+    ev = crossings_from_points(pts, line, (750, 562), canvas=(750, 562))
+    assert len(ev) == 1
+    e = ev[0]
+    assert e["linea_id"] == 2
+    assert e["direccion"] == 2  # izquierda→derecha
+    assert abs(e["x"] - 375) < 1.0
+
+
+def test_cruce_fuera_del_segmento_no_cuenta():
+    # Segmento corto en la parte superior: el paso por y=281 no lo toca.
+    line = {"id": 9, "x1": 0, "y1": 0, "x2": 300, "y2": 0}
+    pts = [[10.0, 375, -10], [11.0, 375, 10]]
+    assert crossings_from_points(pts, line, (750, 562)) == []
+
+
+def test_dedup_cruces():
+    evs = [
+        {"ts": 10.0, "linea_id": 2, "x": 1, "y": 1, "direccion": 1},
+        {"ts": 10.8, "linea_id": 2, "x": 1, "y": 1, "direccion": 2},
+        {"ts": 20.0, "linea_id": 2, "x": 1, "y": 1, "direccion": 1},
+    ]
+    out = dedup_crossings(evs, min_seconds=2.0)
+    assert [e["ts"] for e in out] == [10.0, 20.0]
+
+
+def test_correlate_pases_estados():
+    cfg = _cfg()
+    cam = {
+        "camera_id": "15",
+        "coverage": [[0.0, 1000.0]],
+        "pases": [
+            {"ts_ini": 100.0, "ts_fin": 110.0, "usable": True, "side_max": 40,
+             "n_frames": 4, "points": []},
+            {"ts_ini": 200.0, "ts_fin": 210.0, "usable": True, "side_max": 40,
+             "n_frames": 4, "points": []},
+            {"ts_ini": 2000.0, "ts_fin": 2010.0, "usable": True, "side_max": 40,
+             "n_frames": 4, "points": []},
+            {"ts_ini": 300.0, "ts_fin": 305.0, "usable": False, "side_max": 10,
+             "n_frames": 2, "points": []},
+        ],
+    }
+    avis = [{"id": 7, "camara_id": "15", "ts_ini": 104.0, "ts_fin": 106.0,
+             "persona_id": 1, "estado": "asignado"}]
+    res = correlate_pases(cam, avis, cfg)
+    assert [p["status"] for p in res["pases"]] == [
+        "PASS", "FAIL", "NO_EVALUABLE", "SIN_CARA"]
+
+
+def test_correlate_crossings_perdido_pass_espurio():
+    cfg = _cfg()
+    linea = {"id": 2, "camara_id": "15", "x1": 375, "y1": 0,
+             "x2": 375, "y2": 562, "eliminada": 0}
+    cam = {
+        "camera_id": "15",
+        "frame_size": [750, 562],
+        "pases": [{"usable": True, "points": [[10.0, 300, 281], [11.0, 450, 281]]}],
+    }
+    sin = correlate_crossings(cam, [linea], [], cfg)
+    assert sin["perdidos"] == 1 and sin["espurios"] == 0
+
+    guardado = [{"id": 55, "linea_id": 2, "ts": 10.5, "direccion": 2}]
+    con = correlate_crossings(cam, [linea], guardado, cfg)
+    assert con["perdidos"] == 0 and con["espurios"] == 0
+    assert con["lineas"][0]["filas"][0]["status"] == "PASS"
+
+    extra = guardado + [{"id": 56, "linea_id": 2, "ts": 50.0, "direccion": 1}]
+    con2 = correlate_crossings(cam, [linea], extra, cfg)
+    assert con2["espurios"] == 1

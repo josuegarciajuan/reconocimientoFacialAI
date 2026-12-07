@@ -127,3 +127,7 @@ contrato_firmado.php
 *.jsonl
 .env.bak*
 .merge.lock
+
+# Campaña de recall (evidencia independiente): spool de producción, anillo de
+# desarrollo, manifiestos, snapshot de BD y cachés del oráculo. Todo runtime.
+motor/campania/

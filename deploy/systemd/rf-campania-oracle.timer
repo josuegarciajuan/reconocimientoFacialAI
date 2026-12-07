@@ -1,0 +1,12 @@
+[Unit]
+Description=RF Campaña — oráculo periódico (cada 5 min, solo pendientes)
+Documentation=docs/specs/38-campania-recall.md
+
+[Timer]
+OnBootSec=120s
+OnUnitActiveSec=300s
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
