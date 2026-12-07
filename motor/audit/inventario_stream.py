@@ -96,7 +96,9 @@ def _filas_desde_status(status: dict) -> dict[str, dict]:
             "frames_procesados": frames,
             "processed_fps": (round(frames / elapsed, 2)
                               if elapsed > 0 else None),
-            "processed_fps_60s": captura.get("processed_fps_60s"),
+            "processed_fps_60s": (cam.get("processed_fps_60s")
+                                  if cam.get("processed_fps_60s") is not None
+                                  else captura.get("processed_fps_60s")),
             "frame_age_s": cam.get("frame_age_s"),
             "reconnects": int(cam.get("reconnects") or 0),
             "last_error": cam.get("last_error") or "",

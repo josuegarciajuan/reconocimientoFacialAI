@@ -298,3 +298,14 @@ def test_open_error_never_leaks_credentials():
     assert processed == 0
     assert "secret" not in w.last_error
     assert "rtsp://" not in w.last_error
+
+
+def test_processed_fps_por_ventana():
+    clock = Clock()
+    w, *_ = _worker(clock, fps=1000)
+    assert w.processed_fps(60.0) is None
+    for _ in range(10):
+        w.process_frame("f")
+        time.sleep(0.01)
+    fps = w.processed_fps(60.0)
+    assert fps is not None and fps > 0
