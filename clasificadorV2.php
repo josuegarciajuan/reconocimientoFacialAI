@@ -328,7 +328,11 @@ function procesa_foto($ruta, $elemento) {
         return;
     }
     @chmod($dest, 0644);
-    ingest_photo_original((int)$foto_id, $identificador_unico, (string)$local_id, (string)$camara_id);
+    if (!ingest_photo_original((int)$foto_id, $identificador_unico, (string)$local_id, (string)$camara_id)) {
+        // El crop ya está publicado; el frame completo falta. No se bloquea el alta
+        // pero queda trazado para recuperarlo con tools/backfill_frames.php.
+        error_log("[clasificadorV2] frame original no publicado foto={$foto_id} corr={$identificador_unico}");
+    }
     // identificador_unico is the classifier-generated correlation id. The audit
     // sidecar was produced before the INSERT; consume it once fotos.id + fichero existen.
     ingest_photo_audit((int)$foto_id, $identificador_unico, (string)$local_id, (string)$camara_id);
