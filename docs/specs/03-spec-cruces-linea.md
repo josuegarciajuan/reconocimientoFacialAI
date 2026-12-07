@@ -71,8 +71,8 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   mantenerse `RF_CRUCE_STABLE_CONFIRM` lecturas seguidas** (2 por defecto), de
   modo que un pico aislado del bounding box no cuenta como paso.
 - **Dedup de eventos por línea**: dos cruces con puntos a menos de
-  `RF_CRUCE_DEDUP_RADIUS` (40 px de lienzo) y separados menos de
-  `RF_CRUCE_DEDUP_SECONDS` (3 s) son el mismo paso (fragmentos del blob, varios
+  `RF_CRUCE_DEDUP_RADIUS` (60 px de lienzo) y separados menos de
+  `RF_CRUCE_DEDUP_SECONDS` (5 s) son el mismo paso (fragmentos del blob, varios
   tracks del mismo objeto) y solo se guarda uno. Personas simultáneas por
   puntos distintos de la línea no se descartan.
 - **Cooldown por track**: un mismo track no vuelve a cruzar la misma línea en

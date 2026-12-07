@@ -72,8 +72,8 @@ class CrossingConfig:
     # Dedup de EVENTOS por línea: dos cruces del mismo paso llegan con puntos muy
     # próximos y separados por poco tiempo (fragmentos del blob, varios tracks
     # del mismo objeto, jitter del bbox). Se descarta el segundo.
-    dedup_seconds: float = 3.0            # ventana temporal del dedup (0 = desactivado)
-    dedup_radius_px: float = 40.0         # radio (px del lienzo) del dedup espacial
+    dedup_seconds: float = 5.0            # ventana temporal del dedup (0 = desactivado)
+    dedup_radius_px: float = 60.0         # radio (px del lienzo) del dedup espacial
     # Un cambio de lado solo cuenta si se observa en N lecturas seguidas: corta
     # los picos de una sola lectura (ruido del bbox).
     stable_confirm: int = 2
