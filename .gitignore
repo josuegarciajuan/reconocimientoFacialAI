@@ -53,6 +53,8 @@ admin/pages/config/planos/plano_dibujo_*.png
 # Imagen de plano subida en runtime (JPG/JPEG). El PNG legacy sí está versionado.
 admin/pages/config/planos/plano_*.jpg
 admin/pages/config/planos/plano_*.jpeg
+# Maqueta 3D del local y estado del generador (runtime, nunca versionar)
+admin/pages/config/planos/plano3d_*
 admin/caras_procesadas/
 admin/fotos_originales/
 admin/fotos_camara/
