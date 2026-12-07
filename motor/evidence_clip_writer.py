@@ -34,9 +34,19 @@ def _default_encoder(job: "ClipJob", tmp_path: str) -> bool:
 
     from motor.core.video import H264VideoWriter, VideoConfig
 
+    # El búfer solo codifica JPEG a `buffer_fps` (2/s) y a plena calidad en los
+    # candidatos: la mayoría de los fotogramas del rango llegan SIN JPEG
+    # (`b""`). `cv2.imdecode` de un búfer vacío lanza y hacía fallar TODOS los
+    # clips (0 codificados, decenas de fallos): se saltan los que no tienen
+    # imagen en lugar de abortar el clip entero.
     imgs = []
     for _idx, _ts, jpeg in job.frames:
-        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if not jpeg:
+            continue
+        try:
+            img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        except Exception:  # noqa: BLE001 — un frame corrupto no tumba el clip
+            continue
         if img is not None:
             imgs.append(img)
     if not imgs:
