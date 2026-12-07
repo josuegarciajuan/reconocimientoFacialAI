@@ -338,9 +338,12 @@ def test_apply_revierte_propagacion_de_resolucion(tmp_path):
     # El main sí cambia…
     assert t.enc[WIDTH_KEY] == "2688"
     assert t.enc[FPS_KEY] == "10"
-    # …y las otras corrientes vuelven a su valor previo.
-    assert t.enc["table.Encode[0].MainFormat[1].Video.Width"] == "704"
-    assert t.enc["table.Encode[0].MainFormat[1].Video.Height"] == "480"
-    assert t.enc["table.Encode[0].SnapFormat[0].Video.Width"] == "1920"
+    # …la resolución se propaga a las demás corrientes (el firmware la comparte
+    # y revertirla devolvería el main a 1080p): se ACEPTA y se informa…
+    assert t.enc["table.Encode[0].MainFormat[1].Video.Width"] == "2688"
+    assert t.enc["table.Encode[0].SnapFormat[0].Video.Width"] == "2688"
+    assert any("SnapFormat" in x for x in res["resolucion_propagada"])
+    # …y los campos independientes (fps/bitrate) de las otras corrientes vuelven.
+    assert t.enc["table.Encode[0].MainFormat[1].Video.FPS"] == "15"
     assert res["verificado"] is True
     assert res["colaterales"] == []
