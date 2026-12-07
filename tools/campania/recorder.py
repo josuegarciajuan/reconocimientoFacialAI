@@ -133,7 +133,10 @@ class CameraSegmentWriter:
         self.source = source
         self.start_ts = _now()
         self.avi, self.json = segment_paths(cfg.spool_dir, camera_id, self.start_ts)
-        self._tmp = self.avi + ".part"
+        # OJO: OpenCV elige el contenedor por la extensión. `.part` no la tiene y
+        # VideoWriter no abre (bug del primer smoke). `.part.avi` escribe un AVI
+        # válido que `list_segments` ignora por no ser un segmento final.
+        self._tmp = self.avi + ".part.avi"
         self._writer = None
         self._frames: list[float] = []
         self._width = 0

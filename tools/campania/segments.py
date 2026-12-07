@@ -112,7 +112,7 @@ def list_segments(root: str, camera_id: str | None = None) -> list[dict]:
             continue
         cam = os.path.basename(d)
         for name in sorted(os.listdir(d)):
-            if not name.endswith(".avi"):
+            if not name.endswith(".avi") or ".part.avi" in name:
                 continue
             base = os.path.join(d, name[:-4])
             avi = base + ".avi"

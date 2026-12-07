@@ -47,8 +47,8 @@ def test_list_segments_solo_completos(tmp_path):
         fh.write(b"x")
     segs = list_segments(root)
     assert [(s["camera_id"]) for s in segs] == ["15"]
-    # .part.avi nunca es segmento
-    part = os.path.join(root, "15", utc_stamp(3000.0) + ".avi.part")
+    # .part.avi nunca es segmento (escritura en curso)
+    part = os.path.join(root, "15", utc_stamp(3000.0) + ".avi.part.avi")
     with open(part, "wb") as fh:
         fh.write(b"x")
     assert len(list_segments(root)) == 1
