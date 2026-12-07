@@ -545,6 +545,8 @@ class StreamRunner:
                 int(s.get("rejected_outside_segment", 0)) for s in detalle.values()),
             "rejected_short_track": sum(
                 int(s.get("rejected_short_track", 0)) for s in detalle.values()),
+            "rejected_static": sum(
+                int(s.get("rejected_static", 0)) for s in detalle.values()),
             "rejected_dedup": sum(
                 int(s.get("rejected_dedup", 0)) for s in detalle.values()),
             "cameras": detalle,
