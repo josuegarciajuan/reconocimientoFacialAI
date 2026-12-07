@@ -357,6 +357,8 @@ class InferenceWorker:
         facezones_save=None,
         max_frame_age_s: float = 30.0,
         latency_window: int = 256,
+        candidates_path=None,
+        profile_ms=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -418,6 +420,8 @@ class InferenceWorker:
         # bloqueado" de "saturación recuperable".
         self.heartbeat_ts = float(self.clock())
         self.loops = 0
+        # Ruta del JSON de candidatos sin identidad (persistencia entre reinicios).
+        self.candidates_path = candidates_path
 
         # F2 (spec 34): zonas de caras autocalibradas. `facezones_for(cam)` y
         # `facezones_save(cam, modelo)` los inyecta el runner (almacén en disco).
@@ -442,8 +446,15 @@ class InferenceWorker:
         self.low_calls = 0
         self.high_calls = 0
         self.escalated = 0
+        # A1 (spec 34): escalados resueltos sobre el recorte de la cara (sin
+        # pasada 1280 del frame completo).
+        self.crop_escalations = 0
         self.low_negatives = 0
         self._negativas: dict[str, int] = {}
+        # A3 (spec 34): perfilado por etapa. Sin `RF_PROFILE` no se mide nada.
+        self.profile_enabled = bool(getattr(cfg, "profile_enabled", False))
+        self._prof: dict[str, tuple[float, int]] = {}
+        self._prof_lock = threading.Lock()
         # Admisión a galería (medición).
         self.admitted = 0
         self.admission_skipped = 0
@@ -583,7 +594,9 @@ class InferenceWorker:
             frame = self.buffer_for(candidate)
             if frame is None:
                 return 0
+            t_decode = self._prof_t0()
             img = self.decode(frame.jpeg)
+            self._prof_t1("decode", t_decode)
             if img is None:
                 return 0
             with self.usar_camara(candidate.camera_id):
@@ -682,29 +695,61 @@ class InferenceWorker:
         return faces
 
     def _two_stage(self, img, camera_id: str) -> list:
-        """Pasada 640 y, solo si hace falta (cara pequeña/score bajo o cada N
-        negativos), pasada 1280. Es la lógica previa, reutilizada para el frame
-        completo y para el recorte ampliado de la zona."""
+        """Pasada 640 y, solo si hace falta, segunda pasada sobre el RECORTE.
+
+        Una cara que necesita escalado (lado < `escalate_face_side` o
+        `det_score` < `escalate_score`) ya NO se re-analiza el frame completo a
+        1280: se recorta a su alrededor, se amplía hasta que la cara mida
+        ~`escalate_target_side` px y se analiza a 640 (A1, spec 34). Coste
+        medido: 2 pasadas de ~460 ms ≈ 920 ms frente a 460 + 1573 ms con el
+        frame completo a 1280 → ~640 ms menos por escalado.
+
+        La calidad del embedding también mejora: el detector ve la cara a
+        ~190 px (640 / 3.4) en vez de ~18 px, y ArcFace la alinea sobre más
+        píxeles reales (menos interpolación, menos ruido de compresión).
+
+        Sin caras, el escalado cada N negativas sigue usando el frame completo.
+        Si el recorte no es viable (bbox degenerado) se cae a `analyze_high`
+        exactamente como antes (red de seguridad).
+        """
+        t_low = self._prof_t0()
         low = list(self.analyze_low(img) or [])
+        self._prof_t1("detect_low", t_low)
         self.low_calls += 1
 
         if low:
             self._negativas[camera_id] = 0
-            needs_high = False
-            for f in low:
-                bbox = getattr(f, "bbox", (0, 0, 0, 0))
-                side = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]))
-                score = float(getattr(f, "det_score", 1.0) or 0.0)
-                if side < self.escalate_face_side or score < self.escalate_score:
-                    needs_high = True
-                    break
-            if needs_high:
-                self.high_calls += 1
-                self.escalated += 1
-                high = list(self.analyze_high(img) or [])
-                if high:
-                    return high
-            return low
+            pendientes = [f for f in low if self._needs_escalate(f)]
+            if not pendientes:
+                return low
+
+            self.escalated += 1
+            cfg = self.cfg
+            margin = float(getattr(cfg, "escalate_margin", 1.2) or 0.0)
+            target = float(getattr(cfg, "escalate_target_side", 112.0) or 112.0)
+            max_crop = float(getattr(cfg, "escalate_max_crop", 640) or 640.0)
+
+            extra = []
+            for f in pendientes:
+                t_esc = self._prof_t0()
+                mapped = self._escalate_face_crop(
+                    img, f, margin=margin, target=target, max_crop=max_crop)
+                self._prof_t1("detect_escalado", t_esc)
+                if mapped is None:
+                    # Red de seguridad: comportamiento previo (frame completo).
+                    self.high_calls += 1
+                    t_high = self._prof_t0()
+                    high = list(self.analyze_high(img) or [])
+                    self._prof_t1("detect_escalado", t_high)
+                    if high:
+                        return high
+                    return low
+                self.crop_escalations += 1
+                extra.extend(mapped)
+            # Fusiona la pasada baja con lo aportado por cada recorte. Antes el
+            # resultado de `analyze_high` SUSTITUÍA a `low`: las demás caras del
+            # frame se perdían. La fusión conserva todas y deduplica.
+            return self._merge_faces(low, extra)
 
         self.low_negatives += 1
         n = self._negativas.get(camera_id, 0) + 1
@@ -715,6 +760,137 @@ class InferenceWorker:
             return list(self.analyze_high(img) or [])
         self._negativas[camera_id] = n
         return []
+
+    def _needs_escalate(self, face) -> bool:
+        """¿La cara necesita la segunda pasada (pequeña o de score bajo)?"""
+        try:
+            bbox = getattr(face, "bbox", (0, 0, 0, 0))
+            side = max(abs(float(bbox[2]) - float(bbox[0])),
+                       abs(float(bbox[3]) - float(bbox[1])))
+        except (TypeError, ValueError, IndexError):
+            return False
+        score = float(getattr(face, "det_score", 1.0) or 0.0)
+        return side < self.escalate_face_side or score < self.escalate_score
+
+    def _escalate_face_crop(self, img, face, *, margin: float,
+                            target: float, max_crop: float):
+        """Analiza el RECORTE ampliado de `face` y lo mapea a `img`.
+
+        Devuelve la lista de caras en coordenadas de `img` (``bbox``/``kps``/
+        ``landmarks`` deshecha la ampliación; ``embedding`` intacto) o ``None``
+        si el recorte no es viable y procede caer a `analyze_high`.
+
+        Geometría: bbox expandido ``margin`` relativo por lado (1.2 → 3.4x el
+        tamaño de la cara), recortado a los límites del frame; el factor de
+        escala lleva el lado de la cara a ``target`` px, topado para que el
+        lado mayor del recorte no pase de ``max_crop`` (coste acotado).
+        """
+        try:
+            h, w = img.shape[:2]
+            x1, y1, x2, y2 = (float(v) for v in face.bbox)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if h <= 0 or w <= 0:
+            return None
+        bw, bh = abs(x2 - x1), abs(y2 - y1)
+        side = max(bw, bh)
+        if side < 2.0 or bw <= 0.0 or bh <= 0.0:
+            return None
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        half_w = (bw / 2.0) * (1.0 + 2.0 * margin)
+        half_h = (bh / 2.0) * (1.0 + 2.0 * margin)
+        rx1 = max(0, min(w - 1, int(round(cx - half_w))))
+        ry1 = max(0, min(h - 1, int(round(cy - half_h))))
+        rx2 = max(0, min(w, int(round(cx + half_w))))
+        ry2 = max(0, min(h, int(round(cy + half_h))))
+        cw, ch = rx2 - rx1, ry2 - ry1
+        if cw < 8 or ch < 8:
+            return None
+        # Escala para que la cara mida ~target dentro del recorte; el tope de
+        # lado mayor evita pagar resizes/ memoria de recortes enormes.
+        factor = target / side
+        cap = max_crop / float(max(cw, ch))
+        if cap > 0.0:
+            factor = min(factor, cap)
+        if not (factor > 0.0) or factor != factor:  # NaN o no positivo
+            return None
+
+        crop = img[ry1:ry2, rx1:rx2]
+        if abs(factor - 1.0) > 1e-3:
+            import cv2
+
+            interp = cv2.INTER_AREA if factor < 1.0 else cv2.INTER_LINEAR
+            crop_in = cv2.resize(crop, None, fx=factor, fy=factor,
+                                 interpolation=interp)
+        else:
+            # Vista sin ampliar: contigua para backends que no admiten vistas.
+            crop_in = np.ascontiguousarray(crop)
+
+        faces = list(self.analyze_low(crop_in) or [])
+        self.low_calls += 1
+        return [self._map_face(f, rx1, ry1, factor) for f in faces]
+
+    @staticmethod
+    def _merge_faces(base, extra, min_iou: float = 0.5) -> list:
+        """Fusiona dos listas de caras deduplicando por IoU (coordenadas comunes).
+
+        Para una misma cara se conserva la de MAYOR `det_score` (la del recorte
+        ampliado suele serlo, y su embedding es el de más calidad). Una cara
+        nueva que no solapa con ninguna se añade: nada de la pasada baja se
+        pierde.
+        """
+        out = list(base)
+        for f in extra:
+            fbox = getattr(f, "bbox", None)
+            best_i, best_v = None, 0.0
+            if fbox is not None:
+                for i, g in enumerate(out):
+                    gbox = getattr(g, "bbox", None)
+                    if gbox is None:
+                        continue
+                    v = iou(fbox, gbox)
+                    if v > best_v:
+                        best_v, best_i = v, i
+            if best_i is not None and best_v >= min_iou:
+                fscore = float(getattr(f, "det_score", 0.0) or 0.0)
+                gscore = float(getattr(out[best_i], "det_score", 0.0) or 0.0)
+                if fscore > gscore:
+                    out[best_i] = f
+            else:
+                out.append(f)
+        return out
+
+    # -- perfilado por etapa (A3) ---------------------------------------
+
+    def _prof_t0(self):
+        """Marca de tiempo de la etapa, o None si el perfilado está apagado."""
+        return (time.perf_counter()
+                if getattr(self, "profile_enabled", False) else None)
+
+    def _prof_t1(self, stage: str, t0) -> None:
+        if t0 is None:
+            return
+        lock = getattr(self, "_prof_lock", None)
+        prof = getattr(self, "_prof", None)
+        if lock is None or prof is None:  # objeto construido sin __init__
+            return
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        with lock:
+            total, n = prof.get(stage, (0.0, 0))
+            prof[stage] = (total + dt_ms, n + 1)
+
+    def profile_stats(self) -> dict:
+        """Media móvil simple (acumulada) por etapa y nº de muestras."""
+        if not getattr(self, "profile_enabled", False):
+            return {}
+        lock = getattr(self, "_prof_lock", None)
+        prof = getattr(self, "_prof", None)
+        if lock is None or prof is None:
+            return {}
+        with lock:
+            items = dict(prof)
+        return {str(k): {"mean_ms": round(total / n, 3), "n": int(n)}
+                for k, (total, n) in items.items() if n > 0}
 
     def _detect_in_roi(self, img, cam: str, model, roi):
         """Detecta sobre el recorte NATIVO de zona∩movimiento y MAPEA a nativo.
@@ -983,7 +1159,21 @@ class InferenceWorker:
                 return True
             return bool(max_age_s > 0 and (ts - float(t[3])) <= max_age_s)
 
-        tracks[:] = [t for t in tracks if _alive(t)]
+        # F3 (spec 34): una pista que muere CIERRA su sesión de identidad en el
+        # acto. Antes solo se resolvía al caducar el TTL (120 s) o cuando
+        # llegaba otra cara de la cámara: un pase corto podía quedarse sin
+        # publicar. `close()` devuelve las decisiones, que se publican al
+        # drenar `pending` en el llamador.
+        vivos = [t for t in tracks if _alive(t)]
+        if len(vivos) != len(tracks):
+            muertas = [t for t in tracks if not _alive(t)]
+            tracks[:] = vivos
+            for t in muertas:
+                clave = f"{int(self.local_id)}:{camera_id}:{int(t[0])}"
+                try:
+                    self.identity.close(clave)
+                except Exception:  # noqa: BLE001 — nunca romper la inferencia
+                    pass
 
         def _center(b):
             return ((float(b[0]) + float(b[2])) / 2.0,
@@ -1123,6 +1313,9 @@ class InferenceWorker:
             pass
 
     def _handle(self, candidate, img, face, idx: int) -> None:
+        # A3: "embed" cubre la preparación de la observación (embedding ya
+        # calculado por el detector + calidad/nitidez/pose de la cara).
+        t_embed = self._prof_t0()
         embedding = getattr(face, "embedding", None)
         if embedding is None:
             return
@@ -1160,6 +1353,7 @@ class InferenceWorker:
                 yaw_90=self.cfg.yaw_90, pitch_frontal=self.cfg.pitch_frontal)
         except Exception:  # noqa: BLE001
             pose_label = None
+        self._prof_t1("embed", t_embed)
 
         ts = float(candidate.frame_ts or self.clock())
         obs = Observation(
@@ -1198,9 +1392,11 @@ class InferenceWorker:
             t0 = time.time()
             tid = self._track_for(camera_id, bbox, frame_idx, ts)
             session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
+            t_decide = self._prof_t0()
             decision = self.identity.decide(
                 obs, local_id=int(candidate.local_id),
                 camera_id=camera_id, session_key=session_key)
+            self._prof_t1("decide", t_decide)
             self.lock_wait_s += time.time() - t0
 
             # C3 (2026-12-04): perfil/oblicua -> escalera (torso/atributos/
@@ -1243,7 +1439,9 @@ class InferenceWorker:
                 return
 
             # Publicar la evidencia (un único camino para match y provisional).
+            t_encode = self._prof_t0()
             crop = self.encode(self._display_crop(img, face, bbox))
+            self._prof_t1("encode", t_encode)
             self._apply_decision(decision, {
                 "crop": crop, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
@@ -1351,6 +1549,7 @@ class InferenceWorker:
 
         foto_id = uuid.uuid4().hex[:10]
         status = "error"
+        t_pub = self._prof_t0()
         if self.sink is not None:
             status = self.sink.apply({
                 "key": rep_key,
@@ -1374,6 +1573,7 @@ class InferenceWorker:
                 "foto_id": foto_id,
                 "profile_only": bool(ctx.get("profile_only")),
             })
+        self._prof_t1("publish", t_pub)
         if status != "applied":
             if decision.action == PROVISIONAL and ctx.get("session_key"):
                 try:
@@ -1412,6 +1612,7 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             sil = None
         bootstrap = decision.action == PROVISIONAL and not ctx.get("profile_only")
+        t_adm = self._prof_t0()
         for cand in cands:
             obs_c = Observation(
                 embedding=cand.embedding, sharpness=float(cand.sharpness),
@@ -1429,6 +1630,7 @@ class InferenceWorker:
                 frontal=frontal, sil=sil,
                 score=adm_score,
             )
+        self._prof_t1("admit", t_adm)
         self._admit_torso(person, ctx.get("torso"),
                           frontal=(decision.action in (MATCH, REINFORCE)))
 
@@ -1550,7 +1752,14 @@ class InferenceWorker:
     # -- bucle ----------------------------------------------------------
 
     def run(self, stop) -> None:
+        self._ensure_runtime_attrs()
         self.heartbeat_ts = float(self.clock())
+        # F3: latido periódico de la identidad. Sin esto, una sesión en una
+        # cámara tranquila no caducaba nunca (solo `decide()` llamaba a
+        # `_expire`) y su pase se quedaba sin publicar.
+        tick_s = float(getattr(self.cfg, "identity_tick_s", 15.0) or 0.0)
+        persist_s = float(getattr(self.cfg, "identity_candidates_persist_s", 60.0) or 0.0)
+        last_tick = last_persist = time.time()
         while not stop.is_set():
             try:
                 n = self.process_once()
@@ -1558,11 +1767,24 @@ class InferenceWorker:
                 self.errors += 1
                 n = 0
             self.loops += 1
+            now = time.time()
+            if tick_s > 0 and (now - last_tick) >= tick_s:
+                last_tick = now
+                try:
+                    if self.identity.tick(local_id=self.local_id):
+                        self._drain_pending()
+                except Exception:  # noqa: BLE001
+                    pass
+            if persist_s > 0 and (now - last_persist) >= persist_s:
+                last_persist = now
+                self._persist_candidates()
             # Latido también en reposo: distingue "sin trabajo" de "bloqueado".
             self.heartbeat_ts = float(self.clock())
             if n == 0:
                 time.sleep(self.idle_sleep)
         self.heartbeat_ts = float(self.clock())
+        # Parada ordenada: nada acumulado se pierde.
+        self.shutdown()
 
     def health(self) -> dict:
         """Estado del pool para el health: latido e inferencias recientes."""
@@ -1575,6 +1797,49 @@ class InferenceWorker:
             "out_of_order": int(self.out_of_order),
             "publish_skipped_stale": int(self.publish_skipped_stale),
         }
+
+    def shutdown(self) -> None:
+        """Vuelca sesiones abiertas y candidatos antes de terminar el proceso."""
+        try:
+            self.identity.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        self._drain_pending()
+        self._persist_candidates()
+
+    def _persist_candidates(self) -> None:
+        """Guarda los candidatos en disco (sobreviven a un reinicio)."""
+        path = getattr(self, "candidates_path", None)
+        if not path:
+            return
+        try:
+            import json
+            import os
+
+            data = self.identity.candidates_to_dict()
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 — la persistencia nunca rompe el flujo
+            pass
+
+    def load_candidates(self) -> int:
+        """Carga los candidatos persistidos por una ejecución anterior."""
+        path = getattr(self, "candidates_path", None)
+        if not path:
+            return 0
+        try:
+            import json
+            import os
+
+            if not os.path.isfile(path):
+                return 0
+            with open(path, encoding="utf-8") as fh:
+                return int(self.identity.load_candidates(json.load(fh)))
+        except Exception:  # noqa: BLE001
+            return 0
 
     def stats(self) -> dict:
         self._ensure_runtime_attrs()
@@ -1597,7 +1862,10 @@ class InferenceWorker:
             "low_calls": self.low_calls,
             "high_calls": self.high_calls,
             "escalated": self.escalated,
+            "crop_escalations": int(getattr(self, "crop_escalations", 0)),
             "low_negatives": self.low_negatives,
+            # A3 (spec 34): medias por etapa; {} si RF_PROFILE está apagado.
+            "profile_ms": self.profile_stats(),
             # F2: nº de detecciones en ROI y si la zona de cada cámara está lista.
             "detect_roi": int(self.detect_roi),
             "zones_ready": {
