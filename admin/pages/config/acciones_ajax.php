@@ -538,7 +538,9 @@ switch ($_GET["a"]) {
      *   a=27 GET  -> cancela el trabajo en curso
      * ===================================================================== */
 
-    case "23": { // maqueta 3D del local
+    case "23": {
+        if (empty($_SESSION["user"])) { http_response_code(403); echo json_encode(["ok" => false, "error" => "Sesión no válida."]); break; }
+ // maqueta 3D del local
         header("Content-Type: application/json; charset=utf-8");
         header("Cache-Control: no-store");
         $local3d = (int)($_SESSION["local_id"] ?? 0);
@@ -558,7 +560,9 @@ switch ($_GET["a"]) {
         break;
     }
 
-    case "24": { // generar maqueta en segundo plano
+    case "24": {
+        if (empty($_SESSION["user"])) { http_response_code(403); echo json_encode(["ok" => false, "error" => "Sesión no válida."]); break; }
+ // generar maqueta en segundo plano
         header("Content-Type: application/json; charset=utf-8");
         $local3d = (int)($_SESSION["local_id"] ?? 0);
         $body = json_decode((string)file_get_contents("php://input"), true);
@@ -574,7 +578,9 @@ switch ($_GET["a"]) {
         break;
     }
 
-    case "25": { // estado del trabajo
+    case "25": {
+        if (empty($_SESSION["user"])) { http_response_code(403); echo json_encode(["ok" => false, "error" => "Sesión no válida."]); break; }
+ // estado del trabajo
         header("Content-Type: application/json; charset=utf-8");
         header("Cache-Control: no-store");
         $local3d = (int)($_SESSION["local_id"] ?? 0);
@@ -590,7 +596,9 @@ switch ($_GET["a"]) {
         break;
     }
 
-    case "26": { // guardar maqueta editada a mano
+    case "26": {
+        if (empty($_SESSION["user"])) { http_response_code(403); echo json_encode(["ok" => false, "error" => "Sesión no válida."]); break; }
+ // guardar maqueta editada a mano
         header("Content-Type: application/json; charset=utf-8");
         $local3d = (int)($_SESSION["local_id"] ?? 0);
         $body = json_decode((string)file_get_contents("php://input"), true);
@@ -612,7 +620,9 @@ switch ($_GET["a"]) {
         break;
     }
 
-    case "27": { // cancelar generación
+    case "27": {
+        if (empty($_SESSION["user"])) { http_response_code(403); echo json_encode(["ok" => false, "error" => "Sesión no válida."]); break; }
+ // cancelar generación
         header("Content-Type: application/json; charset=utf-8");
         $local3d = (int)($_SESSION["local_id"] ?? 0);
         $st = plano3d_estado_leer($local3d);
