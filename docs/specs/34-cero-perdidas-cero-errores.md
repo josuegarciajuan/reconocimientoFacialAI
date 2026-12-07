@@ -98,6 +98,45 @@ Ajustes de cámara objetivo (aplicar con `camaras_dahua.py`, con backup y piloto
 Motivo: 25→10 fps decodifica un 60 % menos (libera CPU) y con 2,7× más bitrate cada
 fotograma sale ~6× más nítido. Las caras de 4 MP son 1,4× más grandes de lado.
 
+#### Resultado medido en producción (2026-12-07, tras desplegar F1)
+
+Cámaras aplicadas con `tools/camaras_dahua.py` (backup en
+`motor/backups/camaras/`, la 14 no expone API CGI):
+
+| Cámaras | Antes | Después |
+|---|---|---|
+| 15-18, 20, 21, 24 (2 MP) | 1080p, 25 fps, 1536 kbps, GOP 50 | 1080p, **10 fps, 4096 kbps, GOP 20** |
+| 19, 22, 23 (4 MP) | 1080p, 25 fps, 1536 kbps | **2688x1520, 10 fps, 6144 kbps, GOP 20** |
+
+Notas del firmware (aprendidas al aplicarlo):
+- La **resolución es compartida** por main, substreams y `SnapFormat`: cambiarla
+  en el main la propaga a todas y revertir la copia devuelve el main a 1080p.
+  La herramienta la acepta e informa; solo revierte FPS/BitRate/GOP colaterales.
+- Algunos modelos devuelven HTTP 400 en `setConfig` de corrientes extra: no
+  impide aplicar el main (la herramienta lo tolera).
+- El panel sigue generando snapshots correctamente (33-51 KB por cámara).
+
+Efecto en el pipeline (`rf-stream`, ~2,5 min tras reiniciar):
+
+| Métrica | Antes | Después |
+|---|---|---|
+| Errores decodificador (6 h) | 638 RTP + 611 `ref POC` | ~14 RTP + 9 `ref POC` en 12 min (casi todos al reconectar) |
+| PSI CPU `mail` (avg10) | 86 % | ~70 % |
+| Frames procesados por cámara | ~3,8/s (UDP, con frames corruptos) | 1,3-4,6/s (TCP, último fotograma, sin corrupción) |
+| Caras detectadas / frames procesados | 163 / 190 | 62 / 70 (con caras de más calidad) |
+| **Match sobre caras detectadas** | **21 / 163 (13 %)** | **32 / 62 (52 %)** |
+| Cola de inferencia (más antigua) | 117 s | 78 s |
+| `small_face` en descartes | 57 de 88 | 11 de 26 |
+
+La tasa de reconocimiento se multiplicó por 4 con menos CPU: las caras llegan
+nítidas y del tamaño correcto. **Nuevo cuello**: la capacidad de inferencia
+(~0,5-0,9 frames/s con 11 cámaras) frente a ~5,5 candidatos/s que producen los
+eventos; el broker llega a 150 y empieza a descartar mejoras. Es lo que atacan
+F2 (detección en ROI nativo) y F3 (menos candidatos por evento, decisión por
+pase). Además, en `mail` hay procesos ajenos al proyecto
+(`/app/pipeline_dist/image_worker.py`, SuperServer) que consumieron hasta 4
+núcleos durante la medición.
+
 ### F2 — Zona de caras autocalibrada + detección a resolución nativa (planificado)
 `motor/core/face_zones.py`: mapa de calor por cámara → 1-3 zonas (98 % de detecciones) +
 mapa de tamaño por banda vertical → factor de ampliación `clamp(64/lado, 1, 2.5)`.
