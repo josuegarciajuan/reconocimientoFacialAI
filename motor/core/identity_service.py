@@ -53,6 +53,8 @@ ACTIONS = (MATCH, PROVISIONAL, REINFORCE, DEFER, DISCARD)
 R_LOW_SHARPNESS = "low_sharpness"
 R_SMALL_FACE = "small_face"
 R_LOW_DET_SCORE = "low_det_score"
+# Embedding "vacío": nuca, coronilla, oclusión u OSD (docs/specs/33).
+R_LOW_FACENESS = "low_faceness"
 R_NO_EVIDENCE = "no_evidence"
 R_EXPIRED = "expired"
 # Cara demasiado pequeña para hacer match, pero ya existe un match seguro:
@@ -140,6 +142,9 @@ class Observation:
     # para poder PUBLICAR al resolver una sesión tardía: ninguna cara
     # utilizable se pierde por caducar la pista.
     crop: object = None
+    # Norma del embedding sin normalizar (docs/specs/33). None = desconocida
+    # (llamadores antiguos): la puerta de faceness no se aplica.
+    emb_norm: float | None = None
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
@@ -517,6 +522,17 @@ class AutonomousIdentityService:
             return R_SMALL_FACE
         if float(obs.det_score) < float(cfg.identity_min_det_score):
             return R_LOW_DET_SCORE
+        # Faceness: una nuca/coronilla/cara tapada pasa det_score pero produce
+        # un embedding sin identidad que agrupa a personas distintas entre sí.
+        min_norm = float(getattr(cfg, "identity_min_emb_norm", 0.0) or 0.0)
+        norm = getattr(obs, "emb_norm", None)
+        if min_norm > 0 and norm is not None:
+            try:
+                norm_f = float(norm)
+            except (TypeError, ValueError):
+                norm_f = None
+            if norm_f is not None and norm_f == norm_f and norm_f < min_norm:
+                return R_LOW_FACENESS
         return None
 
     # -- decisión -------------------------------------------------------
