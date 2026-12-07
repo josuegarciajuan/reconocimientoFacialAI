@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
@@ -287,17 +288,47 @@ def main() -> int:
 
         usar_vlm = (not args.sin_vlm) and bool(plano_img)
         desc_croquis = ""
-        if usar_vlm:
+
+        # Caché de la descripción del croquis: el VLM local es lento (minutos por
+        # imagen), así que solo se recalcula si el plano cambia.
+        desc_cache = args.out + ".desc.txt"
+        plano_hash = ""
+        if plano_img:
+            plano_hash = hashlib.sha1(plano_img.encode("utf-8")).hexdigest()
+        if plano_hash and os.path.isfile(desc_cache):
+            try:
+                lineas = open(desc_cache, encoding="utf-8").read().split("\n", 1)
+                if lineas and lineas[0].strip() == plano_hash and len(lineas) > 1:
+                    desc_croquis = lineas[1].strip()
+            except Exception:
+                desc_croquis = ""
+
+        if usar_vlm and not desc_croquis:
             est.paso("croquis", 10, "Analizando el croquis con el modelo de visión…")
             try:
                 desc_croquis = chat(args.base, args.vlm, PROMPT_CROQUIS, [plano_img],
                                     timeout=VLM_TIMEOUT, num_predict=700)
+                if plano_hash and desc_croquis:
+                    try:
+                        with open(desc_cache, "w", encoding="utf-8") as fh:
+                            fh.write(plano_hash + "\n" + desc_croquis)
+                    except Exception:
+                        pass
             except Exception as exc:  # pragma: no cover
                 desc_croquis = ""
                 est.data["mensaje"] = "Aviso: el modelo de visión falló (%s)." % exc
 
-        # Descripción de lo que ve cada cámara.
+        # Descripción de lo que ve cada cámara (cacheada por id + mtime).
         vistas: Dict[int, str] = {}
+        vistas_cache_path = args.out + ".vistas.json"
+        vistas_cache: Dict[str, str] = {}
+        if os.path.isfile(vistas_cache_path):
+            try:
+                muestra = json.load(open(vistas_cache_path, encoding="utf-8"))
+                if isinstance(muestra, dict):
+                    vistas_cache = {str(k): str(v) for k, v in muestra.items()}
+            except Exception:
+                vistas_cache = {}
         if (not args.sin_snapshots) and args.snapshots_dir and os.path.isdir(args.snapshots_dir) and usar_vlm:
             total = max(1, len(cams))
             for i, c in enumerate(cams):
@@ -307,12 +338,23 @@ def main() -> int:
                 jpg = os.path.join(args.snapshots_dir, str(cid) + ".jpg")
                 if not os.path.isfile(jpg) or os.path.getsize(jpg) < 1024:
                     continue
+                clave = "%d:%d" % (cid, int(os.path.getmtime(jpg)))
+                if clave in vistas_cache and vistas_cache[clave]:
+                    vistas[cid] = vistas_cache[clave]
+                    continue
                 est.paso("camaras", 15 + int(30 * i / total),
                          "Leyendo la cámara %s (%d/%d)…" % (c.get("nombre") or cid, i + 1, total))
                 try:
                     vistas[cid] = chat(args.base, args.vlm, PROMPT_VISTA,
                                        [_b64(jpg, SNAP_MAX)], timeout=VLM_TIMEOUT,
                                        num_predict=80).strip().replace("\n", " ")
+                    if vistas[cid]:
+                        vistas_cache[clave] = vistas[cid]
+                        try:
+                            json.dump(vistas_cache, open(vistas_cache_path, "w", encoding="utf-8"),
+                                      ensure_ascii=False, indent=1)
+                        except Exception:
+                            pass
                 except Exception:
                     vistas[cid] = ""
 
