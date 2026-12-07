@@ -192,25 +192,18 @@ class ClipWriter:
         folder = _os.path.splitext(out)[0]
         _os.makedirs(folder, exist_ok=True)
         paths: list[str] = []
-        try:
-            import cv2
-            import numpy as np
-        except Exception:  # noqa: BLE001 — sin cv2 no hay volcado, no rompe el clip
-            return paths
-        params = [cv2.IMWRITE_JPEG_QUALITY, self.frames_quality]
+        # Los fotogramas del búfer YA son JPEG: se escriben tal cual. Re-codificar
+        # (imdecode+imencode) 12 fotogramas de 1080p/4MP por clip costaba más CPU
+        # que la propia inferencia y competía con ella (medido 2026-12-07).
         for i in idxs:
             frame_idx, ts, jpeg = job.frames[i]
-            img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-            if img is None:
+            if not jpeg:
                 continue
             name = f"{int(frame_idx):06d}_{int(float(ts) * 1000)}.jpg"
             path = _os.path.join(folder, name)
-            ok, buf = cv2.imencode(".jpg", img, params)
-            if not ok:
-                continue
             try:
                 with open(path, "wb") as fh:
-                    fh.write(buf.tobytes())
+                    fh.write(jpeg)
             except OSError:
                 continue
             paths.append(path)
