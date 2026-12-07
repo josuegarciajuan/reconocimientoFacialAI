@@ -275,8 +275,8 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
 <script type="importmap">
 {
   "imports": {
-    "three": "./files/vendor/three/three.module.js",
-    "three/addons/": "./files/vendor/three/addons/"
+    "three": "./files/three/three.module.js",
+    "three/addons/": "./files/three/addons/"
   }
 }
 </script>
