@@ -327,10 +327,24 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                  or age >= cfg.pending_hard_deadline_s)
         if not ready:
             continue
+        others = [p for p in store.persons() if p != cod]
+        if not others:
+            # Sin nadie con quien comparar no se consume un intento ni se
+            # confirma: una provisional aislada debe esperar a que exista
+            # galería. Antes, 4 ejecuciones del bucle la "confirmaban" sin
+            # haberla comparado con nadie.
+            continue
         # intento de fusión (solo contra personas NO pendientes; si no queda
-        # otra, permite pendiente-pendiente, destino = la más antigua)
+        # otra, se compara también con las pendientes: dos copias recién
+        # nacidas del mismo individuo DEBEN poder fusionarse).
         other_pending = {c for c in pending_cods if c != cod}
-        cand = choose_merge_candidate(store, cfg, cod, exclude=other_pending, blocked=blocked)
+        cand = choose_merge_candidate(store, cfg, cod, exclude=other_pending,
+                                      blocked=blocked)
+        cand_pending = False
+        if cand is None and other_pending:
+            cand = choose_merge_candidate(store, cfg, cod, exclude=set(),
+                                          blocked=blocked)
+            cand_pending = cand is not None
         if cand is None:
             e["attempts"] = attempts + 1
             # Confirmación por TIEMPO: una provisional sin pareja segura no debe
@@ -347,6 +361,14 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             continue
         # --- fusión (con snapshot del store para reversibilidad) ---
         dst = cand
+        if cand_pending:
+            # Pendiente↔pendiente: el destino es el canónico (más encodings,
+            # luego más antiguo). Si `cod` es el canónico, se absorbe la otra
+            # copia y `cod` sigue en la cola; si no, `cod` desaparece.
+            from motor.core.matching import canonical_member  # noqa: E402
+            canon = canonical_member(store, [cod, cand]) or cand
+            if canon != cod:
+                dst = canon
         from motor.core.backup import new_backup_dir  # noqa: E402
         out_dir = new_backup_dir(ruta, "consolidar")
         store.save_snapshot_bytes(os.path.join(out_dir, "face_enc_v2.bak"))
@@ -371,7 +393,7 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         p = store.person(cod)
         age = now - float(e.get("ts", now))
         attempts = int(e.get("attempts", 0))
-        if p is None or e.get("confirmed") or attempts > cfg.pending_max_attempts or age >= cfg.pending_hard_deadline_s:
+        if p is None or e.get("confirmed") or attempts > cfg.pending_max_attempts:
             continue
         remaining.append(e)
     _write_queue(ruta, local_id, remaining)

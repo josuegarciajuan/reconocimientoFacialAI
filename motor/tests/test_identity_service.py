@@ -190,17 +190,27 @@ def test_close_promotes_ready_session():
 
 
 def test_close_resolves_instead_of_discarding():
-    """2026-12-04: cerrar una sesión ya no descarta la cara. Se resuelve por
-    centroide (match) o nace la provisional de la pista (late_new): el pase se
-    publica. Antes se perdía el 70 % de los pases."""
+    """2026-12-07: cerrar una sesión sin match ya NO crea persona.
+
+    La evidencia queda como candidato (`late_birth_suppressed`); nacerá una
+    única vez si la persona reaparece. El comportamiento antiguo (alta al
+    cerrar) se conserva con `identity_late_birth_policy="always"`.
+    """
     svc = _service()
     svc.decide(_obs(_unit(1, 0, 0), sharpness=26.0), local_id=1, camera_id="17")
     out = svc.close("1:17")
-    assert len(out) == 1
-    assert out[0].action == PROVISIONAL
-    assert out[0].reason == "late_new"
+    assert out == []
+    assert svc.stats()["provisional_created"] == 0
+    assert svc.stats()["late_birth_suppressed"] == 1
+    assert svc.stats()["candidates_active"] == 1
+
+
+def test_close_con_politica_always_mantiene_el_alta_antigua():
+    svc = _service(cfg=_cfg(identity_late_birth_policy="always"))
+    svc.decide(_obs(_unit(1, 0, 0), sharpness=26.0), local_id=1, camera_id="17")
+    out = svc.close("1:17")
+    assert len(out) == 1 and out[0].reason == "late_new"
     assert svc.stats()["late_resolved"] == 1
-    assert svc.stats()["discarded"] == 0
 
 
 def test_close_promotes_excellent_single():
@@ -212,7 +222,10 @@ def test_close_promotes_excellent_single():
 
 
 def test_expired_session_is_resolved_not_lost():
-    """Una sesión que caduca se resuelve y queda en `pending` para publicar."""
+    """Una sesión que caduca ya no se tira: queda como candidato (2026-12-07).
+
+    No se publica una persona por una observación aislada; la evidencia se
+    conserva para confirmar cuando reaparezca."""
     clock = Clock()
     svc = _service(clock=clock)
     svc.decide(_obs(_unit(1, 0, 0), sharpness=30.0, ts=1000.0),
@@ -220,8 +233,9 @@ def test_expired_session_is_resolved_not_lost():
     clock.advance(500)
     svc.decide(_obs(_unit(0, 1, 0), ts=clock.t), local_id=1, camera_id="17")
     st = svc.stats()
-    assert st["late_resolved"] == 1
-    assert st["pending_publications"] == 1
+    assert st["late_birth_suppressed"] == 1
+    assert st["candidates_active"] == 1
+    assert st["pending_publications"] == 0
     assert st["discard_reasons"].get("expired") is None
     assert st["sessions_active"] == 1
 

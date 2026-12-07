@@ -636,6 +636,22 @@ class Config:
     # y las galerías se quedaban en 1 encoding, multiplicando duplicados.
     identity_max_pitch: float = 45.0          # RF_IDENTITY_MAX_PITCH
 
+    # --- nacimiento con evidencia y candidatos (2026-12-07) ---
+    # Medido en producción: 239 de 277 altas eran `late_new` (una observación
+    # aislada que caducaba) y 114 de 145 galerías quedaban con 1 encoding.
+    # Una cara no reconocida ya no crea persona: se guarda como CANDIDATO y
+    # solo nace cuando reaparece (otra observación/pista/evento coherente).
+    # `always` recupera el comportamiento anterior (una caducidad = alta).
+    identity_late_birth_policy: str = "confirmed"   # RF_IDENTITY_LATE_BIRTH_POLICY
+    identity_candidate_cos: float = 0.45      # RF_IDENTITY_CANDIDATE_COS
+    identity_candidate_min_obs: int = 2       # RF_IDENTITY_CANDIDATE_MIN_OBS
+    identity_candidate_min_span_s: float = 1.0  # RF_IDENTITY_CANDIDATE_MIN_SPAN_S
+    identity_candidate_ttl_s: float = 900.0   # RF_IDENTITY_CANDIDATE_TTL_S
+    identity_candidate_max: int = 256         # RF_IDENTITY_CANDIDATE_MAX
+    # Admisión de matches verificados por memoria de cámara / refuerzo de
+    # sesión: la evidencia es la coherencia con la referencia, no `score=0`.
+    identity_evidence_admission: bool = True  # RF_IDENTITY_EVIDENCE_ADMISSION
+
     # --- cascada en el stream (2026-12-04) ---
     # Con RF_STREAM_MODE=authority decide AutonomousIdentityService. Hasta ahora
     # solo usaba la cara: torso/atributos/silueta/VLM/OpenAI estaban activos en
@@ -1010,6 +1026,24 @@ class Config:
             ruta, "RF_IDENTITY_MATCH_MAX_YAW", cfg.identity_match_max_yaw)
         cfg.identity_max_pitch = get_float(
             ruta, "RF_IDENTITY_MAX_PITCH", cfg.identity_max_pitch)
+        # Nacimiento con evidencia y candidatos (2026-12-07).
+        late_policy = get(
+            ruta, "RF_IDENTITY_LATE_BIRTH_POLICY",
+            cfg.identity_late_birth_policy).strip().lower()
+        cfg.identity_late_birth_policy = (
+            late_policy if late_policy in ("confirmed", "always") else "confirmed")
+        cfg.identity_candidate_cos = get_float(
+            ruta, "RF_IDENTITY_CANDIDATE_COS", cfg.identity_candidate_cos)
+        cfg.identity_candidate_min_obs = get_int(
+            ruta, "RF_IDENTITY_CANDIDATE_MIN_OBS", cfg.identity_candidate_min_obs)
+        cfg.identity_candidate_min_span_s = get_float(
+            ruta, "RF_IDENTITY_CANDIDATE_MIN_SPAN_S", cfg.identity_candidate_min_span_s)
+        cfg.identity_candidate_ttl_s = get_float(
+            ruta, "RF_IDENTITY_CANDIDATE_TTL_S", cfg.identity_candidate_ttl_s)
+        cfg.identity_candidate_max = get_int(
+            ruta, "RF_IDENTITY_CANDIDATE_MAX", cfg.identity_candidate_max)
+        cfg.identity_evidence_admission = get_bool(
+            ruta, "RF_IDENTITY_EVIDENCE_ADMISSION", cfg.identity_evidence_admission)
         # Cascada en el stream (2026-12-04).
         cfg.stream_cascade = get_bool(
             ruta, "RF_STREAM_CASCADE", cfg.stream_cascade)
