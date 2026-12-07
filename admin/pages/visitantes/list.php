@@ -42,7 +42,7 @@ $js_quote = function ($s) {
 ?>
 
 <div class="intro-y flex flex-col sm:flex-row items-center mt-8">
-    <h2 class="text-lg font-medium mr-auto">Listado Visitantes</h2>
+    <h2 class="text-lg font-medium mr-auto"><?= rf_term_html("nav-visitantes"); ?></h2>
     <div class="filter-bar mt-4 sm:mt-0">
 
         <span class="filter-item">

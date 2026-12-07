@@ -45,51 +45,9 @@
         <li>
             <a href="?page=camaras" class="menu menu--featured menu<?php if(isset($_GET["page"]) and $_GET["page"]=="camaras"){ echo "--active"; } ?>">
 
-                <div class="menu__icon">
-                    <svg class="sauron-eye sauron-eye--menu" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
-                        <defs>
-                            <radialGradient id="sauron-iris-drawer" cx="50%" cy="38%" r="75%">
-                                <stop offset="0%" stop-color="#ffd9a0"/>
-                                <stop offset="45%" stop-color="#ff5a1f"/>
-                                <stop offset="100%" stop-color="#8c1f00"/>
-                            </radialGradient>
-                        </defs>
-                        <!-- anillo exterior orco -->
-                        <circle cx="24" cy="24" r="22" fill="none" stroke="rgba(201,162,39,0.6)" stroke-width="1.6"/>
-                        <!-- contorno superior (ceño de Sauron) -->
-                        <path d="M9 16 C 14 10, 20 7.5, 24 7.5 C 28 7.5, 34 10, 39 16" fill="none" stroke="rgba(255,90,31,0.8)" stroke-width="1.8" stroke-linecap="round"/>
-                        <!-- forma del ojo (rendija) -->
-                        <path d="M4.5 24 C 8 16.5, 15 12.5, 24 12.5 C 33 12.5, 40 16.5, 43.5 24 C 40 31.5, 33 35.5, 24 35.5 C 15 35.5, 8 31.5, 4.5 24 Z" fill="rgba(255,90,31,0.12)" stroke="#ff5a1f" stroke-width="1.4"/>
-                        <!-- iris -->
-                        <ellipse class="sauron-eye__iris" cx="24" cy="24" rx="11.5" ry="8.5" fill="url(#sauron-iris-drawer)"/>
-                        <!-- pupila vertical (se mueve con el cursor) -->
-                        <path class="sauron-eye__pupil" d="M24 16.5 C 26.6 16.5 27.4 22 27.4 24 C 27.4 26 26.6 31.5 24 31.5 C 21.4 31.5 20.6 26 20.6 24 C 20.6 22 21.4 16.5 24 16.5 Z" fill="#0d0503"/>
-                        <!-- brillo -->
-                        <circle class="sauron-eye__shine" cx="27.4" cy="20.5" r="1.5" fill="rgba(255,235,205,0.95)"/>
-                    </svg>
-                    <!-- Marca profesional: diafragma/apertura -->
-                    <svg class="rf-menu-aperture" viewBox="0 0 48 48" aria-hidden="true" focusable="false" fill="none" stroke="currentColor">
-                        <circle cx="24" cy="24" r="21" stroke-width="2"/>
-                        <circle cx="24" cy="24" r="8" stroke-width="1.4" opacity=".7"/>
-                        <path d="M32 24 L45 24" stroke-width="1.6" stroke-linecap="round"/>
-                        <path d="M28 30.93 L34.5 42.19" stroke-width="1.6" stroke-linecap="round"/>
-                        <path d="M20 30.93 L13.5 42.19" stroke-width="1.6" stroke-linecap="round"/>
-                        <path d="M16 24 L3 24" stroke-width="1.6" stroke-linecap="round"/>
-                        <path d="M20 17.07 L13.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
-                        <path d="M28 17.07 L34.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
-                    </svg>
-                </div>
+                <div class="menu__icon menu__emoji">📡</div>
 
                 <div class="menu__title"> <?= rf_term_html("nav-camaras"); ?> <span class="live-dot live-dot--menu" aria-hidden="true"></span></div>
-            </a>
-        </li>
-
-        <li>
-            <a href="?page=config" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="config"){ echo "--active"; } ?>">
-
-                <div class="menu__icon menu__emoji">⚒️</div>
-
-                <div class="menu__title"> <?= rf_term_html("nav-config"); ?> </div>
             </a>
         </li>
 
@@ -99,22 +57,6 @@
             <a href="?page=accesos" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="accesos"){ echo "--active"; } ?>">
                 <div class="menu__icon menu__emoji">⚔️</div>
                 <div class="menu__title"> <?= rf_term_html("nav-accesos"); ?> </div>
-            </a>
-        </li>
-
-        <li>
-            <a href="?page=visitantes" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="visitantes"){ echo "--active"; } ?>">
-
-                <div class="menu__icon menu__emoji">👹</div>
-                
-                <div class="menu__title"> <?= rf_term_html("nav-visitantes"); ?> </div>
-            </a>
-        </li>
-
-        <li>
-            <a href="?page=rutas" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="rutas"){ echo "--active"; } ?>">
-                <div class="menu__icon menu__emoji">🗺️</div>
-                <div class="menu__title"> <?= rf_term_html("nav-rutas"); ?> </div>
             </a>
         </li>
 
@@ -136,7 +78,39 @@
             </a>
         </li>
 
+        <li>
+            <a href="?page=visitantes" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="visitantes"){ echo "--active"; } ?>">
+
+                <div class="menu__icon menu__emoji">👹</div>
+
+                <div class="menu__title"> <?= rf_term_html("nav-visitantes"); ?> </div>
+            </a>
+        </li>
+
+        <li>
+            <a href="?page=rutas" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="rutas"){ echo "--active"; } ?>">
+                <div class="menu__icon menu__emoji">🗺️</div>
+                <div class="menu__title"> <?= rf_term_html("nav-rutas"); ?> </div>
+            </a>
+        </li>
+
         <li class="panel-drawer__sep" aria-hidden="true"></li>
+
+        <li>
+            <a href="?page=alarmas" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="alarmas"){ echo "--active"; } ?>">
+                <div class="menu__icon menu__emoji">🚨</div>
+                <div class="menu__title"> <?= rf_term_html("nav-alarmas"); ?> </div>
+            </a>
+        </li>
+
+        <li>
+            <a href="?page=config" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="config"){ echo "--active"; } ?>">
+
+                <div class="menu__icon menu__emoji">⚒️</div>
+
+                <div class="menu__title"> <?= rf_term_html("nav-config"); ?> </div>
+            </a>
+        </li>
 
         <li>
             <a href="?page=ayuda" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="ayuda"){ echo "--active"; } ?>">

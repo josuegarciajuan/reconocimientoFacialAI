@@ -41,7 +41,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
 ?>
 
 <div class="intro-y flex flex-col sm:flex-row items-center mt-8">
-    <h2 class="text-lg font-medium mr-auto">Listado Cruces Lineas</h2>
+    <h2 class="text-lg font-medium mr-auto"><?= rf_term_html("nav-lineas"); ?></h2>
     <div class="filter-bar mt-4 sm:mt-0">
         <div class="filter-item">
             <label for="camara">Cámara</label>

@@ -89,9 +89,9 @@ if ($sub === "editar") {
                 <tr class="<?= $par; ?>">
                     <td class="text-center border-b">
                         <div class="flex sm:justify-center">
-                            <div class="intro-x w-10 h-10 image-fit">
-                                <img alt="" class="rounded-full" src="<?= htmlspecialchars($l["url_logo"]); ?>">
-                            </div>
+                            <span class="rf-local-logo">
+                                <img alt="Logo de <?= htmlspecialchars($l["nombre"]); ?>" src="<?= htmlspecialchars($l["url_logo"]); ?>" onerror="this.style.display='none'">
+                            </span>
                         </div>
                     </td>
                     <td class="border-b" align="center"><?= htmlspecialchars($l["nombre"]); ?></td>

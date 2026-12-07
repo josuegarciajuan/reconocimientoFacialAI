@@ -1819,9 +1819,10 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                     <a class="ring-hub__nav-link" href="?page=dash"><span aria-hidden="true">👁️</span> <?= rf_term_html("nav-torre"); ?></a>
                     <a class="ring-hub__nav-link ring-hub__nav-link--featured" href="?page=camaras"><span aria-hidden="true">📡</span> <?= rf_term_html("nav-camaras"); ?></a>
                     <a class="ring-hub__nav-link" href="?page=accesos"><span aria-hidden="true">⚔️</span> <?= rf_term_html("nav-accesos"); ?></a>
+                    <a class="ring-hub__nav-link" href="?page=lineas"><span aria-hidden="true">📐</span> <?= rf_term_html("nav-lineas"); ?></a>
                     <a class="ring-hub__nav-link" href="?page=visitantes"><span aria-hidden="true">👹</span> <?= rf_term_html("nav-visitantes"); ?></a>
                     <a class="ring-hub__nav-link" href="?page=rutas"><span aria-hidden="true">🗺️</span> <?= rf_term_html("nav-rutas"); ?></a>
-                    <a class="ring-hub__nav-link" href="?page=lineas"><span aria-hidden="true">📐</span> <?= rf_term_html("nav-lineas"); ?></a>
+                    <a class="ring-hub__nav-link" href="?page=alarmas"><span aria-hidden="true">🚨</span> <?= rf_term_html("nav-alarmas"); ?></a>
                     <a class="ring-hub__nav-link" href="?page=config"><span aria-hidden="true">⚒️</span> <?= rf_term_html("nav-config"); ?></a>
                     <a class="ring-hub__nav-link" href="?page=ayuda"><span aria-hidden="true">📜</span> <?= rf_term_html("nav-ayuda"); ?></a>
                     <?php if (defined("RF_INSTANCE") && RF_INSTANCE === "ojos"): ?>
