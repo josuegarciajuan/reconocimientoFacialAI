@@ -1,6 +1,13 @@
 # 36 — Duplicados por corte de pista: continuidad espaciotemporal y evidencia de pases
 
-Estado: implementado 2026-12-07 (fusión por continuidad **activa**; runner-up en sombra)
+Estado: implementado y desplegado 2026-12-07 (fusión por continuidad **activa**;
+escalera de nacimiento en sombra y runner-up apagado hasta medir).
+
+Despliegue del 2026-12-07 (producción `mail`): el barrido fusionó solo el
+duplicado de Paco (`LbFW40…` → `01rbA8…`, `merge_continuity`, con snapshot) a
+los 30 s del arranque; las fichas de Cristóbal (`LUdjuk…` y `DGGuMi…`) se
+fusionaron en `saHayD…` con `op="merge_manual"` tras confirmarlo el usuario.
+Resultado: 8 fichas → 6 en la misma jornada.
 Ámbito: `motor/core/continuity.py` (nuevo), `motor/core/identity_evidence.py`
 (nuevo), `motor/core/config.py`, `motor/core/identity_service.py`,
 `motor/core/stream_cascade.py`, `motor/stream_inference_worker.py`,
