@@ -534,6 +534,10 @@ class FrameCandidate:
     priority: int = int(CandidatePriority.NEW_EVENT)
     keep_evidence: bool = False
     reasons: tuple[str, ...] = ()
+    # BBox normalizado (x1, y1, x2, y2) del movimiento del fotograma, o None.
+    # El detector de caras lo usa para recortar a resolución nativa solo la
+    # zona donde hay movimiento (spec 34, F2). Compatible con dicts antiguos.
+    roi: tuple[float, float, float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -549,10 +553,19 @@ class FrameCandidate:
             "priority": self.priority,
             "keep_evidence": self.keep_evidence,
             "reasons": list(self.reasons),
+            "roi": list(self.roi) if self.roi is not None else None,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "FrameCandidate":
+        roi = d.get("roi")
+        if roi is not None:
+            try:
+                roi = tuple(float(v) for v in roi)
+                if len(roi) != 4:
+                    roi = None
+            except (TypeError, ValueError):
+                roi = None
         return cls(
             candidate_id=str(d["candidate_id"]),
             event_id=str(d["event_id"]),
@@ -566,6 +579,7 @@ class FrameCandidate:
             priority=int(d.get("priority", int(CandidatePriority.NEW_EVENT))),
             keep_evidence=bool(d.get("keep_evidence", False)),
             reasons=tuple(str(r) for r in (d.get("reasons") or ())),
+            roi=roi,
         )
 
 

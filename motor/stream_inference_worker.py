@@ -82,6 +82,51 @@ def _emb_norm(face) -> float | None:
     return v if v == v else None
 
 
+def _clamp01(v: float) -> float:
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+
+
+def _expand_norm(roi, margin: float = 0.25):
+    """Expande un bbox normalizado un `margin` relativo de su ancho/alto."""
+    x1, y1, x2, y2 = (float(v) for v in roi)
+    w = max(0.0, x2 - x1)
+    h = max(0.0, y2 - y1)
+    px, py = margin * w, margin * h
+    return (_clamp01(x1 - px), _clamp01(y1 - py),
+            _clamp01(x2 + px), _clamp01(y2 + py))
+
+
+def _intersect_norm(a, b):
+    x1 = max(float(a[0]), float(b[0]))
+    y1 = max(float(a[1]), float(b[1]))
+    x2 = min(float(a[2]), float(b[2]))
+    y2 = min(float(a[3]), float(b[3]))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _area_norm(box) -> float:
+    if box is None:
+        return 0.0
+    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
+
+
+def _replace_face(face, **changes):
+    """`dataclasses.replace` tolerante: solo pasa campos que el objeto tiene."""
+    try:
+        names = {f.name for f in dataclasses.fields(face)}
+    except TypeError:
+        return face
+    allowed = {k: v for k, v in changes.items() if k in names}
+    if not allowed:
+        return face
+    try:
+        return dataclasses.replace(face, **allowed)
+    except Exception:  # noqa: BLE001 — un fake/objeto raro nunca debe romper
+        return face
+
+
 def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
                  bootstrap: bool = False, secure: bool = False,
                  session_verified: bool = False) -> tuple[bool, str]:
@@ -305,6 +350,8 @@ class InferenceWorker:
         idle_sleep: float = 0.05,
         on_face_found=None,
         cfg_for=None,
+        facezones_for=None,
+        facezones_save=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -348,6 +395,18 @@ class InferenceWorker:
         self.clock = clock
         self.idle_sleep = float(idle_sleep)
         self.on_face_found = on_face_found
+
+        # F2 (spec 34): zonas de caras autocalibradas. `facezones_for(cam)` y
+        # `facezones_save(cam, modelo)` los inyecta el runner (almacén en disco).
+        self.facezones_for = facezones_for
+        self.facezones_save = facezones_save
+        self._zones_models: dict[str, object] = {}
+        self._zones_lock = threading.RLock()
+        self._zones_pending: dict[str, int] = {}
+        self._zones_last_save: dict[str, float] = {}
+        self.detect_roi = 0
+        self._detect_roi_by_cam: dict[str, int] = {}
+        self._detect_calls: dict[str, int] = {}
 
         self.processed = 0
         self.faces = 0
@@ -437,7 +496,8 @@ class InferenceWorker:
             if img is None:
                 return 0
             with self.usar_camara(candidate.camera_id):
-                faces = self._detect(img, candidate.camera_id)
+                faces = self._detect(img, candidate.camera_id,
+                                     roi=getattr(candidate, "roi", None))
                 if faces and self.on_face_found is not None:
                     try:
                         self.on_face_found(candidate.camera_id, candidate.event_id)
@@ -458,8 +518,47 @@ class InferenceWorker:
             self.processed += 1
         return len(faces)
 
-    def _detect(self, img, camera_id: str) -> list:
-        """Detección en dos etapas: 640 siempre; 1280 solo si hace falta."""
+    def _detect(self, img, camera_id: str, roi=None) -> list:
+        """Detección en dos etapas sobre el frame completo (comportamiento
+        actual) o, si la cámara tiene zona aprendida ``ready``, sobre un recorte
+        NATIVO de la zona (con ampliación) para ver caras pequeñas.
+
+        ``roi`` es el bbox normalizado de movimiento del frame (opcional); se
+        usa para limitar la zona y para no quedarse ciego cuando el movimiento
+        cae fuera de las zonas aprendidas. Sin zonas listas el resultado es
+        EXACTAMENTE el de antes (frame completo 640/1280).
+        """
+        cam = str(camera_id)
+        n = self._detect_calls.get(cam, 0) + 1
+        self._detect_calls[cam] = n
+
+        cfg = self.cfg
+        enabled = bool(getattr(cfg, "facezone_enabled", True))
+        model = self._zones_model(cam) if enabled else None
+        ready = bool(model is not None and getattr(model, "ready", False))
+        explore_every = int(getattr(cfg, "facezone_explore_every", 10) or 0)
+        explore = bool(ready and explore_every > 0 and (n % explore_every == 0))
+
+        if enabled and ready and not explore:
+            in_roi = self._detect_in_roi(img, cam, model, roi)
+            if in_roi is not None:
+                faces = in_roi
+                self._register_zones(model, faces, img, cam)
+                self.detect_roi += 1
+                self._detect_roi_by_cam[cam] = self._detect_roi_by_cam.get(cam, 0) + 1
+                return faces
+
+        # Frame completo (exploración, sin zonas listas o movimiento fuera de
+        # las zonas). Las caras también alimentan el mapa de calor.
+        faces = self._two_stage(img, cam)
+        if model is not None:
+            self._register_zones(model, faces, img, cam)
+        return faces
+
+    def _two_stage(self, img, camera_id: str) -> list:
+        """Pasada 640 y, solo si hace falta (cara pequeña/score bajo o cada N
+        negativos), pasada 1280. Es la lógica previa, reutilizada para el frame
+        completo y para el recorte ampliado de la zona."""
         low = list(self.analyze_low(img) or [])
         self.low_calls += 1
 
@@ -490,6 +589,246 @@ class InferenceWorker:
             return list(self.analyze_high(img) or [])
         self._negativas[camera_id] = n
         return []
+
+    def _detect_in_roi(self, img, cam: str, model, roi):
+        """Detecta sobre el recorte NATIVO de zona∩movimiento y MAPEA a nativo.
+
+        Devuelve la lista de caras con ``bbox``/``kps``/``landmarks`` en
+        coordenadas del frame nativo, o ``None`` si debe caerse al frame
+        completo (sin zonas, caja degenerada o movimiento fuera de las zonas).
+
+        Coste típico: 1 recorte pequeño + 1 resize (si amplía) + 1 pasada 640,
+        MÁS BARATO que el frame completo. La ampliación está topada a ~1280 px
+        de lado mayor para no encarecer la detección.
+        """
+        try:
+            h, w = img.shape[:2]
+        except (AttributeError, ValueError):
+            return None
+        if h <= 0 or w <= 0:
+            return None
+
+        zonas = list(model.zones() or [])
+        if not zonas:
+            return None
+
+        if roi is not None:
+            try:
+                exp = _expand_norm(roi, 0.25)
+            except (TypeError, ValueError, IndexError):
+                exp = None
+            if exp is not None:
+                area_exp = _area_norm(exp)
+                best = None
+                for z in zonas:
+                    inter = _intersect_norm(z, exp)
+                    if inter is None:
+                        continue
+                    a = _area_norm(inter)
+                    zarea = _area_norm(z)
+                    # Fracción sobre el MENOR de los dos: cubre tanto "la
+                    # persona (movimiento) es más grande que la zona" como
+                    # "la zona es grande y el movimiento la ocupa en parte".
+                    denom = max(1e-9, min(area_exp, zarea))
+                    score = a / denom
+                    if best is None or score > best[0]:
+                        best = (score, inter)
+                # El movimiento debe caer MAYORITARIAMENTE dentro de alguna
+                # zona; si no, se vuelve al frame completo (no perder caras
+                # que aparezcan fuera de lo aprendido).
+                if best is None or best[0] < 0.5:
+                    return None
+                caja = best[1]
+            else:
+                caja = max(zonas, key=_area_norm)
+        else:
+            caja = max(zonas, key=_area_norm)
+
+        x1 = int(round(max(0.0, min(1.0, float(caja[0]))) * w))
+        y1 = int(round(max(0.0, min(1.0, float(caja[1]))) * h))
+        x2 = int(round(max(0.0, min(1.0, float(caja[2]))) * w))
+        y2 = int(round(max(0.0, min(1.0, float(caja[3]))) * h))
+        x1, y1 = max(0, min(w, x1)), max(0, min(h, y1))
+        x2, y2 = max(0, min(w, x2)), max(0, min(h, y2))
+        if (x2 - x1) < 8 or (y2 - y1) < 8:
+            return None
+
+        crop = img[y1:y2, x1:x2]
+        crop_w, crop_h = x2 - x1, y2 - y1
+
+        objetivo = float(getattr(self.cfg, "facezone_target_side_px", 64.0))
+        up_max = float(getattr(self.cfg, "facezone_upscale_max", 2.5))
+        med_px = model.median_side_px(caja, float(w))
+        if med_px and med_px > 0.0:
+            factor = min(max(objetivo / med_px, 1.0), max(1.0, up_max))
+        else:
+            factor = 1.0
+        # Tope de coste: el recorte ampliado no pasa de ~1280 px de lado mayor.
+        limit = 1280.0 / max(crop_w, crop_h) if max(crop_w, crop_h) > 0 else 1.0
+        factor = min(factor, max(1.0, limit))
+
+        if factor > 1.001:
+            import cv2
+
+            crop_in = cv2.resize(crop, None, fx=factor, fy=factor,
+                                 interpolation=cv2.INTER_LINEAR)
+        else:
+            # Vista sin ampliar: se hace contigua porque algunos backends de
+            # OpenCV/onnxruntime no aceptan recortes no contiguos.
+            crop_in = np.ascontiguousarray(crop)
+
+        faces = self._two_stage(crop_in, cam)
+        return [self._map_face(f, x1, y1, factor) for f in faces]
+
+    @staticmethod
+    def _map_face(face, ox: int, oy: int, factor: float):
+        """Mapea una cara del recorte ampliado a coordenadas NATIVAS.
+
+        ``bbox``/``kps``/``landmarks`` estaban en píxeles del recorte (ya
+        ampliado): se deshace la ampliación (``/factor``) y se suma el offset
+        del recorte. El ``embedding`` se conserva TAL CUAL: se calculó sobre el
+        recorte ampliado, que tiene más píxeles reales por cara.
+        """
+        if not factor or factor <= 0:
+            factor = 1.0
+
+        def mx(v):
+            return float(ox) + float(v) / factor
+
+        def my(v):
+            return float(oy) + float(v) / factor
+
+        bbox = getattr(face, "bbox", None)
+        changes = {}
+        if bbox is not None:
+            try:
+                changes["bbox"] = (int(round(mx(bbox[0]))), int(round(my(bbox[1]))),
+                                   int(round(mx(bbox[2]))), int(round(my(bbox[3]))))
+            except (TypeError, ValueError, IndexError):
+                pass
+        for name in ("kps", "landmarks"):
+            arr = getattr(face, name, None)
+            if arr is None:
+                continue
+            try:
+                pts = np.asarray(arr, dtype=np.float32).reshape(-1, 2).copy()
+                pts[:, 0] = pts[:, 0] / factor + float(ox)
+                pts[:, 1] = pts[:, 1] / factor + float(oy)
+                changes[name] = pts
+            except (TypeError, ValueError):
+                continue
+        return _replace_face(face, **changes)
+
+    def _zones_model(self, cam: str):
+        """Modelo de zonas de la cámara (cacheado), o None si no hay almacén."""
+        if self.facezones_for is None:
+            return None
+        model = self._zones_models.get(cam)
+        if model is not None:
+            return model
+        try:
+            model = self.facezones_for(cam)
+        except Exception:  # noqa: BLE001 — nunca romper la inferencia
+            model = None
+        if model is not None:
+            self._zones_models[cam] = model
+            self._apply_zone_params(model)
+        return model
+
+    def _apply_zone_params(self, model) -> None:
+        """Umbrales de zonas desde la config efectiva de la cámara."""
+        cfg = self.cfg
+        try:
+            model.min_faces = int(getattr(cfg, "facezone_min_faces", 50) or 50)
+            model.min_hours = int(getattr(cfg, "facezone_min_hours", 3) or 3)
+            model.max_zonas = int(getattr(cfg, "facezone_max_zonas", 3) or 3)
+            model.upscale_max = max(
+                1.0, float(getattr(cfg, "facezone_upscale_max", 2.5) or 2.5))
+            model.target_side_px = max(
+                1.0, float(getattr(cfg, "facezone_target_side_px", 64.0) or 64.0))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _register_zones(self, model, faces, img, cam: str) -> None:
+        """Registra las caras (coordenadas nativas) y guarda de forma incremental.
+
+        Se guarda cada 25 caras o 60 s por cámara. Todo bajo un lock: el modelo
+        no es thread-safe y hay varios hilos de inferencia por proceso.
+        """
+        if model is None:
+            return
+        try:
+            h, w = img.shape[:2]
+        except (AttributeError, ValueError):
+            return
+        if h <= 0 or w <= 0:
+            return
+        self._apply_zone_params(model)
+        try:
+            hora = int(time.localtime(float(self.clock())).tm_hour)
+        except (TypeError, ValueError, OSError):
+            hora = None
+        added = 0
+        with self._zones_lock:
+            try:
+                model.frame_w = int(w)
+                model.frame_h = int(h)
+            except Exception:  # noqa: BLE001
+                pass
+            for f in faces or []:
+                bbox = getattr(f, "bbox", None)
+                if bbox is None:
+                    continue
+                try:
+                    x1, y1, x2, y2 = (float(v) for v in bbox)
+                except (TypeError, ValueError):
+                    continue
+                side = max(abs(x2 - x1), abs(y2 - y1))
+                if side <= 0:
+                    continue
+                model.add_face(((x1 + x2) / 2.0) / w, ((y1 + y2) / 2.0) / h,
+                               side / w, hora=hora)
+                added += 1
+            if added:
+                self._zones_pending[cam] = self._zones_pending.get(cam, 0) + added
+                now = float(self.clock())
+                if cam not in self._zones_last_save:
+                    # Ventana de guardado desde la PRIMERA cara de la cámara.
+                    self._zones_last_save[cam] = now
+                last = float(self._zones_last_save.get(cam, 0.0) or 0.0)
+                if (self._zones_pending[cam] >= 25
+                        or (last > 0.0 and (now - last) >= 60.0)):
+                    self._save_zones(cam, model, now)
+
+    def _save_zones(self, cam: str, model, now: float | None = None) -> None:
+        if self.facezones_save is None:
+            return
+        try:
+            self.facezones_save(cam, model)
+            self._zones_pending[cam] = 0
+            self._zones_last_save[cam] = (float(self.clock()) if now is None
+                                          else float(now))
+        except Exception:  # noqa: BLE001 — el guardado nunca rompe el flujo
+            pass
+
+    def facezones_status(self) -> dict:
+        """Estado por cámara de las zonas (ready, n_faces, zonas, detect_roi)."""
+        out: dict[str, dict] = {}
+        for cam, model in list(self._zones_models.items()):
+            try:
+                # Bajo el lock: otro hilo de inferencia puede estar mutando el
+                # modelo (dicts internos) y una lectura sin lock podría verlos
+                # a medio actualizar.
+                with self._zones_lock:
+                    out[str(cam)] = {
+                        "ready": bool(model.ready),
+                        "n_faces": int(model.n_faces),
+                        "zonas": [list(z) for z in model.zones()],
+                        "detect_roi": int(self._detect_roi_by_cam.get(cam, 0)),
+                    }
+            except Exception:  # noqa: BLE001
+                continue
+        return out
 
     def _track_for(self, camera_id: str, bbox, frame_idx: int,
                    ts: float | None = None) -> int:
@@ -1019,6 +1358,12 @@ class InferenceWorker:
             "high_calls": self.high_calls,
             "escalated": self.escalated,
             "low_negatives": self.low_negatives,
+            # F2: nº de detecciones en ROI y si la zona de cada cámara está lista.
+            "detect_roi": int(self.detect_roi),
+            "zones_ready": {
+                str(cam): bool(getattr(m, "ready", False))
+                for cam, m in list(self._zones_models.items())
+            },
             "admitted": self.admitted,
             "admission_skipped": self.admission_skipped,
             "admission_reasons": dict(self.admission_reasons),

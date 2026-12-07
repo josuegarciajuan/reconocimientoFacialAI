@@ -217,3 +217,43 @@ def test_multicontorno_suma_dispara():
     assert ok_max_filtra, "sin multicontorno el contorno mayor no debería disparar"
     assert ok_sum_detecta, "la suma de contornos debería disparar el movimiento"
 
+
+# ----------------------------------- BBox de movimiento (spec 34, F2)
+
+def _rect_en(x, y, w=320, h=240, size=60):
+    f = np.zeros((h, w, 3), dtype=np.uint8)
+    cv2.rectangle(f, (x, y), (x + size, y + size), (255, 255, 255), -1)
+    return f
+
+
+def test_last_bbox_norm_sin_movimiento_es_none():
+    det = MotionDetector(MotionConfig(blur=5, dilate=1, threshold=20, dontCare=50))
+    det.process(_base())                  # primer frame: inicializa prevFrame
+    motion, _ = det.process(_base())      # idéntico -> sin contornos
+    assert motion == 0
+    assert det.last_bbox_norm is None
+
+
+def test_last_bbox_norm_en_la_esquina_del_movimiento():
+    det = MotionDetector(MotionConfig(blur=5, dilate=1, threshold=20, dontCare=50))
+    det.process(_base())                  # inicializa
+    motion, _ = det.process(_rect_en(10, 10))
+    assert motion == 1
+    x1, y1, x2, y2 = det.last_bbox_norm
+    # El rectángulo está arriba a la izquierda: la caja debe quedar ahí.
+    assert x1 < 0.20 and y1 < 0.20
+    assert 0.15 < x2 < 0.45 and 0.15 < y2 < 0.45
+    assert all(0.0 <= v <= 1.0 for v in det.last_bbox_norm)
+
+
+def test_last_bbox_norm_union_de_contornos():
+    det = MotionDetector(MotionConfig(blur=5, dilate=1, threshold=20, dontCare=50))
+    det.process(_base())
+    f = _base()
+    cv2.rectangle(f, (10, 10), (70, 70), (255, 255, 255), -1)
+    cv2.rectangle(f, (240, 160), (300, 220), (255, 255, 255), -1)
+    det.process(f)
+    x1, y1, x2, y2 = det.last_bbox_norm
+    assert x1 < 0.10 and y1 < 0.10          # incluye el de arriba-izquierda
+    assert x2 > 0.75 and y2 > 0.65          # y el de abajo-derecha
+

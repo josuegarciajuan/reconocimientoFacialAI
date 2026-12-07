@@ -118,22 +118,25 @@ class LatestFrameCapture:
         self._has_new = False
         self._thread: threading.Thread | None = None
 
-        # Entorno FFmpeg: se guarda el valor previo y se fija en cada apertura;
-        # se restaura al cerrar.
-        self._prev_env: str | None = None
+        # Entorno FFmpeg: se fija UNA vez por proceso. Restaurarlo por objeto
+        # (había 11 capturadores en el mismo proceso) creaba carreras: uno
+        # borraba la variable mientras otro abría. El proceso entero usa TCP.
         self._env_restored = False
-        if self._owns_env:
-            self._prev_env = os.environ.get(_ENV_KEY)
 
         if autostart:
             self.start()
 
     def _apply_env(self) -> None:
-        """Fija las opciones de captura de FFmpeg (solo con el opener real)."""
+        """Fija las opciones de captura de FFmpeg (solo con el opener real).
+
+        El valor es el mismo para todo el proceso (TCP + timeout); si ya está
+        puesto no se reescribe.
+        """
         if not self._owns_env:
             return
-        os.environ[_ENV_KEY] = (
-            f"rtsp_transport;{self.rtsp_transport}|timeout;{self.timeout_us}")
+        valor = f"rtsp_transport;{self.rtsp_transport}|timeout;{self.timeout_us}"
+        if os.environ.get(_ENV_KEY) != valor:
+            os.environ[_ENV_KEY] = valor
 
     # -- control del hilo ----------------------------------------------
 
@@ -147,39 +150,52 @@ class LatestFrameCapture:
         self._thread.start()
 
     def stop(self) -> None:
-        """Detiene el hilo, libera la captura y restaura la variable de entorno."""
+        """Detiene el hilo y libera la captura de forma segura.
+
+        Importante: `cv2.VideoCapture` NO se libera desde otro hilo mientras el
+        lector puede estar dentro de `read()` (eso abortaba el proceso con
+        "terminate called without an active exception"). Se espera al hilo su
+        timeout de lectura + margen; si no termina, se deja que el propio hilo
+        libere la captura al salir de su bucle.
+        """
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
         th = self._thread
         if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=5.0)
-        self._release_cap()
+            espera = max(1.0, float(self.read_timeout_ms) / 1000.0) + 2.0
+            th.join(timeout=espera)
+        if th is None or not th.is_alive():
+            self._release_cap()
         self._restore_env()
 
     # Alias semántico: el capturador es "closable".
     close = stop
 
     def _restore_env(self) -> None:
-        if not self._owns_env or self._env_restored:
-            return
-        self._env_restored = True
-        if self._prev_env is None:
-            os.environ.pop(_ENV_KEY, None)
-        else:
-            os.environ[_ENV_KEY] = self._prev_env
+        """No hace nada: la opción de FFmpeg es del proceso, no del objeto.
+
+        Se conserva por compatibilidad con llamadores que la invocan.
+        """
+        return None
 
     # -- bucle interno --------------------------------------------------
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._step()
-            except Exception as exc:  # noqa: BLE001 — nunca matar el hilo
-                self.last_error = sanitize_error(exc, self.url)
-                self._release_cap()
-                self.reconnects += 1
-                self._wait_backoff()
+        try:
+            while not self._stop.is_set():
+                try:
+                    self._step()
+                except Exception as exc:  # noqa: BLE001 — nunca matar el hilo
+                    self.last_error = sanitize_error(exc, self.url)
+                    self._release_cap()
+                    self.reconnects += 1
+                    self._wait_backoff()
+        finally:
+            # La captura se libera SIEMPRE desde el hilo que la usó: hacerlo
+            # desde `stop()` mientras el hilo está en `read()` abortaba el
+            # proceso en OpenCV/FFmpeg.
+            self._release_cap()
 
     def _step(self) -> bool:
         """Ejecuta UN ciclo de lectura. Devuelve True si publicó un fotograma.
