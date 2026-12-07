@@ -130,7 +130,11 @@ def _dim(path: str) -> tuple:
 # ---------------------------------------------------------------------------
 def chat(base: str, model: str, prompt: str, images: Optional[List[str]],
          timeout: int, json_mode: bool = False, num_predict: int = 900,
-         temperature: float = 0.0, num_ctx: int = 8192) -> str:
+         temperature: float = 0.0, num_ctx: int = 8192,
+         provider: str = "ollama", key: str = "", base_openai: str = "") -> str:
+    if provider == "openai":
+        return chat_openai(base_openai or "https://api.openai.com/v1", key, model,
+                           prompt, images, timeout, json_mode, num_predict, temperature)
     payload: Dict[str, Any] = {
         "model": model,
         "stream": False,
@@ -146,6 +150,49 @@ def chat(base: str, model: str, prompt: str, images: Optional[List[str]],
     r.raise_for_status()
     return (r.json().get("message") or {}).get("content", "") or ""
 
+
+
+def _leer_env(ruta: str) -> Dict[str, str]:
+    datos: Dict[str, str] = {}
+    try:
+        for linea in open(ruta, encoding="utf-8", errors="ignore"):
+            linea = linea.strip()
+            if not linea or linea.startswith("#") or "=" not in linea:
+                continue
+            k, v = linea.split("=", 1)
+            datos[k.strip()] = v.strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return datos
+
+
+def _env_proyecto() -> Dict[str, str]:
+    base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    return _leer_env(os.path.join(base, ".env"))
+
+
+def chat_openai(base: str, key: str, model: str, prompt: str,
+                images: Optional[List[str]], timeout: int, json_mode: bool,
+                num_predict: int, temperature: float = 0.0) -> str:
+    """Endpoint compatible con OpenAI (api.openai.com o cualquier pasarela)."""
+    contenido: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for b64 in (images or []):
+        contenido.append({"type": "image_url",
+                          "image_url": {"url": "data:image/jpeg;base64," + b64}})
+    payload: Dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": num_predict,
+        "messages": [{"role": "user", "content": contenido}],
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    r = requests.post(base.rstrip("/") + "/chat/completions",
+                      headers={"Authorization": "Bearer " + key},
+                      json=payload, timeout=timeout)
+    r.raise_for_status()
+    d = r.json()
+    return (d.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
 
 def _json_de(texto: str) -> Optional[dict]:
     """Extrae el primer objeto JSON de una respuesta (a veces viene con texto)."""
@@ -335,11 +382,50 @@ def main() -> int:
     ap.add_argument("--base", default=DEF_BASE)
     ap.add_argument("--vlm", default=DEF_VLM)
     ap.add_argument("--texto-model", default=DEF_TXT)
+    ap.add_argument("--provider", default="auto", choices=["auto", "ollama", "openai"])
+    ap.add_argument("--base-openai", default="")
     ap.add_argument("--sin-vlm", action="store_true")
     ap.add_argument("--sin-snapshots", action="store_true")
     args = ap.parse_args()
 
     est = Estado(args.estado_file or None, os.getpid())
+
+    # Proveedor: si hay clave de OpenAI válida en .env se usa esa vía (mucho más
+    # rápida); si no, el VLM local de Ollama.
+    env = _env_proyecto()
+    clave = env.get("RF_LLM_API_KEY", "").strip()
+    modelo_llm = env.get("RF_LLM_MODEL", "").strip()
+    provider = args.provider
+    if provider == "auto":
+        provider = "openai" if clave else "ollama"
+    if provider == "openai":
+        args.texto_model = modelo_llm or args.texto_model
+        if not args.texto_model.startswith("gpt"):
+            args.vlm = args.vlm  # el modelo de visión lo decide el mismo proveedor
+    base_openai = args.base_openai or env.get("RF_LLM_BASE_URL", "") or "https://api.openai.com/v1"
+
+    estado_prov = {"provider": provider}
+
+    def _chat(model: str, prompt: str, images=(), timeout=600, json_mode=False,
+              num_predict=900, num_ctx=8192) -> str:
+        if estado_prov["provider"] == "openai":
+            vlm = env.get("RF_LLM_VLM_MODEL", "") or modelo_llm or "gpt-4o-mini"
+            try:
+                return chat("", vlm if images else model, prompt, list(images), timeout,
+                            json_mode=json_mode, num_predict=num_predict,
+                            provider="openai", key=clave, base_openai=base_openai)
+            except requests.HTTPError as exc:
+                code = getattr(exc.response, "status_code", 0)
+                if code in (401, 403, 404, 429):
+                    # Clave o modelo no válidos: se sigue con el VLM local.
+                    estado_prov["provider"] = "ollama"
+                    est.data["mensaje"] = ("Aviso: el proveedor LLM remoto rechazó la "
+                                           "petición (%s); usando el VLM local." % code)
+                    est.escribir()
+                else:
+                    raise
+        return chat(args.base, model, prompt, list(images), timeout,
+                    json_mode=json_mode, num_predict=num_predict, num_ctx=num_ctx)
 
     try:
         texto = open(args.texto_file, encoding="utf-8", errors="ignore").read().strip() \
@@ -372,8 +458,8 @@ def main() -> int:
         if usar_vlm and not desc_croquis:
             est.paso("croquis", 10, "Analizando el croquis con el modelo de visión…")
             try:
-                desc_croquis = chat(args.base, args.vlm, PROMPT_CROQUIS, [plano_img],
-                                    timeout=VLM_TIMEOUT, num_predict=600, num_ctx=6144)
+                desc_croquis = _chat(args.vlm, PROMPT_CROQUIS, [plano_img],
+                                     timeout=VLM_TIMEOUT, num_predict=600, num_ctx=6144)
                 if plano_hash and desc_croquis:
                     try:
                         with open(desc_cache, "w", encoding="utf-8") as fh:
@@ -411,9 +497,9 @@ def main() -> int:
                 est.paso("camaras", 15 + int(30 * i / total),
                          "Leyendo la cámara %s (%d/%d)…" % (c.get("nombre") or cid, i + 1, total))
                 try:
-                    vistas[cid] = chat(args.base, args.vlm, PROMPT_VISTA,
-                                       [_b64(jpg, SNAP_MAX)], timeout=VLM_TIMEOUT,
-                                       num_predict=70, num_ctx=4096).strip().replace("\n", " ")
+                    vistas[cid] = _chat(args.vlm, PROMPT_VISTA,
+                                        [_b64(jpg, SNAP_MAX)], timeout=VLM_TIMEOUT,
+                                        num_predict=70, num_ctx=4096).strip().replace("\n", " ")
                     if vistas[cid]:
                         vistas_cache[clave] = vistas[cid]
                         try:
@@ -446,9 +532,9 @@ def main() -> int:
         maqueta = None
         for intento in range(2):
             try:
-                raw = chat(args.base, args.texto_model, prompt, None,
-                           timeout=TXT_TIMEOUT, json_mode=True, num_predict=2400,
-                           num_ctx=8192)
+                raw = _chat(args.texto_model, prompt, None,
+                            timeout=TXT_TIMEOUT, json_mode=True, num_predict=2400,
+                            num_ctx=8192)
                 maqueta = _json_de(raw)
             except Exception as exc:
                 est.data["mensaje"] = "Error del modelo de texto: %s" % exc
@@ -482,7 +568,7 @@ def main() -> int:
             "tipo": "llm",
             "texto": texto[:4000],
             "descripcion": desc_croquis[:4000],
-            "modelo": "%s + %s" % (args.vlm, args.texto_model),
+            "modelo": "%s:%s + %s" % (provider, args.vlm, args.texto_model),
         }
         maqueta["escala_px_m"] = float(maqueta.get("escala_px_m") or 0.0) or 0.0125
 
