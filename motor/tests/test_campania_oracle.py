@@ -1,0 +1,53 @@
+"""Tests del oráculo: criterios de cara utilizable y agrupado en pases."""
+from __future__ import annotations
+
+from tools.campania.oracle import (
+    cara_utilizable,
+    face_side_px,
+    group_pases,
+    motion_energy,
+)
+
+
+def test_face_side_y_cara_utilizable():
+    pequeña = {"bbox": [0, 0, 10, 10], "det_score": 0.9, "faceness": 5.0}
+    grande = {"bbox": [0, 0, 60, 60], "det_score": 0.9, "faceness": 5.0}
+    nuca = {"bbox": [0, 0, 60, 60], "det_score": 0.9, "faceness": 0.5}
+    borrosa = {"bbox": [0, 0, 60, 60], "det_score": 0.2, "faceness": 5.0}
+    kw = dict(min_det=0.5, min_side=24.0, min_faceness=3.0)
+    assert face_side_px(pequeña["bbox"]) == 10
+    assert not cara_utilizable(pequeña, **kw)
+    assert cara_utilizable(grande, **kw)
+    assert not cara_utilizable(nuca, **kw)
+    assert not cara_utilizable(borrosa, **kw)
+
+
+def _det(ts, cx, cy=100, side=60, usable=True):
+    return {"ts": ts, "bbox": [cx - side / 2, cy - side / 2,
+                               cx + side / 2, cy + side / 2],
+            "det_score": 0.9, "side_px": side, "faceness": 5.0,
+            "usable": usable}
+
+
+def test_group_pases_separa_por_iou_y_hueco():
+    # Persona A cruzando x=100→140 y luego un hueco > max_gap, y persona B.
+    dets = [_det(1.0, 100), _det(1.3, 110), _det(1.6, 120),
+            _det(5.0, 300), _det(5.3, 310)]
+    pases = group_pases(dets, iou_min=0.3, max_gap_s=1.5)
+    assert len(pases) == 2
+    assert pases[0]["n_frames"] == 3
+    assert pases[1]["n_frames"] == 2
+    assert all(p["usable"] for p in pases)
+    # Los puntos conservan el tiempo y el centro.
+    assert pases[0]["points"][0][0] == 1.0
+
+
+def test_group_pases_marca_usable_solo_si_alguna_cara_utilizable():
+    dets = [_det(1.0, 100, usable=False), _det(1.3, 105, usable=True)]
+    pases = group_pases(dets)
+    assert pases[0]["usable"] is True
+    assert pases[0]["n_usables"] == 1
+
+
+def test_motion_energy_sin_imagen_es_1():
+    assert motion_energy(None, None) == 1.0

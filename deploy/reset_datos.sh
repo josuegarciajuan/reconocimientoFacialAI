@@ -9,7 +9,8 @@
 # Qué BORRA:
 #   BD (tablas de datos):    personas, estancias, fotos, videos, cruces_lineas,
 #                            fichajes, alarmas, foto_audits, foto_audit_events,
-#                            personas_avatar
+#                            personas_avatar, avistamientos,
+#                            asignaciones_historial, restricciones_identidad
 #   Galería (motor):         motor/bbdd_reconocimiento/*/face_enc_v2
 #   Media / colas (motor):   caras/, videos/, videos_archivo/, feedback/,
 #                            revision/, removidas/, inicial/, alinear_caras/,
@@ -123,7 +124,11 @@ STOP_EXTRA=(rf-reprocesa)
 LIVE_SERVICE=rf-live
 
 # Tablas de DATOS (se vacían) vs CONFIG (se conservan)
-TABLAS_DATOS=(personas estancias fotos videos cruces_lineas fichajes \
+# F4 (2026-12-08): avistamientos y su historial/restricciones son identidad y
+# actividad, no configuración. Si no se truncan, un reset deja pases y
+# asignaciones de la campaña anterior (y puede fallar por claves foráneas).
+TABLAS_DATOS=(asignaciones_historial avistamientos restricciones_identidad \
+              personas estancias fotos videos cruces_lineas fichajes \
               alarmas foto_audits foto_audit_events personas_avatar)
 
 # Directorios de datos del motor que se borran
@@ -206,6 +211,17 @@ RUTAS_BORRAR=(
   "motor/clasificador_daemon"
   "motor/reprocesado"
   "motor/diagnostics"
+  # Ledger de evidencia de identidad por pase (F3, 2026-12). Guarda bbox,
+  # embeddings y pases vistos: es identidad derivada y debe borrarse.
+  "motor/identity_evidence"
+  # Cachés y sandboxes del stream/clasificador (identidad de la captura previa).
+  "motor/quality_probe"
+  "motor/sandbox_stream"
+  "motor/clasificador"
+  "motor/pool_bridge"
+  "motor/procesa_video"
+  "motor/reprocesar"
+  "motor/archiva_video"
   # Ficheros auxiliares por hilo del runtime (gitignored); se recrea vacío.
   "libs/threads_files_aux"
   # Cola de marcadores del detector (markers .mp4.txt/.avi.txt, contadores
@@ -540,6 +556,16 @@ else
        UNION ALL SELECT 'estancias',COUNT(*) FROM ${BD_NAME}.estancias
        UNION ALL SELECT 'cruces_lineas',COUNT(*) FROM ${BD_NAME}.cruces_lineas
      ) t;" 2>/dev/null)
+  # F4: si la BD ya tiene avistamientos, deben quedar a cero. Se comprueba
+  # aparte porque es una tabla que puede no existir en instalaciones viejas.
+  if "${MYSQL[@]}" -N -e "SELECT 1 FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA='${BD_NAME}' AND TABLE_NAME='avistamientos'" \
+        2>/dev/null | grep -q 1; then
+    verificacion+=" avistamientos=$("${MYSQL[@]}" -N -e \
+      "SELECT COUNT(*) FROM ${BD_NAME}.avistamientos" 2>/dev/null || echo NA)"
+    verificacion+=" asignaciones=$("${MYSQL[@]}" -N -e \
+      "SELECT COUNT(*) FROM ${BD_NAME}.asignaciones_historial" 2>/dev/null || echo NA)"
+  fi
   log "  verificación: ${verificacion}"
 fi
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=RF Campaña — ciclo de traída de evidencia (cada 2 min)
+Documentation=docs/specs/38-campania-recall.md
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=120s
+AccuracySec=15s
+# Si el ciclo anterior tarda, no se solapa (el service es oneshot).
+Persistent=false
+
+[Install]
+WantedBy=timers.target
