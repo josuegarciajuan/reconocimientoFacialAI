@@ -30,8 +30,10 @@ if (!defined("RUTA_PYTHON")) {
     exit(0);
 }
 
-$maxAge = (int)(getenv("RF_SNAP_REFRESH_MAX_AGE") ?: 25);
-if ($maxAge < 5) { $maxAge = 25; }
+/* 90 s: un ciclo completo tarda ~30 s con 11 cámaras; así el timer pasa de
+   largo por las cámaras ya frescas en vez de capturarlas en bucle continuo. */
+$maxAge = (int)(getenv("RF_SNAP_REFRESH_MAX_AGE") ?: 90);
+if ($maxAge < 10) { $maxAge = 90; }
 $timeout = (int)(getenv("RF_SNAP_REFRESH_TIMEOUT") ?: 12);
 if ($timeout < 3) { $timeout = 12; }
 
