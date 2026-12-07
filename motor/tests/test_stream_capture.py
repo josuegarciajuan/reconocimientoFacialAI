@@ -231,16 +231,32 @@ def test_runner_status_expone_metricas_de_captura(tmp_path):
     assert runner.capture_tcp is True
 
 
-def test_runner_capture_tcp_se_puede_desactivar(tmp_path):
+def test_runner_capture_tcp_se_puede_desactivar(tmp_path, monkeypatch):
     from motor.stream_runner import CameraSpec, StreamRunner
+    import motor.core.stream_capture as sc
 
+    visto = {}
+
+    class CapFalsa:
+        def __init__(self, url, **kw):
+            visto.update(kw)
+            self.rtsp_transport = kw.get("rtsp_transport")
+            self.n_threads = kw.get("n_threads")
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(sc, "LatestFrameCapture", CapFalsa)
     spec = CameraSpec(local_id=1, camera_id="17", url="rtsp://h/s")
     runner = StreamRunner([spec], mode="shadow", spool_root=str(tmp_path),
                           capture_tcp=False)
     assert runner.capture_tcp is False
     # La fábrica se construye y fija el transporte UDP.
-    factory = runner._make_capture_factory()
-    assert factory is not None
+    factory = runner._make_capture_factory(spec)
+    cap = factory("rtsp://h/s", 1000, 1000)
+    assert cap.rtsp_transport == "udp"
+    assert cap.n_threads == runner.decoder_threads
+    assert visto["startup_delay_s"] >= 0.0
 
 
 # --------------------------------------------------- endurecimiento (2026-12)

@@ -107,3 +107,52 @@ def test_stale_camera_not_penalized_during_warmup():
 def test_none_frame_age_does_not_penalize():
     cams = [_cam("17", None), _cam("24", None)]
     assert evaluate(_status(cameras=cams))["state"] == "ok"
+
+
+# ------------------------------------------------ separación de planos
+
+def test_atraso_de_inferencia_no_recomienda_reiniciar():
+    st = _status(broker={"saturated": False, "oldest_pending_s": 200})
+    out = evaluate(st)
+    assert out["state"] == "critical"          # compatibilidad con el panel
+    assert out["pipeline_state"] == "critical"
+    assert out["capture_state"] == "ok"
+    assert out["restart_recommended"] is False
+
+
+def test_una_camara_estancada_no_recomienda_reiniciar():
+    cams = [_cam("17", 5.0), _cam("24", 45.0)]
+    out = evaluate(_status(cameras=cams))
+    assert out["state"] == "degraded"
+    assert out["capture_state"] == "degraded"
+    assert out["restart_recommended"] is False
+
+
+def test_todas_estancadas_recomienda_reiniciar():
+    cams = [_cam("17", 70.0), _cam("24", 90.0)]
+    out = evaluate(_status(cameras=cams))
+    assert out["restart_recommended"] is True
+
+
+def test_spool_critico_recomienda_reiniciar():
+    out = evaluate(_status(spool={"usage_pct": 96, "oldest_pending_s": 0}))
+    assert out["restart_recommended"] is True
+
+
+def test_sin_camaras_recomienda_reiniciar():
+    out = evaluate(_status(cameras=[]))
+    assert out["restart_recommended"] is True
+    assert out["capture_state"] == "critical"
+
+
+def test_todas_con_error_recomienda_reiniciar():
+    cams = [{"camera_id": "17", "frames": 0, "error": "boom"},
+            {"camera_id": "24", "frames": 0, "error": "boom"}]
+    out = evaluate(_status(cameras=cams))
+    assert out["restart_recommended"] is True
+
+
+def test_estado_sano_no_recomienda_reiniciar():
+    out = evaluate(_status())
+    assert out["state"] == "ok"
+    assert out["restart_recommended"] is False
