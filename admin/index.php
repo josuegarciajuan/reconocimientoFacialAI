@@ -130,7 +130,7 @@ $rf_tema_color = ($rf_tema === "mordor") ? "#16121a" : "#F5F3EC";
         <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Cinzel:wght@500;600;700;800&family=Cinzel+Decorative:wght@700;900&display=swap" rel="stylesheet">
         <link rel="stylesheet" href="./files/app.css">
         <link rel="stylesheet" href="./files/custom.css?v=7">
-        <link rel="stylesheet" href="./files/sections.css?v=20261207">
+        <link rel="stylesheet" href="./files/sections.css?v=20261207b">
         <?php if (($_GET["page"] ?? "dash") === "dash"): ?>
         <link rel="stylesheet" href="./files/dashboard.css?v=20260819">
         <?php endif; ?>
@@ -1857,8 +1857,8 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
         <script src="./files/js"></script>
         <script src="./files/app.js?v=20260826-datatables-visitantes"></script>
         <script src="./files/sauron-eye.js"></script>
-        <script src="./files/ui-common.js?v=20260930-cam-modal2"></script>
-        <script src="./files/filterbar.js?v=20261207"></script>
+        <script src="./files/ui-common.js?v=20261207-live-lines"></script>
+        <script src="./files/filterbar.js?v=20261207b"></script>
         <script src="./files/ring-hub.js?v=20260823"></script>
         <!-- Conmutador de tema (Mordor / Profesional) -->
         <script src="./files/theme-switch.js?v=1"></script>

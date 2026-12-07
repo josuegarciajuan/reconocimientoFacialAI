@@ -17,18 +17,34 @@ if (!$persona) {
     echo "Persona no encontrada";
     return;
 }
+/* Aislamiento por local: una persona solo es visible en su local. Las
+   personas antiguas sin local_id se dejan pasar, pero todas sus consultas
+   quedan además acotadas a las cámaras de la sesión. */
+if ((string)($persona["local_id"] ?? "") !== "" && (string)$persona["local_id"] !== (string)$local_id) {
+    echo "Persona no encontrada";
+    return;
+}
 $nombre_pers = ($persona["nombre"] !== "") ? $persona["nombre"] : $persona["cod_interno"];
 
 $imagen_perfil = foto_persona_url($persona_id);
 $imagen_perfil_src = $imagen_perfil !== "" ? $imagen_perfil : "./files/logo-sauron.png";
 $avatar_url = avatar_url($persona_id);
 
-// cámaras del local + nº de estancias por cámara
+// cámaras del local + nº de estancias por cámara (una sola consulta agregada,
+// sin N+1 por cámara)
 $camaras = DB::select("SELECT * FROM camaras WHERE local_id = ?", [$local_id]);
 $counts = [];
 foreach ($camaras as $c) {
-    $cnt = DB::selectOne("SELECT COUNT(*) AS n FROM estancias WHERE camara_id = ? AND persona_id = ?", [(int)$c["id"], $persona_id]);
-    $counts[$c["id"]] = $cnt ? (int)$cnt["n"] : 0;
+    $counts[(int)$c["id"]] = 0;
+}
+foreach (DB::select(
+    "SELECT e.camara_id, COUNT(*) AS n
+     FROM estancias e JOIN camaras c ON c.id = e.camara_id
+     WHERE e.persona_id = ? AND c.local_id = ?
+     GROUP BY e.camara_id",
+    [$persona_id, $local_id]
+) as $row) {
+    $counts[(int)$row["camara_id"]] = (int)$row["n"];
 }
 
 // listado de personas para "mover imagen"
@@ -45,8 +61,10 @@ $audit_by_foto = [];
 $audit_rows = DB::select(
     "SELECT fa.foto_id, fa.classification, fa.classification_phase, fa.attributes_json
      FROM foto_audits fa JOIN fotos f ON f.id = fa.foto_id
-     JOIN estancias e ON e.id = f.estancia_id WHERE e.persona_id = ? ORDER BY fa.id DESC",
-    [$persona_id]
+     JOIN estancias e ON e.id = f.estancia_id
+     JOIN camaras c ON c.id = e.camara_id
+     WHERE e.persona_id = ? AND c.local_id = ? ORDER BY fa.id DESC",
+    [$persona_id, $local_id]
 );
 foreach ($audit_rows as $ar) {
     $audit_by_foto[(int)$ar["foto_id"]][] = $ar;
@@ -55,25 +73,45 @@ $audit_events_by_foto = [];
 $event_rows = DB::select(
     "SELECT foto_id, event_type, from_person_code, to_person_code, event_at
      FROM foto_audit_events WHERE foto_id IN
-     (SELECT f.id FROM fotos f JOIN estancias e ON e.id = f.estancia_id WHERE e.persona_id = ?)
-     ORDER BY id ASC", [$persona_id]
+     (SELECT f.id FROM fotos f
+      JOIN estancias e ON e.id = f.estancia_id
+      JOIN camaras c ON c.id = e.camara_id
+      WHERE e.persona_id = ? AND c.local_id = ?)
+     ORDER BY id ASC", [$persona_id, $local_id]
 );
 foreach ($event_rows as $event) {
     $audit_events_by_foto[(int)$event["foto_id"]][] = $event;
 }
-$estancias = DB::select("SELECT * FROM estancias WHERE persona_id = ? ORDER BY id ASC", [$persona_id]);
+$estancias = DB::select(
+    "SELECT e.* FROM estancias e
+     JOIN camaras c ON c.id = e.camara_id
+     WHERE e.persona_id = ? AND c.local_id = ?
+     ORDER BY e.id ASC",
+    [$persona_id, $local_id]
+);
 $cam_nombre = [];
 foreach ($camaras as $c) {
     $cam_nombre[(int)$c["id"]] = camara_label((string)$c["descripcion"]);
 }
-foreach ($estancias as $e) {
-    $fotos = DB::select(
-        "SELECT id, original_width, original_height, processed_width, processed_height,
+
+/* Todas las fotos de la persona en una sola consulta (evita N+1 por estancia). */
+$fotos_por_estancia = [];
+if ($estancias) {
+    $eids = array_map(static fn($e) => (int)$e["id"], $estancias);
+    $in = implode(",", array_fill(0, count($eids), "?"));
+    $fotos_rows = DB::select(
+        "SELECT id, estancia_id, original_width, original_height, processed_width, processed_height,
                 original_face_width, original_face_height, quality_label, sr_applied,
                 display_upscaled
-         FROM fotos WHERE estancia_id = ? ORDER BY id ASC",
-        [(int)$e["id"]]
+         FROM fotos WHERE estancia_id IN ($in) ORDER BY id ASC",
+        $eids
     );
+    foreach ($fotos_rows as $f) {
+        $fotos_por_estancia[(int)$f["estancia_id"]][] = $f;
+    }
+}
+foreach ($estancias as $e) {
+    $fotos = $fotos_por_estancia[(int)$e["id"]] ?? [];
     if ($fotos) {
         $cam_id_e = (int)$e["camara_id"];
         $galeria[] = [
@@ -92,14 +130,30 @@ $videos_persona = DB::select(
      FROM videos v
      JOIN estancias e ON e.video_id = v.id
      JOIN camaras c ON c.id = v.camara_id
-     WHERE e.persona_id = ?
+     WHERE e.persona_id = ? AND c.local_id = ?
      ORDER BY v.fecha_ini DESC",
-    [$persona_id]
+    [$persona_id, $local_id]
 );
 
 // cruces de línea atribuidos a la persona (FK nullable)
-$cruces_cnt = DB::selectOne("SELECT COUNT(*) AS n FROM cruces_lineas WHERE persona_id = ?", [$persona_id]);
+$cruces_cnt = DB::selectOne(
+    "SELECT COUNT(*) AS n FROM cruces_lineas cl
+     JOIN lineas l ON l.id = cl.linea_id
+     JOIN camaras c ON c.id = l.camara_id
+     WHERE cl.persona_id = ? AND c.local_id = ?",
+    [$persona_id, $local_id]
+);
 $num_cruces = $cruces_cnt ? (int)$cruces_cnt["n"] : 0;
+
+$cruces_recientes = DB::select(
+    "SELECT cl.fecha, cl.direccion, l.nombre AS linea_nombre, c.descripcion AS camara
+     FROM cruces_lineas cl
+     JOIN lineas l ON l.id = cl.linea_id
+     JOIN camaras c ON c.id = l.camara_id
+     WHERE cl.persona_id = ? AND c.local_id = ?
+     ORDER BY cl.created DESC LIMIT 10",
+    [$persona_id, $local_id]
+);
 
 // métricas resumidas para la cabecera compacta
 $num_presencias = count($estancias);
@@ -297,7 +351,7 @@ if ($estancias) {
         <div class="intro-y box col-span-12">
             <div class="flex items-center px-5 py-3 border-b border-gray-200 dark:border-dark-5">
                 <h2 class="font-medium text-base mr-auto">Cruces de línea (<?= $num_cruces; ?>)</h2>
-                <a href="?page=lineas&persona_id=<?= $persona_id; ?>" class="text-theme-1 font-medium text-sm hover:underline">Ver en Líneas</a>
+                <a href="?page=lineas&persona_id=<?= $persona_id; ?>" class="text-theme-1 font-medium text-sm hover:underline">Ver en <?= rf_term_html("nav-lineas"); ?></a>
             </div>
             <div class="p-3 sm:p-5">
                 <?php if ($num_cruces === 0): ?>
@@ -306,10 +360,20 @@ if ($estancias) {
                     <div class="empty-state__hint">Los cruces de línea de esta persona aparecerán aquí cuando <?= rf_term_html("vinculador"); ?> los atribuya (estancia del mismo vídeo que cubre el cruce).</div>
                 </div>
                 <?php else: ?>
-                <p class="text-sm text-gray-600 dark:text-gray-300">
+                <p class="text-sm text-gray-600 dark:text-gray-300 mb-2">
                     Esta persona tiene <b><?= $num_cruces; ?></b> cruce(s) de línea atribuido(s).
                     <a class="text-theme-1 font-medium hover:underline" href="?page=lineas&persona_id=<?= $persona_id; ?>">Ver el listado completo</a>.
                 </p>
+                <ul class="text-xs text-gray-600 dark:text-gray-300 space-y-1">
+                    <?php foreach ($cruces_recientes as $cr): ?>
+                    <li>
+                        <?= htmlspecialchars((string)$cr["fecha"]); ?> ·
+                        <?= htmlspecialchars(camara_label((string)($cr["camara"] ?? ""))); ?> ·
+                        <b><?= htmlspecialchars((string)($cr["linea_nombre"] ?? "")); ?></b> ·
+                        <?= ((int)$cr["direccion"] === 1) ? "← derecha a izquierda" : "→ izquierda a derecha"; ?>
+                    </li>
+                    <?php endforeach; ?>
+                </ul>
                 <?php endif; ?>
             </div>
         </div>

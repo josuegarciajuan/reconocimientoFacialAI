@@ -158,8 +158,23 @@ $ph_uri = "data:image/svg+xml;base64," . base64_encode(
             <?php
                 $offline = is_array($estado_bridge) && array_key_exists("device_online", $estado_bridge)
                     && !$estado_bridge["device_online"];
+                if ($offline) {
+                    $estado_txt = "OFFLINE";
+                    $estado_cls = " cam-card__status--offline";
+                } elseif (!$existe) {
+                    $estado_txt = "CARGANDO";
+                    $estado_cls = " cam-card__status--loading";
+                } elseif ($snap["edad"] <= 30) {
+                    $estado_txt = "EN VIVO";
+                    $estado_cls = "";
+                } else {
+                    $estado_txt = "ÚLTIMA IMAGEN";
+                    $estado_cls = " cam-card__status--stale";
+                }
             ?>
-            <span class="cam-card__status<?= $offline ? " cam-card__status--offline" : ""; ?>"><span class="live-dot" aria-hidden="true"></span> <?= $offline ? "OFFLINE" : "EN VIVO"; ?></span>
+            <span class="cam-card__status<?= $estado_cls; ?>"
+                  data-cam-status
+                  data-bridge-offline="<?= $offline ? "1" : "0"; ?>"><span class="live-dot" aria-hidden="true"></span> <?= $estado_txt; ?></span>
         </span>
         <span class="cam-card__body">
             <span class="cam-card__grip" aria-hidden="true" title="Arrastra para reordenar">
@@ -202,24 +217,10 @@ $ph_uri = "data:image/svg+xml;base64," . base64_encode(
 
 <script>
     /* Placeholder "Cargando…": visible mientras el snapshot aún no existe.
-       Se oculta cuando llega la imagen real. Si tras varios intentos el
-       snapshot sigue sin aparecer, el estado deja de ser "Cargando…" y pasa a
-       "Sin señal" para no dejar tarjetas con fondo negro indefinidamente. */
+       Se oculta cuando llega la imagen real. El cambio a "Sin señal", la
+       distinción En vivo / Última imagen y el botón Reintentar los gestiona
+       el sondeo común rfRefrescarSnapshots (ui-common.js) con estado_ajax.php. */
     $(function () {
-        function marcarSinSenal(media, ph) {
-            if (!media || media.getAttribute("data-snap-existe") === "1") { return; }
-            if (ph) {
-                ph.style.display = "flex";
-                ph.textContent = "Sin señal";
-                ph.classList.add("cam-card__placeholder--error");
-            }
-            var status = media.querySelector(".cam-card__status");
-            if (status) {
-                status.classList.add("cam-card__status--offline");
-                status.innerHTML = '<span class="live-dot" aria-hidden="true"></span> SIN SEÑAL';
-            }
-        }
-
         document.querySelectorAll(".cam-card__media .cam-card__img[data-snapshot]").forEach(function (img) {
             var media = img.closest(".cam-card__media");
             var ph = media ? media.querySelector(".cam-card__placeholder") : null;
@@ -241,17 +242,6 @@ $ph_uri = "data:image/svg+xml;base64," . base64_encode(
                 }
             });
         });
-
-        /* Si a los ~20s la tarjeta sigue sin snapshot real, mostrar "Sin señal". */
-        setTimeout(function () {
-            document.querySelectorAll(".cam-card__media[data-snap-existe='0']").forEach(function (media) {
-                if (media.getAttribute("data-snap-existe") !== "0") { return; }
-                var ph = media.querySelector(".cam-card__placeholder");
-                if (ph && ph.style.display !== "none") {
-                    marcarSinSenal(media, ph);
-                }
-            });
-        }, 20000);
     });
 </script>
 
