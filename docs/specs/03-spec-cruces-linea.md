@@ -67,8 +67,18 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   dibujados (con `RF_CRUCE_SEGMENT_MARGIN`, por defecto 10 px de lienzo). Ya no
   se acepta la prolongación infinita de la recta.
 - **Histéresis por lado estable**: se fija el lado cuando el objeto supera
-  `hysteresis` a cada lado; un cruce exige cambiar de lado estable. El ruido
-  alrededor de la línea ya no genera eventos alternos.
+  `hysteresis` a cada lado; un cruce exige cambiar de lado estable **y
+  mantenerse `RF_CRUCE_STABLE_CONFIRM` lecturas seguidas** (2 por defecto), de
+  modo que un pico aislado del bounding box no cuenta como paso.
+- **Dedup de eventos por línea**: dos cruces con puntos a menos de
+  `RF_CRUCE_DEDUP_RADIUS` (60 px de lienzo) y separados menos de
+  `RF_CRUCE_DEDUP_SECONDS` (5 s) son el mismo paso (fragmentos del blob, varios
+  tracks del mismo objeto) y solo se guarda uno. Personas simultáneas por
+  puntos distintos de la línea no se descartan.
+- **Cooldown por track**: un mismo track no vuelve a cruzar la misma línea en
+  `RF_CRUCE_TRACK_COOLDOWN` (60 s). Evita que una persona sentada o parada junto
+  a la línea registre cruces repetidos por oscilación del bbox; un paso real
+  llega con un track nuevo.
 - **Tracking con pocos fps**: además del IoU, se asocia por distancia entre
   centroides y similitud de tamaño, con tolerancia proporcional al tiempo entre
   frames. Personas rápidas con cajas sin solape siguen siendo el mismo track.
@@ -82,7 +92,8 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   `RF_CRUCE_VAR_THRESHOLD` y `RF_CRUCE_SEGMENT_MARGIN` se aplican también en el
   pipeline clásico (`CrossingConfig.from_env`).
 - **Métricas**: `stream_status.json` publica `crossings` con `total`, `saved`,
-  `errors`, `pending`, `dropped`, `rejected_outside_segment`, `by_camera` y
+  `errors`, `pending`, `dropped`, `rejected_outside_segment`,
+  `rejected_short_track`, `rejected_static`, `rejected_dedup`, `by_camera` y
   `by_line`.
 - **Control**: `--no-crossings` desactiva la detección en `rf-stream`.
 

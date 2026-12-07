@@ -1,5 +1,7 @@
 """Tests de cruces.py: detección de cruce con frames sintéticos."""
 import cv2
+import math
+
 import numpy as np
 
 from motor.cruces import (
@@ -110,9 +112,9 @@ def test_fast_object_without_iou_is_still_tracked():
     for _ in range(20):
         det.process(_frame(None), 0.0)
     # 2 fps: saltos de 160-200 px (sin solape entre cajas). Un frame fija el
-    # lado estable y otro completa el cruce: debe emitir una sola vez.
+    # lado estable y los siguientes confirman el cambio: una sola emisión.
     events = []
-    for i, x in enumerate((100, 140, 300, 500)):
+    for i, x in enumerate((100, 140, 300, 500, 560)):
         events.extend(det.process(_frame(x), i * 0.5))
     assert len(events) == 1
 
@@ -157,6 +159,94 @@ def test_anisotropic_scaling_keeps_segment_in_canvas_space():
         ts += 0.1
     assert events == []
     assert engine.rejected_outside_segment >= 1
+
+
+def test_fragmented_track_crossing_same_spot_in_3s_counts_once():
+    # El blob se rompe en varios tracks: cada fragmento vuelve a cruzar casi por
+    # el mismo punto con ~1 s de diferencia. Solo cuenta un evento.
+    cfg = CrossingConfig(dedup_seconds=5.0, dedup_radius_px=60.0,
+                         track_cooldown_s=0.0)
+    line = Line(320, 0, 320, 480, "L1")
+    engine = CrossingEngine([line], cfg)
+    for _ in range(20):
+        engine.process(_frame(None), 0.0)
+    events = []
+    for i, x in enumerate((240, 280, 320, 360)):
+        events.extend(engine.process(_frame(x), 1.0 + i * 0.2))
+    engine.tracks = []          # fragmentación: el objeto "renace" como track nuevo
+    for i, x in enumerate((240, 280, 320, 360)):
+        events.extend(engine.process(_frame(x), 2.0 + i * 0.2))
+    assert len(events) == 1
+
+
+def _walk_along_line(engine, line, along_px, ts0, step=1.0, size=40):
+    """Mueve un objeto perpendicular a la línea, desplazado `along_px` a lo largo."""
+    dx, dy = line.x2 - line.x1, line.y2 - line.y1
+    ln = math.hypot(dx, dy) or 1.0
+    ux, uy = dx / ln, dy / ln
+    nx, ny = -uy, ux
+    mx, my = (line.x1 + line.x2) / 2.0, (line.y1 + line.y2) / 2.0
+    out = []
+    for i, off in enumerate((-60, -25, 25, 60)):
+        cx = mx + ux * along_px + nx * off
+        cy = my + uy * along_px + ny * off
+        f = np.zeros((480, 640, 3), np.uint8)
+        cv2.rectangle(f, (int(cx - size / 2), int(cy - size / 2)),
+                      (int(cx + size / 2), int(cy + size / 2)), (255, 255, 255), -1)
+        out.extend(engine.process(f, ts0 + i * step))
+    return out
+
+
+def test_same_pass_walking_along_line_counts_once():
+    # Con pocos fps el punto de cruce se desplaza a lo largo de la línea entre
+    # fragmentos del mismo paso: el dedup debe seguir considerándolo uno solo.
+    cfg = CrossingConfig(dedup_seconds=5.0, dedup_radius_px=60.0,
+                         track_cooldown_s=0.0)
+    line = Line(199, 171, 448, 427, "L2")     # diagonal "entrada puerta"
+    engine = CrossingEngine([line], cfg)
+    for _ in range(20):
+        engine.process(_frame(None), 0.0)
+    events = _walk_along_line(engine, line, 0.0, 1.0)
+    engine.tracks = []                        # fragmentación: track nuevo
+    events += _walk_along_line(engine, line, 55.0, 4.0)
+    assert len(events) == 1
+
+
+def test_fragmented_tracks_far_apart_both_count():
+    # Fragmentos de personas distintas, por puntos separados de la línea: no se
+    # deduplican entre sí.
+    cfg = CrossingConfig(dedup_seconds=5.0, dedup_radius_px=60.0,
+                         track_cooldown_s=0.0)
+    line = Line(320, 0, 320, 480, "L1")
+    engine = CrossingEngine([line], cfg)
+    for _ in range(20):
+        engine.process(_frame(None), 0.0)
+    events = []
+    for i, x in enumerate((240, 280, 320, 360)):
+        events.extend(engine.process(_frame(x, y=80), 1.0 + i * 0.2))
+    engine.tracks = []
+    for i, x in enumerate((240, 280, 320, 360)):
+        events.extend(engine.process(_frame(x, y=380), 2.0 + i * 0.2))
+    assert len(events) == 2
+
+
+def test_same_track_does_not_recross_within_cooldown():
+    # Persona parada junto a la línea: oscila y volvía a registrar cruces cada
+    # minuto. Con el cooldown por track solo cuenta el primero.
+    cfg = CrossingConfig(track_cooldown_s=60.0, dedup_seconds=0.0)
+    line = Line(320, 0, 320, 480, "L1")
+    engine = CrossingEngine([line], cfg)
+    for _ in range(20):
+        engine.process(_frame(None), 0.0)
+    events = []
+    ts = 1.0
+    # Oscila: 4 lecturas a la derecha, 4 a la izquierda, y repite el ciclo.
+    for _ciclo in range(3):
+        for x in (360, 360, 360, 360):
+            events.extend(engine.process(_frame(x), ts)); ts += 1.0
+        for x in (280, 280, 280, 280):
+            events.extend(engine.process(_frame(x), ts)); ts += 1.0
+    assert len(events) == 1
 
 
 def test_canvas_frame_roundtrip():
