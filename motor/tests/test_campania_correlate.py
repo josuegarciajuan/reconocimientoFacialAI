@@ -106,3 +106,15 @@ def test_estancia_cuenta_como_pase_registrado():
     assert p["status"] == "PASS"
     assert p["personas"] == [3]
     assert p["avistamientos"][0]["fuente"] == "estancia"
+
+
+def test_cruce_de_pase_sin_cara_cuenta():
+    """Un cruce real sin cara utilizable no debe marcarse como espurio."""
+    cfg = _cfg()
+    linea = {"id": 5, "camara_id": "17", "x1": 375, "y1": 0,
+             "x2": 375, "y2": 562, "eliminada": 0}
+    cam = {"camera_id": "17", "frame_size": [750, 562],
+           "pases": [{"usable": False,
+                      "points": [[10.0, 300, 281], [11.0, 450, 281]]}]}
+    res = correlate_crossings(cam, [linea], [], cfg)
+    assert res["esperados"] == 1
