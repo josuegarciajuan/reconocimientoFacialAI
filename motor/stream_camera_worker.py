@@ -101,6 +101,7 @@ class CameraWorker:
         reconnect_backoff_s: float = 1.0,
         reconnect_backoff_max_s: float = 30.0,
         reconnect_attempts: int = 5,
+        capture_factory: Callable | None = None,
     ):
         self.local_id = int(local_id)
         self.camera_id = str(camera_id)
@@ -137,10 +138,22 @@ class CameraWorker:
         # ya NO limita los reintentos (la reconexión es infinita con backoff).
         self.reconnect_attempts = max(1, int(reconnect_attempts))
 
+        # Si se inyecta, `run()` usa un capturador con hilo propio
+        # (LatestFrameCapture) en lugar del bucle síncrono `cap.read()`.
+        # Firma esperada: capture_factory(url, open_ms, read_ms) -> capturador
+        # con read_latest()/stop() y contadores reconnects/dropped/last_error.
+        self.capture_factory = capture_factory
+
         # Métricas públicas para la salud/frescura del stream.
         self.reconnects = 0
         self.last_error = ""
         self.last_frame_ts = 0.0
+        # Métricas de captura (sólo con capture_factory):
+        #   capture_dropped: frames que el capturador dejó atrás (retraso).
+        #   capture_lag_s: retraso del último frame entregado respecto a su captura.
+        self.capture_dropped = 0
+        self.capture_lag_s = 0.0
+        self.capture = None
 
         self.frame_idx = 0
         self.frames = 0
@@ -307,13 +320,89 @@ class CameraWorker:
                 return False
             time.sleep(min(0.1, remaining))
 
+    def _sync_capture(self, capture) -> None:
+        """Copia los contadores del capturador a las métricas del worker."""
+        self.capture = capture
+        self.reconnects = int(getattr(capture, "reconnects", self.reconnects))
+        ce = getattr(capture, "last_error", "")
+        if ce:
+            self.last_error = ce
+        elif int(getattr(capture, "frames_read", 0) or 0) > 0:
+            # Captura sana: se olvida el error anterior (igual que el bucle legacy).
+            self.last_error = ""
+        self.capture_dropped = int(getattr(capture, "dropped", 0))
+        lfts = float(getattr(capture, "last_frame_ts", 0.0) or 0.0)
+        if lfts > self.last_frame_ts:
+            self.last_frame_ts = lfts
+
+    def _run_with_capture(self, capture_factory: Callable,
+                          max_frames: int | None,
+                          stop: Callable[[], bool] | None) -> int:
+        """Bucle de consumo del capturador de última-foto (con hilo propio).
+
+        El capturador lee tan rápido como llega el stream y descarta los frames
+        intermedios; aquí sólo se decodifica/procesa el último disponible, con el
+        tope de fps del worker. `frame_ts` es el instante REAL de captura.
+        """
+        if not self.url:
+            raise RuntimeError("CameraWorker.run requiere una fuente RTSP (url)")
+        capture = capture_factory(self.url, self.open_timeout_ms, self.read_timeout_ms)
+        processed = 0
+        intervalo = 1.0 / self.fps
+        ultimo = 0.0
+        stopped = False
+        try:
+            while True:
+                if stop is not None and stop():
+                    stopped = True
+                    break
+
+                # Tope de fps de proceso ANTES de leer: así se procesa el frame
+                # más fresco posible (el capturador sigue quedándose con el
+                # último mientras dormimos) y no se arrastra retraso.
+                if ultimo:
+                    espera = intervalo - (self.clock() - ultimo)
+                    if espera > 0 and self._sleep_backoff(stop, espera):
+                        stopped = True
+                        break
+
+                ok, frame, ts, _dropped = capture.read_latest(timeout=0.5)
+                self._sync_capture(capture)
+                if not ok:
+                    continue
+
+                ultimo = self.clock()
+                # Retraso real captura->proceso (debe ser ~0 sin acumulación).
+                self.capture_lag_s = round(max(0.0, self.clock() - ts), 3)
+                self.process_frame(frame, ts=ts)
+                processed += 1
+                if max_frames is not None and processed >= max_frames:
+                    break
+        finally:
+            capture.stop()
+            self._sync_capture(capture)
+
+        if stopped:
+            return processed
+        if max_frames is not None and processed >= max_frames:
+            self.last_error = self.last_error or "límite de fotogramas alcanzado"
+        elif not self.last_error:
+            self.last_error = "lector detenido"
+        return processed
+
     def run(self, *, max_frames: int | None = None, stop: Callable[[], bool] | None = None,
-            open_capture: Callable | None = None) -> int:
+            open_capture: Callable | None = None,
+            capture_factory: Callable | None = None) -> int:
         """Bucle de lectura RTSP. Devuelve los fotogramas procesados.
 
         Reconexión INFINITA con backoff exponencial. `open_capture`, si se
-        inyecta, recibe `(url, open_timeout_ms, read_timeout_ms)`.
+        inyecta, recibe `(url, open_timeout_ms, read_timeout_ms)` y se usa en el
+        bucle síncrono legacy. Si hay `capture_factory` (en el constructor o en
+        esta llamada), se usa el capturador de última-foto con hilo propio.
         """
+        factory = capture_factory or self.capture_factory
+        if factory is not None:
+            return self._run_with_capture(factory, max_frames, stop)
         if not self.url:
             raise RuntimeError("CameraWorker.run requiere una fuente RTSP (url)")
         opener = open_capture or _ffmpeg_opener
