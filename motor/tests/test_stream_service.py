@@ -187,6 +187,20 @@ def test_event_with_evidence_submits_clip(tmp_path):
     assert sup.clips_submitted == 1
 
 
+def test_clip_fps_follows_real_frame_timestamps(tmp_path):
+    """El clip usa el ritmo REAL de los fotogramas del búfer (no 12 fps fijos)."""
+    buf, worker, spool, broker, sup = _setup(tmp_path)
+    sup.clip_writer = FakeClipWriter()
+    cands = [_cand("a", 0), _cand("b", 1), _cand("c", 2)]
+    for i in range(3):
+        buf.pin(i)
+    sup.on_event_closed(worker, {"event_id": "evt", "keep_evidence": True,
+                                 "reasons": ("face",), "candidates": cands})
+    job = sup.clip_writer.jobs[0]
+    # Búfer: 5 fotogramas de 1000.0 a 1004.0 -> 4 intervalos en 4 s = 1 fps.
+    assert job.fps == 1
+
+
 def test_event_without_evidence_submits_no_clip(tmp_path):
     buf, worker, spool, broker, sup = _setup(tmp_path)
     sup.clip_writer = FakeClipWriter()

@@ -138,13 +138,20 @@ class StreamSupervisor:
             for f in buffer.frames_between(min(tss), max(tss)):
                 frames.append((f.frame_idx, f.frame_ts, f.jpeg))
         event_id = str(event.get("event_id") or f"evt-{uuid.uuid4().hex[:8]}")
+        # Ritmo real del clip: los fotogramas del búfer NO llegan a `clip_fps`
+        # (el JPEG se muestrea a `buffer_fps`). Usar el fps nominal hacía que el
+        # clip se reprodujera acelerado y descuadrara con su `frame_ts`.
+        fps = self.clip_fps
+        tss = sorted(float(f[1]) for f in frames)
+        if len(tss) >= 2 and (tss[-1] - tss[0]) > 0:
+            fps = max(1, min(30, int(round((len(tss) - 1) / (tss[-1] - tss[0])))))
         job = ClipJob(
             clip_id=event_id,
             local_id=candidates[0].local_id,
             camera_id=candidates[0].camera_id,
             event_id=event_id,
             frames=frames,
-            fps=self.clip_fps,
+            fps=fps,
             meta={"reasons": list(event.get("reasons") or ())},
         )
         if self.clip_writer.submit(job):

@@ -40,6 +40,39 @@ def test_queue_full_drops(tmp_path):
     assert w.stats()["dropped"] == 1
 
 
+def test_default_encoder_skips_frames_without_jpeg(tmp_path):
+    """El búfer entrega frames sin JPEG (`b""`): no deben tumbar el clip.
+
+    Era la causa de que hubiera 0 clips codificados y decenas de fallos: el
+    `imdecode` de un búfer vacío lanzaba y el clip entero se descartaba.
+    """
+    import pytest
+
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+
+    from motor.evidence_clip_writer import _default_encoder
+
+    ok, buf = cv2.imencode(".jpg", np.zeros((120, 160, 3), np.uint8))
+    assert ok
+    jpeg = buf.tobytes()
+    frames = [(0, 1000.0, b""), (1, 1000.5, jpeg), (2, 1001.0, b""),
+              (3, 1001.5, jpeg)]
+    job = ClipJob(clip_id="mixto", local_id=1, camera_id="17",
+                  event_id="evt", frames=frames, fps=2)
+    out = tmp_path / "mixto.mp4"
+    assert _default_encoder(job, str(out)) is True
+    assert out.is_file() and out.stat().st_size > 0
+
+
+def test_default_encoder_without_any_jpeg_fails_cleanly(tmp_path):
+    from motor.evidence_clip_writer import _default_encoder
+
+    job = ClipJob(clip_id="vacio", local_id=1, camera_id="17",
+                  event_id="evt", frames=[(0, 1000.0, b"")], fps=2)
+    assert _default_encoder(job, str(tmp_path / "vacio.mp4")) is False
+
+
 def test_encoder_failure_counts_and_leaves_no_file(tmp_path):
     w = ClipWriter(str(tmp_path), encoder=_encoder_fail)
     w.submit(_job())
