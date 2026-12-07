@@ -1597,36 +1597,6 @@ img.rf-local-logo {
 }
 .p3d-piso:hover { background: rgba(201, 162, 39, 0.18); }
 
-/* Etiquetas CSS2D */
-.p3d-label,
-.p3d-sala-label,
-.p3d-cam-label {
-  font-family: inherit;
-  color: #e9eef5;
-  white-space: nowrap;
-  pointer-events: none;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
-}
-.p3d-sala-label {
-  font-size: 0.62rem;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #dfe7f0;
-  background: rgba(12, 16, 22, 0.55);
-  padding: 1px 5px;
-  border-radius: 4px;
-}
-.p3d-cam-label {
-  font-size: 0.62rem;
-  font-weight: 700;
-  background: rgba(226, 86, 143, 0.9);
-  color: #1a0d13;
-  padding: 1px 5px;
-  border-radius: 999px;
-  pointer-events: auto;
-  cursor: pointer;
-}
-
 /* Tarjeta de la cámara seleccionada */
 .p3d-cam {
   margin-top: 0.6rem;
