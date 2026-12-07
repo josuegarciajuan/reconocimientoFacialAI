@@ -16,3 +16,14 @@ def test_timeout_en_microsegundos():
 
 def test_timeout_fraccional():
     assert "timeout;2500000" in capture_options(2.5)
+
+
+def test_temporal_con_extension_avi(tmp_path):
+    """OpenCV elige contenedor por extensión: el temporal debe acabar en .avi."""
+    from tools.campania.config import CampaniaConfig
+    from tools.campania.recorder import CameraSegmentWriter
+
+    cfg = CampaniaConfig(root=str(tmp_path))
+    w = CameraSegmentWriter(cfg, "15", "substream")
+    assert w._tmp.endswith(".avi")
+    assert ".part.avi" in w._tmp
