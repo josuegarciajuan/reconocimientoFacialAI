@@ -94,24 +94,52 @@ switch ($_GET["accion"] ?? "") {
         break;
 
     case "plano":
-        foreach ($extensiones as $ext) {
-            $p = "pages/config/planos/plano_" . $local_id . "." . $ext;
-            if (file_exists($p)) {
-                unlink($p);
+        /* Subida de imagen del plano.
+         * - Rutas ABSOLUTAS (plano_dir): antes eran relativas y dependían del
+         *   CWD de PHP-FPM, por lo que la imagen podía no guardarse o hacerlo
+         *   fuera del directorio servido.
+         * - Se escribe a un temporal y se renombra de forma atómica.
+         * - NO se borra el plano anterior hasta confirmar el nuevo (antes se
+         *   borraba primero y un fallo dejaba el local sin plano). */
+        $dir = rtrim(plano_dir(), "/");
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0775, true);
+            @chmod($dir, 0775);
+        }
+        $err = "";
+        $up = $_FILES["plano"] ?? null;
+        if (!is_array($up) || ($up["error"] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $err = "subida";
+        } elseif ((int)($up["size"] ?? 0) <= 0 || (int)$up["size"] > 20 * 1024 * 1024) {
+            $err = "tamano";
+        } else {
+            $ext = strtolower((string)pathinfo((string)$up["name"], PATHINFO_EXTENSION));
+            if (!in_array($ext, $extensiones, true)) {
+                $err = "formato";
+            } elseif (@getimagesize((string)$up["tmp_name"]) === false) {
+                $err = "imagen";
             }
         }
-        $fileName = $_FILES['plano']['name'];
-        $fileNameCmps = explode(".", $fileName);
-        $fileExtension = strtolower(end($fileNameCmps));
-        if (!is_dir("pages/config/planos")) {
-            @mkdir("pages/config/planos", 0777, true);
+        if ($err === "") {
+            $destino = $dir . "/plano_" . $local_id . "." . $ext;
+            $tmp = $destino . ".tmp." . bin2hex(random_bytes(4));
+            if (@move_uploaded_file((string)$up["tmp_name"], $tmp) && @rename($tmp, $destino)) {
+                @chmod($destino, 0644);
+                /* Eliminar solo las otras extensiones del MISMO local. */
+                foreach ($extensiones as $otra) {
+                    if ($otra === $ext) { continue; }
+                    $viejo = $dir . "/plano_" . $local_id . "." . $otra;
+                    if (is_file($viejo)) { @unlink($viejo); }
+                }
+                DB::execute("UPDATE locales SET plano_activo = 'subida' WHERE id = ?", [$local_id]);
+                header("Location: ?page=config&tab=plano&ok=plano");
+                exit;
+            }
+            @unlink($tmp);
+            $err = "guardar";
         }
-        if (move_uploaded_file($_FILES['plano']['tmp_name'], "pages/config/planos/plano_" . $local_id . "." . $fileExtension)) {
-            DB::execute("UPDATE locales SET plano_activo = 'subida' WHERE id = ?", [$local_id]);
-        }
-        header("Location: ?page=config&tab=plano");
+        header("Location: ?page=config&tab=plano&err=" . urlencode($err));
         exit;
-        break;
 
     /* Croquis dibujado a mano alzada: recibe un dataURL PNG (canvas.toDataURL). */
     case "plano_dibujo":
@@ -119,26 +147,31 @@ switch ($_GET["accion"] ?? "") {
         if (preg_match('#^data:image/png;base64,(.+)$#s', $data, $m)) {
             $bin = base64_decode($m[1]);
             if ($bin !== false && strlen($bin) > 100) {
-                $dibujo = "pages/config/planos/plano_dibujo_" . $local_id . ".png";
-                if (!is_dir("pages/config/planos")) {
-                    @mkdir("pages/config/planos", 0777, true);
+                $dir = rtrim(plano_dir(), "/");
+                if (!is_dir($dir)) {
+                    @mkdir($dir, 0775, true);
+                    @chmod($dir, 0775);
                 }
+                $dibujo = $dir . "/plano_dibujo_" . $local_id . ".png";
                 if (file_exists($dibujo)) {
-                    $hist = "pages/config/planos/historial";
+                    $hist = $dir . "/historial";
                     if (!is_dir($hist)) {
-                        @mkdir($hist, 0777, true);
+                        @mkdir($hist, 0775, true);
                     }
                     @copy($dibujo, $hist . "/plano_dibujo_" . $local_id . "_" . date("Ymd_His") . ".png");
                 }
-                if (file_put_contents($dibujo, $bin) !== false) {
+                $tmp = $dibujo . ".tmp";
+                if (@file_put_contents($tmp, $bin) !== false && @rename($tmp, $dibujo)) {
+                    @chmod($dibujo, 0644);
                     DB::execute("UPDATE locales SET plano_activo = 'dibujo' WHERE id = ?", [$local_id]);
-                    header("Location: ?page=config&tab=plano");
+                    header("Location: ?page=config&tab=plano&ok=dibujo");
                     exit;
                 }
+                @unlink($tmp);
             }
         }
-        echo "Error: no se pudo guardar el croquis dibujado.";
-        break;
+        header("Location: ?page=config&tab=plano&err=dibujo");
+        exit;
 
     /* Cambiar qué plano se usa como fondo (imagen subida o croquis dibujado). */
     case "plano_activo":

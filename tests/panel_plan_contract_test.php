@@ -79,4 +79,28 @@ exige(strpos($bf, 'ambiguo_video') !== false, 'backfill rechaza vídeo ambiguo')
 exige(strpos($bf, '--foto-desde') !== false, 'backfill admite rango de fotos');
 exige(strpos($bf, 'min_free_mb') !== false, 'backfill comprueba espacio libre');
 
+/* --- Plano: el fondo no se borra al pintar cámaras/líneas --- */
+$cfgJs = leer('admin/pages/config/javascript.php');
+$pintar = substr($cfgJs, strpos($cfgJs, 'function YunquePintarBase'), 700);
+exige(strpos($pintar, 'clearRect') === false, 'YunquePintarBase no borra la imagen del plano');
+
+/* --- Snapshots: directorio runtime y error visible --- */
+$snap = leer('libs/snapshots.php');
+exige(strpos($snap, 'function snapshot_asegurar_dir') !== false, 'snapshots asegura el directorio');
+exige(strpos($snap, 'is_writable') !== false, 'snapshots comprueba escritura');
+exige(strpos($snap, 'dofoto.log') !== false, 'snapshots registra fallos de dofoto');
+$dofoto = leer('motor/dofoto.py');
+exige(strpos($dofoto, 'os.makedirs') !== false, 'dofoto crea el directorio si falta');
+
+/* --- Subida de plano: absoluta, atómica y sin borrar antes --- */
+$acc = leer('admin/pages/config/acciones.php');
+exige(strpos($acc, 'plano_dir()') !== false, 'subida de plano usa ruta absoluta');
+exige(strpos($acc, 'move_uploaded_file') !== false, 'subida valida el fichero subido');
+exige(strpos($acc, '.tmp.') !== false || strpos($acc, '.tmp') !== false, 'subida usa temporal');
+exige(strpos($acc, 'err=') !== false, 'subida informa del error');
+
+/* --- Deploy crea el directorio de snapshots --- */
+exige(strpos(leer('deploy/deploy_prod.sh'), 'admin/fotos_camara') !== false, 'deploy_prod crea fotos_camara');
+exige(strpos(leer('deploy/ojos/deploy_ojos.sh'), 'admin/fotos_camara') !== false, 'deploy_ojos crea fotos_camara');
+
 echo "panel_plan_contract_test.php: OK\n";

@@ -84,6 +84,12 @@ cd "__PROD_PATH__"
 ALL=__ALL__; NO_RESTART=__NO_RESTART__
 ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream"
 
+# Directorio runtime de snapshots (Live + trazador). Gitignored: debe existir y
+# ser escribible por el proceso web (www-data) aunque no haya cambios de código.
+mkdir -p admin/fotos_camara
+chown www-data:www-data admin/fotos_camara 2>/dev/null || true
+chmod 775 admin/fotos_camara
+
 OLD=$(git rev-parse HEAD)
 echo "[deploy] HEAD antes:  ${OLD:0:7}"
 git fetch --quiet origin main
