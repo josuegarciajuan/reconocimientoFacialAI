@@ -256,6 +256,77 @@ class StreamCascade:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)
 
+    # -- escalera previa al nacimiento (spec 34) --------------------------
+
+    def birth_check(self, *, scores: dict[str, float], pose_label: str | None,
+                    sharpness: float, torso_desc=None, silueta=None,
+                    session_size: int = 1) -> dict:
+        """Antes de crear una persona: ¿alguno de los mejores candidatos es ella?
+
+        Evalúa los `stream_cascade_topk` mejores candidatos con la escala del
+        servicio de identidad (centroide) y las capas LOCALES (torso, silueta;
+        VLM solo si `stream_vlm_inline`; OpenAI NUNCA aquí). Cada candidato pasa
+        por `decide_situational` (banda baja: >= `low_band_min_agreements`
+        acuerdos independientes; atributos no deciden). Se asigna solo si
+        exactamente UN candidato es "match"; con dos o más es ambiguo y se
+        deja nacer (preferible un duplicado recuperable a una mezcla).
+
+        Devuelve {"person", "score", "ambiguous", "candidates": [...]}.
+        """
+        cfg = self.cfg
+        out = {"person": None, "score": 0.0, "ambiguous": False, "candidates": []}
+        if not cfg.stream_cascade or not scores:
+            return out
+        floor = float(cfg.centroid_new_low_floor)
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        top = [(c, float(s)) for c, s in ranked[:max(1, int(cfg.stream_cascade_topk))]
+               if float(s) >= floor]
+        if not top:
+            return out
+        eff = dataclasses.replace(
+            cfg,
+            torso_enabled=bool(cfg.stream_torso_enabled),
+            openai_enabled=False,                 # jamás en el nacimiento
+            vlm_enabled=bool(cfg.vlm_enabled and cfg.stream_vlm_inline),
+            match_threshold=cfg.centroid_match_threshold,
+            secure_threshold=max(cfg.centroid_secure_threshold,
+                                 cfg.centroid_match_threshold + 0.03),
+            margin=cfg.centroid_margin,
+            new_low_floor=cfg.centroid_new_low_floor,
+            silueta_confirm_enabled=bool(cfg.silueta_enabled),
+        )
+        ctx = CascadeContext(
+            torso=self._torso_provider(torso_desc),
+            silueta=self._silueta_provider(silueta),
+        )
+        matched = []
+        for cod, s in top:
+            fs = {cod: s}
+            face_layer = LayerScore(
+                score=s,
+                confidence=float(matching.face_confidence(s, 0.0, sharpness, eff)),
+                available=True)
+            situation = Situation(pose=pose_label, sharpness=float(sharpness),
+                                  has_face=True, has_torso=torso_desc is not None)
+            try:
+                res = decide_situational(fs, ctx, eff, face_layer, situation)
+            except Exception:  # noqa: BLE001 — la escalera nunca rompe el stream
+                continue
+            votes = {n: {"score": round(float(l.score), 3),
+                         "conf": round(float(l.confidence), 3),
+                         "ok": bool(l.available), "why": l.reason}
+                     for n, l in (res.layer_scores or {}).items() if n != "cara"}
+            out["candidates"].append(
+                {"person": cod, "face": round(s, 3), "verdict": res.verdict,
+                 "layers": votes})
+            if res.verdict == "match":
+                matched.append((cod, s))
+        if len(matched) == 1:
+            out["person"], out["score"] = matched[0]
+        elif len(matched) > 1:
+            out["ambiguous"] = True
+        return out
+
     def stats(self) -> dict:
         return {
             "cascade_confirmations": self.cascade_confirmations,

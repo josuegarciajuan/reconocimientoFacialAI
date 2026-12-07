@@ -214,9 +214,9 @@ def _cfg_con_env(tmp_path, texto: str) -> Config:
 def test_from_env_modo_centroid_aplica_umbrales(tmp_path):
     cfg = _cfg_con_env(tmp_path, "RF_FACE_SCORE_MODE=centroid\n")
     assert cfg.face_score_mode == "centroid"
-    assert cfg.match_threshold == 0.40
-    assert cfg.secure_threshold == 0.50
-    assert cfg.margin == 0.05
+    assert cfg.match_threshold == 0.32
+    assert cfg.secure_threshold == 0.45
+    assert cfg.margin == 0.08
     assert cfg.admission_cosine == 0.40
     assert cfg.gray_low == 0.25
     assert cfg.gray_high == 0.42

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import os
 import sys
 import threading
@@ -437,6 +438,11 @@ class InferenceWorker:
         self._torso_cache: dict[str, object] = {}
         self.torso_admitted = 0
         self.profile_resolved = 0
+        # Escalera previa al nacimiento (docs/specs/34).
+        self.birth_checked = 0
+        self.birth_would_assign = 0
+        self.birth_ambiguous = 0
+        self.birth_assigned = 0
         # C1/C3: escalera de decisión para perfiles/oblicuas.
         self.late_published = 0
         self.cascade = None
@@ -1082,6 +1088,11 @@ class InferenceWorker:
             torso_desc = None
             if bool(getattr(self.cfg, "stream_torso_enabled", True)):
                 torso_desc = StreamCascade.query_torso(img, face, self.cfg)
+            if (decision.action == PROVISIONAL and not decision.profile_only
+                    and self.cascade is not None):
+                decision = self._birth_cascade(
+                    decision, obs, img, face, bbox, camera_id, session_key,
+                    torso_desc, pose_label)
             if (decision.action == DEFER
                     and decision.reason == "profile_cascade"
                     and self.cascade is not None):
@@ -1127,6 +1138,69 @@ class InferenceWorker:
 
         # Sesiones caducadas: publicar lo resuelto (nada se pierde).
         self._drain_pending()
+
+    def _birth_cascade(self, decision, obs, img, face, bbox, camera_id,
+                       session_key, torso_desc, pose_label):
+        """Antes de crear una persona, reconfirma con la escalera (spec 34).
+
+        `shadow`: calcula y registra qué habría hecho; la decisión no cambia.
+        `active`: si exactamente un candidato reúne >= 2 acuerdos independientes
+        se asigna a él en vez de nacer. Ante cualquier fallo se deja nacer.
+        """
+        mode = str(getattr(self.cfg, "stream_cascade_birth", "shadow"))
+        if mode not in ("shadow", "active"):
+            return decision
+        try:
+            with self.identity.usar_camara(camera_id):
+                scores = dict(self.identity._score(obs).scores or {})
+            try:
+                from motor.core.zones import silhouette_descriptor
+                sil = silhouette_descriptor(face)
+                sil = sil if getattr(sil, "size", 0) else None
+            except Exception:  # noqa: BLE001
+                sil = None
+            res = self.cascade.birth_check(
+                scores=scores, pose_label=pose_label,
+                sharpness=float(obs.sharpness), torso_desc=torso_desc,
+                silueta=sil, session_size=int(decision.observations or 1))
+        except Exception:  # noqa: BLE001 — nunca bloquea el nacimiento
+            return decision
+        self.birth_checked += 1
+        if res.get("ambiguous"):
+            self.birth_ambiguous += 1
+        target = res.get("person")
+        if target:
+            self.birth_would_assign += 1
+        self._log_birth(camera_id, decision, res, mode)
+        if mode != "active" or not target:
+            return decision
+        try:
+            self.identity.revert_provisional(session_key, decision.person)
+            self.identity.confirm_profile_session(session_key, target)
+        except Exception:  # noqa: BLE001
+            return decision
+        self.birth_assigned += 1
+        return dataclasses.replace(
+            decision, action=MATCH, reason="match_cascade_birth", person=target,
+            score=float(res.get("score") or 0.0), candidates=[],
+            admission_score=0.0, admission_source="", admission_verified=False)
+
+    def _log_birth(self, camera_id, decision, res, mode) -> None:
+        """Una línea JSON por comprobación (para medir las capas en sombra)."""
+        path = os.path.join(self.review_root, "motor", "stream_published",
+                            f"cascade_birth_{self.local_id}.jsonl")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            row = {"ts": round(self.clock(), 1), "cam": str(camera_id),
+                   "mode": mode, "born": decision.person,
+                   "obs": int(decision.observations or 0),
+                   "assign": res.get("person"), "score": res.get("score"),
+                   "ambiguous": bool(res.get("ambiguous")),
+                   "cands": res.get("candidates")}
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _apply_decision(self, decision, ctx: dict) -> str:
         """Publica una decisión (inmediata o tardía) y aplica la admisión.
@@ -1369,6 +1443,13 @@ class InferenceWorker:
             "admission_reasons": dict(self.admission_reasons),
             "torso_admitted": self.torso_admitted,
             "profile_resolved": self.profile_resolved,
+            "birth_cascade": {
+                "mode": str(getattr(self.cfg, "stream_cascade_birth", "shadow")),
+                "checked": self.birth_checked,
+                "would_assign": self.birth_would_assign,
+                "ambiguous": self.birth_ambiguous,
+                "assigned": self.birth_assigned,
+            },
             "lock_wait_s": round(float(self.lock_wait_s), 3),
             "cascade": self.cascade.stats() if self.cascade is not None else {},
             "pending": self.broker.pending(),

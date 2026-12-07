@@ -393,9 +393,13 @@ class Config:
     # 0.186 -> match 0.40 deja fuera el impostor y secure 0.50 exige separación
     # clara. En modo "max" estos valores se LEEN (auditoría) pero NO se aplican:
     # los umbrales efectivos y sus overrides RF_* históricos quedan intactos.
-    centroid_match_threshold: float = 0.40     # RF_CENTROID_MATCH_THRESHOLD
-    centroid_secure_threshold: float = 0.50    # RF_CENTROID_SECURE_THRESHOLD
-    centroid_margin: float = 0.05              # RF_CENTROID_MARGIN
+    # 2026-12-07 (spec 34): benchmark sobre 229 fotos etiquetadas: misma persona
+    # media 0,38-0,40 (p10 0,25) vs distinta p99 0,15. Con 0,40 el 31 % de las
+    # personas ya conocidas (galería de 1 foto) nacían de nuevo. 0,32 + margen
+    # 0,08: 81 % reconocidas con 1 foto / 96 % con 3, 0 falsos en simulación.
+    centroid_match_threshold: float = 0.32     # RF_CENTROID_MATCH_THRESHOLD
+    centroid_secure_threshold: float = 0.45    # RF_CENTROID_SECURE_THRESHOLD
+    centroid_margin: float = 0.08              # RF_CENTROID_MARGIN
     centroid_admission_cosine: float = 0.40    # RF_CENTROID_ADMISSION_COSINE
     centroid_gray_low: float = 0.25            # RF_CENTROID_GRAY_LOW
     centroid_gray_high: float = 0.42           # RF_CENTROID_GRAY_HIGH
@@ -452,7 +456,7 @@ class Config:
     pending_max_wait_s: float = 300.0
     pending_max_attempts: int = 3
     pending_hard_deadline_s: float = 3600.0
-    consolidate_min_cos: float = 0.50   # parecido mutuo mínimo (galerías ricas)
+    consolidate_min_cos: float = 0.35   # parecido mutuo mínimo (spec 34; impostor p99 0,15)
     consolidate_min_margin: float = 0.05
     consolidate_interval_s: float = 60.0
     # Fase 3 (recall/reconciliación): dos personas vistas en la MISMA cámara
@@ -638,7 +642,7 @@ class Config:
     # 0.50 -> 0.45 (2026-12-04): con galerías de 1-2 encodings y poses casi
     # homogéneas, las copias del mismo individuo pueden quedar a 0.44-0.48.
     # El impostor medido entre individuos distintos es p95 0.19 (máx 0.33).
-    identity_dup_group_cos: float = 0.45      # RF_IDENTITY_DUP_GROUP_COS
+    identity_dup_group_cos: float = 0.35      # RF_IDENTITY_DUP_GROUP_COS (spec 34)
     # Barrido periódico de grupos de duplicados en la galería (la consolidación
     # por nacimiento no los ve si ya existen). Respeta la guarda de coocurrencia.
     consolidation_groups: bool = True         # RF_CONSOLIDATION_GROUPS
@@ -671,7 +675,7 @@ class Config:
     # solo nace cuando reaparece (otra observación/pista/evento coherente).
     # `always` recupera el comportamiento anterior (una caducidad = alta).
     identity_late_birth_policy: str = "confirmed"   # RF_IDENTITY_LATE_BIRTH_POLICY
-    identity_candidate_cos: float = 0.45      # RF_IDENTITY_CANDIDATE_COS
+    identity_candidate_cos: float = 0.35      # RF_IDENTITY_CANDIDATE_COS (spec 34)
     identity_candidate_min_obs: int = 2       # RF_IDENTITY_CANDIDATE_MIN_OBS
     identity_candidate_min_span_s: float = 1.0  # RF_IDENTITY_CANDIDATE_MIN_SPAN_S
     identity_candidate_ttl_s: float = 900.0   # RF_IDENTITY_CANDIDATE_TTL_S
@@ -688,6 +692,12 @@ class Config:
     # torso/atributos/VLM en vez de perderse, y solo el último escalón (OpenAI)
     # se reserva para decisiones irreversibles.
     stream_cascade: bool = True               # RF_STREAM_CASCADE
+    # Escalera ANTES de crear una persona (spec 34): con los 3 mejores
+    # candidatos consulta torso/silueta/atributos y solo asigna con >= 2
+    # acuerdos independientes. "off" | "shadow" (calcula y registra, no decide)
+    # | "active" (asigna al candidato confirmado en vez de nacer).
+    stream_cascade_birth: str = "shadow"      # RF_STREAM_CASCADE_BIRTH
+    stream_cascade_topk: int = 3              # RF_STREAM_CASCADE_TOPK
     # Medido 2026-12-04 sobre 13 personas: el descriptor de color no separa
     # individuos (FPR 38-76% en todas sus variantes). Se apaga como capa de
     # decisión; se conserva el flag por si se cambia el descriptor.
@@ -1092,6 +1102,11 @@ class Config:
         # Cascada en el stream (2026-12-04).
         cfg.stream_cascade = get_bool(
             ruta, "RF_STREAM_CASCADE", cfg.stream_cascade)
+        _cb = str(get(ruta, "RF_STREAM_CASCADE_BIRTH", cfg.stream_cascade_birth)
+                  or "shadow").strip().lower()
+        cfg.stream_cascade_birth = _cb if _cb in ("off", "shadow", "active") else "shadow"
+        cfg.stream_cascade_topk = get_int(
+            ruta, "RF_STREAM_CASCADE_TOPK", cfg.stream_cascade_topk)
         cfg.stream_torso_enabled = get_bool(
             ruta, "RF_STREAM_TORSO_ENABLED", cfg.stream_torso_enabled)
         cfg.stream_torso_admit = get_bool(
