@@ -272,3 +272,38 @@ def test_reconnect_y_frames_read_expuestos_como_atributos():
         assert cap.last_error == ""
     finally:
         cap.stop()
+
+
+def test_stderr_del_hijo_se_clasifica_por_camara():
+    cap = _captura(lambda u, om, rm: FakeCam([]), autostart=False)
+    try:
+        with open(cap._stderr_path, "w", encoding="utf-8") as fh:
+            fh.write("[hevc @ 0x1] Error splitting the input into NAL units\n")
+            fh.write("Could not find ref with POC 12\n")
+            fh.write("linea parcial sin salto")
+        cap._drenar_stderr()
+        cats = cap.metrics.snapshot()["errors_by_category"]
+        assert cats.get("hevc_split_nal") == 1
+        assert cats.get("hevc_missing_ref") == 1
+        # La línea incompleta no se procesa hasta que termine.
+        cap._drenar_stderr()
+        cats = cap.metrics.snapshot()["errors_by_category"]
+        assert cats.get("hevc_missing_ref") == 1
+        # Al completarse, se procesa una única vez.
+        with open(cap._stderr_path, "a", encoding="utf-8") as fh:
+            fh.write("\n")
+        cap._drenar_stderr()
+        cats = cap.metrics.snapshot()["errors_by_category"]
+        assert cats.get("unknown") == 1
+        # Sin URL en el estado público aunque el stderr la traiga.
+        with open(cap._stderr_path, "a", encoding="utf-8") as fh:
+            fh.write("fallo rtsp://u:secret@h/s\n")
+        cap._drenar_stderr()
+        assert "rtsp://" not in str(cap.stats())
+        assert "secret" not in str(cap.stats())
+    finally:
+        try:
+            import os
+            os.unlink(cap._stderr_path)
+        except OSError:
+            pass

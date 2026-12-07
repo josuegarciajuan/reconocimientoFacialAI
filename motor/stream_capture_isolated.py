@@ -31,7 +31,9 @@ Así los acumulados sobreviven a la muerte del proceso hijo.
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import random
+import sys
 import threading
 import time
 from typing import Callable
@@ -246,7 +248,24 @@ def _publicar(slots, ctrl, arr, published: int):
 
 
 def _child_entry(cfg: dict, conn, stop_evt) -> None:
-    """Entrada del ``mp.Process`` (módulo-nivel para que ``spawn`` la importe)."""
+    """Entrada del ``mp.Process`` (módulo-nivel para que ``spawn`` la importe).
+
+    Redirige el stderr del hijo a un fichero por cámara: los mensajes de
+    FFmpeg/OpenCV suelen ser globales al proceso, así que sin esto no se puede
+    atribuir un error de decoder a una cámara concreta. El padre lo lee, lo
+    clasifica y lo rate-limita (nunca la URL).
+    """
+    ruta = cfg.get("stderr_path")
+    if ruta:
+        try:
+            import os as _os
+
+            fd = _os.open(str(ruta), _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND,
+                          0o600)
+            _os.dup2(fd, 2)
+            _os.close(fd)
+        except OSError:
+            pass
     try:
         _child_loop(conn, stop_evt, cfg)
     finally:
@@ -433,6 +452,12 @@ class IsolatedFrameCapture:
         self._stop_evt = None
         self._supervisor: threading.Thread | None = None
         self._stopping = False
+        # Stderr por cámara (tmpfs): el padre lo drena y clasifica.
+        self._stderr_path = os.path.join(
+            "/dev/shm", f"rf-cap-{os.getpid()}-{self.camera_id or 'x'}.log")
+        self._stderr_off = 0
+        self._stderr_last_print: dict[str, float] = {}
+        self._stderr_max_bytes = 128 * 1024
 
         if autostart:
             self.start()
@@ -529,12 +554,17 @@ class IsolatedFrameCapture:
         sup = self._supervisor
         if sup is not None and sup.is_alive() and sup is not threading.current_thread():
             sup.join(2.0)
+        self._drenar_stderr()
         self._close_shm()
         if conn is not None:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            os.unlink(self._stderr_path)
+        except OSError:
+            pass
         self.metrics.set_state("stopped")
 
     close = stop
@@ -561,6 +591,7 @@ class IsolatedFrameCapture:
             "backoff_max_s": self.backoff_max_s,
             "jitter": self.backoff_jitter,
             "stable_reset_s": self.stable_reset_s,
+            "stderr_path": self._stderr_path,
         }
 
     def _backoff_actual(self, intento: int) -> float:
@@ -605,6 +636,7 @@ class IsolatedFrameCapture:
                     continue
                 intento = 0
             self._drenar(0.25)
+            self._drenar_stderr()
 
     def _lanzar(self) -> bool:
         try:
@@ -692,6 +724,56 @@ class IsolatedFrameCapture:
                 self._aplicar(msg)
             if time.monotonic() >= limite:
                 return
+
+    def _drenar_stderr(self) -> None:
+        """Lee lo nuevo del stderr del hijo, lo clasifica y lo rate-limita.
+
+        Escribe en el journal como mucho una línea por categoría cada 60 s con
+        el contador acumulado: un stream corrupto no puede inundar el journal.
+        El mensaje se sanea con ``sanitize_message`` (sin URL ni credenciales).
+        """
+        ruta = self._stderr_path
+        try:
+            tamaño = os.path.getsize(ruta)
+        except OSError:
+            return
+        if tamaño <= self._stderr_off:
+            if tamaño < self._stderr_off:  # truncado externo
+                self._stderr_off = 0
+            return
+        try:
+            with open(ruta, "rb") as fh:
+                fh.seek(self._stderr_off)
+                datos = fh.read(64 * 1024)
+        except OSError:
+            return
+        corte = datos.rfind(b"\n")
+        if corte < 0:
+            return
+        bloque = datos[:corte + 1]
+        self._stderr_off += len(bloque)
+        for linea in bloque.decode("utf-8", "replace").splitlines():
+            linea = linea.strip()
+            if not linea:
+                continue
+            categoria = classify_error(linea)
+            self.metrics.error(linea, categoria)
+            ahora = time.monotonic()
+            ultimo = self._stderr_last_print.get(categoria, 0.0)
+            if (ahora - ultimo) >= 60.0:
+                self._stderr_last_print[categoria] = ahora
+                total = self.metrics.errors_by_category.get(categoria, 0)
+                print(f"[stream] cam {self.camera_id} {categoria} "
+                      f"(total {total}): {linea[:160]}", file=sys.stderr)
+            else:
+                self.metrics.suppress_stderr()
+        if self._stderr_off >= self._stderr_max_bytes:
+            try:
+                with open(ruta, "wb"):
+                    pass
+            except OSError:
+                pass
+            self._stderr_off = 0
 
     def _aplicar(self, msg: dict) -> None:
         tipo = msg.get("t")
