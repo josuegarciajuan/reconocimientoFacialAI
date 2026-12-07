@@ -69,7 +69,18 @@ class CrossingConfig:
     track_ttl_s: float = 3.0              # ...o segundos (con pocos fps, evita tracks fantasma)
     iou_threshold: float = 0.25           # solape para asociar el mismo objeto entre frames
     hysteresis: float = 10.0              # px a cada lado para fijar el lado ESTABLE
-    dedup_seconds: float = 0.0            # 0 = permitir varios cruces simultáneos
+    # Dedup de EVENTOS por línea: dos cruces del mismo paso llegan con puntos muy
+    # próximos y separados por poco tiempo (fragmentos del blob, varios tracks
+    # del mismo objeto, jitter del bbox). Se descarta el segundo.
+    dedup_seconds: float = 3.0            # ventana temporal del dedup (0 = desactivado)
+    dedup_radius_px: float = 40.0         # radio (px del lienzo) del dedup espacial
+    # Un cambio de lado solo cuenta si se observa en N lecturas seguidas: corta
+    # los picos de una sola lectura (ruido del bbox).
+    stable_confirm: int = 2
+    # Un mismo track no vuelve a cruzar la misma línea durante este tiempo: una
+    # persona sentada/parada junto a la línea oscila y generaba cruces repetidos
+    # cada minuto. Un paso real genera un track nuevo al entrar/salir de escena.
+    track_cooldown_s: float = 60.0
     history: int = 150
     var_threshold: float = 25.0           # MOG2 (más bajo = más sensible)
     detect_shadows: bool = False
@@ -91,6 +102,11 @@ class CrossingConfig:
         cfg.min_track_frames = get_int(ruta, "RF_CRUCE_MIN_TRACK_FRAMES", cfg.min_track_frames)
         cfg.var_threshold = get_float(ruta, "RF_CRUCE_VAR_THRESHOLD", cfg.var_threshold)
         cfg.segment_margin_px = get_float(ruta, "RF_CRUCE_SEGMENT_MARGIN", cfg.segment_margin_px)
+        cfg.dedup_seconds = get_float(ruta, "RF_CRUCE_DEDUP_SECONDS", cfg.dedup_seconds)
+        cfg.dedup_radius_px = get_float(ruta, "RF_CRUCE_DEDUP_RADIUS", cfg.dedup_radius_px)
+        cfg.stable_confirm = get_int(ruta, "RF_CRUCE_STABLE_CONFIRM", cfg.stable_confirm)
+        cfg.track_cooldown_s = get_float(ruta, "RF_CRUCE_TRACK_COOLDOWN",
+                                         cfg.track_cooldown_s)
         return cfg
 
 
@@ -171,19 +187,23 @@ def iou(b1, b2) -> float:
 
 
 class _Track:
-    __slots__ = ("tid", "bbox", "centroid", "prev_canvas", "frames", "stale",
-                 "last_ts", "stable", "last_cross")
+    __slots__ = ("tid", "bbox", "centroid", "prev_canvas", "origin_canvas",
+                 "frames", "stale", "last_ts", "stable", "last_cross",
+                 "pending_side", "pending_n")
 
     def __init__(self, tid, bbox, centroid, ts: float, prev_canvas=None):
         self.tid = tid
         self.bbox = bbox
         self.centroid = centroid
         self.prev_canvas = prev_canvas
+        self.origin_canvas = prev_canvas
         self.frames = 1
         self.stale = 0
         self.last_ts = ts
         self.stable: dict[str, int] = {}      # lado estable por línea
         self.last_cross: dict[str, float] = {}
+        self.pending_side: dict[str, int] = {}   # lado candidato por línea
+        self.pending_n: dict[str, int] = {}      # lecturas seguidas del candidato
 
 
 class PersonDetector:
@@ -270,6 +290,9 @@ class CrossingEngine:
         self.rejected_dedup = 0
         self.by_line: dict[str, int] = {}
         self._last_cross: dict[str, float] = {}
+        # Cruces recientes por línea para el dedup espacial+temporal.
+        self._recent: dict[str, list[tuple[float, float, float]]] = {}
+        self.rejected_static = 0
 
     # -- detección de objetos ------------------------------------------
 
@@ -339,19 +362,33 @@ class CrossingEngine:
     def _eval_line(self, track: _Track, line: Line, frame, ts: float,
                    punto: tuple[float, float],
                    events: list[CrossingEvent]) -> None:
+        lid = line.line_id
         dist = signed_distance(line, punto)
         if dist >= self.cfg.hysteresis:
             side = 1
         elif dist <= -self.cfg.hysteresis:
             side = -1
         else:
-            return                      # dentro de la franja: lado sin confirmar
+            # Dentro de la franja: el candidato pendiente se descarta.
+            track.pending_side.pop(lid, None)
+            track.pending_n.pop(lid, None)
+            return
 
-        prev = track.stable.get(line.line_id, 0)
+        prev = track.stable.get(lid, 0)
         if prev == 0:
-            track.stable[line.line_id] = side
+            track.stable[lid] = side
             return
         if side == prev:
+            track.pending_side.pop(lid, None)
+            track.pending_n.pop(lid, None)
+            return
+
+        # Cambio de lado: exigir `stable_confirm` lecturas seguidas para que un
+        # pico aislado del bbox no cuente como paso.
+        n = track.pending_n.get(lid, 0) + 1
+        track.pending_side[lid] = side
+        track.pending_n[lid] = n
+        if n < max(1, self.cfg.stable_confirm):
             return
 
         # Cambio de lado estable: el punto válido es donde la TRAYECTORIA
@@ -364,36 +401,62 @@ class CrossingEngine:
             if inter is not None:
                 punto_cruce = (inter[0], inter[1])
 
+        def _accept() -> None:
+            track.stable[lid] = side
+            track.pending_side.pop(lid, None)
+            track.pending_n.pop(lid, None)
+
         t = project_param(line, punto_cruce)
         length = math.hypot(line.x2 - line.x1, line.y2 - line.y1) or 1.0
         margen = self.cfg.segment_margin_px / length
         if not (-margen <= t <= 1.0 + margen):
             self.rejected_outside_segment += 1
-            track.stable[line.line_id] = side
+            _accept()
             return
 
-        track.stable[line.line_id] = side
         if track.frames < self.cfg.min_track_frames:
             self.rejected_short_track += 1
+            _accept()
             return
-        last = track.last_cross.get(line.line_id, -float("inf"))
-        if ts - last < self.cfg.dedup_seconds:
-            self.rejected_dedup += 1
+
+        # Objeto estático junto a la línea (persona sentada/parada): su bbox
+        # oscila y vuelve a cruzar una y otra vez. Un paso real llega con un
+        # track nuevo, así que el cooldown por track no cuesta recall.
+        last = track.last_cross.get(lid, -float("inf"))
+        if ts - last < max(self.cfg.dedup_seconds, self.cfg.track_cooldown_s):
+            self.rejected_static += 1
+            _accept()
             return
+
+        # Dedup por proximidad: fragmentos del mismo objeto generan varios tracks
+        # que cruzan casi por el mismo punto en el mismo instante.
+        if self.cfg.dedup_seconds > 0:
+            recientes = [c for c in self._recent.get(lid, ())
+                         if ts - c[0] <= self.cfg.dedup_seconds]
+            for c_ts, c_x, c_y in recientes:
+                if math.hypot(punto_cruce[0] - c_x,
+                              punto_cruce[1] - c_y) <= self.cfg.dedup_radius_px:
+                    self._recent[lid] = recientes
+                    self.rejected_dedup += 1
+                    _accept()
+                    return
+            self._recent[lid] = recientes
 
         # Compatibilidad con el panel/legacy: dirección 1 = de distancia
         # positiva a negativa (A -> B en el sentido del trazado).
         direction = 1 if (prev > 0 > side) else 2
         events.append(CrossingEvent(
-            line_id=line.line_id,
+            line_id=lid,
             direction=direction,
             x=punto_cruce[0], y=punto_cruce[1],
             timestamp=ts, frame=frame.copy(),
         ))
         self.crossings += 1
-        self.by_line[line.line_id] = self.by_line.get(line.line_id, 0) + 1
-        track.last_cross[line.line_id] = ts
-        self._last_cross[line.line_id] = ts
+        self.by_line[lid] = self.by_line.get(lid, 0) + 1
+        track.last_cross[lid] = ts
+        self._last_cross[lid] = ts
+        self._recent.setdefault(lid, []).append((ts, punto_cruce[0], punto_cruce[1]))
+        _accept()
 
     def process(self, frame: np.ndarray, ts: float) -> list[CrossingEvent]:
         """Procesa un frame y devuelve los cruces de TODAS las líneas."""
@@ -440,6 +503,7 @@ class CrossingEngine:
             "crossings": self.crossings,
             "rejected_outside_segment": self.rejected_outside_segment,
             "rejected_short_track": self.rejected_short_track,
+            "rejected_static": self.rejected_static,
             "rejected_dedup": self.rejected_dedup,
             "by_line": dict(self.by_line),
         }
