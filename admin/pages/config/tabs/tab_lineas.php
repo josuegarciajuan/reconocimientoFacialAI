@@ -9,6 +9,10 @@
  * Variables disponibles: $camaras, $lineas_edit.
  */
 require_once __DIR__ . "/../../../../libs/etiquetas.php";
+require_once __DIR__ . "/../../../../libs/snapshots.php";
+$rx_ph = "data:image/svg+xml;base64," . base64_encode(
+    "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='400'><rect width='640' height='400' fill='#161219'/></svg>"
+);
 ?>
 
 <!-- ---------- Submenú de la pestaña ---------- -->
@@ -64,10 +68,12 @@ require_once __DIR__ . "/../../../../libs/etiquetas.php";
 
     <div class="forge-cam-grid">
         <?php foreach ($camaras as $c): ?>
+            <?php $rx_snap = snapshot_info((int)$c["id"]); ?>
             <button type="button" class="forge-cam-card" onclick="TrazadorAbrir(<?= (int)$c["id"]; ?>)">
                 <span class="forge-cam-card__media">
-                    <img src="fotos_camara/<?= (int)$c["id"]; ?>.jpg"
-                         onerror="this.onerror=null;this.src=''"
+                    <img src="<?= $rx_snap["existe"] ? "fotos_camara/" . (int)$c["id"] . ".jpg?v=" . (int)$rx_snap["mtime"] : $rx_ph; ?>"
+                         data-snap="fotos_camara/<?= (int)$c["id"]; ?>.jpg"
+                         onerror="rfForgeThumbRetry(this)"
                          alt="Snapshot de <?= htmlspecialchars(camara_label($c["descripcion"]), ENT_QUOTES); ?>" loading="lazy">
                 </span>
                 <span class="forge-cam-card__name"><?= htmlspecialchars(camara_label($c["descripcion"]), ENT_QUOTES); ?></span>

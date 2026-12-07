@@ -33,6 +33,6 @@ if (!$cam) {
     exit;
 }
 
-snapshot_refrescar((int)$cam["id"], (string)($cam["url_conexion"] ?? ""));
+snapshot_refrescar((int)$cam["id"], (string)($cam["url_conexion"] ?? ""), 0);
 
 echo json_encode(["ok" => true]);

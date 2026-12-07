@@ -1,0 +1,11 @@
+[Unit]
+Description=RF Snapshots — refresco periódico (cada 15 s)
+
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=15
+AccuracySec=2
+Unit=rf-snapshots.service
+
+[Install]
+WantedBy=timers.target

@@ -5,9 +5,9 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVICES=(rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-vigilar-deriva rf-calibra rf-photo)
-TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups)
+TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups rf-snapshots)
 # Unidades oneshot disparadas por timer (se copian pero NO se arrancan con --now).
-ONESHOT_UNITS=(rf-reprocesa rf-reten-backups)
+ONESHOT_UNITS=(rf-reprocesa rf-reten-backups rf-snapshots)
 # Unidades que se instalan pero NO se activan automáticamente (interruptor de
 # seguridad hasta la puesta en marcha controlada).
 DISABLED_UNITS=(rf-pipeline rf-stream)
@@ -40,11 +40,18 @@ fi
 
 systemctl daemon-reload
 
+# Refresco de snapshots de Live/trazador: timer siempre activo (no arranca el
+# motor; solo captura miniaturas) para que las previews estén frescas aunque
+# nadie abra la página. Se instala aunque el motor esté en standby.
+systemctl enable --now rf-snapshots.timer 2>/dev/null || true
+
 # Prerrequisitos de runtime (no versionados): el orquestador PHP escribe ahí
 # (markers aux/, tracking de hilos) y el panel (php-fpm/www-data) necesita leer
 # .env para conectar a la BD.
-mkdir -p "$DIR/aux" "$DIR/motor/logs" "$DIR/libs/threads_files_aux" "$DIR/admin/caras_procesadas"
+mkdir -p "$DIR/aux" "$DIR/motor/logs" "$DIR/libs/threads_files_aux" "$DIR/admin/caras_procesadas" "$DIR/admin/fotos_camara"
 chmod 777 "$DIR/libs/threads_files_aux"
+chown www-data:www-data "$DIR/admin/fotos_camara" 2>/dev/null || true
+chmod 775 "$DIR/admin/fotos_camara"
 if [ -f "$DIR/.env" ]; then
     chown root:www-data "$DIR/.env" 2>/dev/null || true
     chmod 640 "$DIR/.env" 2>/dev/null || true
