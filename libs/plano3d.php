@@ -196,6 +196,7 @@ function plano3d_validar(array &$data): array
             "cota"   => round(plano3d_num($pl["cota"] ?? 0), 3),
             "alto"   => round(max(1.8, min(12.0, plano3d_num($pl["alto"] ?? 2.7, 2.7))), 3),
             "contorno" => [],
+            "huecos"     => [],
             "salas"      => [],
             "muros"      => [],
             "puertas"    => [],
@@ -216,6 +217,23 @@ function plano3d_validar(array &$data): array
         if (count($planta["contorno"]) < 3) {
             $errores[] = "Planta " . $id . ": el contorno necesita al menos 3 puntos.";
             continue;
+        }
+
+        // Huecos sin forjado (hueco de escalera, patio): polígonos en metros.
+        foreach ((array)($pl["huecos"] ?? []) as $h) {
+            if (!is_array($h)) {
+                continue;
+            }
+            $poly = [];
+            foreach ($h as $p) {
+                $pt = plano3d_punto($p);
+                if ($pt) {
+                    $poly[] = $pt;
+                }
+            }
+            if (count($poly) >= 3) {
+                $planta["huecos"][] = $poly;
+            }
         }
 
         // Salas: código, nombre y contorno (polígono en metros).
@@ -286,6 +304,7 @@ function plano3d_validar(array &$data): array
                 "cota_ini"=> round(plano3d_num($e["cota_ini"] ?? 0), 3),
                 "cota_fin"=> round(plano3d_num($e["cota_fin"] ?? $planta["cota"], $planta["cota"]), 3),
                 "peldaños"=> (int)max(3, min(40, plano3d_num($e["peldaños"] ?? 14, 14))),
+                "sube"    => in_array(($e["sube"] ?? ""), ["n", "s", "e", "o"], true) ? $e["sube"] : "n",
             ];
         }
 
