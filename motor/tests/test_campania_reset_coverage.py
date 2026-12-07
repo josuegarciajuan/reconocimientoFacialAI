@@ -27,7 +27,7 @@ def test_tablas_f4_en_el_reset():
 def test_directorios_de_identidad_en_el_reset():
     txt = _texto()
     for ruta in ("motor/identity_evidence", "motor/stream_clips",
-                 "motor/stream_published", "motor/pending"):
+                 "motor/stream_published", "motor/pending", "motor/campania"):
         assert ruta in txt, f"falta la ruta {ruta} en reset_datos.sh"
 
 

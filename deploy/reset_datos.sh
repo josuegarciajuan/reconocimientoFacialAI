@@ -214,6 +214,10 @@ RUTAS_BORRAR=(
   # Ledger de evidencia de identidad por pase (F3, 2026-12). Guarda bbox,
   # embeddings y pases vistos: es identidad derivada y debe borrarse.
   "motor/identity_evidence"
+  # Evidencia de la campaña de recall (spec 38): anillo, spool, manifiestos,
+  # snapshot de BD y cachés del oráculo. Si sobrevive al reset, la correlación
+  # mezclaría pases de la captura anterior con la nueva.
+  "motor/campania"
   # Cachés y sandboxes del stream/clasificador (identidad de la captura previa).
   "motor/quality_probe"
   "motor/sandbox_stream"
