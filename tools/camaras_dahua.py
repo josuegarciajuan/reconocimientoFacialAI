@@ -428,7 +428,10 @@ def _revertir_cambios_colaterales(transport, url: str, http_port: int,
     for _ in range(3):
         despues = parse_config(_get(transport, url, CGI_ENCODE, http_port))
         revertir = [f"{k}={antes[k]}" for k in sorted(antes)
-                    if k not in pedidas and despues.get(k) != antes[k]]
+                    if k not in pedidas and despues.get(k) != antes[k]
+                    # La resolución es compartida por el firmware: tocarla
+                    # revierte el main. Solo se revierten los demás campos.
+                    and not k.endswith((".Width", ".Height", ".resolution"))]
         if not revertir:
             break
         _set_config(transport, url, revertir, http_port)
@@ -458,10 +461,12 @@ def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
     esperado = apply_patch_to(actual, patch)
     _set_config(transport, url, patch, http_port)
 
-    # Dahua aplica el cambio de Width/Height/resolución del MAIN a TODAS las
-    # corrientes (substreams y SnapFormat) aunque no se pidan. Eso degradaría
-    # el panel (snapshot) y cualquier consumidor del substream: se revierte
-    # explícitamente todo lo que cambió y no estaba en el patch.
+    # Este firmware mantiene UNA resolución para todas las corrientes (main,
+    # extras y SnapFormat) y la propaga en ambos sentidos: revertir la copia
+    # devuelve el main a su resolución anterior. Por eso la propagación de
+    # resolución se ACEPTA (se informa en `resolucion_propagada`) y solo se
+    # revierten los cambios colaterales de FPS/BitRate/GOP, que sí son
+    # independientes y degradarían los substreams (25->10 fps, 1536->6144 kbps).
     revertidas = _revertir_cambios_colaterales(
         transport, url, http_port, actual, patch)
 
@@ -489,8 +494,18 @@ def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
     verificacion_ok = all(nuevo.get(k) == v for k, v in deseados.items())
     # Solo se comparan claves que YA existían en el Encode leído: `nuevo`
     # incorpora también VideoWidget y esas claves no son "colaterales".
+    # La RESOLUCIÓN no cuenta como colateral: el firmware la comparte entre
+    # corrientes por diseño y revertirla devolvería el main a 1080p.
+    def _es_resolucion(k: str) -> bool:
+        return k.endswith((".Width", ".Height", ".resolution"))
+
     colaterales = [k for k in actual
-                   if k not in deseados and actual.get(k) != nuevo.get(k)]
+                   if k not in deseados and not _es_resolucion(k)
+                   and actual.get(k) != nuevo.get(k)]
+    resolucion_propagada = [
+        f"{k}: {actual.get(k)} -> {nuevo.get(k)}" for k in actual
+        if k not in deseados and _es_resolucion(k)
+        and actual.get(k) != nuevo.get(k)]
     return {
         "cam": str(cam),
         "host": _safe_host(url),
@@ -499,6 +514,7 @@ def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
         "diff": cambios,
         "revertidas": revertidas,
         "colaterales": sorted(colaterales),
+        "resolucion_propagada": sorted(resolucion_propagada),
         "verificado": verificacion_ok and not colaterales,
     }
 
