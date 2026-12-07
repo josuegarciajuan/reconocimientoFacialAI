@@ -91,7 +91,7 @@ function snapshot_info(int $camara_id): array
  *
  * No lanza excepciones: un fallo de ejecución no debe tumbar la vista.
  */
-function snapshot_refrescar(int $camara_id, string $url_conexion, int $max_edad = 15): void
+function snapshot_refrescar(int $camara_id, string $url_conexion, int $max_edad = 45): void
 {
     if ($camara_id <= 0 || $url_conexion === "") {
         return;

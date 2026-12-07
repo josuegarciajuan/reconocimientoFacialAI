@@ -1,0 +1,11 @@
+[Unit]
+Description=RF Snapshots — refresco de miniaturas de Live y trazador
+After=network.target
+
+[Service]
+Type=oneshot
+User=www-data
+Group=www-data
+WorkingDirectory=/root/reconocimientoFacial
+EnvironmentFile=-/root/reconocimientoFacial/.env
+ExecStart=/usr/bin/php /root/reconocimientoFacial/tools/snapshots_refresh.php

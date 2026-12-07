@@ -103,4 +103,20 @@ exige(strpos($acc, 'err=') !== false, 'subida informa del error');
 exige(strpos(leer('deploy/deploy_prod.sh'), 'admin/fotos_camara') !== false, 'deploy_prod crea fotos_camara');
 exige(strpos(leer('deploy/ojos/deploy_ojos.sh'), 'admin/fotos_camara') !== false, 'deploy_ojos crea fotos_camara');
 
+/* --- Snapshots en segundo plano y reintento en el trazador --- */
+exige(is_file($root . '/tools/snapshots_refresh.php'), 'existe el refrescador de snapshots');
+$ref = leer('tools/snapshots_refresh.php');
+exige(strpos($ref, 'LOCK_EX') !== false, 'refrescador no solapa ejecuciones');
+exige(strpos($ref, 'timeout') !== false, 'refrescador limita cada cámara');
+exige(is_file($root . '/deploy/systemd/rf-snapshots.service'), 'unit rf-snapshots.service');
+exige(is_file($root . '/deploy/systemd/rf-snapshots.timer'), 'timer rf-snapshots.timer');
+$inst = leer('deploy/install_services.sh');
+exige(strpos($inst, 'rf-snapshots') !== false, 'install_services instala rf-snapshots');
+exige(strpos($inst, 'admin/fotos_camara') !== false, 'install_services crea fotos_camara');
+
+$tabLineas = leer('admin/pages/config/tabs/tab_lineas.php');
+exige(strpos($tabLineas, 'snapshot_info') !== false, 'trazador usa snapshot_info');
+exige(strpos($tabLineas, 'rfForgeThumbRetry') !== false, 'trazador reintenta miniaturas');
+exige(strpos(leer('admin/pages/config/javascript.php'), 'function rfForgeThumbRetry') !== false, 'existe rfForgeThumbRetry');
+
 echo "panel_plan_contract_test.php: OK\n";

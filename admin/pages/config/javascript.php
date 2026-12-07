@@ -1323,6 +1323,20 @@ function guardarDibujo() {
         .catch(function (err) { alert("No se pudo guardar el croquis: " + err.message); });
 }
 
+/* Reintenta cargar una miniatura de cámara del trazador que aún no existía al
+   pintar la página. El refrescador rf-snapshots la genera en segundo plano. */
+function rfForgeThumbRetry(img) {
+    if (!img) return;
+    var base = img.getAttribute("data-snap");
+    if (!base) return;
+    var n = parseInt(img.getAttribute("data-retry") || "0", 10);
+    if (n >= 10) { img.onerror = null; return; }
+    img.setAttribute("data-retry", String(n + 1));
+    setTimeout(function () {
+        img.src = base + "?t=" + Date.now();
+    }, 2500);
+}
+
 /* =========================================================================
  * Init
  * ========================================================================= */
