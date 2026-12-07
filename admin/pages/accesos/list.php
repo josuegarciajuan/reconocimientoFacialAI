@@ -70,11 +70,13 @@ $videos_por_cam = [];
         <thead>
             <tr>
                 <th class="border-b-2 text-center">HORA</th>
+                <th class="border-b-2 text-center">ÚLTIMA</th>
                 <th class="border-b-2 text-center">PERSONA</th>
                 <th class="border-b-2 text-center">CÁMARA</th>
                 <th class="border-b-2 text-center">FOTOS</th>
                 <th class="border-b-2 text-center">VÍDEO</th>
                 <th class="border-b-2 text-center">TIEMPO</th>
+                <th class="border-b-2 text-center">ACCIONES</th>
             </tr>
         </thead>
          <tbody></tbody>
