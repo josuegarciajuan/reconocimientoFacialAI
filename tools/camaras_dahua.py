@@ -587,12 +587,25 @@ def run(argv: list[str] | None = None, *, transport=None, cameras=None,
         if args.cmd == "backup":
             seleccion = _select_camaras(camaras, args.cam, args.all)
             hechos = []
+            fallos = []
+            # Una cámara que no responde a la API no debe impedir el backup del
+            # resto: se avisa y se sigue (p. ej. la 14, de otro fabricante).
             for c in seleccion:
-                path = do_backup(c["cam"], c["url"], args.out, transport,
-                                 args.puerto_http, clock())
+                try:
+                    path = do_backup(c["cam"], c["url"], args.out, transport,
+                                     args.puerto_http, clock())
+                except CamaraError as exc:
+                    fallos.append((str(c["cam"]), _sanitize(exc)))
+                    print(f"backup FALLO cam {c['cam']}: {_sanitize(exc)}",
+                          file=sys.stderr)
+                    continue
                 hechos.append(path)
             for path in hechos:
                 print(f"backup ok: {path}")
+            if fallos:
+                print(f"backup: {len(hechos)} ok, {len(fallos)} fallo(s)", file=sys.stderr)
+                # Ninguna cámara responde -> error; algunas sí -> parcial (1).
+                return 2 if not hechos else 1
             return 0
 
         if args.cmd == "apply":
