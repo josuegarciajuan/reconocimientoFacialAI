@@ -299,3 +299,48 @@ def test_cgi_url_incluye_cgi_bin_y_no_expone_host_en_errores():
     url = cam._cgi_url("rtsp://u:p@10.0.0.5:554/cam/realmonitor?channel=1", cam.CGI_ENCODE)
     assert "/cgi-bin/configManager.cgi?action=getConfig&name=Encode" in url
     assert url.startswith("http://u:p@10.0.0.5/")
+
+
+class FakeCascade(FakeTransport):
+    """Emula el firmware que propaga Width/Height del MAIN a substreams y snap."""
+
+    def __init__(self):
+        texto = ENCODE_TEXT + (
+            "table.Encode[0].MainFormat[1].Video.Width=704\n"
+            "table.Encode[0].MainFormat[1].Video.Height=480\n"
+            "table.Encode[0].MainFormat[1].Video.FPS=15\n"
+            "table.Encode[0].SnapFormat[0].Video.Width=1920\n"
+            "table.Encode[0].SnapFormat[0].Video.Height=1080\n"
+        )
+        super().__init__(encode_text=texto)
+
+    def __call__(self, url: str) -> str:
+        q = urlsplit(url).query
+        params = parse_qs(q, keep_blank_values=True)
+        if params.get("action", [""])[0] == "setConfig":
+            ancho = params.get("Encode[0].MainFormat[0].Video.Width")
+            alto = params.get("Encode[0].MainFormat[0].Video.Height")
+            if ancho or alto:
+                for prefijo in ("table.Encode[0].MainFormat[1].Video",
+                                "table.Encode[0].SnapFormat[0].Video"):
+                    if ancho:
+                        self.enc[prefijo + ".Width"] = ancho[0]
+                    if alto:
+                        self.enc[prefijo + ".Height"] = alto[0]
+        return super().__call__(url)
+
+
+def test_apply_revierte_propagacion_de_resolucion(tmp_path):
+    t = FakeCascade()
+    cam.do_backup("17", URL, str(tmp_path), t, 80, 1700000000.0)
+    res = cam.do_apply("17", URL, t, str(tmp_path), 80,
+                       10, 4096, "2688x1520", 20, False)
+    # El main sí cambia…
+    assert t.enc[WIDTH_KEY] == "2688"
+    assert t.enc[FPS_KEY] == "10"
+    # …y las otras corrientes vuelven a su valor previo.
+    assert t.enc["table.Encode[0].MainFormat[1].Video.Width"] == "704"
+    assert t.enc["table.Encode[0].MainFormat[1].Video.Height"] == "480"
+    assert t.enc["table.Encode[0].SnapFormat[0].Video.Width"] == "1920"
+    assert res["verificado"] is True
+    assert res["colaterales"] == []
