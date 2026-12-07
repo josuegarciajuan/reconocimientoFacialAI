@@ -17,8 +17,8 @@ $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $
 
 $desde_sql = rango_a_sql($_GET["desde"] ?? "", date("Y-m-d 00:00:00"));
 $hasta_sql = rango_a_sql($_GET["hasta"] ?? "", date("Y-m-d 23:59:59"));
-$desde = $_GET["desde"] ?? (date("n/d") . " 12:01 AM");
-$hasta = $_GET["hasta"] ?? (date("n/d") . " 12:59 PM");
+$desde = $_GET["desde"] ?? (date("n/d") . " 12:00 AM");
+$hasta = $_GET["hasta"] ?? (date("n/d") . " 11:59 PM");
 
 $camaras = DB::select("SELECT id, descripcion FROM camaras WHERE local_id = ?", [$local_id]);
 
@@ -54,7 +54,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
         </div>
         <div class="filter-item">
             <label for="linea">Línea</label>
-            <select class="input border" id="linea">
+            <select class="input border" id="linea" data-advance="1">
                 <option value="-" <?php if (!$linea_filtro) { echo "selected='selected'"; } ?>>Todas</option>
                 <?php foreach ($lineas as $l): ?>
                     <option value="<?= $l["id"]; ?>" <?php if ($linea_filtro === (int)$l["id"]) { echo "selected='selected'"; } ?>><?= htmlspecialchars($l["nombre"]); ?></option>
@@ -63,7 +63,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
         </div>
         <div class="filter-item">
             <label for="trayectoria">Dirección</label>
-            <select class="input border" id="trayectoria">
+            <select class="input border" id="trayectoria" data-advance="1">
                 <option value="-" <?php if (!$trayectoria) { echo "selected='selected'"; } ?>>Todas</option>
                 <option value="2" <?php if ($trayectoria === 2) { echo "selected='selected'"; } ?>>→ Izquierda a Derecha</option>
                 <option value="1" <?php if ($trayectoria === 1) { echo "selected='selected'"; } ?>>← Derecha a Izquierda</option>
@@ -71,7 +71,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
         </div>
         <div class="filter-item">
             <label for="persona_id">Persona</label>
-            <select class="input border" id="persona_id">
+            <select class="input border" id="persona_id" data-advance="1">
                 <option value="-" <?php if (!$persona_filtro) { echo "selected='selected'"; } ?>>Todas</option>
                 <?php foreach ($personas as $p): ?>
                     <option value="<?= $p["id"]; ?>" <?php if ($persona_filtro === (int)$p["id"]) { echo "selected='selected'"; } ?>><?= htmlspecialchars(persona_label($p["nombre"], $p["cod_interno"])); ?></option>
@@ -80,11 +80,11 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
         </div>
         <div class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="desde" value="<?= $desde; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="desde" data-advance="1" value="<?= $desde; ?>">
         </div>
         <div class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" value="<?= $hasta; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" data-advance="1" value="<?= $hasta; ?>">
         </div>
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscar()">Buscar</button>
     </div>

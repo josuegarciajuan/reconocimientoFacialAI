@@ -62,12 +62,12 @@ $js_quote = function ($s) {
 
         <span class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input w-56 border" id="desde" value="<?= $desde; ?>">
+            <input data-timepicker="true" class="datepicker input w-56 border" id="desde" data-advance="1" value="<?= $desde; ?>">
         </span>
 
         <span class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input w-56 border" id="hasta" value="<?= $hasta; ?>">
+            <input data-timepicker="true" class="datepicker input w-56 border" id="hasta" data-advance="1" value="<?= $hasta; ?>">
         </span>
 
         <span class="filter-item">

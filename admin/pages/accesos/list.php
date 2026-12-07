@@ -45,7 +45,7 @@ $videos_por_cam = [];
         </div>
         <div class="filter-item">
             <label for="persona_id">Persona</label>
-            <select class="input border" id="persona_id">
+            <select class="input border" id="persona_id" data-advance="1">
                 <option value="-" <?php if (!$persona_filtro) { echo "selected='selected'"; } ?>>Todos</option>
                 <?php foreach ($personas as $p): ?>
                     <option value="<?= $p["id"]; ?>" <?php if ($persona_filtro === (int)$p["id"]) { echo "selected='selected'"; } ?>><?= htmlspecialchars(persona_label($p["nombre"], $p["cod_interno"])); ?></option>
@@ -54,11 +54,11 @@ $videos_por_cam = [];
         </div>
         <div class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="desde" value="<?= $desde; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="desde" data-advance="1" value="<?= $desde; ?>">
         </div>
         <div class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" value="<?= $hasta; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" data-advance="1" value="<?= $hasta; ?>">
         </div>
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscar()">Buscar</button>
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscarHoy()">Hoy</button>

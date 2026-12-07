@@ -35,7 +35,7 @@ $trabajadores = DB::select(
     <div class="filter-bar mt-4 sm:mt-0">
         <div class="filter-item">
             <label for="persona_id">Trabajador</label>
-            <select class="input border" id="persona_id">
+            <select class="input border" id="persona_id" data-advance="1">
                 <option value="-" <?php if (!$persona_filtro) { echo "selected='selected'"; } ?>>Todos</option>
                 <?php foreach ($trabajadores as $t): ?>
                     <option value="<?= $t["id"]; ?>" <?php if ($persona_filtro === (int)$t["id"]) { echo "selected='selected'"; } ?>><?= htmlspecialchars(persona_label($t["nombre"], $t["cod_interno"])); ?></option>
@@ -44,11 +44,11 @@ $trabajadores = DB::select(
         </div>
         <div class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="desde" value="<?= $desde; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="desde" data-advance="1" value="<?= $desde; ?>">
         </div>
         <div class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" value="<?= $hasta; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" data-advance="1" value="<?= $hasta; ?>">
         </div>
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscar()">Buscar</button>
     </div>
