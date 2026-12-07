@@ -12,3 +12,22 @@ def test_excluye_segmentos_en_escritura():
     assert args.index("--exclude=*.part.avi") < args.index("--include=*.avi")
     # No se traen metadatos de estado del grabador.
     assert "--exclude=state.json" in args and "--exclude=STOP" in args
+
+
+def test_pull_serializado_por_lock(tmp_path):
+    """Dos pullers no pueden correr a la vez (timer + manual)."""
+    import fcntl
+    import os
+    from tools.campania.config import CampaniaConfig
+    from tools.campania.puller import pull_once
+
+    cfg = CampaniaConfig(root=str(tmp_path))
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    lock = open(os.path.join(cfg.data_dir, "pull.lock"), "a+")
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        res = pull_once(cfg)
+        assert res.get("skipped") == "locked"
+    finally:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()

@@ -79,6 +79,9 @@ class CampaniaConfig:
 
     # Correlación
     match_window_s: float = 2.5
+    # Un pase más reciente que el snapshot de BD menos este margen no se puede
+    # juzgar: la ingesta del clasificador va por detrás (PENDIENTE, no FAIL).
+    eval_delay_s: float = 180.0
     crossing_window_s: float = 3.0
     crossing_canvas: tuple[int, int] = (750, 562)
     crossing_margin_px: float = 10.0
@@ -128,6 +131,7 @@ def load_config(root: str | None = None) -> CampaniaConfig:
         pase_dist_factor=_env_float("RF_CAMPANIA_PASE_DIST_FACTOR", 2.5),
         motion_min=_env_float("RF_CAMPANIA_MOTION_MIN", 0.002),
         match_window_s=_env_float("RF_CAMPANIA_MATCH_WINDOW_S", 2.5),
+        eval_delay_s=_env_float("RF_CAMPANIA_EVAL_DELAY_S", 180.0),
         crossing_window_s=_env_float("RF_CAMPANIA_CROSSING_WINDOW_S", 3.0),
     )
     # Sensible: el muestreo nunca puede superar 1/segmento.

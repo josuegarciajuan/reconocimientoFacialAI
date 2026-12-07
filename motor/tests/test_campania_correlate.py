@@ -118,3 +118,16 @@ def test_cruce_de_pase_sin_cara_cuenta():
                       "points": [[10.0, 300, 281], [11.0, 450, 281]]}]}
     res = correlate_crossings(cam, [linea], [], cfg)
     assert res["esperados"] == 1
+
+
+def test_pase_reciente_es_pendiente_no_fail():
+    """Sin margen de ingesta, un pase recién visto se marcaría FAIL aunque el
+    clasificador aún no lo haya procesado."""
+    cfg = _cfg()
+    cam = {"camera_id": "18", "coverage": [[0.0, 10000.0]],
+           "pases": [{"ts_ini": 1000.0, "ts_fin": 1004.0, "usable": True,
+                      "side_max": 40, "n_frames": 3, "points": []}]}
+    res = correlate_pases(cam, [], cfg, estancias=[], eval_cutoff=900.0)
+    assert res["pases"][0]["status"] == "PENDIENTE"
+    res2 = correlate_pases(cam, [], cfg, estancias=[], eval_cutoff=2000.0)
+    assert res2["pases"][0]["status"] == "FAIL"

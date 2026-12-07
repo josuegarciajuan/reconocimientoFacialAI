@@ -21,7 +21,8 @@ def render(informe: dict) -> str:
     tot = informe.get("total", {})
     L.append(f"pases exigibles={tot.get('pases_exigibles')}  "
              f"PASS={tot.get('pass')}  FAIL={tot.get('fail')}  "
-             f"NO_EVALUABLE={tot.get('no_evaluable')}  SIN_CARA={tot.get('sin_cara')}")
+             f"NO_EVALUABLE={tot.get('no_evaluable')}  "
+             f"PENDIENTE={tot.get('pendiente')}  SIN_CARA={tot.get('sin_cara')}")
     L.append(f"recall global={_fmt(tot.get('recall'))}  "
              f"cruces perdidos={tot.get('cruces_perdidos')}  "
              f"cruces espurios={tot.get('cruces_espurios')}")
@@ -29,7 +30,7 @@ def render(informe: dict) -> str:
     for k, v in gates.items():
         L.append(f"  gate {k}: {'OK' if v else 'FALLO'}")
     L.append("")
-    L.append(f"{'cam':>4} {'exig':>5} {'PASS':>5} {'FAIL':>5} {'N/E':>4} "
+    L.append(f"{'cam':>4} {'exig':>5} {'PASS':>5} {'FAIL':>5} {'N/E':>4} {'PEND':>4} "
              f"{'recall':>7} {'cruces':>7}")
     for cam in sorted(informe.get("cameras", {})):
         c = informe["cameras"][cam]
@@ -37,6 +38,7 @@ def render(informe: dict) -> str:
         cr = c.get("cruces", {})
         L.append(f"{cam:>4} {r.get('pases_exigibles', 0):>5} {r.get('pass', 0):>5} "
                  f"{r.get('fail', 0):>5} {r.get('no_evaluable', 0):>4} "
+                 f"{r.get('pendiente', 0):>4} "
                  f"{_fmt(r.get('recall')):>7} "
                  f"{cr.get('perdidos', 0)}P/{cr.get('espurios', 0)}E")
     fallos = []
