@@ -48,7 +48,10 @@ DEF_TXT = os.environ.get("RF_PLANO3D_MODEL", "qwen3.5:9b")
 IMG_MAX = int(os.environ.get("RF_PLANO3D_IMG_MAX", "1024"))
 SNAP_MAX = int(os.environ.get("RF_PLANO3D_SNAP_MAX", "640"))
 VLM_TIMEOUT = int(os.environ.get("RF_PLANO3D_VLM_TIMEOUT", "900"))
-TXT_TIMEOUT = int(os.environ.get("RF_PLANO3D_TXT_TIMEOUT", "900"))
+TXT_TIMEOUT = int(os.environ.get("RF_PLANO3D_TXT_TIMEOUT", "2400"))
+# Ollama tiende a elegir 1-2 hilos en máquinas virtuales y se queda en ~0,1 tok/s.
+# Forzar los hilos del host multiplica el rendimiento (medido: x20).
+HILOS = int(os.environ.get("RF_PLANO3D_THREADS", str(min(8, os.cpu_count() or 4))))
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +134,8 @@ def chat(base: str, model: str, prompt: str, images: Optional[List[str]],
     payload: Dict[str, Any] = {
         "model": model,
         "stream": False,
-        "options": {"temperature": temperature, "num_predict": num_predict, "num_ctx": num_ctx},
+        "options": {"temperature": temperature, "num_predict": num_predict,
+                    "num_ctx": num_ctx, "num_thread": HILOS},
         "messages": [{"role": "user", "content": prompt}],
     }
     if images:
@@ -238,6 +242,8 @@ Reglas:
 - Si el croquis tiene dos plantas (una zona marcada aparte que se ve desde una
   camara), crea dos entradas en "plantas" con cotas 0 y 2.7 y su escalera.
 - Usa medidas realistas de oficina (mesa 1.6x0.8, puerta 0.9, techo 2.7).
+- SÉ COMPACTO: el JSON completo debe caber en ~2000 tokens. Resume el mobiliario
+  (una entrada por tipo de zona, no una por silla) y no dupliques muros.
 
 TEXTO DEL USUARIO:
 ---
@@ -441,7 +447,7 @@ def main() -> int:
         for intento in range(2):
             try:
                 raw = chat(args.base, args.texto_model, prompt, None,
-                           timeout=TXT_TIMEOUT, json_mode=True, num_predict=2800,
+                           timeout=TXT_TIMEOUT, json_mode=True, num_predict=2400,
                            num_ctx=8192)
                 maqueta = _json_de(raw)
             except Exception as exc:
