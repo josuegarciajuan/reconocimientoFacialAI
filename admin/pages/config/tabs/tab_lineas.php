@@ -66,7 +66,7 @@ require_once __DIR__ . "/../../../../libs/etiquetas.php";
         <?php foreach ($camaras as $c): ?>
             <button type="button" class="forge-cam-card" onclick="TrazadorAbrir(<?= (int)$c["id"]; ?>)">
                 <span class="forge-cam-card__media">
-                    <img src="fotos_camara/<?= (int)$c["id"]; ?>.png"
+                    <img src="fotos_camara/<?= (int)$c["id"]; ?>.jpg"
                          onerror="this.onerror=null;this.src=''"
                          alt="Snapshot de <?= htmlspecialchars(camara_label($c["descripcion"]), ENT_QUOTES); ?>" loading="lazy">
                 </span>

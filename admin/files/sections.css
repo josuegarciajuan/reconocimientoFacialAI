@@ -1059,3 +1059,11 @@ img.rf-local-logo {
   font-size: 1.1rem;
   opacity: 0.7;
 }
+
+/* --- Estado "Sin señal" de una tarjeta de cámara ----------- */
+.cam-card__placeholder--error {
+  color: #f3d38a;
+  background: rgba(0, 0, 0, 0.35);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
