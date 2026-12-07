@@ -164,7 +164,7 @@ def test_anisotropic_scaling_keeps_segment_in_canvas_space():
 def test_fragmented_track_crossing_same_spot_in_3s_counts_once():
     # El blob se rompe en varios tracks: cada fragmento vuelve a cruzar casi por
     # el mismo punto con ~1 s de diferencia. Solo cuenta un evento.
-    cfg = CrossingConfig(dedup_seconds=5.0, dedup_radius_px=60.0,
+    cfg = CrossingConfig(dedup_seconds=2.0, dedup_radius_px=0.0,
                          track_cooldown_s=0.0)
     line = Line(320, 0, 320, 480, "L1")
     engine = CrossingEngine([line], cfg)
@@ -200,7 +200,7 @@ def _walk_along_line(engine, line, along_px, ts0, step=1.0, size=40):
 def test_same_pass_walking_along_line_counts_once():
     # Con pocos fps el punto de cruce se desplaza a lo largo de la línea entre
     # fragmentos del mismo paso: el dedup debe seguir considerándolo uno solo.
-    cfg = CrossingConfig(dedup_seconds=5.0, dedup_radius_px=60.0,
+    cfg = CrossingConfig(dedup_seconds=2.0, dedup_radius_px=0.0,
                          track_cooldown_s=0.0)
     line = Line(199, 171, 448, 427, "L2")     # diagonal "entrada puerta"
     engine = CrossingEngine([line], cfg)
@@ -208,13 +208,12 @@ def test_same_pass_walking_along_line_counts_once():
         engine.process(_frame(None), 0.0)
     events = _walk_along_line(engine, line, 0.0, 1.0)
     engine.tracks = []                        # fragmentación: track nuevo
-    events += _walk_along_line(engine, line, 55.0, 4.0)
+    events += _walk_along_line(engine, line, 150.0, 2.5)
     assert len(events) == 1
 
 
-def test_fragmented_tracks_far_apart_both_count():
-    # Fragmentos de personas distintas, por puntos separados de la línea: no se
-    # deduplican entre sí.
+def test_positional_dedup_keeps_far_apart_crossings():
+    # Con radio explícito, dos cruces separados por la línea no se fusionan.
     cfg = CrossingConfig(dedup_seconds=5.0, dedup_radius_px=60.0,
                          track_cooldown_s=0.0)
     line = Line(320, 0, 320, 480, "L1")
@@ -228,6 +227,24 @@ def test_fragmented_tracks_far_apart_both_count():
     for i, x in enumerate((240, 280, 320, 360)):
         events.extend(engine.process(_frame(x, y=380), 2.0 + i * 0.2))
     assert len(events) == 2
+
+
+def test_default_config_merges_same_line_events_within_window():
+    # Por defecto no hay límite de distancia: fragmentos y reflejos del mismo
+    # paso proyectan en cualquier punto de la línea y cuentan una sola vez.
+    cfg = CrossingConfig()
+    assert cfg.dedup_radius_px == 0.0
+    line = Line(320, 0, 320, 480, "L1")
+    engine = CrossingEngine([line], cfg)
+    for _ in range(20):
+        engine.process(_frame(None), 0.0)
+    events = []
+    for i, x in enumerate((240, 280, 320, 360)):
+        events.extend(engine.process(_frame(x, y=80), 1.0 + i * 0.2))
+    engine.tracks = []
+    for i, x in enumerate((240, 280, 320, 360)):
+        events.extend(engine.process(_frame(x, y=380), 2.0 + i * 0.2))
+    assert len(events) == 1
 
 
 def test_same_track_does_not_recross_within_cooldown():

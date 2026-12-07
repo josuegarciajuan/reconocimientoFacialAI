@@ -72,8 +72,13 @@ class CrossingConfig:
     # Dedup de EVENTOS por línea: dos cruces del mismo paso llegan con puntos muy
     # próximos y separados por poco tiempo (fragmentos del blob, varios tracks
     # del mismo objeto, jitter del bbox). Se descarta el segundo.
-    dedup_seconds: float = 5.0            # ventana temporal del dedup (0 = desactivado)
-    dedup_radius_px: float = 60.0         # radio (px del lienzo) del dedup espacial
+    # Dedup de EVENTOS por línea: fragmentos del mismo cuerpo y su reflejo en un
+    # cristal proyectan a puntos MUY distintos de la línea (hasta los extremos),
+    # así que a 1-2 fps la única señal fiable es el tiempo. Un cruce por línea y
+    # ventana: dos personas que pasan con menos de `dedup_seconds` entre medias
+    # son indistinguibles a esos fps y antes se contaban dos veces.
+    dedup_seconds: float = 2.0            # ventana temporal del dedup (0 = desactivado)
+    dedup_radius_px: float = 0.0          # 0 = sin límite de distancia
     # Un cambio de lado solo cuenta si se observa en N lecturas seguidas: corta
     # los picos de una sola lectura (ruido del bbox).
     stable_confirm: int = 2
@@ -428,14 +433,15 @@ class CrossingEngine:
             _accept()
             return
 
-        # Dedup por proximidad: fragmentos del mismo objeto generan varios tracks
-        # que cruzan casi por el mismo punto en el mismo instante.
+        # Dedup temporal: fragmentos del mismo objeto (y su reflejo) generan
+        # varios tracks que cruzan la misma línea en el mismo instante.
         if self.cfg.dedup_seconds > 0:
             recientes = [c for c in self._recent.get(lid, ())
                          if ts - c[0] <= self.cfg.dedup_seconds]
             for c_ts, c_x, c_y in recientes:
-                if math.hypot(punto_cruce[0] - c_x,
-                              punto_cruce[1] - c_y) <= self.cfg.dedup_radius_px:
+                if (self.cfg.dedup_radius_px <= 0
+                        or math.hypot(punto_cruce[0] - c_x,
+                                      punto_cruce[1] - c_y) <= self.cfg.dedup_radius_px):
                     self._recent[lid] = recientes
                     self.rejected_dedup += 1
                     _accept()
