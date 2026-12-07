@@ -413,6 +413,29 @@ def do_backup(cam: str, url: str, out_dir: str, transport,
     return path
 
 
+def _revertir_cambios_colaterales(transport, url: str, http_port: int,
+                                 antes: dict, patch: list[str]) -> list[str]:
+    """Devuelve a su valor previo las claves que cambiaron sin pedirlo.
+
+    El firmware Dahua, al fijar `MainFormat[0].Video.Width/Height`, propaga la
+    resolución a `MainFormat[1..]` (substreams) y `SnapFormat[..]` (snapshots del
+    panel), y a veces reinicia FPS/BitRate de esas corrientes. Aquí se reaplica
+    el valor ANTERIOR de cada clave no incluida en `patch` (hasta 3 vueltas:
+    algunas cámaras reordenan la propagación).
+    """
+    pedidas = {linea.split("=", 1)[0] for linea in patch if "=" in linea}
+    revertidas: list[str] = []
+    for _ in range(3):
+        despues = parse_config(_get(transport, url, CGI_ENCODE, http_port))
+        revertir = [f"{k}={antes[k]}" for k in sorted(antes)
+                    if k not in pedidas and despues.get(k) != antes[k]]
+        if not revertir:
+            break
+        _set_config(transport, url, revertir, http_port)
+        revertidas = revertir
+    return revertidas
+
+
 def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
              fps, bitrate, res, gop, osd_move: bool) -> dict:
     """Aplica cambios al main stream (y OSD opcional) y verifica releyendo."""
@@ -435,6 +458,13 @@ def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
     esperado = apply_patch_to(actual, patch)
     _set_config(transport, url, patch, http_port)
 
+    # Dahua aplica el cambio de Width/Height/resolución del MAIN a TODAS las
+    # corrientes (substreams y SnapFormat) aunque no se pidan. Eso degradaría
+    # el panel (snapshot) y cualquier consumidor del substream: se revierte
+    # explícitamente todo lo que cambió y no estaba en el patch.
+    revertidas = _revertir_cambios_colaterales(
+        transport, url, http_port, actual, patch)
+
     osd_patch: list[str] = []
     widget_actual: dict = {}
     if osd_move:
@@ -452,14 +482,24 @@ def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
         except CamaraError:
             pass
     cambios = diff_conf(actual, nuevo)
-    verificacion_ok = all(nuevo.get(k) == v for k, v in (
-        linea.split("=", 1) for linea in (patch + osd_patch) if "=" in linea))
+    deseados = {k: v for k, v in (
+        linea.split("=", 1) for linea in (patch + osd_patch) if "=" in linea)}
+    # Verificación: lo pedido debe valer lo pedido y lo NO pedido debe seguir
+    # como estaba (substreams/snapshots intactos).
+    verificacion_ok = all(nuevo.get(k) == v for k, v in deseados.items())
+    # Solo se comparan claves que YA existían en el Encode leído: `nuevo`
+    # incorpora también VideoWidget y esas claves no son "colaterales".
+    colaterales = [k for k in actual
+                   if k not in deseados and actual.get(k) != nuevo.get(k)]
     return {
         "cam": str(cam),
         "host": _safe_host(url),
         "patch": patch,
         "osd_patch": osd_patch,
-        "diff": cambios,        "verificado": verificacion_ok,
+        "diff": cambios,
+        "revertidas": revertidas,
+        "colaterales": sorted(colaterales),
+        "verificado": verificacion_ok and not colaterales,
     }
 
 
