@@ -132,6 +132,25 @@ def project_param(line: Line, p: tuple[float, float]) -> float:
     return ((p[0] - line.x1) * dx + (p[1] - line.y1) * dy) / l2
 
 
+def segment_intersection(p: tuple[float, float], q: tuple[float, float],
+                         line: Line) -> tuple[float, float, float, float] | None:
+    """Intersección del movimiento p→q con el segmento de la línea.
+
+    Devuelve `(x, y, u, t)`: punto de cruce, parámetro `u` sobre p→q y `t`
+    sobre la línea (0..1 dentro del segmento). None si son paralelos.
+    """
+    x1, y1 = p
+    x2, y2 = q
+    x3, y3 = line.x1, line.y1
+    x4, y4 = line.x2, line.y2
+    den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(den) < 1e-9:
+        return None
+    u = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den
+    t = ((x1 - x3) * (y1 - y2) - (y1 - y3) * (x1 - x2)) / den
+    return (x1 + u * (x2 - x1), y1 + u * (y2 - y1), u, t)
+
+
 def distance_to_segment(line: Line, p: tuple[float, float]) -> float:
     """Distancia euclídea al segmento (no a la recta infinita)."""
     t = max(0.0, min(1.0, project_param(line, p)))
@@ -152,13 +171,14 @@ def iou(b1, b2) -> float:
 
 
 class _Track:
-    __slots__ = ("tid", "bbox", "centroid", "frames", "stale", "last_ts",
-                 "stable", "last_cross")
+    __slots__ = ("tid", "bbox", "centroid", "prev_canvas", "frames", "stale",
+                 "last_ts", "stable", "last_cross")
 
-    def __init__(self, tid, bbox, centroid, ts: float):
+    def __init__(self, tid, bbox, centroid, ts: float, prev_canvas=None):
         self.tid = tid
         self.bbox = bbox
         self.centroid = centroid
+        self.prev_canvas = prev_canvas
         self.frames = 1
         self.stale = 0
         self.last_ts = ts
@@ -317,9 +337,8 @@ class CrossingEngine:
     # -- evaluación de líneas ------------------------------------------
 
     def _eval_line(self, track: _Track, line: Line, frame, ts: float,
+                   punto: tuple[float, float],
                    events: list[CrossingEvent]) -> None:
-        sx, sy = self.coord_scale
-        punto = (track.centroid[0] / sx, track.centroid[1] / sy)
         dist = signed_distance(line, punto)
         if dist >= self.cfg.hysteresis:
             side = 1
@@ -335,8 +354,17 @@ class CrossingEngine:
         if side == prev:
             return
 
-        # Cambio de lado estable: comprobar el segmento dibujado.
-        t = project_param(line, punto)
+        # Cambio de lado estable: el punto válido es donde la TRAYECTORIA
+        # (frame anterior -> actual) corta la línea, no el centroide actual.
+        # Con pocos fps el centroide puede quedar más allá de un extremo
+        # aunque el paso real haya cruzado dentro del segmento.
+        punto_cruce = punto
+        if track.prev_canvas is not None:
+            inter = segment_intersection(track.prev_canvas, punto, line)
+            if inter is not None:
+                punto_cruce = (inter[0], inter[1])
+
+        t = project_param(line, punto_cruce)
         length = math.hypot(line.x2 - line.x1, line.y2 - line.y1) or 1.0
         margen = self.cfg.segment_margin_px / length
         if not (-margen <= t <= 1.0 + margen):
@@ -359,7 +387,7 @@ class CrossingEngine:
         events.append(CrossingEvent(
             line_id=line.line_id,
             direction=direction,
-            x=punto[0], y=punto[1],
+            x=punto_cruce[0], y=punto_cruce[1],
             timestamp=ts, frame=frame.copy(),
         ))
         self.crossings += 1
@@ -378,6 +406,7 @@ class CrossingEngine:
         matched = self._match(cands, ts)
         events: list[CrossingEvent] = []
 
+        sx, sy = self.coord_scale
         for i, t in matched.items():
             bb, centroid = cands[i]
             t.stale = 0
@@ -385,12 +414,16 @@ class CrossingEngine:
             t.centroid = centroid
             t.frames += 1
             t.last_ts = ts
+            punto = (centroid[0] / sx, centroid[1] / sy)
             for line in self.lines:
-                self._eval_line(t, line, frame, ts, events)
+                self._eval_line(t, line, frame, ts, punto, events)
+            t.prev_canvas = punto
 
         for i, (bb, centroid) in enumerate(cands):
             if i not in matched:
-                self.tracks.append(_Track(self._next_id, bb, centroid, ts))
+                punto = (centroid[0] / sx, centroid[1] / sy)
+                self.tracks.append(_Track(self._next_id, bb, centroid, ts,
+                                          prev_canvas=punto))
                 self._next_id += 1
 
         self.tracks = [

@@ -9,6 +9,7 @@ from motor.cruces import (
     Line,
     point_to_canvas,
     scale_line_to_frame,
+    segment_intersection,
     signed_distance,
 )
 
@@ -114,6 +115,24 @@ def test_fast_object_without_iou_is_still_tracked():
     for i, x in enumerate((100, 140, 300, 500)):
         events.extend(det.process(_frame(x), i * 0.5))
     assert len(events) == 1
+
+
+def test_trajectory_intersection_uses_crossing_point_not_later_centroid():
+    # La persona acaba más allá del extremo (t=1.5) pero su trayectoria corta
+    # la línea justo en el extremo (t=1.0): el cruce es válido.
+    line = Line(100, 0, 100, 100, "L1")
+    inter = segment_intersection((50, 50), (150, 150), line)
+    assert inter is not None
+    x, y, u, t = inter
+    assert abs(x - 100) < 1e-6 and abs(y - 100) < 1e-6
+    assert 0.0 <= u <= 1.0 and abs(t - 1.0) < 1e-6
+
+
+def test_trajectory_intersection_outside_segment_has_t_beyond_one():
+    line = Line(100, 0, 100, 100, "L1")
+    inter = segment_intersection((50, 150), (150, 250), line)
+    assert inter is not None
+    assert inter[3] > 1.5          # corta la recta muy por debajo del segmento
 
 
 def test_anisotropic_scaling_keeps_segment_in_canvas_space():
