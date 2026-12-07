@@ -48,6 +48,10 @@ class CampaniaConfig:
     fps: float = 3.0
     segment_s: int = 60
     jpeg_quality: int = 60
+    # Códec del segmento. XVID (MPEG-4) ~14 KB/fotograma a 704x576; MJPG ~85 KB.
+    # Se puede forzar MJPG con RF_CAMPANIA_FOURCC=MJPG si se prefiere calidad
+    # intra-fotograma a costa de ~6x disco.
+    fourcc: str = "XVID"
     max_long_side: int = 1280
     drain_frames: int = 1
     read_timeout_s: float = 5.0
@@ -102,6 +106,7 @@ def load_config(root: str | None = None) -> CampaniaConfig:
         fps=_env_float("RF_CAMPANIA_FPS", 3.0),
         segment_s=_env_int("RF_CAMPANIA_SEGMENT_S", 60),
         jpeg_quality=_env_int("RF_CAMPANIA_JPEG_QUALITY", 60),
+        fourcc=_env("RF_CAMPANIA_FOURCC", "XVID"),
         max_long_side=_env_int("RF_CAMPANIA_MAX_LONG_SIDE", 1280),
         drain_frames=_env_int("RF_CAMPANIA_DRAIN_FRAMES", 1),
         read_timeout_s=_env_float("RF_CAMPANIA_READ_TIMEOUT_S", 5.0),

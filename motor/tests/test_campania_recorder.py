@@ -27,3 +27,9 @@ def test_temporal_con_extension_avi(tmp_path):
     w = CameraSegmentWriter(cfg, "15", "substream")
     assert w._tmp.endswith(".avi")
     assert ".part.avi" in w._tmp
+
+
+def test_codec_por_defecto_compacto():
+    """El códec por defecto debe ser compacto (MJPG a 704x576 son ~85 KB/frame)."""
+    from tools.campania.config import CampaniaConfig
+    assert CampaniaConfig(root=".").fourcc == "XVID"
