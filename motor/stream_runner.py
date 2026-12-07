@@ -48,6 +48,7 @@ from motor.core.pipeline_contracts import (
 from motor.core.stream_buffer import StreamRingBuffer
 from motor.core.stream_crossings import (
     CameraCrossingTracker,
+    CrossingWriter,
     load_lineas_from_ws,
     persist_crossing,
 )
@@ -187,6 +188,7 @@ class StreamRunner:
         project_root: str | None = None,
         lines_provider: Callable[[str], Sequence] | None = None,
         crossing_persist: Callable | None = None,
+        crossing_writer: CrossingWriter | None = None,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
@@ -194,7 +196,13 @@ class StreamRunner:
         # Cruces de línea: sin proveedor de líneas no se activa nada (tests y
         # hosts sin BD siguen funcionando igual que antes).
         self.lines_provider = lines_provider
+        # La persistencia va por cola: el hilo RTSP nunca espera a disco/PHP.
         self._crossing_persist = crossing_persist or persist_crossing
+        if mode != "authority":
+            self.crossing_writer = None
+        else:
+            self.crossing_writer = crossing_writer or CrossingWriter(
+                self.project_root, persist=self._crossing_persist)
         self.crossings_total = 0
         self.crossings_saved = 0
         self.crossings_errors = 0
@@ -457,18 +465,40 @@ class StreamRunner:
         with self._cross_lock:
             self.crossings_total += n
             self.crossings_by_camera[cam] = self.crossings_by_camera.get(cam, 0) + n
-        if self.mode != "authority":
+        if self.mode != "authority" or self.crossing_writer is None:
             return
         for sc in events:
-            try:
-                ok = bool(self._crossing_persist(self.project_root, sc, frame))
-            except Exception:  # noqa: BLE001 — un cruce no puede tumbar el runner
-                ok = False
-            with self._cross_lock:
-                if ok:
-                    self.crossings_saved += 1
-                else:
+            if not self.crossing_writer.submit(sc, frame):
+                with self._cross_lock:
                     self.crossings_errors += 1
+
+    def _crossings_status(self) -> dict:
+        writer = self.crossing_writer.stats() if self.crossing_writer else None
+        detalle = {}
+        for rt in self.runtimes:
+            tracker = rt.crossing_tracker
+            if tracker is not None:
+                detalle[rt.spec.camera_id] = tracker.stats()
+        return {
+            "enabled": self.lines_provider is not None,
+            "lines": sum(len(rt.crossing_tracker.lineas)
+                         for rt in self.runtimes
+                         if rt.crossing_tracker is not None),
+            "total": self.crossings_total,
+            "saved": writer["saved"] if writer else 0,
+            "errors": (writer["errors"] if writer else 0) + self.crossings_errors,
+            "pending": writer["pending"] if writer else 0,
+            "dropped": writer["dropped"] if writer else 0,
+            "by_camera": dict(self.crossings_by_camera),
+            "by_line": {
+                lid: n
+                for stats in detalle.values()
+                for lid, n in (stats.get("by_line") or {}).items()
+            },
+            "rejected_outside_segment": sum(
+                int(s.get("rejected_outside_segment", 0)) for s in detalle.values()),
+            "cameras": detalle,
+        }
 
     # -- ejecución ------------------------------------------------------
 
@@ -523,6 +553,9 @@ class StreamRunner:
             for rt in self.runtimes:
                 if rt.thread is not None:
                     rt.thread.join(timeout=10)
+            if self.crossing_writer is not None and hasattr(self.crossing_writer, "stop"):
+                # Vaciar la cola: los cruces ya detectados no deben perderse.
+                self.crossing_writer.stop()
 
     # -- consolidación automática ---------------------------------------
 
@@ -623,16 +656,7 @@ class StreamRunner:
                 "shed": self.shed,
             },
             "events": {"total": self.events, "kept_evidence": self.events_kept},
-            "crossings": {
-                "enabled": self.lines_provider is not None,
-                "lines": sum(len(rt.crossing_tracker.lineas)
-                             for rt in self.runtimes
-                             if rt.crossing_tracker is not None),
-                "total": self.crossings_total,
-                "saved": self.crossings_saved,
-                "errors": self.crossings_errors,
-                "by_camera": dict(self.crossings_by_camera),
-            },
+            "crossings": self._crossings_status(),
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
             "inference": (self.inference_worker.stats()
                           if self.inference_worker else None),

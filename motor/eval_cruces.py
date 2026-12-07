@@ -20,7 +20,8 @@ import cv2
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from motor.cruces import CrossingConfig, CrossingDetector, Line  # noqa: E402
+from motor.cruces import (CrossingConfig, CrossingDetector, Line,  # noqa: E402
+                          point_to_canvas, scale_line_to_frame)
 
 
 def main() -> int:
@@ -36,15 +37,27 @@ def main() -> int:
     ap.add_argument("--dedup", type=float, default=3.0)
     args = ap.parse_args()
 
-    line = Line(args.x1, args.y1, args.x2, args.y2, "test")
-    cfg = CrossingConfig(area_min=args.area_min, min_track_frames=args.min_track_frames,
-                         dedup_seconds=args.dedup)
-    det = CrossingDetector(line, cfg)
-
     cap = cv2.VideoCapture(args.video)
     if not cap.isOpened():
         print(f"ERROR: no se puede abrir {args.video}")
         return 1
+
+    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if frame_w <= 0 or frame_h <= 0:
+        ok, probe = cap.read()
+        if ok and probe is not None:
+            frame_h, frame_w = probe.shape[:2]
+        else:
+            frame_w, frame_h = 750, 562
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+    # Las coordenadas del panel (750×562) se llevan a la resolución del vídeo.
+    line_canvas = Line(args.x1, args.y1, args.x2, args.y2, "test")
+    line = scale_line_to_frame(line_canvas, frame_w, frame_h)
+    cfg = CrossingConfig(area_min=args.area_min, min_track_frames=args.min_track_frames,
+                         dedup_seconds=args.dedup)
+    det = CrossingDetector(line, cfg)
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 10.0
     frame_idx = 0
@@ -56,9 +69,10 @@ def main() -> int:
         ts = frame_idx / fps
         evs = det.process(frame, ts)
         for e in evs:
+            cx, cy = point_to_canvas(e.x, e.y, frame_w, frame_h)
             crossings.append((frame_idx, e))
             print(f"CRUCE en frame {frame_idx} (t={e.timestamp:.2f}s) direccion={e.direction} "
-                  f"en ({e.x:.0f},{e.y:.0f})")
+                  f"en lienzo ({cx:.0f},{cy:.0f}) / video ({e.x:.0f},{e.y:.0f})")
             if args.out_dir:
                 os.makedirs(args.out_dir, exist_ok=True)
                 cv2.imwrite(os.path.join(args.out_dir, f"cruce_{frame_idx:06d}.jpg"), e.frame)

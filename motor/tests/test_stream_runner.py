@@ -126,35 +126,50 @@ def test_no_crossing_tracker_without_provider(tmp_path):
     assert runner.status()["crossings"]["enabled"] is False
 
 
+class FakeWriter:
+    """Escritor falso: registra las entregas sin tocar disco ni BD."""
+
+    def __init__(self):
+        self.items = []
+        self.errors = 0
+
+    def submit(self, crossing, frame):
+        self.items.append(crossing)
+        return True
+
+    def stop(self):
+        pass
+
+    def stats(self):
+        return {"pending": 0, "enqueued": len(self.items), "saved": len(self.items),
+                "errors": self.errors, "dropped": 0, "max_queue": 32}
+
+
 def test_crossings_persisted_only_in_authority(tmp_path):
     from motor.core.stream_crossings import StreamCrossing
     from motor.cruces import Line
 
     sc = StreamCrossing("17", Line(1, 0, 1, 10, "L1"), 1, 2.0, 3.0, 1000.0)
-    guardados = []
-
-    def persist(ruta, crossing, frame):
-        guardados.append(crossing)
-        return True
+    writer = FakeWriter()
 
     auth = StreamRunner(
         [_spec()], mode="authority", spool_root=str(tmp_path / "a"),
         legacy_check=lambda: False, lines_provider=lambda cam: [],
-        crossing_persist=persist,
+        crossing_writer=writer,
     )
     auth._on_crossings("17", [sc], object(), 1000.0)
     assert auth.crossings_total == 1
-    assert auth.crossings_saved == 1
-    assert len(guardados) == 1
+    assert len(writer.items) == 1
+    assert auth.status()["crossings"]["saved"] == 1
 
     shadow = StreamRunner(
         [_spec()], mode="shadow", spool_root=str(tmp_path / "s"),
-        lines_provider=lambda cam: [], crossing_persist=persist,
+        lines_provider=lambda cam: [],
     )
+    assert shadow.crossing_writer is None
     shadow._on_crossings("17", [sc], object(), 1000.0)
     assert shadow.crossings_total == 1
-    assert shadow.crossings_saved == 0
-    assert len(guardados) == 1          # shadow no escribe evidencia
+    assert len(writer.items) == 1       # shadow no escribe evidencia
 
 
 def test_invalid_mode_rejected():
