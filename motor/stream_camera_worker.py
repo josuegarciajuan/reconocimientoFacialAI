@@ -9,6 +9,7 @@ importan de forma perezosa, de modo que la lógica sea testeable sin cámara.
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 import time
 from typing import Callable
@@ -245,6 +246,12 @@ class CameraWorker:
                 reasons=tuple(sorted(self._reasons)),
             )
             if candidate is not None:
+                # BBox de movimiento del frame actual (spec 34, F2): el detector
+                # de caras lo usa para recortar a resolución nativa. No cambia
+                # el candidato salvo ese campo opcional.
+                roi = getattr(self.motion, "last_bbox_norm", None)
+                if roi is not None:
+                    candidate = dataclasses.replace(candidate, roi=tuple(roi))
                 self.buffer.pin(candidate.frame_idx)
                 self._event_candidates.append(candidate)
                 emitted.append(candidate)

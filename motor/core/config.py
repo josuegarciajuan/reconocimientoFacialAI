@@ -118,6 +118,24 @@ class Config:
     # la imagen es pequeña (~85-130 px), subirla a 1280 solo desperdicia CPU.
     crop_det_size: int = 640
 
+    # --- F2: zonas de caras autocalibradas (spec 34) ---
+    # Cada cámara aprende DÓNDE aparecen las caras (mapa de calor) y el detector
+    # recorta esa zona a resolución NATIVA: una cara de 30 px en 1080p ya no se
+    # reduce a ~10 px. Sin modelo `ready` el comportamiento es EXACTAMENTE el
+    # actual (frame completo en dos etapas 640/1280).
+    facezone_enabled: bool = True             # RF_FACEZONE_ENABLED
+    # Evidencia mínima para activar la zona: nº de caras y horas distintas.
+    facezone_min_faces: int = 50              # RF_FACEZONE_MIN_FACES
+    facezone_min_hours: int = 3               # RF_FACEZONE_MIN_HOURS
+    # Exploración: 1 de cada N candidatos se analiza el frame COMPLETO para no
+    # quedarse ciego si la escena cambia (0 = nunca explorar).
+    facezone_explore_every: int = 10          # RF_FACEZONE_EXPLORE_EVERY
+    # Factor de ampliación máximo del recorte (lado objetivo / mediana de lado).
+    facezone_upscale_max: float = 2.5         # RF_FACEZONE_UPSCALE_MAX
+    facezone_max_zones: int = 3               # RF_FACEZONE_MAX_ZONES
+    # Lado objetivo (px) al que se quiere llevar la cara mediana del recorte.
+    facezone_target_side_px: float = 64.0     # RF_FACEZONE_TARGET_SIDE
+
     # --- calidad de imagen ---
     # 80 -> 55: las caras lejanas (pocos px) tienen varianza de Laplaciano baja
     # y con 80 se descartaban antes de poder aplicar SR. 55 sigue filtrando
@@ -898,6 +916,21 @@ class Config:
         cfg.two_stage_det = get_bool(ruta, "RF_TWO_STAGE_DET", cfg.two_stage_det)
         cfg.two_stage_det_size = get_int(ruta, "RF_TWO_STAGE_DET_SIZE", cfg.two_stage_det_size)
         cfg.crop_det_size = get_int(ruta, "RF_CROP_DET_SIZE", cfg.crop_det_size)
+        # F2: zonas de caras autocalibradas (spec 34).
+        cfg.facezone_enabled = get_bool(
+            ruta, "RF_FACEZONE_ENABLED", cfg.facezone_enabled)
+        cfg.facezone_min_faces = max(1, get_int(
+            ruta, "RF_FACEZONE_MIN_FACES", cfg.facezone_min_faces))
+        cfg.facezone_min_hours = max(1, get_int(
+            ruta, "RF_FACEZONE_MIN_HOURS", cfg.facezone_min_hours))
+        cfg.facezone_explore_every = max(0, get_int(
+            ruta, "RF_FACEZONE_EXPLORE_EVERY", cfg.facezone_explore_every))
+        cfg.facezone_upscale_max = max(1.0, get_float(
+            ruta, "RF_FACEZONE_UPSCALE_MAX", cfg.facezone_upscale_max))
+        cfg.facezone_max_zones = max(1, get_int(
+            ruta, "RF_FACEZONE_MAX_ZONES", cfg.facezone_max_zones))
+        cfg.facezone_target_side_px = max(1.0, get_float(
+            ruta, "RF_FACEZONE_TARGET_SIDE", cfg.facezone_target_side_px))
         cfg.face_fill = get_float(ruta, "RF_FACE_FILL", cfg.face_fill)
         cfg.face_min_pad = get_int(ruta, "RF_FACE_MIN_PAD", cfg.face_min_pad)
         cfg.ram_min_free_gb = get_float(ruta, "RF_RAM_MIN_FREE_GB", cfg.ram_min_free_gb)

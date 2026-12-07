@@ -137,12 +137,62 @@ pase). Además, en `mail` hay procesos ajenos al proyecto
 (`/app/pipeline_dist/image_worker.py`, SuperServer) que consumieron hasta 4
 núcleos durante la medición.
 
-### F2 — Zona de caras autocalibrada + detección a resolución nativa (planificado)
-`motor/core/face_zones.py`: mapa de calor por cámara → 1-3 zonas (98 % de detecciones) +
-mapa de tamaño por banda vertical → factor de ampliación `clamp(64/lado, 1, 2.5)`.
-Se activa con ≥50 caras; recálculo nocturno; reinicio si `vigilar_deriva` detecta movida.
-Exploración `RF_FACEZONE_EXPLORE_EVERY` para no quedarse ciego. `MotionDetector` devuelve
-también el bbox de movimiento; el detector recorta zona∩movimiento a resolución nativa.
+### F2 — Zona de caras autocalibrada + detección a resolución nativa (implementado)
+`motor/core/face_zones.py` (modelo puro) + `motor/core/face_zones_store.py`
+(persistencia atómica en `motor/calib/face_zones/<local>/<cam>.json`, tolerante a
+corrupción):
+
+- Rejilla normalizada 32×18 que acumula centro, lado (normalizado por el ANCHO del
+  frame para que `lado·w = px`) y hora de cada cara detectada (también las de
+  descartes).
+- `zones()`: celdas que suman el 98 % de la masa → componentes conexas → margen
+  15 % → hasta `RF_FACEZONE_MAX_ZONES` (3).
+- Mapa de tamaño por banda vertical → `median_side_px` → ampliación
+  `clamp(64/lado, 1, RF_FACEZONE_UPSCALE_MAX)` topada a 1280 px de lado mayor.
+- `ready` con ≥ `RF_FACEZONE_MIN_FACES` caras en ≥ `RF_FACEZONE_MIN_HOURS`
+  franjas horarias: se autocalibra sin intervención.
+
+`MotionDetector.last_bbox_norm` expone la unión de contornos (normalizada) y viaja
+en `FrameCandidate.roi`. `InferenceWorker._detect(img, cam, roi)`:
+
+1. Si la cámara está `ready` y no toca exploración: elige la zona con mayor
+   intersección con el movimiento (se exige ≥ 0,5; si no, frame completo), recorta
+   en NATIVO, amplía según el mapa de tamaño y detecta con la misma escalera
+   640/1280 sobre el recorte.
+2. Mapea `bbox`/`kps` a coordenadas nativas (`offset + valor/factor`); el
+   `embedding` se conserva (se calculó sobre el recorte ampliado, que tiene más
+   píxeles por cara).
+3. Exploración `RF_FACEZONE_EXPLORE_EVERY` (1 de cada 10 candidatos) y, si el
+   movimiento cae mayoritariamente fuera de las zonas, se analiza el frame
+   completo: el mapa se amplía solo y no se queda ciego.
+
+Flags: `RF_FACEZONE_ENABLED` (1), `_MIN_FACES` (50), `_MIN_HOURS` (3),
+`_EXPLORE_EVERY` (10), `_UPSCALE_MAX` (2.5), `_MAX_ZONES` (3), `_TARGET_SIDE` (64).
+`status()["facezones"]` y `stats()["detect_roi"]` exponen el estado por cámara;
+`motor/face_zones.py show|reset` lo inspecciona/borra.
+
+Limitaciones: el modelo vive en memoria del worker y son varios hilos de inferencia
+con un único escritor por cámara (lock en proceso); un recálculo externo no se ve
+hasta reiniciar. Con movimiento fuera de zona se paga el frame completo (exploración).
+
+### F3-lite — Control de carga sin tocar systemd (implementado)
+
+El watchdog de salud detiene el runner si la cola de inferencia supera 120 s
+(`motor/core/stream_health.py`). Con 11 cámaras y ~0,5-0,9 inferencias/s la cola
+crecía hasta reiniciar el servicio cada 2-4 min. Ahora, sin cambiar la unit:
+
+| `.env` | Default | Efecto |
+|---|---|---|
+| `RF_STREAM_MIN_GAP_MS` | 2000 | ritmo máximo de candidatos por cámara |
+| `RF_STREAM_MAX_FPS` | 8 | tope de frames procesados por segundo |
+| `RF_STREAM_SHED_ABOVE` | 150 | cola a partir de la cual se descartan mejoras |
+| `RF_STREAM_CLIP_FRAMES` | 12 | fotogramas por clip para el oráculo |
+
+Además, el capturador fija `OPENCV_FFMPEG_CAPTURE_OPTIONS` una sola vez por proceso
+(antes cada objeto la guardaba/restauraba y competía con los otros 10) y libera la
+`VideoCapture` **desde su propio hilo**, no desde `stop()`: liberar desde otro hilo
+mientras el lector estaba en `read()` abortaba el proceso (`terminate called without
+an active exception`, visto en producción 2026-12-07).
 
 ### F3 — Más evidencia por pase y decisión por pase (planificado)
 - `quality_fn` inyectado (`FrameQualityScorer`) y `min_gap_ms` configurable (700 ms).
