@@ -15,10 +15,12 @@ testear sin RTSP ni modelos.
 """
 from __future__ import annotations
 
+import collections
 import copy
 import dataclasses
 import json
 import os
+import statistics
 import sys
 import threading
 import time
@@ -353,6 +355,8 @@ class InferenceWorker:
         cfg_for=None,
         facezones_for=None,
         facezones_save=None,
+        max_frame_age_s: float = 30.0,
+        latency_window: int = 256,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -396,6 +400,24 @@ class InferenceWorker:
         self.clock = clock
         self.idle_sleep = float(idle_sleep)
         self.on_face_found = on_face_found
+        # Frescura: un fotograma que ya no representa el presente no se infiere.
+        # 0 desactiva la guarda (tests con timestamps históricos).
+        self.max_frame_age_s = max(0.0, float(max_frame_age_s))
+        # Series acotadas para p50/p95/máx (no crecen sin límite).
+        win = max(16, int(latency_window))
+        self._latency = collections.deque(maxlen=win)
+        self._queue_wait = collections.deque(maxlen=win)
+        self._frame_age = collections.deque(maxlen=win)
+        self._end_to_end = collections.deque(maxlen=win)
+        self.stale_skipped = 0
+        self.out_of_order = 0
+        self.publish_skipped_stale = 0
+        self._last_done: dict[str, int] = {}
+        self._last_publish_ts: dict[str, float] = {}
+        # Heartbeat del bucle: el runner lo usa para distinguir "worker muerto o
+        # bloqueado" de "saturación recuperable".
+        self.heartbeat_ts = float(self.clock())
+        self.loops = 0
 
         # F2 (spec 34): zonas de caras autocalibradas. `facezones_for(cam)` y
         # `facezones_save(cam, modelo)` los inyecta el runner (almacén en disco).
@@ -489,10 +511,73 @@ class InferenceWorker:
 
     # -- una unidad -----------------------------------------------------
 
+    def _ensure_runtime_attrs(self) -> None:
+        """Completa los campos de frescura si la instancia no pasó por `__init__`.
+
+        Algunos tests y llamadores antiguos construyen el worker a mano
+        (`__new__` + atributos): sin esto, la guarda de frescura rompería con
+        `AttributeError` en vez de degradar.
+        """
+        if not hasattr(self, "max_frame_age_s"):
+            self.max_frame_age_s = 0.0
+        if not hasattr(self, "stale_skipped"):
+            self.stale_skipped = 0
+        if not hasattr(self, "out_of_order"):
+            self.out_of_order = 0
+        if not hasattr(self, "publish_skipped_stale"):
+            self.publish_skipped_stale = 0
+        if not hasattr(self, "_last_done"):
+            self._last_done = {}
+        if not hasattr(self, "_last_publish_ts"):
+            self._last_publish_ts = {}
+        win = 64
+        if not hasattr(self, "_latency"):
+            self._latency = collections.deque(maxlen=win)
+            self._queue_wait = collections.deque(maxlen=win)
+            self._frame_age = collections.deque(maxlen=win)
+            self._end_to_end = collections.deque(maxlen=win)
+        if not hasattr(self, "heartbeat_ts"):
+            clock = getattr(self, "clock", None) or time.time
+            self.heartbeat_ts = float(clock())
+        if not hasattr(self, "loops"):
+            self.loops = 0
+
     def process_once(self) -> int:
-        candidate = self.broker.pop()
+        self._ensure_runtime_attrs()
+        pop_meta = getattr(self.broker, "pop_with_meta", None)
+        if pop_meta is not None:
+            candidate, queue_wait_s = pop_meta()
+        else:  # brokers antiguos/fakes
+            candidate, queue_wait_s = self.broker.pop(), 0.0
         if candidate is None:
             return 0
+
+        started = float(self.clock())
+        camera_id = str(candidate.camera_id)
+        try:
+            frame_ts = float(candidate.frame_ts or started)
+        except (TypeError, ValueError):
+            frame_ts = started
+        frame_age = max(0.0, started - frame_ts)
+
+        # 1) Frescura: no se procesa trabajo obsoleto (ni se publica tarde).
+        if self.max_frame_age_s > 0.0 and frame_age > self.max_frame_age_s:
+            self.stale_skipped += 1
+            self._record(queue_wait_s, frame_age, 0.0, frame_age, started)
+            self.supervisor.complete_with(self.release, candidate)
+            return 0
+
+        # 2) Orden: nunca un fotograma anterior al ya resuelto de esa cámara.
+        last_done = self._last_done.get(camera_id)
+        try:
+            frame_idx = int(candidate.frame_idx)
+        except (TypeError, ValueError):
+            frame_idx = 0
+        if last_done is not None and frame_idx < last_done:
+            self.out_of_order += 1
+            self.supervisor.complete_with(self.release, candidate)
+            return 0
+
         faces = []
         try:
             frame = self.buffer_for(candidate)
@@ -522,7 +607,42 @@ class InferenceWorker:
         finally:
             self.supervisor.complete_with(self.release, candidate)
             self.processed += 1
+            self._last_done[camera_id] = max(
+                self._last_done.get(camera_id, frame_idx), frame_idx)
+            latency = max(0.0, float(self.clock()) - started)
+            self._record(queue_wait_s, frame_age, latency, frame_age + latency,
+                         started)
         return len(faces)
+
+    # -- métricas de latencia -------------------------------------------
+
+    def _record(self, queue_wait_s: float, frame_age_s: float,
+                latency_s: float, end_to_end_s: float, started: float) -> None:
+        """Guarda una muestra acotada de cada etapa (barato y sin lock global)."""
+        self._queue_wait.append(max(0.0, float(queue_wait_s)))
+        self._frame_age.append(max(0.0, float(frame_age_s)))
+        if latency_s > 0.0:
+            self._latency.append(float(latency_s))
+        self._end_to_end.append(max(0.0, float(end_to_end_s)))
+        self.heartbeat_ts = max(float(self.heartbeat_ts), float(started))
+
+    @staticmethod
+    def _summary(samples) -> dict:
+        vals = sorted(float(v) for v in samples)
+        if not vals:
+            return {"n": 0, "p50": 0.0, "p95": 0.0, "max": 0.0, "avg": 0.0}
+
+        def pct(p: float) -> float:
+            idx = min(len(vals) - 1, max(0, int(round(p * (len(vals) - 1)))))
+            return round(vals[idx], 3)
+
+        return {
+            "n": len(vals),
+            "p50": pct(0.50),
+            "p95": pct(0.95),
+            "max": round(vals[-1], 3),
+            "avg": round(statistics.fmean(vals), 3),
+        }
 
     def _detect(self, img, camera_id: str, roi=None) -> list:
         """Detección en dos etapas sobre el frame completo (comportamiento
@@ -1208,6 +1328,7 @@ class InferenceWorker:
         Devuelve el estado del sink. Es idempotente por `key`: la publicación
         tardía usa la key de la observación representante de la sesión.
         """
+        self._ensure_runtime_attrs()
         person = decision.person
         if not person:
             return "noop"
@@ -1216,6 +1337,18 @@ class InferenceWorker:
         crop = ctx.get("crop") or b""
         if not crop:
             return "no_crop"
+
+        # Guarda de orden de publicación: un resultado de un fotograma anterior
+        # al ya publicado para esa cámara no puede convertirse en el "actual".
+        # Las publicaciones tardías de sesión (`late`) sí conservan su ts
+        # histórico y no entran en esta comparación.
+        cam_pub = str(ctx.get("camera_id") or "")
+        ts_pub = float(ctx.get("ts") or 0.0)
+        if (not ctx.get("late") and cam_pub and ts_pub > 0.0
+                and ts_pub < self._last_publish_ts.get(cam_pub, 0.0) - 0.001):
+            self.publish_skipped_stale += 1
+            return "stale"
+
         foto_id = uuid.uuid4().hex[:10]
         status = "error"
         if self.sink is not None:
@@ -1248,6 +1381,10 @@ class InferenceWorker:
                 except Exception:  # noqa: BLE001
                     pass
             return status
+
+        if cam_pub and ts_pub > 0.0:
+            self._last_publish_ts[cam_pub] = max(
+                self._last_publish_ts.get(cam_pub, 0.0), ts_pub)
 
         # Admisión: candidatos con SUS metadatos (pose/tamaño/calidad propios),
         # no vectores sueltos que heredaban los de la representante.
@@ -1413,14 +1550,43 @@ class InferenceWorker:
     # -- bucle ----------------------------------------------------------
 
     def run(self, stop) -> None:
+        self.heartbeat_ts = float(self.clock())
         while not stop.is_set():
-            n = self.process_once()
+            try:
+                n = self.process_once()
+            except Exception:  # noqa: BLE001 — un hilo nunca muere en silencio
+                self.errors += 1
+                n = 0
+            self.loops += 1
+            # Latido también en reposo: distingue "sin trabajo" de "bloqueado".
+            self.heartbeat_ts = float(self.clock())
             if n == 0:
                 time.sleep(self.idle_sleep)
+        self.heartbeat_ts = float(self.clock())
+
+    def health(self) -> dict:
+        """Estado del pool para el health: latido e inferencias recientes."""
+        self._ensure_runtime_attrs()
+        now = float(self.clock())
+        return {
+            "heartbeat_age_s": round(max(0.0, now - float(self.heartbeat_ts)), 1),
+            "loops": int(self.loops),
+            "stale_skipped": int(self.stale_skipped),
+            "out_of_order": int(self.out_of_order),
+            "publish_skipped_stale": int(self.publish_skipped_stale),
+        }
 
     def stats(self) -> dict:
+        self._ensure_runtime_attrs()
         return {
             "processed": self.processed,
+            "latency_s": self._summary(self._latency),
+            "queue_wait_s": self._summary(self._queue_wait),
+            "frame_age_s": self._summary(self._frame_age),
+            "end_to_end_s": self._summary(self._end_to_end),
+            "stale_skipped": int(self.stale_skipped),
+            "out_of_order": int(self.out_of_order),
+            "publish_skipped_stale": int(self.publish_skipped_stale),
             "faces": self.faces,
             "matches": self.matches,
             "provisional": self.provisional,
