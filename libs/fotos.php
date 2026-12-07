@@ -39,6 +39,16 @@ function foto_persona_url(int $persona_id, bool $nueva = false): string
     if ($persona_id <= 0) {
         return "";
     }
+    $id = foto_persona_primera_id($persona_id, $nueva);
+    return $id > 0 ? "./caras_procesadas/" . $id . ".jpg" : "";
+}
+
+/** id de la primera (o última) foto EXISTENTE de una persona, o 0. */
+function foto_persona_primera_id(int $persona_id, bool $nueva = false): int
+{
+    if ($persona_id <= 0) {
+        return 0;
+    }
     $orden = $nueva ? "DESC" : "ASC";
     $rows = DB::select(
         "SELECT f.id FROM fotos f JOIN estancias e ON e.id = f.estancia_id
@@ -48,10 +58,10 @@ function foto_persona_url(int $persona_id, bool $nueva = false): string
     foreach ($rows as $r) {
         $id = (int)$r["id"];
         if (foto_existe($id)) {
-            return "./caras_procesadas/" . $id . ".jpg";
+            return $id;
         }
     }
-    return "";
+    return 0;
 }
 
 /**
@@ -60,16 +70,23 @@ function foto_persona_url(int $persona_id, bool $nueva = false): string
  */
 function foto_estancia_url(int $estancia_id, bool $nueva = false): string
 {
+    $id = foto_estancia_primera_id($estancia_id, $nueva);
+    return $id > 0 ? "./caras_procesadas/" . $id . ".jpg" : "";
+}
+
+/** id de la primera (o última) foto EXISTENTE de una estancia, o 0. */
+function foto_estancia_primera_id(int $estancia_id, bool $nueva = false): int
+{
     if ($estancia_id <= 0) {
-        return "";
+        return 0;
     }
     $orden = $nueva ? "DESC" : "ASC";
     $rows = DB::select("SELECT id FROM fotos WHERE estancia_id = ? ORDER BY id " . $orden, [$estancia_id]);
     foreach ($rows as $r) {
         $id = (int)$r["id"];
         if (foto_existe($id)) {
-            return "./caras_procesadas/" . $id . ".jpg";
+            return $id;
         }
     }
-    return "";
+    return 0;
 }
