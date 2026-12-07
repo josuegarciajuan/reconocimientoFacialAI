@@ -18,10 +18,11 @@ class FakeWorker:
         self.buffer.unpin(candidate.frame_idx)
 
 
-def _cand(cid: str, frame_idx: int = 0) -> FrameCandidate:
+def _cand(cid: str, frame_idx: int = 0, priority: int = 1) -> FrameCandidate:
     return FrameCandidate(
         candidate_id=cid, event_id="evt", local_id=1, camera_id="17",
         frame_idx=frame_idx, frame_ts=1000.0 + frame_idx, bucket_idx=0,
+        priority=priority,
     )
 
 
@@ -31,9 +32,12 @@ def _setup(tmp_path, max_items=10, persist_on_close=False):
         buf.push(i, 1000.0 + i, b"j" * 50)
     worker = FakeWorker(buf)
     spool = EvidenceSpool(tmp_path)
-    broker = CandidateBroker(max_items=max_items)
+    # Reloj fijo: los fixtures usan frame_ts=1000.0 y deben considerarse frescos.
+    broker = CandidateBroker(max_items=max_items, max_per_camera=10,
+                             clock=lambda: 1000.0)
     sup = StreamSupervisor(spool=spool, broker=broker, generation="g1",
-                           persist_on_close=persist_on_close)
+                           persist_on_close=persist_on_close,
+                           release=worker.release_candidate)
     return buf, worker, spool, broker, sup
 
 
@@ -58,13 +62,39 @@ def test_submit_duplicate_releases_frame(tmp_path):
 def test_submit_full_persists_packet_and_releases(tmp_path):
     buf, worker, spool, broker, sup = _setup(tmp_path, max_items=1)
     first = _cand("a", 0)
-    second = _cand("b", 1)
+    # Menos urgente que lo pendiente: no puede desbancarlo (FULL).
+    second = _cand("b", 1, priority=3)
     buf.pin(0)
     buf.pin(1)
     sup.submit(worker, first)                 # llena la cola
     assert sup.submit(worker, second) == SubmitResult.FULL
     assert "b" in worker.released
     assert spool.stats().pending == 1
+
+
+def test_submit_stale_releases_without_spool(tmp_path):
+    buf, worker, spool, broker, sup = _setup(tmp_path)
+    broker.max_frame_age_s = 1.0
+    broker.clock = lambda: 10_000.0            # el fixture (ts=1000) está viejo
+    c = _cand("viejo", 0)
+    buf.pin(0)
+    assert sup.submit(worker, c) == SubmitResult.STALE
+    assert "viejo" in worker.released
+    assert spool.stats().pending == 0
+
+
+def test_broker_eviction_releases_frame(tmp_path):
+    buf, worker, spool, broker, sup = _setup(tmp_path, max_items=10)
+    broker.max_per_camera = 1
+    broker.on_evict = sup.drop_evicted
+    buf.pin(0)
+    buf.pin(1)
+    c1, c2 = _cand("a", 0), _cand("b", 1)
+    assert sup.submit(worker, c1) == SubmitResult.ACCEPTED
+    assert sup.submit(worker, c2) == SubmitResult.ACCEPTED
+    assert "a" in worker.released            # reemplazado: frame liberado
+    assert sup.evicted_replaced == 1
+    assert sup.stats()["queued"] == 1
 
 
 def test_event_close_without_evidence_releases_all(tmp_path):

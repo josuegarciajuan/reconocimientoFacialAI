@@ -95,12 +95,29 @@ class CameraSpec:
             dilate=d.get("dilate"),
         )
 
+    def stream_profile(self) -> dict:
+        """Canal/subtipo efectivos del RTSP, sin host ni credenciales.
+
+        El estado público NUNCA incluye la URL (lleva usuario y contraseña) ni
+        el host. Para diagnosticar qué perfil se está leyendo basta con
+        ``channel``/``subtype`` de la query RTSP.
+        """
+        from urllib.parse import parse_qs, urlsplit
+
+        try:
+            query = parse_qs(urlsplit(self.url or "").query)
+        except ValueError:
+            query = {}
+        canal = (query.get("channel") or [""])[0]
+        subtipo = (query.get("subtype") or [""])[0]
+        return {"channel": str(canal), "subtype": str(subtipo)}
+
     def public(self) -> dict:
         return {
             "camera_id": self.camera_id,
             "local_id": self.local_id,
-            "url_publica": self.url_publica,
             "fps": self.fps,
+            "stream_profile": self.stream_profile(),
         }
 
 
@@ -175,7 +192,10 @@ class StreamRunner:
         resize: float = 0.5,
         buffer_seconds: float = 45.0,
         buffer_max_mb: int = 64,
-        broker_max_items: int = 2000,
+        broker_max_items: int = 64,
+        broker_max_per_camera: int = 2,
+        max_frame_age_s: float = 30.0,
+        overflow_spool_age_s: float = 10.0,
         legacy_check: Callable[[], bool] | None = None,
         inference: bool = False,
         det_size_low: int | None = None,
@@ -184,6 +204,11 @@ class StreamRunner:
         prewarm: bool = True,
         max_fps: float = 8.0,
         capture_tcp: bool = True,
+        capture_backend: str = "thread",
+        isolated_cameras: Sequence[str] | None = None,
+        decoder_threads: int = 1,
+        reconnect_jitter: float = 0.25,
+        startup_spread_s: float = 5.0,
         buffer_fps: float | None = None,
         max_event_s: float = 180.0,
         shed_above: int = 150,
@@ -229,13 +254,42 @@ class StreamRunner:
         # Transporte RTSP del capturador: TCP por defecto (UDP perdía paquetes
         # y generaba frames corruptos con estas cámaras Dahua).
         self.capture_tcp = bool(capture_tcp)
+        # Backend de captura por cámara:
+        #   thread   -> un hilo lector en este proceso (comportamiento histórico)
+        #   isolated -> un proceso hijo por cámara (aísla fallos y stderr)
+        #   hybrid   -> isolated sólo para `isolated_cameras` (piloto seguro)
+        backend = str(capture_backend or "thread").lower()
+        if backend not in ("thread", "isolated", "hybrid"):
+            raise ValueError(f"backend de captura inválido: {backend}")
+        self.capture_backend = backend
+        self.isolated_cameras = {str(c) for c in (isolated_cameras or [])}
+        # Hilos del decoder por captura: con 11 cámaras, el pool por defecto de
+        # OpenCV saturaba la CPU (145 hilos medidos). 0 = criterio de OpenCV.
+        self.decoder_threads = max(0, int(decoder_threads or 0))
+        self.reconnect_jitter = max(0.0, min(1.0, float(reconnect_jitter)))
+        self.startup_spread_s = max(0.0, float(startup_spread_s))
         # Ritmo de JPEG de fotogramas no candidatos (búfer/clip).
         self.buffer_fps = float(buffer_fps) if buffer_fps is not None else 2.0
         self.max_event_s = float(max_event_s)
-        # Backpressure: a partir de esta cola se descartan mejoras sin perder
-        # el primer fotograma de cada evento (0 desactiva el descarte).
+        # Backpressure de origen (guardia extra): a partir de esta cola se
+        # descartan mejoras sin perder el primer fotograma de cada evento
+        # (0 desactiva el descarte). La política principal vive en el broker:
+        # cola acotada por cámara + caducidad por edad del fotograma.
         self.shed_above = int(shed_above)
         self.selector_min_gap_ms = int(selector_min_gap_ms)
+        # Frescura: un candidato que ya no representa el presente no se infiere.
+        self.broker_max_per_camera = max(1, int(broker_max_per_camera))
+        self.max_frame_age_s = max(0.0, float(max_frame_age_s))
+        self.overflow_spool_age_s = max(0.0, float(overflow_spool_age_s))
+        self.stop_reason = ""
+        # Contadores de descarte (se inicializan antes del broker: su callback
+        # de evicción puede dispararse en cuanto haya cola).
+        self.accepted = 0
+        self.duplicates = 0
+        self.full = 0
+        self.shed = 0
+        self.stale = 0
+        self.replaced = 0
 
         if mode == "authority":
             check = legacy_check or legacy_running
@@ -244,7 +298,15 @@ class StreamRunner:
                     "modo authority rechazado: hay procesos legacy del motor activos"
                 )
 
-        self.broker = CandidateBroker(max_items=broker_max_items)
+        self.broker = CandidateBroker(
+            max_items=broker_max_items,
+            max_per_camera=self.broker_max_per_camera,
+            max_frame_age_s=self.max_frame_age_s,
+            overflow_spool_age_s=self.overflow_spool_age_s,
+            # Un candidato retirado (caducado o reemplazado) libera su fotograma
+            # del búfer: sin esto los frames fijados se acumulan en memoria.
+            on_evict=self._on_broker_evict,
+        )
         if mode == "authority":
             root = spool_root or os.path.join(PROYECTO, "motor", "stream_spool")
             self.spool = EvidenceSpool(root)
@@ -261,8 +323,12 @@ class StreamRunner:
         self.supervisor = StreamSupervisor(
             spool=self.spool, broker=self.broker, generation=self.generation,
             instance=self.instance, clip_writer=self.clip_writer,
+            # Liberar el frame sin worker: el broker puede descartar por
+            # frescura desde el hilo del consumidor o del productor.
+            release=self._release,
         )
 
+        self.total_cameras = max(1, len(specs))
         self.runtimes: list[CameraRuntime] = []
         for spec in specs:
             self.runtimes.append(self._build_runtime(spec))
@@ -271,11 +337,10 @@ class StreamRunner:
         if mode == "authority" and inference:
             self._build_inference()
         self._inf_threads: list[threading.Thread] = []
+        # Solo los hilos de inferencia (el de consolidación no cuenta para el
+        # health: su caída no impide reconocer).
+        self._inference_threads: list[threading.Thread] = []
 
-        self.accepted = 0
-        self.duplicates = 0
-        self.full = 0
-        self.shed = 0
         self._consolidation_ops = 0
         self._consolidation_last = 0.0
         self.events = 0
@@ -319,7 +384,7 @@ class StreamRunner:
             fps=min(spec.fps, self.max_fps) if self.max_fps else spec.fps,
             max_event_s=self.max_event_s,
             crossing_tracker=tracker,
-            capture_factory=self._make_capture_factory(),
+            capture_factory=self._make_capture_factory(spec),
             buffer_fps=self.buffer_fps,
             on_crossing=(
                 (lambda evs, frame, ts, cam=spec.camera_id:
@@ -330,20 +395,66 @@ class StreamRunner:
         return CameraRuntime(spec=spec, worker=worker, buffer=buffer,
                              crossing_tracker=tracker)
 
-    def _make_capture_factory(self) -> Callable:
-        """Fábrica de capturadores de última-foto (un hilo lector por cámara).
+    def usa_captura_aislada(self, camera_id: str) -> bool:
+        """¿Esta cámara se decodifica en un proceso hijo?"""
+        if self.capture_backend == "isolated":
+            return True
+        if self.capture_backend == "thread":
+            return False
+        return str(camera_id) in self.isolated_cameras
+
+    def _startup_offset(self, camera_id: str) -> float:
+        """Retraso escalonado estable por cámara (0..startup_spread_s).
+
+        Evita que un reinicio del servicio abra 11 RTSP en el mismo instante.
+        Se deriva del id para que el reparto sea el mismo entre reinicios.
+        """
+        if self.startup_spread_s <= 0:
+            return 0.0
+        try:
+            base = sum(ord(c) for c in str(camera_id))
+        except TypeError:
+            base = 0
+        pasos = max(1, int(getattr(self, "total_cameras", 11) or 11))
+        return round((base % pasos) * (self.startup_spread_s / pasos), 3)
+
+    def _make_capture_factory(self, spec: CameraSpec) -> Callable:
+        """Fábrica de capturadores de última-foto para UNA cámara.
 
         Se crea perezosamente aquí para no importar OpenCV en tests que sólo
         construyen el runner y consultan `status()` sin arrancar cámaras.
         """
         transport = "tcp" if self.capture_tcp else "udp"
+        aislada = self.usa_captura_aislada(spec.camera_id)
+        offset = self._startup_offset(spec.camera_id)
+        perfil = spec.stream_profile()
+        etiqueta = f"{perfil['channel']}/{perfil['subtype']}".strip("/")
 
         def factory(url: str, open_ms: int, read_ms: int):
+            from motor.stream_capture_metrics import CaptureMetrics
+
+            metrics = CaptureMetrics(
+                backend="isolated" if aislada else "thread",
+                transport=transport, profile=etiqueta,
+                decoder_threads=self.decoder_threads,
+            )
+            if aislada:
+                from motor.stream_capture_isolated import IsolatedFrameCapture
+
+                return IsolatedFrameCapture(
+                    url, camera_id=spec.camera_id,
+                    open_timeout_ms=open_ms, read_timeout_ms=read_ms,
+                    rtsp_transport=transport, n_threads=self.decoder_threads,
+                    backoff_jitter=self.reconnect_jitter,
+                    startup_delay_s=offset, metrics=metrics,
+                )
             from motor.core.stream_capture import LatestFrameCapture
 
             return LatestFrameCapture(
                 url, open_timeout_ms=open_ms, read_timeout_ms=read_ms,
-                rtsp_transport=transport,
+                rtsp_transport=transport, n_threads=self.decoder_threads,
+                backoff_jitter=self.reconnect_jitter,
+                startup_delay_s=offset, metrics=metrics,
             )
 
         return factory
@@ -386,6 +497,17 @@ class StreamRunner:
         rt = self._runtime_for(candidate.camera_id)
         if rt is not None:
             rt.worker.release_candidate(candidate)
+
+    def _on_broker_evict(self, candidate, reason: str = "") -> None:
+        """El broker retiró un candidato: liberar su frame y contarlo.
+
+        Se ejecuta fuera del lock del broker. Nunca toca evidencia ya aceptada
+        (clips, cruces, paquetes persistidos): solo trabajo de inferencia que
+        aún no había empezado.
+        """
+        supervisor = getattr(self, "supervisor", None)
+        if supervisor is not None:
+            supervisor.drop_evicted(candidate, reason)
 
     def _mark_face(self, camera_id: str, event_id: str) -> None:
         """Marca el evento abierto para conservar clip (solo si sigue abierto)."""
@@ -442,6 +564,7 @@ class StreamRunner:
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
             facezones_for=zones_for, facezones_save=zones_save,
+            max_frame_age_s=self.max_frame_age_s,
             candidates_path=os.path.join(
                 PROYECTO, "motor", "pending", "candidates", f"{local}.json"),
         )
@@ -506,6 +629,12 @@ class StreamRunner:
             self.duplicates += 1
         elif name == "full":
             self.full += 1
+        elif name == "stale":
+            # Caducado antes de entrar: no se infiere ni se persiste.
+            self.stale += 1
+        elif name == "dropped":
+            # Reemplazado por trabajo más urgente/fresco de la misma cámara.
+            self.replaced += 1
 
     def _on_event_closed(self, worker: CameraWorker, event: dict) -> None:
         self.events += 1
@@ -596,6 +725,7 @@ class StreamRunner:
                     name=f"inference-{i}", daemon=True)
                 th.start()
                 self._inf_threads.append(th)
+                self._inference_threads.append(th)
             th = threading.Thread(target=self._consolidate_loop, args=(stop,),
                                   name="consolidate", daemon=True)
             th.start()
@@ -689,6 +819,25 @@ class StreamRunner:
             "last_run_s": round(time.time() - last, 1) if last else None,
         }
 
+    def _inference_status(self) -> dict | None:
+        """Estado del pool: métricas del worker + liveness de sus hilos.
+
+        `alive == 0` con hilos arrancados es un fallo real (no saturación) y el
+        health pedirá reinicio; un latido viejo con cola pendiente indica un
+        pool bloqueado (p. ej. modelo colgado), también reiniciable.
+        """
+        if self.inference_worker is None:
+            return None
+        stats = self.inference_worker.stats()
+        threads = list(self._inference_threads)
+        if threads:
+            stats["workers"] = {
+                "threads": len(threads),
+                "alive": sum(1 for th in threads if th.is_alive()),
+                **self.inference_worker.health(),
+            }
+        return stats
+
     def status(self) -> dict:
         cameras = []
         now = time.time()
@@ -709,6 +858,9 @@ class StreamRunner:
                 "last_error": getattr(rt.worker, "last_error", ""),
                 "capture_dropped": int(getattr(rt.worker, "capture_dropped", 0)),
                 "capture_lag_s": float(getattr(rt.worker, "capture_lag_s", 0.0)),
+                "processed_fps_15s": rt.worker.processed_fps(15.0),
+                "processed_fps_60s": rt.worker.processed_fps(60.0),
+                "capture": dict(getattr(rt.worker, "capture_stats", {}) or {}),
             })
         spool_stats = self.spool.stats()
         status = {
@@ -723,12 +875,15 @@ class StreamRunner:
                 "duplicates": self.duplicates,
                 "full": self.full,
                 "shed": self.shed,
+                # Frescura/backpressure del broker (causas separadas).
+                "stale": self.stale,
+                "replaced": self.replaced,
             },
             "events": {"total": self.events, "kept_evidence": self.events_kept},
             "crossings": self._crossings_status(),
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
-            "inference": (self.inference_worker.stats()
-                          if self.inference_worker else None),
+            "inference": self._inference_status(),
+            "lifecycle": {"stop_reason": self.stop_reason or None},
             # F2: estado de las zonas de caras por cámara (no rompe la clave
             # `inference`; es información adicional para medir la fase).
             "facezones": (self.inference_worker.facezones_status()
@@ -767,8 +922,22 @@ def _print_status(path: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     # Overrides de carga desde `.env` (sin tocar la unit de systemd):
     #   RF_STREAM_MAX_FPS / RF_STREAM_MIN_GAP_MS / RF_STREAM_SHED_ABOVE /
-    #   RF_STREAM_CLIP_FRAMES. Un flag explícito en la línea de comandos manda.
+    #   RF_STREAM_CLIP_FRAMES / RF_STREAM_BROKER_MAX /
+    #   RF_STREAM_BROKER_PER_CAM / RF_STREAM_MAX_FRAME_AGE_S.
+    #   Un flag explícito en la línea de comandos manda.
     from motor.core.env import get_float as _gf, get_int as _gi
+
+    def _env_str(nombre: str, defecto: str) -> str:
+        return os.environ.get(nombre, defecto) or defecto
+
+    # Topes de hilos del proceso (OpenCV/Torch) ANTES de cargar modelos: 11
+    # capturas + 3 inferencias con pools por defecto saturaban la CPU.
+    try:
+        from motor.core.threads import limit_threads
+
+        limit_threads()
+    except Exception:  # noqa: BLE001 — sin cv2/torch se sigue igual
+        pass
 
     ap = argparse.ArgumentParser(description="Runner del pipeline de stream")
     ap.add_argument("--mode", choices=MODES, default="shadow")
@@ -805,11 +974,37 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--capture-tcp", type=int, choices=(0, 1), default=1,
                     help="transporte RTSP del capturador: 1=TCP (defecto, evita frames "
                          "corruptos por pérdida UDP), 0=UDP")
+    ap.add_argument("--capture-backend", choices=("thread", "isolated", "hybrid"),
+                    default=_env_str("RF_STREAM_CAPTURE_BACKEND", "thread"),
+                    help="backend de captura: thread (hilo), isolated (proceso por "
+                         "cámara) o hybrid (aislado sólo --isolated-cameras)")
+    ap.add_argument("--isolated-cameras",
+                    default=_env_str("RF_STREAM_ISOLATED_CAMERAS", ""),
+                    help="ids separados por coma que usan captura aislada en hybrid")
+    ap.add_argument("--decoder-threads", type=int,
+                    default=_gi(None, "RF_STREAM_DECODER_THREADS", 1),
+                    help="hilos del decoder por cámara (0 = criterio de OpenCV)")
+    ap.add_argument("--reconnect-jitter", type=float,
+                    default=_gf(None, "RF_STREAM_RECONNECT_JITTER", 0.25),
+                    help="jitter relativo del backoff de reconexión (0 = sin jitter)")
+    ap.add_argument("--startup-spread", type=float,
+                    default=_gf(None, "RF_STREAM_STARTUP_SPREAD_S", 5.0),
+                    help="segundos de reparto al abrir cámaras tras un reinicio")
     ap.add_argument("--max-event-s", type=float, default=180.0,
                     help="duración máxima de un evento antes de cerrarlo")
     ap.add_argument("--shed-above", type=int,
                     default=_gi(None, "RF_STREAM_SHED_ABOVE", 150),
                     help="cola a partir de la cual se descartan mejoras (0 = nunca)")
+    ap.add_argument("--broker-max", type=int,
+                    default=_gi(None, "RF_STREAM_BROKER_MAX", 64),
+                    help="tope global de candidatos pendientes de inferencia")
+    ap.add_argument("--broker-per-cam", type=int,
+                    default=_gi(None, "RF_STREAM_BROKER_PER_CAM", 2),
+                    help="tope de candidatos pendientes por cámara (freshness)")
+    ap.add_argument("--max-frame-age", type=float,
+                    default=_gf(None, "RF_STREAM_MAX_FRAME_AGE_S", 30.0),
+                    help="edad máxima (s) de un fotograma para inferirse; "
+                         "más viejo se descarta (0 = sin caducidad)")
     ap.add_argument("--min-gap-ms", type=int,
                     default=_gi(None, "RF_STREAM_MIN_GAP_MS", 2000),
                     help="ritmo máximo por cámara entre candidatos (0 = sin tope)")
@@ -843,9 +1038,19 @@ def main(argv: list[str] | None = None) -> int:
             det_size_low=args.det_low,
             inference_workers=args.inf_workers,
             max_fps=args.max_fps,
-            capture_tcp=bool(args.capture_tcp), buffer_fps=args.buffer_fps,
+            capture_tcp=bool(args.capture_tcp),
+            capture_backend=args.capture_backend,
+            isolated_cameras=[c.strip() for c in
+                              (args.isolated_cameras or "").split(",") if c.strip()],
+            decoder_threads=args.decoder_threads,
+            reconnect_jitter=args.reconnect_jitter,
+            startup_spread_s=args.startup_spread,
+            buffer_fps=args.buffer_fps,
             max_event_s=args.max_event_s,
             shed_above=args.shed_above,
+            broker_max_items=args.broker_max,
+            broker_max_per_camera=args.broker_per_cam,
+            max_frame_age_s=args.max_frame_age,
             selector_min_gap_ms=args.min_gap_ms,
             project_root=PROYECTO,
             lines_provider=lines_provider,
@@ -857,6 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
 
     def _sig(_signum, _frame):
+        runner.stop_reason = runner.stop_reason or f"signal {_signum}"
         stop.set()
 
     signal.signal(signal.SIGTERM, _sig)
@@ -867,9 +1073,15 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 st = runner.status()
                 write_status(args.status_file, st)
+                # Solo se detiene ante un fallo REAL (`restart_required`). La
+                # saturación recuperable queda como `degraded`: el backpressure
+                # ya descarta trabajo obsoleto y reiniciar no arregla nada.
                 if (args.mode == "authority" and not args.no_abort
-                        and st["health"]["state"] == "critical"):
-                    print("[stream] salud crítica, deteniendo: "
+                        and (st["health"].get("restart_required")
+                             or st["health"].get("restart_recommended"))):
+                    runner.stop_reason = ("health: "
+                                          + "; ".join(st["health"]["reasons"]))
+                    print("[stream] fallo real, deteniendo: "
                           + "; ".join(st["health"]["reasons"]), file=sys.stderr)
                     stop.set()
             except Exception:  # noqa: BLE001
@@ -879,6 +1091,8 @@ def main(argv: list[str] | None = None) -> int:
     th = threading.Thread(target=_status_loop, daemon=True)
     th.start()
     runner.run(minutes=args.minutes, stop=stop)
+    if not runner.stop_reason and args.minutes:
+        runner.stop_reason = "deadline"
     stop.set()
     write_status(args.status_file, runner.status())
     return 0

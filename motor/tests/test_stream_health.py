@@ -1,4 +1,9 @@
-"""Tests de la evaluación de salud del stream."""
+"""Tests de la evaluación de salud del stream.
+
+Regla del cambio 2026-12-07: la saturación recuperable (cola con retraso, spool
+alto, provisionales) es `degraded` y NO reinicia; solo los fallos reales marcan
+`restart_required`.
+"""
 from __future__ import annotations
 
 from motor.core.stream_health import evaluate
@@ -16,53 +21,108 @@ def _status(**kw):
 
 
 def test_ok():
-    assert evaluate(_status())["state"] == "ok"
+    out = evaluate(_status())
+    assert out["state"] == "ok"
+    assert out["restart_required"] is False
 
 
 def test_spool_degraded_and_critical():
     assert evaluate(_status(spool={"usage_pct": 86, "oldest_pending_s": 0}))["state"] == "degraded"
-    assert evaluate(_status(spool={"usage_pct": 96, "oldest_pending_s": 0}))["state"] == "critical"
+    # Disco lleno: no se puede persistir nada -> fallo real.
+    out = evaluate(_status(spool={"usage_pct": 96, "oldest_pending_s": 0}))
+    assert out["state"] == "critical"
+    assert out["restart_required"] is True
 
 
-def test_pending_age():
-    assert evaluate(_status(spool={"usage_pct": 0, "oldest_pending_s": 70}))["state"] == "degraded"
-    assert evaluate(_status(spool={"usage_pct": 0, "oldest_pending_s": 130}))["state"] == "critical"
+def test_pending_packet_age_is_recoverable():
+    # Un paquete durable viejo no impide reconocer: degradado, sin reinicio.
+    out = evaluate(_status(spool={"usage_pct": 0, "oldest_pending_s": 130}))
+    assert out["state"] == "degraded"
+    assert out["restart_required"] is False
 
 
-def test_broker_saturated_is_degraded():
-    assert evaluate(_status(broker={"saturated": True}))["state"] == "degraded"
+def test_broker_saturated_is_degraded_not_restart():
+    out = evaluate(_status(broker={"saturated": True}))
+    assert out["state"] == "degraded"
+    assert out["restart_required"] is False
 
 
-def test_broker_backlog_age():
-    assert evaluate(_status(broker={"saturated": False, "oldest_pending_s": 70}))["state"] == "degraded"
-    assert evaluate(_status(broker={"saturated": False, "oldest_pending_s": 130}))["state"] == "critical"
+def test_broker_backlog_age_is_recoverable():
+    for age in (70, 130, 400):
+        out = evaluate(_status(broker={"saturated": False, "oldest_frame_age_s": age}))
+        assert out["state"] == "degraded", age
+        assert out["restart_required"] is False, age
 
 
 def test_backlog_not_penalized_during_warmup():
     hot = {"saturated": False, "oldest_pending_s": 200}
-    # En calentamiento la cola puede crecer por la carga en frío del modelo.
     assert evaluate(_status(broker=hot, elapsed_s=30))["state"] == "ok"
     assert evaluate(_status(
         spool={"usage_pct": 0, "oldest_pending_s": 200}, elapsed_s=30))["state"] == "ok"
-    # Pasada la ventana sí cuenta.
-    assert evaluate(_status(broker=hot, elapsed_s=400))["state"] == "critical"
+    assert evaluate(_status(broker=hot, elapsed_s=400))["state"] == "degraded"
+
+
+def test_dead_inference_workers_require_restart():
+    inf = {"workers": {"threads": 3, "alive": 0, "heartbeat_age_s": 0.2}}
+    out = evaluate(_status(inference=inf))
+    assert out["state"] == "critical"
+    assert out["restart_required"] is True
+    assert any("sin workers" in r for r in out["reasons"])
+
+
+def test_stalled_pool_with_backlog_requires_restart():
+    inf = {"workers": {"threads": 3, "alive": 3, "heartbeat_age_s": 300.0}}
+    out = evaluate(_status(inference=inf, broker={"saturated": False, "pending": 5}))
+    assert out["state"] == "critical"
+    assert out["restart_required"] is True
+    assert any("bloqueada" in r for r in out["reasons"])
+
+
+def test_partial_worker_loss_is_degraded():
+    inf = {"workers": {"threads": 3, "alive": 2, "heartbeat_age_s": 0.5}}
+    out = evaluate(_status(inference=inf))
+    assert out["state"] == "degraded"
+    assert out["restart_required"] is False
+    assert any("de inferencia" in r for r in out["reasons"])
+
+
+def test_stalled_pool_without_backlog_is_fine():
+    # Sin trabajo pendiente, un latido viejo solo significa que no hay nada que
+    # hacer: no es un fallo.
+    inf = {"workers": {"threads": 3, "alive": 3, "heartbeat_age_s": 300.0}}
+    out = evaluate(_status(inference=inf, broker={"saturated": False, "pending": 0}))
+    assert out["state"] == "ok"
+
+
+def test_degraded_saturation_never_restarts():
+    out = evaluate(_status(
+        broker={"saturated": True, "oldest_frame_age_s": 200, "pending": 9},
+        consolidation={"pending": 80},
+        spool={"usage_pct": 86, "oldest_pending_s": 200},
+    ))
+    assert out["state"] == "degraded"
+    assert out["restart_required"] is False
 
 
 def test_no_cameras_is_critical_after_warmup():
-    assert evaluate(_status(cameras=[]))["state"] == "critical"
+    out = evaluate(_status(cameras=[]))
+    assert out["state"] == "critical" and out["restart_required"] is True
     assert evaluate(_status(cameras=[], elapsed_s=10))["state"] == "ok"
 
 
 def test_all_cameras_error_is_critical():
     cams = [{"camera_id": "17", "frames": 0, "error": "boom"},
             {"camera_id": "24", "frames": 0, "error": "boom"}]
-    assert evaluate(_status(cameras=cams))["state"] == "critical"
+    out = evaluate(_status(cameras=cams))
+    assert out["state"] == "critical" and out["restart_required"] is True
 
 
 def test_one_camera_error_is_degraded():
     cams = [{"camera_id": "17", "frames": 100, "error": ""},
             {"camera_id": "24", "frames": 0, "error": "boom"}]
-    assert evaluate(_status(cameras=cams))["state"] == "degraded"
+    out = evaluate(_status(cameras=cams))
+    assert out["state"] == "degraded"
+    assert out["restart_required"] is False
 
 
 def test_no_frames_after_warmup_is_critical():
@@ -76,6 +136,7 @@ def test_consolidation_pending_degrades():
     out = evaluate(st)
     assert out["state"] == "degraded"
     assert any("sin consolidar" in r for r in out["reasons"])
+    assert out["restart_required"] is False
     # Durante el calentamiento no penaliza.
     assert evaluate(_status(consolidation={"pending": 60}, elapsed_s=5))["state"] == "ok"
 
@@ -96,6 +157,7 @@ def test_all_stale_cameras_is_critical():
     cams = [_cam("17", 70.0), _cam("24", 90.0)]
     out = evaluate(_status(cameras=cams))
     assert out["state"] == "critical"
+    assert out["restart_required"] is True
     assert any("todas las cámaras sin frames" in r for r in out["reasons"])
 
 
@@ -107,3 +169,54 @@ def test_stale_camera_not_penalized_during_warmup():
 def test_none_frame_age_does_not_penalize():
     cams = [_cam("17", None), _cam("24", None)]
     assert evaluate(_status(cameras=cams))["state"] == "ok"
+
+
+# ------------------------------------------------ separación de planos
+
+def test_atraso_de_inferencia_no_recomienda_reiniciar():
+    st = _status(broker={"saturated": False, "oldest_pending_s": 200})
+    out = evaluate(st)
+    # Saturación recuperable: degradado de pipeline, nunca fallo real.
+    assert out["state"] == "degraded"
+    assert out["pipeline_state"] == "degraded"
+    assert out["capture_state"] == "ok"
+    assert out["restart_required"] is False
+    assert out["restart_recommended"] is False
+
+
+def test_una_camara_estancada_no_recomienda_reiniciar():
+    cams = [_cam("17", 5.0), _cam("24", 45.0)]
+    out = evaluate(_status(cameras=cams))
+    assert out["state"] == "degraded"
+    assert out["capture_state"] == "degraded"
+    assert out["restart_recommended"] is False
+
+
+def test_todas_estancadas_recomienda_reiniciar():
+    cams = [_cam("17", 70.0), _cam("24", 90.0)]
+    out = evaluate(_status(cameras=cams))
+    assert out["restart_recommended"] is True
+
+
+def test_spool_critico_recomienda_reiniciar():
+    out = evaluate(_status(spool={"usage_pct": 96, "oldest_pending_s": 0}))
+    assert out["restart_recommended"] is True
+
+
+def test_sin_camaras_recomienda_reiniciar():
+    out = evaluate(_status(cameras=[]))
+    assert out["restart_recommended"] is True
+    assert out["capture_state"] == "critical"
+
+
+def test_todas_con_error_recomienda_reiniciar():
+    cams = [{"camera_id": "17", "frames": 0, "error": "boom"},
+            {"camera_id": "24", "frames": 0, "error": "boom"}]
+    out = evaluate(_status(cameras=cams))
+    assert out["restart_recommended"] is True
+
+
+def test_estado_sano_no_recomienda_reiniciar():
+    out = evaluate(_status())
+    assert out["state"] == "ok"
+    assert out["restart_recommended"] is False

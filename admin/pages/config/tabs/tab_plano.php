@@ -1,15 +1,26 @@
 <?php
 /* La Forja · Tab Plano (El Yunque): pantalla central de disposición.
- *  - Plano grande central (canvasID) con cámaras, líneas y senderos.
- *  - Izquierda: subir imagen / dibujar croquis / elegir activo + modo senderos.
- *  - Derecha: cámaras fuera del plano (arrastrables) + líneas de la cámara seleccionada.
+ *  - Vista central: maqueta 3D (si existe) o lienzo 2D para colocar cámaras.
+ *  - Izquierda: subir imagen / dibujar croquis / elegir activo + generar 3D.
+ *  - Derecha: cámaras fuera del plano (arrastrables) + líneas de la cámara.
  * Variables disponibles: $plano_act_cfg, $plano_subida_cfg, $plano_dibujo_cfg.
+ *
+ * Fase 2026-12-07: plano 3D. Si existe `plano3d_<local>.json` la pestaña abre
+ * directamente la maqueta; el croquis original se abre en una pestaña nueva.
  */
+
+require_once __DIR__ . "/../../../../libs/planos.php";
+require_once __DIR__ . "/../../../../libs/plano3d.php";
 
 $plano_activo_rel = plano_url($local_id_cfg);
 $plano_activo_abs = $plano_activo_rel !== "" ? plano_dir() . basename($plano_activo_rel) : "";
 $plano_activo_mtime = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? (int)filemtime($plano_activo_abs) : 0;
 $plano_activo_dim = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? @getimagesize($plano_activo_abs) : null;
+
+$p3d_existe = plano3d_existe($local_id_cfg);
+$p3d_texto = plano3d_texto_leer($local_id_cfg);
+$p3d_estado = plano3d_estado_leer($local_id_cfg);
+$vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_existe ? "3d" : "2d");
 ?>
 
 <?php if (isset($_GET["ok"])): ?>
@@ -65,13 +76,34 @@ $plano_activo_dim = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? @
                 </div>
             </form>
 
-            <button type="button" class="button text-white bg-theme-1 shadow-md mt-3 w-full sm:w-auto" onclick="abrirDibujo()">
-                <?= $plano_dibujo_cfg ? "✏️ Editar croquis" : "✏️ Dibujar croquis"; ?>
-            </button>
+            <div class="flex flex-col sm:flex-row gap-2 mt-3">
+                <button type="button" class="button text-white bg-theme-1 shadow-md" onclick="abrirDibujo()">
+                    <?= $plano_dibujo_cfg ? "✏️ Editar croquis" : "✏️ Dibujar croquis"; ?>
+                </button>
+                <button type="button" class="button text-white bg-theme-1 shadow-md" onclick="abrirPlano3dModal()">
+                    🧊 Generar plano 3D
+                </button>
+            </div>
             <p class="text-xs text-gray-500 dark:text-gray-600 mt-1">
-                Abre un editor tipo Paint para dibujar el plano a mano alzada.
-                <?= $plano_dibujo_cfg ? "Ya tienes un croquis: se cargará para retocarlo." : ""; ?>
+                El croquis se dibuja a mano alzada en un editor tipo Paint. «Generar plano 3D» crea la
+                maqueta del local a partir de una descripción escrita, del croquis y de lo que ven las cámaras.
+                <?= $plano_dibujo_cfg ? " Ya tienes un croquis: se cargará para retocarlo." : ""; ?>
             </p>
+
+            <?php if ($plano_activo_rel !== ""): ?>
+            <p class="text-xs mt-2">
+                <a class="link" href="<?= htmlspecialchars($plano_activo_rel . "?v=" . $plano_activo_mtime); ?>"
+                   target="_blank" rel="noopener">Abrir el croquis original en una pestaña nueva ↗</a>
+            </p>
+            <?php endif; ?>
+
+            <?php if ($p3d_existe): ?>
+            <p class="text-xs text-gray-500 dark:text-gray-600 mt-3">
+                Maqueta 3D disponible:
+                <b><?= htmlspecialchars(date("d/m/Y H:i", (int)(@filemtime(plano3d_path($local_id_cfg)) ?: time()))); ?></b>
+                · <a class="link" href="?page=config&tab=plano&vista=2d">ver lienzo 2D</a>
+            </p>
+            <?php endif; ?>
         </div>
 
         <div class="form-section">
@@ -98,7 +130,7 @@ $plano_activo_dim = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? @
         </div>
     </div>
 
-    <!-- ================= Columna central: lienzo ================= -->
+    <!-- ================= Columna central: maqueta 3D / lienzo 2D ================= -->
     <div class="col-span-12 xl:col-span-6 min-w-0">
         <div class="form-section">
             <div class="form-section__title">
@@ -107,24 +139,61 @@ $plano_activo_dim = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? @
                 <span id="yunqueEstado" class="yunque-estado yunque-estado--pend ml-auto"></span>
             </div>
 
-            <div class="yunque-leyenda text-xs text-gray-500 dark:text-gray-600 mb-2 flex flex-wrap gap-3">
-                <span><span class="yunque-dot" style="background:#2e9e44"></span> cámara completa</span>
-                <span><span class="yunque-dot" style="background:#e0563c"></span> cámara con líneas pendientes</span>
-                <span><span class="yunque-dot" style="background:#d22829"></span> nodo cámara</span>
-                <span><span class="yunque-dot" style="background:#2596be"></span> nodo línea</span>
-                <span><span class="yunque-dot" style="background:#ffed00"></span> línea en el plano</span>
-                <span><span class="yunque-dot" style="background:#9a6bff"></span> <?= rf_term_html("sendero"); ?></span>
+            <?php if ($p3d_existe): ?>
+            <div class="rf-tabs mb-2" role="tablist" aria-label="Vista del plano">
+                <a role="tab" class="rf-tab<?= $vista_def === "3d" ? " is-active" : ""; ?>"
+                   aria-selected="<?= $vista_def === "3d" ? "true" : "false"; ?>"
+                   href="?page=config&tab=plano" data-vista-plano="3d">🧊 Plano 3D</a>
+                <a role="tab" class="rf-tab<?= $vista_def === "2d" ? " is-active" : ""; ?>"
+                   aria-selected="<?= $vista_def === "2d" ? "true" : "false"; ?>"
+                   href="?page=config&tab=plano&vista=2d" data-vista-plano="2d">🗺️ Colocar cámaras (2D)</a>
+            </div>
+            <?php endif; ?>
+
+            <!-- ---------------- Maqueta 3D ---------------- -->
+            <div id="plano3dPanel" class="<?= ($p3d_existe && $vista_def === "3d") ? "" : "hidden"; ?>">
+                <div class="p3d-barra">
+                    <div class="p3d-barra__pisos" id="plano3dPisos"></div>
+                    <div class="p3d-barra__acciones">
+                        <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.verTodas()">Todas</button>
+                        <?php if ($plano_activo_rel !== ""): ?>
+                        <a class="button button--sm text-white bg-theme-2 shadow-md"
+                           href="<?= htmlspecialchars($plano_activo_rel . "?v=" . $plano_activo_mtime); ?>"
+                           target="_blank" rel="noopener">Croquis ↗</a>
+                        <?php endif; ?>
+                    </div>
+                </div>
+                <div id="plano3dLienzo" class="p3d-lienzo" role="img" aria-label="Maqueta 3D del local">
+                    <p class="p3d-cargando" id="plano3dCargando">Cargando la maqueta 3D…</p>
+                </div>
+                <div id="plano3dCam" class="p3d-cam hidden"></div>
+                <p class="text-xs text-gray-500 dark:text-gray-600 mt-2">
+                    Arrastra para girar, rueda para acercar y haz clic en una cámara (cono rosa) para ver su imagen en vivo.
+                    Las plantas se apilan según su cota; usa los botones para aislarlas.
+                </p>
             </div>
 
-            <div class="plan-wrap">
-                <canvas id="canvasID" width="<?= CANVAS_WIDTH; ?>" height="<?= CANVAS_HEIGHT; ?>"
-                        style="border-style:solid;border-width:1px;border-color:var(--mordor-humo);"
-                        class="yunque-canvas"></canvas>
+            <!-- ---------------- Lienzo 2D (El Yunque) ---------------- -->
+            <div id="plano2dPanel" class="<?= ($p3d_existe && $vista_def === "3d") ? "hidden" : ""; ?>">
+                <div class="yunque-leyenda text-xs text-gray-500 dark:text-gray-600 mb-2 flex flex-wrap gap-3">
+                    <span><span class="yunque-dot" style="background:#2e9e44"></span> cámara completa</span>
+                    <span><span class="yunque-dot" style="background:#e0563c"></span> cámara con líneas pendientes</span>
+                    <span><span class="yunque-dot" style="background:#d22829"></span> nodo cámara</span>
+                    <span><span class="yunque-dot" style="background:#2596be"></span> nodo línea</span>
+                    <span><span class="yunque-dot" style="background:#ffed00"></span> línea en el plano</span>
+                    <span><span class="yunque-dot" style="background:#9a6bff"></span> <?= rf_term_html("sendero"); ?></span>
+                </div>
+
+                <div class="plan-wrap">
+                    <canvas id="canvasID" width="<?= CANVAS_WIDTH; ?>" height="<?= CANVAS_HEIGHT; ?>"
+                            style="border-style:solid;border-width:1px;border-color:var(--mordor-humo);"
+                            class="yunque-canvas"></canvas>
+                </div>
+                <p class="text-xs text-gray-500 dark:text-gray-600 mt-2">
+                    Arrastra las cámaras desde la derecha al plano (se autoguardan al soltar). Clic en una cámara para
+                    ver y arrastrar sus líneas. Con «<?= rf_term_html("modo-senderos-lc"); ?>», clic sobre dos nodos para unirlos.
+                </p>
             </div>
-            <p class="text-xs text-gray-500 dark:text-gray-600 mt-2">
-                Arrastra las cámaras desde la derecha al plano (se autoguardan al soltar). Clic en una cámara para
-                ver y arrastrar sus líneas. Con «<?= rf_term_html("modo-senderos-lc"); ?>», clic sobre dos nodos para unirlos.
-            </p>
         </div>
     </div>
 
@@ -152,3 +221,311 @@ $plano_activo_dim = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? @
         </div>
     </div>
 </div>
+
+<!-- ============ Modal: generar el plano 3D ============ -->
+<div id="plano3dModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="plano3dTitulo">
+    <div class="modal__content box p-5" style="max-width:760px">
+        <div class="flex items-center mb-4">
+            <h3 id="plano3dTitulo" class="media-modal__title mr-auto truncate">🧊 Generar plano 3D del local</h3>
+            <a href="javascript:;" data-dismiss="modal" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>
+        </div>
+
+        <ol class="p3d-pasos text-xs text-gray-500 dark:text-gray-600 mb-3">
+            <li>Describe el plano con todo el detalle que puedas (salas, muebles, cámaras, escaleras).</li>
+            <li>El generador lee el croquis y el último fotograma de cada cámara.</li>
+            <li>Con todo eso compone la maqueta 3D, que luego puedes revisar aquí y en el JSON.</li>
+        </ol>
+
+        <label for="plano3dTexto" class="field-label">Descripción del plano (texto libre)</label>
+        <textarea id="plano3dTexto" class="input border w-full" rows="12"
+                  placeholder="Arriba a la izquierda, 2 salas: SA Archivo, SC Cocina. Los rectángulos con un punto negro son mesas con su silla…"><?= htmlspecialchars($p3d_texto); ?></textarea>
+
+        <label class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 mt-2 cursor-pointer">
+            <input type="checkbox" id="plano3dSnapshots"> Leer también lo que ve cada cámara
+            <span class="text-xs text-gray-500 dark:text-gray-600">(más lento: varios minutos por cámara)</span>
+        </label>
+
+        <div class="mt-4 flex flex-wrap gap-2 items-center">
+            <button type="button" class="button text-white bg-theme-1 shadow-md" id="plano3dBoton" onclick="Plano3DUI.generar()">
+                Generar maqueta
+            </button>
+            <button type="button" class="button text-white bg-theme-6 shadow-md hidden" id="plano3dCancelar" onclick="Plano3DUI.cancelar()">
+                Cancelar
+            </button>
+            <a href="javascript:;" data-dismiss="modal" class="button text-white bg-theme-2 shadow-md">Cerrar</a>
+            <span id="plano3dEstadoTxt" class="text-xs text-gray-500 dark:text-gray-600"></span>
+        </div>
+
+        <div id="plano3dProgresoWrap" class="p3d-progreso mt-3 hidden">
+            <div class="p3d-progreso__barra"><span id="plano3dProgreso" style="width:0%"></span></div>
+            <p class="text-xs text-gray-500 dark:text-gray-600 mt-1" id="plano3dPaso">Preparando…</p>
+        </div>
+
+        <details class="mt-4">
+            <summary class="text-xs cursor-pointer text-gray-500 dark:text-gray-600">Ver / editar el JSON de la maqueta</summary>
+            <textarea id="plano3dJson" class="input border w-full mt-2" rows="14" spellcheck="false"
+                      placeholder="Aún no hay maqueta."></textarea>
+            <button type="button" class="button button--sm text-white bg-theme-1 shadow-md mt-2" onclick="Plano3DUI.guardarJson()">
+                Guardar JSON
+            </button>
+            <span id="plano3dJsonMsg" class="text-xs text-gray-500 dark:text-gray-600 ml-2"></span>
+        </details>
+    </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "./files/three/three.module.js",
+    "three/addons/": "./files/three/addons/"
+  }
+}
+</script>
+<script type="module">
+import { crearVisor, aplicarTexturaPlano } from './pages/config/plano3d/viewer.js';
+
+const AJAX = 'pages/config/acciones_ajax.php';
+const PLANO_URL = <?= json_encode($plano_activo_rel ?: ""); ?>;
+const VISTA_INICIAL = <?= json_encode($vista_def); ?>;
+const LOCAL_ID = <?= (int)$local_id_cfg; ?>;
+
+const UI = window.Plano3DUI = window.Plano3DUI || {};
+let visor = null;
+let maqueta = null;
+let sondeo = null;
+
+function esc(s) {
+  return String(s === undefined || s === null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+async function pedirEstado() {
+  const r = await fetch(AJAX + '?a=23', { cache: 'no-store' });
+  return r.json();
+}
+
+function pintarCam(pos) {
+  const cont = document.getElementById('plano3dCam');
+  if (!cont) return;
+  if (!pos || (!pos.estado && !pos.maqueta)) {
+    cont.classList.add('hidden');
+    return;
+  }
+  const m = pos.maqueta;
+  let cam = null;
+  (m && m.plantas || []).forEach((p) => (p.camaras || []).forEach((c) => {
+    if (String(c.id) === String(pos.camara)) cam = c;
+  }));
+  if (!cam) {
+    cont.innerHTML = '<p class="text-xs text-gray-500 dark:text-gray-600">Esta cámara aún no está en la maqueta.</p>';
+    cont.classList.remove('hidden');
+    return;
+  }
+  const url = 'fotos_camara/' + cam.id + '.jpg?t=' + Date.now();
+  cont.innerHTML = '<div class="p3d-cam__cab">'
+    + '<b>' + (cam.num ? cam.num + ' · ' : '') + esc(cam.nombre) + '</b>'
+    + '<button type="button" class="button button--sm text-white bg-theme-6 ml-auto" onclick="document.getElementById(\'plano3dCam\').classList.add(\'hidden\')">×</button>'
+    + '</div>'
+    + '<img src="' + url + '" alt="Última imagen de la cámara ' + esc(cam.nombre) + '" loading="lazy">'
+    + (cam.vista ? '<p class="text-xs text-gray-500 dark:text-gray-600 p-2">' + esc(cam.vista) + '</p>' : '');
+  cont.classList.remove('hidden');
+}
+
+function montarPisos() {
+  const cont = document.getElementById('plano3dPisos');
+  if (!cont) return;
+  const ps = (maqueta && maqueta.plantas) || [];
+  cont.innerHTML = '';
+  ps.forEach((p) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'p3d-piso';
+    b.textContent = p.nombre || ('Planta ' + p.id);
+    b.onclick = () => { if (visor) visor.verPlanta(p.id); };
+    cont.appendChild(b);
+  });
+}
+
+function montarVisor() {
+  const cont = document.getElementById('plano3dLienzo');
+  if (!cont) return;
+  cont.innerHTML = '';
+  if (!maqueta) {
+    cont.innerHTML = '<p class="p3d-cargando">Todavía no hay maqueta 3D. Usa «Generar plano 3D».</p>';
+    return;
+  }
+  try {
+    visor = crearVisor(cont, maqueta, {
+      onCamara: (id) => {
+        pintarCam({ camara: id, maqueta });
+        if (visor) visor.enfocarCamara(id);
+      },
+    });
+    if (PLANO_URL) {
+      const p2 = maqueta.plano2d || {};
+      const escala = Number(maqueta.escala_px_m || 0);
+      if (p2.ancho && p2.alto && escala) {
+        // La textura del croquis solo cuadra si conocemos la escala y el origen.
+        aplicarTexturaPlano(visor, maqueta, PLANO_URL);
+      }
+    }
+    montarPisos();
+  } catch (e) {
+    cont.innerHTML = '<p class="p3d-cargando">No se pudo dibujar la maqueta: ' + esc(e.message) + '</p>';
+    console.error(e);
+  }
+}
+
+function mostrarVista(cual) {
+  const p3 = document.getElementById('plano3dPanel');
+  const p2 = document.getElementById('plano2dPanel');
+  if (!p3 || !p2) return;
+  const es3d = cual === '3d';
+  p3.classList.toggle('hidden', !es3d);
+  p2.classList.toggle('hidden', es3d);
+  document.querySelectorAll('[data-vista-plano]').forEach((a) => {
+    a.classList.toggle('is-active', a.dataset.vistaPlano === cual);
+  });
+  if (es3d && !visor) montarVisor();
+  if (es3d && visor) visor.pintar();
+}
+
+UI.verTodas = function () { if (visor) visor.verTodas(); };
+
+UI.abrirPanel = function () {
+  if (VISTA_INICIAL === '3d' || maqueta) mostrarVista('3d');
+};
+
+UI.generar = async function () {
+  const texto = document.getElementById('plano3dTexto').value.trim();
+  const sin_snap = !document.getElementById('plano3dSnapshots').checked;
+  if (texto.length < 40) {
+    document.getElementById('plano3dEstadoTxt').textContent = 'Describe el plano con más detalle (al menos un par de frases).';
+    return;
+  }
+  const boton = document.getElementById('plano3dBoton');
+  boton.disabled = true;
+  document.getElementById('plano3dCancelar').classList.remove('hidden');
+  document.getElementById('plano3dProgresoWrap').classList.remove('hidden');
+  document.getElementById('plano3dEstadoTxt').textContent = 'Lanzando el generador…';
+  try {
+    const r = await fetch(AJAX + '?a=24', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ texto, sin_snapshots: sin_snap }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      document.getElementById('plano3dEstadoTxt').textContent = d.error || 'No se pudo lanzar la generación.';
+      boton.disabled = false;
+      return;
+    }
+    sondear();
+  } catch (e) {
+    document.getElementById('plano3dEstadoTxt').textContent = 'Error de red: ' + e.message;
+    boton.disabled = false;
+  }
+};
+
+UI.cancelar = async function () {
+  await fetch(AJAX + '?a=27', { method: 'POST' });
+  location.reload();
+};
+
+UI.guardarJson = async function () {
+  const txt = document.getElementById('plano3dJson').value;
+  const msg = document.getElementById('plano3dJsonMsg');
+  let data;
+  try { data = JSON.parse(txt); } catch (e) {
+    msg.textContent = 'JSON inválido: ' + e.message;
+    return;
+  }
+  const r = await fetch(AJAX + '?a=26', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maqueta: data }),
+  });
+  const d = await r.json();
+  if (d.ok) {
+    msg.textContent = 'Guardado.';
+    maqueta = d.maqueta;
+    if (visor) visor.dispose();
+    visor = null;
+    montarVisor();
+    mostrarVista('3d');
+  } else {
+    msg.textContent = 'Error: ' + (d.errores || []).join(' ');
+  }
+};
+
+function sondear() {
+  if (sondeo) return;
+  sondeo = setInterval(async () => {
+    let d;
+    try { d = await pedirEstado(); } catch (e) { return; }
+    const st = d.estado || {};
+    document.getElementById('plano3dProgreso').style.width = (st.progreso || 0) + '%';
+    document.getElementById('plano3dPaso').textContent = st.mensaje || st.paso || '';
+    document.getElementById('plano3dEstadoTxt').textContent = st.estado || '';
+    if (st.estado === 'listo' || st.estado === 'error') {
+      clearInterval(sondeo);
+      sondeo = null;
+      document.getElementById('plano3dBoton').disabled = false;
+      document.getElementById('plano3dCancelar').classList.add('hidden');
+      if (st.estado === 'listo') {
+        maqueta = d.maqueta;
+        document.getElementById('plano3dJson').value = JSON.stringify(d.maqueta, null, 2);
+        if (visor) visor.dispose();
+        visor = null;
+        montarVisor();
+        mostrarVista('3d');
+        document.getElementById('plano3dEstadoTxt').textContent = 'Maqueta lista.';
+      } else {
+        document.getElementById('plano3dEstadoTxt').textContent = st.mensaje || 'Error al generar.';
+      }
+    }
+  }, 2000);
+}
+
+window.abrirPlano3dModal = function () {
+  const m = document.getElementById('plano3dModal');
+  if (!m) return;
+  m.classList.add('show');
+  m.style.marginTop = '0';
+  m.style.marginLeft = '0';
+  m.style.zIndex = '99999';
+  if (m.parentNode !== document.body) document.body.appendChild(m);
+  document.body.classList.add('overflow-y-hidden');
+  const t = document.getElementById('plano3dTexto');
+  if (t && !t.value && maqueta && maqueta.fuente) t.value = maqueta.fuente.texto || '';
+};
+
+// Arranque.
+document.addEventListener('DOMContentLoaded', async () => {
+  document.querySelectorAll('[data-vista-plano]').forEach((a) => {
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      mostrarVista(a.dataset.vistaPlano);
+      const url = new URL(location.href);
+      if (a.dataset.vistaPlano === '2d') url.searchParams.set('vista', '2d');
+      else url.searchParams.delete('vista');
+      history.replaceState(null, '', url.toString());
+    });
+  });
+  try {
+    const d = await pedirEstado();
+    maqueta = d.maqueta || null;
+    if (maqueta) {
+      document.getElementById('plano3dJson').value = JSON.stringify(maqueta, null, 2);
+    }
+    if (VISTA_INICIAL === '3d') {
+      mostrarVista('3d');
+    }
+    if (d.estado && d.estado.estado === 'generando') {
+      document.getElementById('plano3dProgresoWrap').classList.remove('hidden');
+      sondear();
+    }
+  } catch (e) {
+    console.error(e);
+  }
+});
+</script>

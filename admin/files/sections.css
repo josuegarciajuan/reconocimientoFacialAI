@@ -1550,3 +1550,114 @@ img.rf-local-logo {
     color: var(--mordor-humo);
   }
 }
+
+/* =========================================================================
+ * Plano 3D (Fase 2026-12-07): maqueta del local en la pestaña Plano.
+ * ========================================================================= */
+.p3d-lienzo {
+  position: relative;
+  width: 100%;
+  height: clamp(320px, 52vh, 560px);
+  border: 1px solid var(--mordor-humo);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0d1117;
+  touch-action: none;
+}
+.p3d-lienzo canvas { display: block; }
+.p3d-cargando {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #9fb0c3;
+  font-size: 0.85rem;
+  padding: 1rem;
+  text-align: center;
+}
+.p3d-barra {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.6rem;
+}
+.p3d-barra__pisos { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.p3d-barra__acciones { display: flex; gap: 0.35rem; }
+.p3d-piso {
+  font-size: 0.7rem;
+  padding: 0.3rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--mordor-humo);
+  color: #cfd8e3;
+  background: rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+}
+.p3d-piso:hover { background: rgba(201, 162, 39, 0.18); }
+
+/* Etiquetas CSS2D */
+.p3d-label,
+.p3d-sala-label,
+.p3d-cam-label {
+  font-family: inherit;
+  color: #e9eef5;
+  white-space: nowrap;
+  pointer-events: none;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+.p3d-sala-label {
+  font-size: 0.62rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #dfe7f0;
+  background: rgba(12, 16, 22, 0.55);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.p3d-cam-label {
+  font-size: 0.62rem;
+  font-weight: 700;
+  background: rgba(226, 86, 143, 0.9);
+  color: #1a0d13;
+  padding: 1px 5px;
+  border-radius: 999px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+/* Tarjeta de la cámara seleccionada */
+.p3d-cam {
+  margin-top: 0.6rem;
+  border: 1px solid var(--mordor-humo);
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.25);
+}
+.p3d-cam__cab {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.78rem;
+  color: #dfe7f0;
+}
+.p3d-cam img { display: block; width: 100%; max-height: 240px; object-fit: contain; background: #000; }
+
+/* Progreso de la generación */
+.p3d-progreso__barra {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.p3d-progreso__barra > span {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, #c9a227, #e0563c);
+  transition: width 0.4s ease;
+}
+.p3d-pasos { list-style: decimal; padding-left: 1.1rem; }
+.p3d-pasos li { margin-bottom: 0.15rem; }

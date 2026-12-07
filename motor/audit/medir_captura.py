@@ -42,6 +42,8 @@ PATRONES_DECODER = {
     "could_not_find_ref": "could not find ref",
     "error_decoding": "error while decoding",
     "cu_qp": "cu_qp",
+    # Familia que aparecía sin medirse: entrada a mitad de GOP tras reconectar.
+    "hevc_split_nal": "error splitting the input into nal units",
 }
 
 
@@ -106,12 +108,27 @@ def fps_por_camara(status: dict) -> list[dict]:
             frames = 0
         fps = round(frames / elapsed, 2) if elapsed > 0 else None
         last_error = cam.get("last_error") or cam.get("error") or ""
+        captura = cam.get("capture") if isinstance(cam.get("capture"), dict) else {}
         filas.append({
             "camera_id": str(cid),
             "frames": frames,
             "fps_efectivo": fps,
             "reconnects": int(cam.get("reconnects") or 0),
             "last_error": str(last_error),
+            # Métricas nuevas (vacías en estados antiguos sin `capture`).
+            "frame_age_s": cam.get("frame_age_s"),
+            "decoded_fps_60s": captura.get("decoded_fps_60s"),
+            "decoded_fps_15s": captura.get("decoded_fps_15s"),
+            "source_fps": captura.get("source_fps"),
+            "codec": captura.get("codec") or "",
+            "backend": captura.get("backend") or "",
+            "transport": captura.get("transport") or "",
+            "reconnect_reasons": captura.get("reconnect_reasons") or {},
+            "errors_by_category": captura.get("errors_by_category") or {},
+            "time_to_first_frame_s": captura.get("time_to_first_frame_s"),
+            "connected_total_s": captura.get("connected_total_s"),
+            "frame_age_p95_s": captura.get("frame_age_p95_s"),
+            "lag_p95_s": captura.get("lag_p95_s"),
         })
     filas.sort(key=lambda f: (len(f["camera_id"]), f["camera_id"]))
     return filas
@@ -237,11 +254,14 @@ def imprimir(rep: dict) -> None:
           f"(desde {rep.get('since')}) ==")
     print(f"transcurrido reportado: {rep.get('elapsed_s')} s")
     print("\nLector por cámara:")
-    filas = [[c["camera_id"], c["frames"], c["fps_efectivo"], c["reconnects"],
-              c["last_error"][:60]] for c in rep.get("camaras") or []]
+    filas = [[c["camera_id"], c["frames"], c["fps_efectivo"],
+              c.get("decoded_fps_60s"), c.get("source_fps"),
+              c.get("frame_age_s"), c.get("reconnects"),
+              c.get("time_to_first_frame_s"), c["last_error"][:40]]
+             for c in rep.get("camaras") or []]
     if filas:
-        print(_tabla(["Cámara", "frames", "fps_eff", "reconex", "último_error"],
-                     filas))
+        print(_tabla(["Cámara", "frames", "fps_eff", "dec_fps60", "src_fps",
+                      "edad_s", "reconex", "1er_frame", "último_error"], filas))
     else:
         print("  (sin cámaras en stream_status.json)")
     d = rep.get("decoder") or {}
@@ -249,7 +269,7 @@ def imprimir(rep: dict) -> None:
     print(f"  líneas={d.get('lineas', 0)}  RTP={d.get('rtp', 0)}  "
           f"Could not find ref={d.get('could_not_find_ref', 0)}  "
           f"error while decoding={d.get('error_decoding', 0)}  "
-          f"cu_qp={d.get('cu_qp', 0)}")
+          f"cu_qp={d.get('cu_qp', 0)}  split_nal={d.get('hevc_split_nal', 0)}")
     p = rep.get("publicadas") or {}
     print(f"\nCaras publicadas: {p.get('publicaciones', 0)}")
     for campo in ("face_side", "det_score"):

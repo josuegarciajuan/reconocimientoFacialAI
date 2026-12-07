@@ -116,11 +116,16 @@ la frescura del último fotograma, no solo `frames > 0`:
 - una cámara con `frame_age_s` > 30 s → `degraded` ("cámara X sin frames Ns");
 - todas las cámaras con `frame_age_s` > 60 s → `critical`.
 
-En modo `authority` una salud `critical` detiene el runner y `systemd`
-(`Restart=always`) lo relanza: el fallo deja de ser silencioso. `rf-stream.service`
-sube `StartLimitBurst` a 10 (ventana 600 s) para que el watchdog pueda reiniciar
-varias veces mientras la red de cámaras vuelve, en lugar de quedar en
-`start-limit-hit` hasta una intervención manual.
+En modo `authority` el runner solo se detiene cuando el health marca
+`restart_required` (fallo real: sin workers de inferencia, pool bloqueado,
+captura caída, spool lleno) y `systemd` (`Restart=always`) lo relanza: el fallo
+deja de ser silencioso. La **saturación recuperable** (cola con retraso, spool
+alto) queda como `degraded` y NO reinicia: el backpressure del broker descarta
+trabajo obsoleto. Ver `docs/specs/35-backpressure-frescura-stream.md`.
+
+`rf-stream.service` sube `StartLimitBurst` a 10 (ventana 600 s) para que el
+watchdog pueda reiniciar varias veces mientras la red de cámaras vuelve, en
+lugar de quedar en `start-limit-hit` hasta una intervención manual.
 
 La lectura RTSP abre con timeouts reales (`CAP_PROP_OPEN_TIMEOUT_MSEC` /
 `CAP_PROP_READ_TIMEOUT_MSEC`, 5 s) y reconecta con backoff exponencial 1→30 s

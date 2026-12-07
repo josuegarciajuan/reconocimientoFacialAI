@@ -90,6 +90,13 @@ mkdir -p admin/fotos_camara
 chown www-data:www-data admin/fotos_camara 2>/dev/null || true
 chmod 775 admin/fotos_camara
 
+# Directorio de planos: además de la imagen subida y el croquis, guarda la maqueta
+# 3D (plano3d_<local>.json), su estado de generación y el historial. El proceso web
+# debe poder escribir ahí (subir plano, generar 3D, guardar JSON).
+mkdir -p admin/pages/config/planos/historial
+chgrp www-data admin/pages/config/planos admin/pages/config/planos/historial 2>/dev/null || true
+chmod 775 admin/pages/config/planos admin/pages/config/planos/historial
+
 OLD=$(git rev-parse HEAD)
 echo "[deploy] HEAD antes:  ${OLD:0:7}"
 git fetch --quiet origin main
@@ -224,10 +231,17 @@ want '^motor/(pipeline_service|pipeline_dispatcher|pipeline_collector|pipeline_r
 # Pipeline de stream: un cambio en sus módulos DEBE reiniciar rf-stream (si no,
 # el proceso sigue con el código viejo hasta el siguiente reinicio manual).
 want '^motor/(stream_runner|stream_inference_worker|stream_camera_worker|stream_service|local_publication_sink|evidence_clip_writer|consolidar_nacidos)\.py$' 'rf-stream'
+# Captura/métricas/aislamiento: sólo afectan al stream.
+want '^motor/(stream_capture_isolated|stream_capture_metrics)\.py$' 'rf-stream'
+want '^motor/core/(stream_capture|stream_health)\.py$' 'rf-stream'
 # El detector de cruces es compartido por el pipeline clásico y el stream.
 want '^motor/cruces\.py$' 'rf-stream'
 # Cambios transversales -> todos los daemons (core compartido, db, config, units, apache, deps).
-if printf '%s\n' "$CHANGED" | grep -qE '^(motor/core/|libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
+# Excepción: los módulos de `motor/core` exclusivos del stream no deben reiniciar
+# el motor completo (capturar un fallo de una cámara no justifica parar el resto).
+STREAM_ONLY_CORE='^motor/core/(stream_capture|stream_health|stream_capture_metrics)\.py$'
+CORE_COMPARTIDO="$(printf '%s\n' "$CHANGED" | grep -E '^motor/core/' | grep -vE "$STREAM_ONLY_CORE" || true)"
+if [ -n "$CORE_COMPARTIDO" ] || printf '%s\n' "$CHANGED" | grep -qE '^(libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
     SVC="$SVC $ALL_SERVICES"
 fi
 if [ "$ALL" = 1 ]; then

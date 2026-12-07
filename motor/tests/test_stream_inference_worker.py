@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -90,7 +91,7 @@ class FakeReview:
 
 def _cand(cid="evt:c0", frame_idx=0, event_id="evt"):
     return FrameCandidate(candidate_id=cid, event_id=event_id, local_id=1,
-                          camera_id="17", frame_idx=frame_idx, frame_ts=1000.0,
+                          camera_id="17", frame_idx=frame_idx, frame_ts=time.time(),
                           bucket_idx=0)
 
 

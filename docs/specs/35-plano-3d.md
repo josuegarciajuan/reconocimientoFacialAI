@@ -1,0 +1,124 @@
+# 35 · Plano 3D del local (maqueta y generador)
+
+Estado: implementado (2026-12-07). Sustituye el uso "decorativo" del plano 2D por una
+**maqueta 3D navegable** en `admin/index.php?page=config&tab=plano`, que pasa a ser la
+vista por defecto. El croquis original sigue disponible en una pestaña nueva.
+
+## Piezas
+
+| Pieza | Ruta | Qué hace |
+|---|---|---|
+| Librería | `libs/plano3d.php` | Esquema, validación, guardado atómico (historial), estado del trabajo. |
+| Visor | `admin/pages/config/plano3d/viewer.js` | three.js 0.187 (vendor local en `admin/files/three/`): plantas, salas, muros, puertas, escaleras, mobiliario y cámaras. |
+| Pestaña | `admin/pages/config/tabs/tab_plano.php` | Conmutador 3D/2D, botón «Generar plano 3D», modal de descripción, progreso y editor de JSON. |
+| Endpoints | `admin/pages/config/acciones_ajax.php` | `a=23` maqueta+texto+estado · `a=24` generar · `a=25` estado · `a=26` guardar JSON · `a=27` cancelar. |
+| Generador | `tools/plano3d/generar.py` | Pipeline VLM local: croquis (+ snapshots) → descripción → JSON de maqueta. |
+| Estilos | `admin/files/sections.css` (bloque `p3d-*`) | Barra, lienzo, etiquetas, tarjeta de cámara y barra de progreso. |
+
+## Ficheros de datos (no van en git)
+
+Todo vive en `admin/pages/config/planos/`:
+
+- `plano3d_<local>.json` — la maqueta (metros). Única fuente de verdad del visor.
+- `plano3d_<local>.texto.txt` — última descripción escrita (se precarga en el modal).
+- `plano3d_<local>.camaras.json` — inventario de cámaras enviado al generador.
+- `plano3d_<local>.estado.json` — progreso (`nada|generando|listo|error`).
+- `plano3d_<local>.log` — salida del proceso Python.
+- `historial/plano3d_<local>_<fecha>.json` — copia de la maqueta anterior en cada guardado.
+
+## Formato de la maqueta
+
+Unidades: metros. Ejes como en el croquis: `x` derecha, `z` abajo, `y` altura.
+`rumbo` de una cámara: grados horarios vistos desde arriba (0 = +x, 90 = +z).
+
+```json
+{
+  "version": 1, "local_id": 1, "nombre": "Oficina", "unidades": "m",
+  "escala_px_m": 0.0132,
+  "plano2d": { "archivo": "plano_1.jpg", "ancho": 2000, "alto": 1506 },
+  "fuente": { "tipo": "manual", "texto": "", "descripcion": "", "modelo": "" },
+  "plantas": [{
+    "id": 1, "nombre": "Oficina", "cota": 3.0, "alto": 2.7,
+    "contorno": [[0,0],[24,0],[24,16.5],[0,16.5]],
+    "salas":      [{ "codigo":"SA","nombre":"Archivo","color":"#cfd8e3","contorno":[[0,0],[5.2,0],[5.2,4.2],[0,4.2]] }],
+    "muros":      [{ "x1":0,"z1":0,"x2":24,"z2":0,"alto":2.7,"grosor":0.14 }],
+    "puertas":    [{ "x":15,"z":16.5,"ancho":1.05,"eje":"x" }],
+    "escaleras":  [{ "x0":16.7,"z0":12.2,"x1":18.3,"z1":6.2,"cota_ini":0,"cota_fin":3.0,"peldaños":16 }],
+    "mobiliario": [{ "tipo":"mesa","x":7.2,"z":7,"w":0.85,"d":1.7,"alto":0.74,"giro":0,
+                     "sillas":[{"x":6.38,"z":7,"giro":270}] }],
+    "camaras":    [{ "id":20,"num":1,"nombre":"Archivo","x":2.84,"z":0.3,"alto":2.45,
+                     "rumbo":100,"fov":70,"alcance":4.8,"plano_px":[300,80],"vista":"" }]
+  }]
+}
+```
+
+`mobiliario.tipo` ∈ `mesa | armario | estanteria | mostrador | fotocopiadora | cafetera | nevera | planta`.
+`camaras.id` es **el id de la tabla `camaras`** (así el clic abre su snapshot).
+
+## Generación automática
+
+1. Se escribe la descripción en el modal (texto libre) y se pulsa «Generar maqueta».
+2. `acciones_ajax.php?a=24` guarda el texto, refresca los snapshots y lanza
+   `tools/plano3d/generar.py` en segundo plano (`nohup`, PID en el estado).
+3. El script: describe el croquis con el VLM local → (opcional) describe lo que ve
+   cada cámara → pide al modelo de texto el JSON con `format=json` → normaliza y
+   asegura que no falta ninguna cámara → escribe la maqueta.
+4. El modal consulta `a=25` cada 2 s y, al terminar, redibuja el visor.
+
+Variables de entorno (`.env`, nunca en git):
+
+| Variable | Uso |
+|---|---|
+| `RF_VLM_BASE_URL` | Ollama local (por defecto `http://localhost:11434`). |
+| `RF_VLM_MODEL` | Modelo de visión (por defecto `qwen2.5vl:3b`). |
+| `RF_PLANO3D_MODEL` | Modelo de texto para el JSON (por defecto `qwen3.5:9b`). |
+| `RF_PLANO3D_IMG_MAX` | Lado máximo de la imagen enviada al VLM (por defecto 1024). |
+| `RF_PLANO3D_VLM_TIMEOUT` / `RF_PLANO3D_TXT_TIMEOUT` | Timeouts en segundos. |
+
+### Caché
+
+- La **descripción del croquis** se guarda en `<maqueta>.json.desc.txt` junto con el
+  hash de la imagen: mientras el plano no cambie, no se vuelve a llamar al modelo de
+  visión (ahorra los ~5 min del paso más caro).
+- Las **vistas de cada cámara** se cachean en `<maqueta>.json.vistas.json` por
+  `id: mtime` del snapshot; solo se recalculan si la imagen cambia.
+
+### Requisito de permisos
+
+`admin/pages/config/planos/` (y `historial/`) deben ser escribibles por el usuario
+web: `chgrp www-data` + `chmod 775`. `deploy/deploy_prod.sh` ya lo aplica en cada
+despliegue (antes solo se hacía con `admin/fotos_camara/`).
+
+### Coste real medido
+
+En `liveyourdre2`/`mail` (CPU, sin GPU y con el motor de reconocimiento a plena
+carga) una sola llamada de visión tarda **~5-15 min** y una de texto (9B) **~15-25 min**
+para ~2.500 tokens. Por eso:
+
+- la descripción del croquis se hace **siempre** una sola vez;
+- «leer lo que ve cada cámara» está **desactivado por defecto** (añade una llamada
+  por cámara);
+- el JSON es editable a mano desde el propio modal: es la vía rápida y fiable.
+
+## Edición manual
+
+El modal incluye «Ver / editar el JSON de la maqueta»: pegar, corregir y «Guardar JSON».
+`plano3d_validar()` normaliza números, recorta rangos y rechaza maquetas sin plantas,
+sin contorno o con cámaras duplicadas/sin id.
+
+## Instancia de oficina (local 1)
+
+La primera maqueta se construyó a mano a partir del croquis (`escala_px_m = 0.0132`,
+origen px `(85,65)`), con dos plantas:
+
+- **Planta baja** (cota 0): entrada, puerta entre los baños y tramo bajo de la escalera.
+- **Oficina** (cota 3.0): SA Archivo, SC Cocina, SD administración (mostrador y
+  fotocopiadora), despachos Laura/Lorenzo/Pepe, SJ Juntas, WCG/WCB, almacén y oficina
+  abierta con las mesas.
+
+Cámaras (número del croquis → id de BD): 1 Archivo→20, 2 Escaleras→22, 3 Fichar→19,
+4 Fran2→16, 5 Juntas→24, 6 Laura→18, 7 Lorenzo→17, 8 Oscar→21, 9 Paco→15, 10 Pepe→23,
+11 Puerta→14 (planta baja), 12 «tests»/Fran→13.
+
+La numeración se resuelve por nombre en `plano3d_nums_por_nombre()`; se puede cambiar
+por cámara en el JSON (`num`) sin tocar código.

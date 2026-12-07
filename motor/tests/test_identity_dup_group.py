@@ -10,6 +10,7 @@ Cubren los fallos medidos en producción:
 from __future__ import annotations
 
 import threading
+import time
 
 import numpy as np
 
@@ -241,7 +242,7 @@ class FakeSup:
 def _cand(cid="evt:c0", idx=0):
     from motor.core.pipeline_contracts import FrameCandidate
     return FrameCandidate(candidate_id=cid, camera_id="21", event_id="evt",
-                          frame_idx=idx, frame_ts=1000.0, local_id=1, bucket_idx=0)
+                          frame_idx=idx, frame_ts=time.time(), local_id=1, bucket_idx=0)
 
 
 def _worker(tmp_path, store, sink, faces, cfg=None):
