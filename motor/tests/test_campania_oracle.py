@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from tools.campania.oracle import (
+    _iou,
     cara_utilizable,
     face_side_px,
     group_pases,
@@ -51,3 +52,21 @@ def test_group_pases_marca_usable_solo_si_alguna_cara_utilizable():
 
 def test_motion_energy_sin_imagen_es_1():
     assert motion_energy(None, None) == 1.0
+
+
+def test_pase_rapido_sin_solape_no_se_fragmenta():
+    """Un pase que avanza más que su propio tamaño entre muestras debe seguir
+    siendo un único pase (asociación por distancia de centroides)."""
+    dets = [_det(1.0, 100, side=40), _det(1.33, 190, side=40),
+            _det(1.66, 280, side=40)]
+    # Sin distancia, el IoU es 0; comprobamos que ahora se unen.
+    assert _iou(dets[0]["bbox"], dets[1]["bbox"]) == 0.0
+    pases = group_pases(dets, iou_min=0.3, max_gap_s=1.5, dist_factor=2.5)
+    assert len(pases) == 1 and pases[0]["n_frames"] == 3
+
+
+def test_dos_personas_simultaneas_no_se_unen():
+    dets = [_det(1.0, 100, side=40), _det(1.0, 600, side=40),
+            _det(1.33, 110, side=40), _det(1.33, 610, side=40)]
+    pases = group_pases(dets, iou_min=0.3, max_gap_s=1.5, dist_factor=2.5)
+    assert len(pases) == 2

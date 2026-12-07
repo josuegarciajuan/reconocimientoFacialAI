@@ -75,13 +75,31 @@ def _center(bbox) -> tuple[float, float]:
     return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
 
 
-def group_pases(detecciones: list[dict], *, iou_min: float = 0.3,
-                max_gap_s: float = 1.5) -> list[dict]:
-    """Agrupa detecciones consecutivas en pases por IoU y continuidad temporal.
+def _asocia(prev_bbox, cur_bbox, *, iou_min: float,
+            dist_factor: float = 2.5) -> bool:
+    """¿Son el mismo pase? IoU alto O centro cerca en relación al tamaño.
 
-    A diferencia del oráculo por `event_id`, aquí todo el flujo de una cámara es
-    continuo: dos personas que se cruzan se separan por IoU bajo, y un hueco
-    mayor que `max_gap_s` cierra el pase.
+    A 3 fps y con detección por movimiento, una persona que camina puede no
+    solapar su bbox entre muestras (IoU 0). Asociar solo por IoU fragmentaba un
+    único pase en decenas de pases de un fotograma (visto en cam 19).
+    """
+    if _iou(prev_bbox, cur_bbox) >= iou_min:
+        return True
+    pcx, pcy = _center(prev_bbox)
+    ccx, ccy = _center(cur_bbox)
+    dist = ((ccx - pcx) ** 2 + (ccy - pcy) ** 2) ** 0.5
+    lado = max(face_side_px(prev_bbox), face_side_px(cur_bbox), 1.0)
+    return dist <= dist_factor * lado
+
+
+def group_pases(detecciones: list[dict], *, iou_min: float = 0.3,
+                max_gap_s: float = 1.5, dist_factor: float = 2.5) -> list[dict]:
+    """Agrupa detecciones consecutivas en pases.
+
+    Criterio: continuidad temporal (`max_gap_s`) + mismo objeto (IoU >= `iou_min`
+    **o** centro a menos de `dist_factor` veces el lado de la cara). El segundo
+    criterio evita fragmentar un pase cuando la persona se mueve rápido y las
+    cajas no se solapan entre muestras.
     """
     validas = []
     for d in detecciones or []:
@@ -100,14 +118,25 @@ def group_pases(detecciones: list[dict], *, iou_min: float = 0.3,
     abiertos: list[dict] = []
     for d in validas:
         mejor = None
-        mejor_iou = 0.0
+        mejor_clave = None
         for p in abiertos:
             if d["ts"] - p["_last_ts"] > max_gap_s:
                 continue
-            v = _iou(d["bbox"], p["_last_bbox"])
-            if v > mejor_iou:
-                mejor_iou, mejor = v, p
-        if mejor is not None and mejor_iou >= iou_min:
+            iou = _iou(d["bbox"], p["_last_bbox"])
+            if iou >= iou_min:
+                clave = (1, iou)
+            else:
+                pcx, pcy = _center(p["_last_bbox"])
+                ccx, ccy = _center(d["bbox"])
+                dist = ((ccx - pcx) ** 2 + (ccy - pcy) ** 2) ** 0.5
+                lado = max(face_side_px(p["_last_bbox"]),
+                           face_side_px(d["bbox"]), 1.0)
+                if dist > dist_factor * lado:
+                    continue
+                clave = (0, -dist)  # mismo objeto por cercanía; el más cercano gana
+            if mejor_clave is None or clave > mejor_clave:
+                mejor_clave, mejor = clave, p
+        if mejor is not None:
             mejor["dets"].append(d)
             mejor["_last_bbox"] = d["bbox"]
             mejor["_last_ts"] = d["ts"]
@@ -184,7 +213,7 @@ def analyze_segment(avi: str, meta: dict, analyzer, cfg: CampaniaConfig) -> dict
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             energia = motion_energy(prev_gray, gray)
             prev_gray = gray
-            if energia < 0.004:
+            if energia < float(cfg.motion_min):
                 continue
             alto, ancho = frame.shape[:2]
             det_size = (cfg.oracle_det_size_large
@@ -286,7 +315,9 @@ def pases(cfg: CampaniaConfig, camera: str | None = None) -> dict:
     from .segments import segment_coverage
     cobertura = segment_coverage(list_segments(ring, camera))
     for cam, dets in out.items():
-        p = group_pases(dets, iou_min=cfg.pase_iou_min, max_gap_s=cfg.pase_max_gap_s)
+        p = group_pases(dets, iou_min=cfg.pase_iou_min,
+                        max_gap_s=cfg.pase_max_gap_s,
+                        dist_factor=cfg.pase_dist_factor)
         w, h = dims.get(cam, (0, 0))
         resumen[cam] = {
             "stats": stats.get(cam, {}),
@@ -307,6 +338,8 @@ def pases(cfg: CampaniaConfig, camera: str | None = None) -> dict:
             "min_faceness": cfg.oracle_min_faceness,
             "pase_iou_min": cfg.pase_iou_min,
             "pase_max_gap_s": cfg.pase_max_gap_s,
+            "pase_dist_factor": cfg.pase_dist_factor,
+            "motion_min": cfg.motion_min,
         },
         "cameras": resumen,
     }
