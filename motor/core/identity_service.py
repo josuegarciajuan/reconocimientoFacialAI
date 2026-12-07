@@ -78,6 +78,31 @@ def _as_vector(embedding) -> np.ndarray:
     return v
 
 
+def _second_person_of(scores: dict | None, person: str | None) -> str | None:
+    """Argmax de `scores` excluyendo `person` (spec 36).
+
+    Único helper para que `second_person` y `second` hablen SIEMPRE del mismo
+    candidato: el 2º mejor de la misma escala de puntuación que produjo la
+    decisión. Sin él se publicaba un número huérfano y no se podía medir a quién
+    apuntaba el "parecido persistente" (ficha 4 -> 0,17-0,28 con la 2; ficha 3
+    -> 0,26-0,41 con la 5).
+    """
+    if not scores:
+        return None
+    best_cod = None
+    best_score = -float("inf")
+    for cod, score in scores.items():
+        if cod == person:
+            continue
+        try:
+            value = float(score)
+        except (TypeError, ValueError):
+            continue
+        if value > best_score:
+            best_cod, best_score = cod, value
+    return best_cod
+
+
 def pose_class(obs: "Observation", cfg) -> str:
     """Clase de pose de una observación: frontal / oblicua / perfil.
 
@@ -179,6 +204,11 @@ class IdentityDecision:
     observations: int = 0
     score: float = 0.0
     second: float = 0.0
+    # Persona del 2º mejor candidato (spec 36). Antes se publicaba el número
+    # `second` sin decir A QUIÉN apuntaba, así que no se podía medir un
+    # "parecido persistente" ni fusionarlo. Se rellena con el argmax de
+    # `result.scores` excluyendo la persona asignada.
+    second_person: str | None = None
     representative: Observation | None = None
     # Perfil sin cara fiable: la identidad nace/refuerza por torso/apariencia y
     # NO debe admitir el embedding de perfil en la galería de cara.
@@ -627,6 +657,7 @@ class AutonomousIdentityService:
                     MATCH, "match", person=result.person, session_key=key,
                     score=float(result.best_score),
                     second=float(result.second_score), representative=obs,
+                    second_person=_second_person_of(result.scores, result.person),
                 )
             # Banda gris: exigir confirmación de la MISMA pista antes de publicar
             # (un único fotograma a 0.45-0.55 produjo infiltraciones reales).
@@ -652,6 +683,7 @@ class AutonomousIdentityService:
                     MATCH, "match_gray_confirmed", person=result.person,
                     session_key=key, score=float(result.best_score),
                     second=float(result.second_score), representative=obs,
+                    second_person=_second_person_of(result.scores, result.person),
                     observations=session.size,
                 )
             self._defer("gray_pending")
@@ -659,6 +691,7 @@ class AutonomousIdentityService:
                 DEFER, f"gray_pending:{session.gray_hits}", person=result.person,
                 session_key=key, score=float(result.best_score),
                 second=float(result.second_score), observations=session.size,
+                second_person=_second_person_of(result.scores, result.person),
                 representative=obs,
             )
 
@@ -676,6 +709,7 @@ class AutonomousIdentityService:
             return IdentityDecision(
                 MATCH, "dup_group", person=person, session_key=key,
                 score=float(score), second=float(result.second_score),
+                second_person=_second_person_of(result.scores, person),
                 representative=obs,
             )
 
@@ -697,6 +731,7 @@ class AutonomousIdentityService:
             return IdentityDecision(
                 MATCH, "match_small_secure", person=result.person, session_key=key,
                 score=float(result.best_score), second=float(result.second_score),
+                second_person=_second_person_of(result.scores, result.person),
                 representative=obs,
             )
 
@@ -714,6 +749,7 @@ class AutonomousIdentityService:
             return IdentityDecision(
                 DEFER, R_SMALL_FACE_EXISTS, person=result.person, session_key=key,
                 score=float(result.best_score), second=float(result.second_score),
+                second_person=_second_person_of(result.scores, result.person),
                 representative=obs,
             )
 
@@ -1019,6 +1055,7 @@ class AutonomousIdentityService:
             return IdentityDecision(
                 MATCH, "late_match", person=res.person, session_key=session.key,
                 score=float(res.best_score), second=float(res.second_score),
+                second_person=_second_person_of(res.scores, res.person),
                 admission_score=float(res.best_score),
                 admission_source="late_match", admission_verified=True,
                 observations=session.size, representative=rep), False
@@ -1041,6 +1078,7 @@ class AutonomousIdentityService:
                 PROVISIONAL, "late_new_tentative", person=cod,
                 session_key=session.key, observations=session.size,
                 score=float(res.best_score), second=float(res.second_score),
+                second_person=_second_person_of(res.scores, cod),
                 representative=rep, profile_only=bool(session.frontal_observations(self.cfg) == 0),
                 candidates=session.best_candidates(
                     int(getattr(cfg, "identity_session_crops", 3)))), False

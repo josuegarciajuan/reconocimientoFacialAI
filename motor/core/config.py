@@ -482,10 +482,49 @@ class Config:
     consolidate_min_cos: float = 0.35   # parecido mutuo mínimo (spec 34; impostor p99 0,15)
     consolidate_min_margin: float = 0.05
     consolidate_interval_s: float = 60.0
+
+    # --- continuidad espaciotemporal y evidencia de pases (spec 36, 2026-12-07) ---
+    # Estudio de producción `mail` (8-9 identidades): el duplicado dominante era
+    # un CORTE DE PISTA en la misma cámara (la persona sale, el tracker caduca y
+    # al volver nace otra ficha). Medido: el par 3↔5 tiene pases en el MISMO
+    # punto (0,02-0,30 lados de distancia, IoU 0,36-0,64) a 26-44 s; las
+    # personas distintas, distancia MÍNIMA 2,97-9,62 lados e IoU 0. La guarda
+    # vieja (`cooccur_window_s`) bloqueaba por tiempo sin mirar la posición y
+    # confundía ambos casos.
+    #
+    # `identity_evidence`: ledger de pases por identidad (bbox, segundo
+    # candidato y embedding) para poder medir/fusionar después. 0 = no escribe
+    # nada (reversible y sin coste).
+    identity_evidence: bool = True            # RF_IDENTITY_EVIDENCE
+    identity_evidence_cap: int = 80           # RF_IDENTITY_EVIDENCE_CAP
+    # Ventana física: 60 s cubre el corte medido (26-44 s); con 20 s el caso
+    # real no se veía. Distancia máxima entre centros en lados de cara (0,5) o
+    # IoU mínima (0,30) como alternativa.
+    continuity_window_s: float = 60.0         # RF_CONTINUITY_WINDOW_S
+    continuity_max_dist_side: float = 0.5     # RF_CONTINUITY_MAX_DIST_SIDE
+    continuity_min_iou: float = 0.30          # RF_CONTINUITY_MIN_IOU
+    # Suelo biométrico del enlace, sobre el coseno de CENTROIDES de las
+    # galerías: duplicado 3↔5 = 0,33; impostor limpio 1↔6 = 0,16. Con 0,20 el
+    # enlace exige evidencia física Y parecido, nunca solo posición.
+    continuity_min_cos: float = 0.20          # RF_CONTINUITY_MIN_COS
+    # Fusión automática por corte de pista en el barrido (sombra -> activo).
+    consolidate_continuity: bool = True       # RF_CONSOLIDATE_CONTINUITY
+    # Fusión por "segundo persistente": apagada hasta medirla en producción.
+    consolidate_runnerup: bool = False        # RF_CONSOLIDATE_RUNNERUP
+    dup_runnerup_min_obs: int = 3             # RF_DUP_RUNNERUP_MIN_OBS
+    dup_runnerup_min_cos: float = 0.17        # RF_DUP_RUNNERUP_MIN_COS
+    # Una provisional con < `pending_min_poses` poses no se confirma como nueva
+    # hasta este plazo (30 min). Antes, 4 intentos a 60 s la daban por definitiva
+    # con poses=1 y el corte de pista ya no se podía fusionar (spec 36).
+    pending_tentative_s: float = 1800.0       # RF_PENDING_TENTATIVE_S
     # Fase 3 (recall/reconciliación): dos personas vistas en la MISMA cámara
     # dentro de esta ventana son personas DISTINTAS -> nunca se fusionan (guarda
-    # de co-ocurrencia temporal). Además, F7: permitir crear persona provisional
-    # a partir de un crop de cuerpo sin cara (en vez de solo revisión manual).
+    # de co-ocurrencia temporal). NOTA spec 36: esta guarda por TIEMPO solo la
+    # usa el clasificador legacy (`feedback.cooccurring_pairs`); el stream usa
+    # `continuity.blocking_pairs`, que exige además posición distinta para no
+    # confundir un corte de pista con dos cuerpos a la vez. Además, F7: permitir
+    # crear persona provisional a partir de un crop de cuerpo sin cara (en vez
+    # de solo revisión manual).
     cooccur_window_s: float = 6.0
     # F7: crear persona provisional desde un crop de cuerpo sin cara. OFF por
     # defecto: mientras no exista la bandeja de revisión, cada crop de espaldas
@@ -999,6 +1038,30 @@ class Config:
         cfg.consolidate_min_cos = get_float(ruta, "RF_CONSOLIDATE_MIN_COS", cfg.consolidate_min_cos)
         cfg.consolidate_min_margin = get_float(ruta, "RF_CONSOLIDATE_MIN_MARGIN", cfg.consolidate_min_margin)
         cfg.consolidate_interval_s = get_float(ruta, "RF_CONSOLIDATE_INTERVAL_S", cfg.consolidate_interval_s)
+        # Spec 36: continuidad espaciotemporal, evidencia de pases y fusión por
+        # corte de pista / segundo persistente (todo reversible por `.env`).
+        cfg.identity_evidence = get_bool(
+            ruta, "RF_IDENTITY_EVIDENCE", cfg.identity_evidence)
+        cfg.identity_evidence_cap = get_int(
+            ruta, "RF_IDENTITY_EVIDENCE_CAP", cfg.identity_evidence_cap)
+        cfg.continuity_window_s = get_float(
+            ruta, "RF_CONTINUITY_WINDOW_S", cfg.continuity_window_s)
+        cfg.continuity_max_dist_side = get_float(
+            ruta, "RF_CONTINUITY_MAX_DIST_SIDE", cfg.continuity_max_dist_side)
+        cfg.continuity_min_iou = get_float(
+            ruta, "RF_CONTINUITY_MIN_IOU", cfg.continuity_min_iou)
+        cfg.continuity_min_cos = get_float(
+            ruta, "RF_CONTINUITY_MIN_COS", cfg.continuity_min_cos)
+        cfg.consolidate_continuity = get_bool(
+            ruta, "RF_CONSOLIDATE_CONTINUITY", cfg.consolidate_continuity)
+        cfg.consolidate_runnerup = get_bool(
+            ruta, "RF_CONSOLIDATE_RUNNERUP", cfg.consolidate_runnerup)
+        cfg.dup_runnerup_min_obs = get_int(
+            ruta, "RF_DUP_RUNNERUP_MIN_OBS", cfg.dup_runnerup_min_obs)
+        cfg.dup_runnerup_min_cos = get_float(
+            ruta, "RF_DUP_RUNNERUP_MIN_COS", cfg.dup_runnerup_min_cos)
+        cfg.pending_tentative_s = get_float(
+            ruta, "RF_PENDING_TENTATIVE_S", cfg.pending_tentative_s)
         cfg.cooccur_window_s = get_float(ruta, "RF_COOCCUR_WINDOW_S", cfg.cooccur_window_s)
         cfg.provisional_backs = get_bool(ruta, "RF_PROVISIONAL_BACKS", cfg.provisional_backs)
         cfg.provisional_min_cos = get_float(ruta, "RF_PROVISIONAL_MIN_COS", cfg.provisional_min_cos)

@@ -260,7 +260,8 @@ class StreamCascade:
 
     def birth_check(self, *, scores: dict[str, float], pose_label: str | None,
                     sharpness: float, torso_desc=None, silueta=None,
-                    session_size: int = 1) -> dict:
+                    session_size: int = 1,
+                    recent_passes=None, current=None) -> dict:
         """Antes de crear una persona: ¿alguno de los mejores candidatos es ella?
 
         Evalúa los `stream_cascade_topk` mejores candidatos con la escala del
@@ -271,10 +272,24 @@ class StreamCascade:
         exactamente UN candidato es "match"; con dos o más es ambiguo y se
         deja nacer (preferible un duplicado recuperable a una mezcla).
 
-        Devuelve {"person", "score", "ambiguous", "candidates": [...]}.
+        Regla de CORTE DE PISTA (spec 36): si la escalera no da ningún `match`
+        pero el top del ranking está en continuidad FÍSICA (misma cámara, poco
+        tiempo, misma posición) con un pase reciente de una identidad ya
+        existente en la MISMA cámara (normalmente la propia candidata: el mismo
+        cuerpo que vuelve), y su coseno llega a `continuity_min_cos`, se asigna
+        a esa persona con `assigned_by="continuity"`. Solo si es el único
+        candidato plausible (margen >= 0,05 frente al 2º o 2º por debajo del
+        suelo de nacimiento).
+
+        `current` describe el pase que va a nacer: {ts, camera_id, bbox,
+        face_side}. `recent_passes` son los ya publicados (deque en memoria).
+
+        Devuelve {"person", "score", "ambiguous", "assigned_by", "detail",
+        "candidates": [...]}.
         """
         cfg = self.cfg
-        out = {"person": None, "score": 0.0, "ambiguous": False, "candidates": []}
+        out = {"person": None, "score": 0.0, "ambiguous": False,
+               "assigned_by": None, "detail": None, "candidates": []}
         if not cfg.stream_cascade or not scores:
             return out
         floor = float(cfg.centroid_new_low_floor)
@@ -323,9 +338,93 @@ class StreamCascade:
                 matched.append((cod, s))
         if len(matched) == 1:
             out["person"], out["score"] = matched[0]
+            out["assigned_by"] = "cascade_match"
         elif len(matched) > 1:
             out["ambiguous"] = True
+        else:
+            # Spec 36: ni un match biométrico, pero puede ser el MISMO cuerpo
+            # que hace 10 s en el mismo punto (corte de pista). Solo el top y
+            # solo con margen claro (el 2º no debe ser igual de plausible).
+            cont = self._continuity_birth(top, cfg, recent_passes, current)
+            if cont is not None:
+                out["person"] = cont["person"]
+                out["score"] = cont["score"]
+                out["assigned_by"] = "continuity"
+                out["detail"] = cont["detail"]
         return out
+
+    def _continuity_birth(self, top, cfg: Config, recent_passes, current):
+        """Asigna por continuidad física si el top es el único plausible.
+
+        Medido (spec 36): el duplicado 3↔5 estaba a Δt 9,9 s, 0,02 lados de
+        distancia e IoU 0,64; las personas distintas a 2,97-9,62 lados e IoU 0.
+        El coseno del top contra la persona anterior (0,20-0,25 en poses
+        extremas) es bajo, pero >= 0,18 deja fuera al impostor (p99 0,15).
+
+        `top` ya viene filtrado por `centroid_new_low_floor` (0,20) y ordenado.
+        """
+        if not top or not recent_passes or not current:
+            return None
+        cod, score = top[0]
+        try:
+            min_cos = float(getattr(cfg, "continuity_min_cos", 0.18))
+        except (TypeError, ValueError):
+            min_cos = 0.18
+        if float(score) < min_cos:
+            return None
+        # "único candidato plausible": margen >= 0,05 frente al 2º, o el 2º por
+        # debajo del suelo (que es lo mismo que len(top) == 1, porque `top` ya
+        # está filtrado por el suelo).
+        if len(top) > 1:
+            second = float(top[1][1])
+            floor = float(getattr(cfg, "centroid_new_low_floor", 0.20))
+            if second >= floor and (float(score) - second) < 0.05:
+                return None
+        try:
+            from . import continuity
+        except Exception:  # noqa: BLE001 — sin módulo se mantiene el nacimiento
+            return None
+        best = None
+        cur = dict(current)
+        cur["person"] = cod
+        for rp in recent_passes:
+            if not isinstance(rp, dict):
+                continue
+            other = str(rp.get("person") or "")
+            if not other:
+                continue
+            # Solo vale la continuidad con el PROPIO candidato del top: es el
+            # único del que tenemos su coseno (`top[0]`). Asignar a `cod` por
+            # estar cerca del sitio donde hace 20 s estaba OTRA persona sería
+            # una fusión sin biometría; las filas del deque no traen score
+            # contra `cod`. El caso medido (ficha 3 → vuelve el mismo cuerpo y
+            # el top es la 3) cumple esta condición; el pase de nacimiento del
+            # provisional nuevo aún no está en el deque (se añade tras aplicar
+            # la decisión), así que no hay que excluir a nadie más.
+            if other != cod:
+                continue
+            if not continuity.is_continuation(cur, rp, cfg):
+                continue
+            try:
+                dt = abs(float(cur.get("ts")) - float(rp.get("ts")))
+            except (TypeError, ValueError):
+                dt = 0.0
+            if best is None or dt < best[0]:
+                dist, iou, side = continuity.bbox_geometry(
+                    cur.get("bbox"), rp.get("bbox"))
+                if side <= 0:
+                    side = max(float(cur.get("face_side") or 0.0),
+                               float(rp.get("face_side") or 0.0))
+                dist_side = (dist / side) if side > 0 else None
+                best = (dt, {"dt": round(dt, 3),
+                             "dist_side": (round(float(dist_side), 3)
+                                           if dist_side is not None else None),
+                             "iou": round(float(iou), 3),
+                             "score": round(float(score), 4),
+                             "other": other})
+        if best is None:
+            return None
+        return {"person": cod, "score": float(score), "detail": best[1]}
 
     def stats(self) -> dict:
         return {

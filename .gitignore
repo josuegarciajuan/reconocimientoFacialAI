@@ -29,6 +29,8 @@ motor/eval/data/
 motor/sandbox_stream/
 # Datos runtime de la cascada de fusión (F0-F7)
 motor/feedback/
+# Ledger de evidencia de pases por identidad (spec 36; runtime, no git)
+motor/identity_evidence/
 motor/revision/
 motor/revision_cuerpos/
 motor/backups/
