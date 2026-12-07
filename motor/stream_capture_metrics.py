@@ -76,6 +76,7 @@ KNOWN_CATEGORIES = (
     "hevc_cu_qp",
     "decode_error",
     "child_exit",
+    "open_failed",
     "unknown",
 )
 
@@ -211,6 +212,7 @@ class CaptureMetrics:
 
         # Contadores monotónicos.
         self.open_attempts = 0
+        self.open_failures = 0
         self.successful_opens = 0
         self.frames_decoded = 0
         # Offsets para cuando el productor (hijo) reinicia sus contadores: el
@@ -330,15 +332,24 @@ class CaptureMetrics:
         with self._lock:
             self.frames_replaced += max(1, int(count or 1))
 
-    def disconnect(self, reason: str, category: str = "") -> None:
-        """Corte o reconexión: acumula motivo y cierra el tramo conectado."""
+    def disconnect(self, reason: str, category: str = "",
+                   count_category: bool = True) -> None:
+        """Corte o reconexión: acumula motivo y cierra el tramo conectado.
+
+        ``count_category=False`` evita doble conteo cuando el fallo ya se
+        registró con ``read_failure``/``open_failure``/``error``.
+        """
         with self._lock:
             now = self._clock()
             motivo = str(reason or "desconocido")[:48]
             cat = str(category or classify_error(reason))
             self.reconnect_count += 1
-            self.reconnect_reasons[motivo] = self.reconnect_reasons.get(motivo, 0) + 1
-            self.errors_by_category[cat] = self.errors_by_category.get(cat, 0) + 1
+            # Se agrupa por CATEGORÍA (no por texto): el mensaje exacto cambia
+            # entre reintentos y como clave fragmentaría el resumen.
+            self.reconnect_reasons[cat] = self.reconnect_reasons.get(cat, 0) + 1
+            if count_category:
+                self.errors_by_category[cat] = \
+                    self.errors_by_category.get(cat, 0) + 1
             if self.connected_since:
                 self.connected_total_s += max(0.0, now - self.connected_since)
             self.connected_since = 0.0
@@ -350,6 +361,20 @@ class CaptureMetrics:
         """Intento de reconexión programado (no implica error nuevo)."""
         with self._lock:
             self.reconnect_count += 1
+
+    def open_failure(self, message: object, category: str = "") -> None:
+        """Apertura fallida: NO es un error de decoder (no toca decode_errors)."""
+        texto = sanitize_message(message) or "apertura fallida"
+        cat = str(category or classify_error(texto))
+        if cat == "unknown":
+            cat = "open_failed"
+        with self._lock:
+            self.open_failures += 1
+            self.errors_by_category[cat] = self.errors_by_category.get(cat, 0) + 1
+            self.last_error = texto
+            self.last_error_category = cat
+            self.last_error_wall = self._wall()
+            self.state = "backoff"
 
     def error(self, message: object, category: str | None = None) -> None:
         """Error de decoder/lectura ya saneado para el estado público."""
@@ -420,6 +445,7 @@ class CaptureMetrics:
         reads = int(stats.get("read_failures") or 0)
         errors = int(stats.get("decode_errors") or 0)
         opens = int(stats.get("open_attempts") or 0)
+        open_failures = int(stats.get("open_failures") or 0)
         frames = int(stats.get("frames_read") or stats.get("decoded_total") or 0)
 
         with self._lock:
@@ -436,6 +462,7 @@ class CaptureMetrics:
                 return actual if previo is None else max(0, actual - previo)
 
             self.reconnect_count += delta("reconnect", reconnect)
+            self.open_failures += delta("open_failures", open_failures)
             self.read_failures += delta("reads", reads)
             self.decode_errors += delta("errors", errors)
             self.open_attempts += delta("opens", opens)
@@ -533,6 +560,7 @@ class CaptureMetrics:
                 "reconnect_reasons": dict(sorted(self.reconnect_reasons.items())),
                 "errors_by_category": dict(sorted(self.errors_by_category.items())),
                 "open_attempts": self.open_attempts,
+                "open_failures": self.open_failures,
                 "successful_opens": self.successful_opens,
                 "child_restart_count": self.child_restart_count,
                 "child_exit_count": self.child_exit_count,

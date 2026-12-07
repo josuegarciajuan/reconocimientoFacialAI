@@ -257,7 +257,8 @@ class LatestFrameCapture:
                     self._mark_error(exc)
                     self._release_cap()
                     self.reconnects += 1
-                    self.metrics.disconnect(sanitize_error(exc, None))
+                    self.metrics.disconnect(sanitize_error(exc, None),
+                                            count_category=False)
                     self._registrar_corte()
                     self._wait_backoff()
         finally:
@@ -298,7 +299,7 @@ class LatestFrameCapture:
             self.reconnects += 1
             cat = self.last_error_category or "unknown"
             self.reconnect_reasons[cat] = self.reconnect_reasons.get(cat, 0) + 1
-            self.metrics.disconnect(self.last_error, cat)
+            self.metrics.disconnect(self.last_error, cat, count_category=False)
             self._registrar_corte()
             self._wait_backoff()
             return False
@@ -319,10 +320,13 @@ class LatestFrameCapture:
                 raise RuntimeError("no se pudo abrir la fuente RTSP")
         except Exception as exc:  # noqa: BLE001
             self.last_error = sanitize_error(exc, self.url)
-            self.metrics.error(self.last_error)
+            self.metrics.open_failure(self.last_error)
             self.last_error_category = self.metrics.last_error_category
             self.reconnects += 1
-            self.metrics.disconnect(self.last_error, self.last_error_category)
+            self.reconnect_reasons[self.last_error_category] = \
+                self.reconnect_reasons.get(self.last_error_category, 0) + 1
+            self.metrics.disconnect(self.last_error, self.last_error_category,
+                                    count_category=False)
             self._registrar_corte()
             if cap is not None:
                 try:

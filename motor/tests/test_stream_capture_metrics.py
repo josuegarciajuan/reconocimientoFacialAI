@@ -113,7 +113,8 @@ def test_reconexiones_y_motivos():
     m.disconnect("timed out", "read_timeout")
     snap = m.snapshot()
     assert snap["reconnect_count"] == 3
-    assert snap["reconnect_reasons"]["lectura RTSP vacía"] == 2
+    # Los motivos se agrupan por categoría estable (no por texto literal).
+    assert snap["reconnect_reasons"]["empty_read"] == 2
     assert snap["errors_by_category"]["empty_read"] == 2
     assert snap["errors_by_category"]["read_timeout"] == 1
 
@@ -124,7 +125,7 @@ def test_merge_child_stats_sin_dobles_conteos():
         "frames_read": 100, "reconnects": 2, "read_failures": 1,
         "decode_errors": 3, "open_attempts": 2,
         "errors_by_category": {"hevc_missing_ref": 3, "empty_read": 1},
-        "reconnect_reasons": {"lectura RTSP vacía": 2},
+        "reconnect_reasons": {"empty_read": 2},
         "state": "streaming", "width": 1920, "height": 1080,
         "source_fps": 6.0, "codec": "H.265",
     }
@@ -172,3 +173,27 @@ def test_tiempo_hasta_primer_frame():
     reloj.avanza(2.5)
     m.frame_decoded(total=1)
     assert m.snapshot()["time_to_first_frame_s"] == 2.5
+
+
+def test_apertura_fallida_no_es_error_de_decoder():
+    m = CaptureMetrics(clock=Reloj())
+    m.open_attempt()
+    m.open_failure("no se pudo abrir la fuente RTSP")
+    m.disconnect("no se pudo abrir la fuente RTSP", "open_failed",
+                 count_category=False)
+    snap = m.snapshot()
+    assert snap["open_failures"] == 1
+    assert snap["decode_errors"] == 0
+    assert snap["errors_by_category"]["open_failed"] == 1
+    assert snap["reconnect_count"] == 1
+    assert snap["state"] == "backoff"
+
+
+def test_disconnect_puede_no_recontar_categoria():
+    m = CaptureMetrics(clock=Reloj())
+    m.read_failure("lectura RTSP vacía", "empty_read")
+    m.disconnect("lectura RTSP vacía", "empty_read", count_category=False)
+    snap = m.snapshot()
+    assert snap["read_failures"] == 1
+    assert snap["errors_by_category"]["empty_read"] == 1
+    assert snap["reconnect_count"] == 1
