@@ -10,6 +10,8 @@ require_once __DIR__ . "/../../../libs/nodos.php";
 require_once __DIR__ . "/../../../libs/lineas_plano.php";
 require_once __DIR__ . "/../../../libs/camara_perfil.php";
 require_once __DIR__ . "/../../../libs/snapshots.php";
+require_once __DIR__ . "/../../../libs/planos.php";
+require_once __DIR__ . "/../../../libs/plano3d.php";
 
 /* La sesión debe estar iniciada para leer $_SESSION["local_id"] (caso 8: mover cámara).
  * Este fichero se llama por fetch directo (no pasa por index.php), así que hay que
@@ -526,6 +528,105 @@ switch ($_GET["a"]) {
             echo "sin frame todavía";
         }
         break;
+
+    /* =====================================================================
+     * Plano 3D (maqueta) — Fase 2026-12-07.
+     *   a=23 GET  -> maqueta + texto + estado (lo que pinta el visor)
+     *   a=24 POST -> genera (texto libre + croquis + snapshots) en segundo plano
+     *   a=25 GET  -> estado del trabajo de generación
+     *   a=26 POST -> guarda la maqueta editada a mano (JSON validado)
+     *   a=27 GET  -> cancela el trabajo en curso
+     * ===================================================================== */
+
+    case "23": { // maqueta 3D del local
+        header("Content-Type: application/json; charset=utf-8");
+        header("Cache-Control: no-store");
+        $local3d = (int)($_SESSION["local_id"] ?? 0);
+        $errores = [];
+        $maqueta = plano3d_cargar($local3d, $errores);
+        echo json_encode([
+            "ok"      => true,
+            "local"   => $local3d,
+            "existe"  => plano3d_existe($local3d),
+            "maqueta" => $maqueta,
+            "errores" => $errores,
+            "texto"   => plano3d_texto_leer($local3d),
+            "estado"  => plano3d_estado_leer($local3d),
+            "plano2d" => plano_url($local3d),
+            "camaras" => plano3d_inventario_camaras($local3d),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "24": { // generar maqueta en segundo plano
+        header("Content-Type: application/json; charset=utf-8");
+        $local3d = (int)($_SESSION["local_id"] ?? 0);
+        $body = json_decode((string)file_get_contents("php://input"), true);
+        $texto = is_array($body) ? (string)($body["texto"] ?? "") : "";
+        $sin_snap = is_array($body) ? (bool)($body["sin_snapshots"] ?? false) : false;
+        $r = plano3d_lanzar($local3d, $texto, $sin_snap);
+        echo json_encode([
+            "ok"     => (bool)$r["ok"],
+            "pid"    => (int)$r["pid"],
+            "estado" => $r["estado"] ?? plano3d_estado_leer($local3d),
+            "error"  => $r["error"] ?? "",
+        ], JSON_UNESCAPED_UNICODE);
+        break;
+    }
+
+    case "25": { // estado del trabajo
+        header("Content-Type: application/json; charset=utf-8");
+        header("Cache-Control: no-store");
+        $local3d = (int)($_SESSION["local_id"] ?? 0);
+        $st = plano3d_estado_leer($local3d);
+        $errs = [];
+        $maq = plano3d_cargar($local3d, $errs);
+        echo json_encode([
+            "ok" => true,
+            "estado" => $st,
+            "existe" => ($maq !== null),
+            "errores" => $errs,
+        ], JSON_UNESCAPED_UNICODE);
+        break;
+    }
+
+    case "26": { // guardar maqueta editada a mano
+        header("Content-Type: application/json; charset=utf-8");
+        $local3d = (int)($_SESSION["local_id"] ?? 0);
+        $body = json_decode((string)file_get_contents("php://input"), true);
+        $maq = is_array($body) ? ($body["maqueta"] ?? null) : null;
+        if (is_string($maq)) {
+            $maq = json_decode($maq, true);
+        }
+        if (!is_array($maq)) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "JSON no válido."], JSON_UNESCAPED_UNICODE);
+            break;
+        }
+        list($ok, $errs) = plano3d_guardar($local3d, $maq);
+        echo json_encode([
+            "ok" => $ok,
+            "errores" => $errs,
+            "maqueta" => $ok ? plano3d_cargar($local3d) : null,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "27": { // cancelar generación
+        header("Content-Type: application/json; charset=utf-8");
+        $local3d = (int)($_SESSION["local_id"] ?? 0);
+        $st = plano3d_estado_leer($local3d);
+        $pid = (int)($st["pid"] ?? 0);
+        if ($pid > 0 && is_dir("/proc/" . $pid)) {
+            @exec("kill " . $pid . " 2>/dev/null");
+        }
+        $st["estado"] = "error";
+        $st["mensaje"] = "Generación cancelada por el usuario.";
+        $st["fin"] = time();
+        plano3d_estado_escribir($local3d, $st);
+        echo json_encode(["ok" => true, "estado" => $st], JSON_UNESCAPED_UNICODE);
+        break;
+    }
 
     default:
         break;
