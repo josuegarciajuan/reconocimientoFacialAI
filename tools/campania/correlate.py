@@ -145,18 +145,39 @@ def _in_coverage(ts: float, coverage: list) -> bool:
     return False
 
 
-def correlate_pases(cam_data: dict, avistamientos: list[dict],
-                    cfg: CampaniaConfig) -> dict:
-    cam = str(cam_data.get("camera_id") or "")
-    avis = []
+def evidencia_intervals(cam: str, avistamientos: list[dict],
+                        estancias: list[dict]) -> list[tuple[float, float, dict]]:
+    """Ventanas en las que producción registró un pase en `cam`.
+
+    F4 (avistamientos) es la fuente preferente; mientras el stream aún no
+    publica sidecars de avistamiento, la evidencia válida es la **estancia**
+    (y sus fotos), que es lo que hoy escribe el clasificador. Se unen ambas
+    para no marcar como perdido un pase que sí quedó registrado.
+    """
+    out: list[tuple[float, float, dict]] = []
     for a in avistamientos:
-        if str(a.get("camara_id")) != cam:
+        if str(a.get("camara_id")) != cam or a.get("ts_ini") is None:
             continue
-        ini = a.get("ts_ini")
-        fin = a.get("ts_fin")
-        if ini is None:
+        ini = float(a["ts_ini"])
+        fin = float(a.get("ts_fin") if a.get("ts_fin") is not None else ini)
+        out.append((ini, max(ini, fin), {
+            "id": a.get("id"), "persona_id": a.get("persona_id"),
+            "estado": a.get("estado"), "fuente": "avistamiento"}))
+    for e in estancias:
+        if str(e.get("camara_id")) != cam or e.get("fecha_ini") is None:
             continue
-        avis.append((float(ini), float(fin if fin is not None else ini), a))
+        ini = float(e["fecha_ini"])
+        fin = float(e.get("fecha_fin") if e.get("fecha_fin") is not None else ini)
+        out.append((ini, max(ini, fin), {
+            "id": e.get("id"), "persona_id": e.get("persona_id"),
+            "estado": None, "fuente": "estancia"}))
+    return out
+
+
+def correlate_pases(cam_data: dict, avistamientos: list[dict],
+                    cfg: CampaniaConfig, estancias: list[dict] | None = None) -> dict:
+    cam = str(cam_data.get("camera_id") or "")
+    avis = evidencia_intervals(cam, avistamientos or [], estancias or [])
     coverage = cam_data.get("coverage") or []
     filas = []
     for p in cam_data.get("pases") or []:
@@ -169,6 +190,7 @@ def correlate_pases(cam_data: dict, avistamientos: list[dict],
             "side_max": p.get("side_max"),
             "n_frames": p.get("n_frames"),
             "avistamientos": [],
+            "personas": [],
         }
         for a_ini, a_fin, a in avis:
             if _overlap(ini, fin, a_ini, a_fin, cfg.match_window_s):
@@ -176,7 +198,11 @@ def correlate_pases(cam_data: dict, avistamientos: list[dict],
                     "id": a.get("id"),
                     "persona_id": a.get("persona_id"),
                     "estado": a.get("estado"),
+                    "fuente": a.get("fuente"),
                 })
+        fila["personas"] = sorted({
+            int(a["persona_id"]) for a in fila["avistamientos"]
+            if a.get("persona_id") is not None})
         if not p.get("usable"):
             fila["status"] = "SIN_CARA"
         elif fila["avistamientos"]:
@@ -290,7 +316,8 @@ def evaluate(cfg: CampaniaConfig) -> dict:
     for cam, cam_data in (pases_doc.get("cameras") or {}).items():
         cam_data = dict(cam_data)
         cam_data.setdefault("camera_id", cam)
-        pases = correlate_pases(cam_data, avistamientos, cfg)
+        pases = correlate_pases(cam_data, avistamientos, cfg,
+                                estancias=db.get("estancias") or [])
         cross = correlate_crossings(cam_data, lineas, cruces, cfg)
         pasables = [p for p in pases["pases"] if p["status"] != "SIN_CARA"]
         agg = {

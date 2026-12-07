@@ -87,3 +87,22 @@ def test_correlate_crossings_perdido_pass_espurio():
     extra = guardado + [{"id": 56, "linea_id": 2, "ts": 50.0, "direccion": 1}]
     con2 = correlate_crossings(cam, [linea], extra, cfg)
     assert con2["espurios"] == 1
+
+
+def test_estancia_cuenta_como_pase_registrado():
+    """Mientras el stream no escribe avistamientos (F4b pendiente), la evidencia
+    válida es la estancia del clasificador."""
+    cfg = _cfg()
+    cam = {
+        "camera_id": "19",
+        "coverage": [[0.0, 1000.0]],
+        "pases": [{"ts_ini": 100.0, "ts_fin": 104.0, "usable": True,
+                   "side_max": 50, "n_frames": 3, "points": []}],
+    }
+    estancias = [{"id": 9, "camara_id": "19", "persona_id": 3,
+                  "fecha_ini": 102.0, "fecha_fin": 103.0}]
+    res = correlate_pases(cam, [], cfg, estancias=estancias)
+    p = res["pases"][0]
+    assert p["status"] == "PASS"
+    assert p["personas"] == [3]
+    assert p["avistamientos"][0]["fuente"] == "estancia"

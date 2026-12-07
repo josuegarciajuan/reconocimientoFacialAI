@@ -78,8 +78,10 @@ Estados por pase: `PASS`, `FAIL`, `NO_EVALUABLE` (hueco de cobertura),
 
 ### Correlación
 
-- **Pases**: cada pase de referencia se cruza con `avistamientos` de la misma
-  cámara que solapan en `±RF_CAMPANIA_MATCH_WINDOW_S`.
+- **Pases**: cada pase de referencia se cruza con **evidencia registrada** de la
+  misma cámara que solapa en `±RF_CAMPANIA_MATCH_WINDOW_S`. La evidencia es la
+  unión de `avistamientos` (F4, preferente) y `estancias` (lo que hoy escribe el
+  clasificador mientras el stream no publique sidecars de avistamiento).
 - **Cruces**: la trayectoria del pase (centros de cara) se proyecta sobre cada
   segmento de línea en coordenadas canónicas (750×562) y se compara con
   `cruces_lineas` (`linea_id`, epoch) en `±RF_CAMPANIA_CROSSING_WINDOW_S`.
