@@ -211,6 +211,54 @@ BD. Las siguientes palancas, por orden de impacto y sin hardware nuevo:
    decodificación, movimiento, cruces y codificación JPEG.
 4. F3: decisión por pase (menos candidatos, más evidencia por pase).
 
+#### F2b — Escalado sobre el recorte de la cara + perfilado (implementado)
+
+Las palancas 1-3 anteriores, resueltas en el worker de inferencia:
+
+**A1. Segunda pasada sobre el recorte, no sobre el frame.** Cuando una cara de
+la pasada baja necesita escalado (`side < escalate_face_side` o
+`det_score < escalate_score`, ~25 % de las candidatas), ya no se analiza el
+frame completo a 1280:
+
+1. bbox expandido `RF_ESCALATE_MARGIN` (1,2) por lado → caja de **3,4x** el
+   tamaño de la cara, recortada al frame;
+2. recorte redimensionado para que la cara mida ≈ `RF_ESCALATE_TARGET_SIDE`
+   (112 px), con el lado mayor del recorte topado a `RF_ESCALATE_MAX_CROP`
+   (640 px);
+3. segunda pasada con **`analyze_low` (det_size 640)**, no 1280;
+4. mapeo de vuelta con el mismo `_map_face` (se deshace escala y offset;
+   `embedding` intacto), así que el resultado es válido tanto en frame completo
+   como dentro de `_detect_in_roi` de F2 (se compone sin romper el mapeo);
+5. **fusión** con la pasada baja deduplicando por IoU ≥ 0,5 y conservando la de
+   mayor `det_score` (la del recorte ampliado). Antes el resultado de la pasada
+   1280 *sustituía* a la baja y podía perder otras caras del frame; ahora no se
+   pierde ninguna.
+
+Coste esperado por escalado: 2 x 460 ms ≈ 920 ms frente a 460 + 1573 ms del
+frame completo a 1280 → **~640 ms menos** (≈40 % del coste de la candidata en
+ese caso) y sin el pico de 1,5 s que disparaba la cola. Calidad del embedding:
+el detector ve la cara a ~190 px (640 / 3,4) en vez de ~18 px, y ArcFace la
+alinea sobre más píxeles reales (menos interpolación y menos ruido de
+compresión). Si el recorte no es viable (bbox degenerado), se cae a
+`analyze_high(img)` como antes (red de seguridad); sin caras, la escalada cada
+N negativas sigue usando el frame completo.
+
+Flags: `RF_ESCALATE_MARGIN` (1.2), `RF_ESCALATE_TARGET_SIDE` (112),
+`RF_ESCALATE_MAX_CROP` (640). Contadores nuevos en `stats()`:
+`crop_escalations` (escalados resueltos por recorte) y `high_calls` (solo
+caídas reales al frame completo).
+
+**A2. `det_size` de la pasada baja configurable.** `RF_STREAM_DET_LOW`
+(`Config.stream_det_low`, default **640**) permite bajarlo por `.env`; el
+runner lo usa salvo que se pase `--det-low` explícito. El default no cambia.
+
+**A3. Perfilado barato por etapa.** Con `RF_PROFILE=1` el worker acumula
+tiempos (`perf_counter`) de `decode`, `detect_low`, `detect_escalado`, `embed`,
+`decide`, `admit`, `encode` y `publish`, y los expone en
+`stats()["profile_ms"]` (media acumulada y nº de muestras). Sin el flag no se
+mide nada (el propio `perf_counter` se evita), de modo que no hay coste en
+producción.
+
 ### F3-lite — Control de carga sin tocar systemd (implementado)
 
 El watchdog de salud detiene el runner si la cola de inferencia supera 120 s
@@ -231,7 +279,47 @@ Además, el capturador fija `OPENCV_FFMPEG_CAPTURE_OPTIONS` una sola vez por pro
 mientras el lector estaba en `read()` abortaba el proceso (`terminate called without
 an active exception`, visto en producción 2026-12-07).
 
-### F3 — Más evidencia por pase y decisión por pase (planificado)
+### F2b — Escalado sobre el recorte de la cara (implementado)
+
+Medido: `det_size` 640 = 460 ms, 1280 = 1573 ms. El escalado se disparaba en ~25 %
+de las candidatas y re-analizaba el FRAME COMPLETO a 1280. Ahora, por cada cara que
+necesita escalado:
+
+1. recorte local con borde `RF_ESCALATE_MARGIN` (1.2 → caja de 3.4× el lado de la cara);
+2. reescalado para que la cara quede a ~`RF_ESCALATE_TARGET_SIDE` px (112), con tope
+   `RF_ESCALATE_MAX_CROP` (640 px de lado mayor);
+3. pasada `analyze_low` (640) sobre el recorte y mapeo a coordenadas nativas;
+4. fusión con las caras de la pasada baja deduplicando por IoU ≥ 0,5 (mayor `det_score`).
+
+Coste: ~920 ms frente a 460 + 1573 → **~640 ms menos** por escalado, y la cara
+llega al detector con más resolución real. Si el recorte es degenerado (borde,
+caja < 8 px) se cae a `analyze_high` como red de seguridad. Contador nuevo
+`crop_escalations`.
+
+Además: `RF_STREAM_DET_LOW` (default 640, sin cambiar el comportamiento) y perfilado
+por etapa con `RF_PROFILE=1` → `stats()["profile_ms"]` (`decode`, `detect_low`,
+`detect_escalado`, `embed`, `decide`, `admit`, `encode`, `publish`).
+
+### F3 — Decisión por pase y persona tentativa (implementado)
+
+- **La pista que muere cierra su sesión** (`identity.close`) en el acto: antes solo se
+  resolvía al caducar el TTL de 120 s o al llegar otra cara.
+- **Latido `identity.tick()`** cada `identity_tick_s` (15 s) desde el bucle de
+  inferencia: en una cámara tranquila una sesión ya no puede quedarse sin publicar.
+- **Parada ordenada**: al terminar el proceso se hace `flush()` de todas las sesiones
+  abiertas y se drenan las publicaciones pendientes.
+- **Candidatos persistentes**: `motor/pending/candidates/<local>.json` (embedding +
+  metadatos, sin recortes) se guarda cada 60 s y al parar, y se restaura al arrancar.
+  Un despliegue ya no borra los pases vistos pero no confirmados.
+- **`RF_IDENTITY_LATE_BIRTH_POLICY=tentative`**: un pase sin match claro **ya no se
+  pierde**: nace una persona **tentativa** (`late_new_tentative`) con sus 3 mejores
+  encodings. La asignación a una persona existente sigue exigiendo evidencia clara;
+  los parecidos se resuelven después con la consolidación automática (F5) y su
+  historial. Es el equilibrio pedido: nada se queda "sin identificar" y no se asigna
+  a ciegas (una infiltración contamina la galería; un duplicado se fusiona).
+
+Tests: `motor/tests/test_pase_tentativo.py` (tentativa sin otra cara, `flush`,
+persistencia de candidatos) y `test_escalate_crop.py` / `test_profile.py` de F2b.
 - `quality_fn` inyectado (`FrameQualityScorer`) y `min_gap_ms` configurable (700 ms).
 - Ráfaga de 4 frames al ver una cara; pre-roll de 1 s al abrir evento.
 - Backpressure solo descarta `QUALITY_IMPROVEMENT`; `POSSIBLE_NEW_PERSON` va al spool.

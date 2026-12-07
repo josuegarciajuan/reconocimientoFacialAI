@@ -52,7 +52,7 @@ def _modelo_ready(n=60) -> FaceZoneModel:
     return m
 
 
-def _face_crop(bbox=(10, 10, 50, 50), score=0.95):
+def _face_crop(bbox=(10, 10, 60, 60), score=0.95):
     emb = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
     kps = np.asarray([[10, 10], [40, 10], [25, 25], [10, 40], [40, 40]],
                      dtype=np.float32)
@@ -114,8 +114,8 @@ def test_roi_mapea_bbox_y_kps_a_nativo(tmp_path):
     # bbox nativo = offset + bbox_del_recorte / factor
     assert abs(mapped.bbox[0] - round(x1 + 10 / factor)) <= 1
     assert abs(mapped.bbox[1] - round(y1 + 10 / factor)) <= 1
-    assert abs(mapped.bbox[2] - round(x1 + 50 / factor)) <= 1
-    assert abs(mapped.bbox[3] - round(y1 + 50 / factor)) <= 1
+    assert abs(mapped.bbox[2] - round(x1 + 60 / factor)) <= 1
+    assert abs(mapped.bbox[3] - round(y1 + 60 / factor)) <= 1
     # kps nativo
     assert abs(mapped.kps[0][0] - (x1 + 10 / factor)) <= 1.0
     assert abs(mapped.kps[0][1] - (y1 + 10 / factor)) <= 1.0
@@ -176,20 +176,28 @@ def test_movimiento_fuera_de_las_zonas_usa_frame_completo(tmp_path):
     assert w.detect_roi == 0
 
 
-def test_deteccion_roi_escalada_a_high_sobre_el_recorte(tmp_path):
+def test_escalada_usa_el_recorte_de_la_cara(tmp_path):
+    """A1 (spec 34): el escalado ya no analiza el frame completo a 1280.
+
+    Con una cara pequeña, la segunda pasada se hace sobre un recorte suyo a
+    `analyze_low` (640). `analyze_high` no debe llamarse en el caso normal.
+    """
     img = np.zeros((360, 640, 3), dtype=np.uint8)
     model = _modelo_ready()
     small = _face_crop(bbox=(10, 10, 30, 30), score=0.9)   # lado < escalate
-    big = _face_crop(bbox=(10, 10, 60, 60), score=0.95)
-    w, shapes = _worker(tmp_path, model=model,
-                        low=lambda _img: [small], high=lambda _img: [big])
+    w, shapes = _worker(
+        tmp_path, model=model, low=lambda _img: [small],
+        high=lambda _img: (_ for _ in ()).throw(
+            AssertionError("no debe usar el frame completo")))
     out = w._detect(img, "17")
-    assert w.high_calls == 1
-    assert len(out) == 1
-    # high corrió sobre el recorte ampliado (NO sobre el frame completo)
-    assert tuple(shapes["high"][0][:2]) != (360, 640)
-    # y el bbox devuelto está mapeado a nativo (dentro del frame)
-    assert out[0].bbox[0] < 640 and out[0].bbox[2] < 640
+    assert w.high_calls == 0
+    # 1ª pasada: recorte de zona; 2ª: recorte de la cara (escalado).
+    assert len(shapes["low"]) == 2
+    assert w.crop_escalations == 1
+    assert len(out) >= 1
+    # y todo mapeado a nativo (dentro del frame)
+    for f in out:
+        assert 0 <= f.bbox[0] < 640 and 0 <= f.bbox[2] <= 640
 
 
 # --------------------------------------------------- contrato FrameCandidate

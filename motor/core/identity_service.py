@@ -481,6 +481,7 @@ class AutonomousIdentityService:
         # Candidatos sin identidad confirmada (nunca escriben galería/BD).
         self._candidates: dict[tuple[int, str], list[_Candidate]] = {}
         self.late_birth_suppressed = 0
+        self.provisional_tentative = 0
         self.candidate_confirmed = 0
         self.candidate_expired = 0
         self.gallery_quarantine_errors = 0
@@ -1026,6 +1027,23 @@ class AutonomousIdentityService:
         # única vez. `identity_late_birth_policy=always` recupera el alta.
         policy = str(getattr(self.cfg, "identity_late_birth_policy",
                             "confirmed")).strip().lower()
+        if policy == "tentative":
+            # Pase sin match claro: NO se pierde. Nace una persona TENTATIVA y
+            # se anota a quién se parece (posible duplicado) para que la
+            # consolidación automática la fusione cuando haya evidencia. Es el
+            # camino que cumple "no perder pasadas" sin asignar a ciegas.
+            cod = str(self.code_factory())
+            session.person = cod
+            self.provisional_created += 1
+            self.provisional_tentative += 1
+            self.late_resolved += 1
+            return IdentityDecision(
+                PROVISIONAL, "late_new_tentative", person=cod,
+                session_key=session.key, observations=session.size,
+                score=float(res.best_score), second=float(res.second_score),
+                representative=rep, profile_only=bool(session.frontal_observations(self.cfg) == 0),
+                candidates=session.best_candidates(
+                    int(getattr(cfg, "identity_session_crops", 3)))), False
         if policy != "always":
             self._remember_candidate(session)
             self.late_birth_suppressed += 1
@@ -1304,6 +1322,97 @@ class AutonomousIdentityService:
 
     # -- estado ---------------------------------------------------------
 
+    def tick(self, now: float | None = None, *, local_id: int | None = None) -> int:
+        """Caduca sesiones/candidatos SIN depender de que llegue otra cara.
+
+        `_expire` solo se ejecutaba dentro de `decide()`: en una cámara o franja
+        tranquila, una sesión abierta podía quedarse sin publicar indefinidamente
+        (y con ella el pase). El worker llama a este método periódicamente y
+        publica lo que devuelva `take_pending()`.
+
+        Devuelve el nº de sesiones resueltas que quedaron en `pending`.
+        """
+        before = len(self.pending)
+        self._expire(self.clock() if now is None else float(now), local_id=local_id)
+        return len(self.pending) - before
+
+    def flush(self) -> int:
+        """Cierra TODAS las sesiones abiertas (parada del servicio / despliegue).
+
+        Sin esto, un reinicio de `rf-stream` tiraba las sesiones y candidatos en
+        memoria: pases ya vistos que nunca llegaban a publicarse.
+        """
+        resueltas = 0
+        for key in list(self._sessions.keys()):
+            for d in self.close(key) or []:
+                if d is not None:
+                    self.pending.append(d)
+                    resueltas += 1
+        return resueltas
+
+    # -- persistencia de candidatos -------------------------------------
+
+    def candidates_to_dict(self) -> dict:
+        """Serializa los candidatos (sin recortes: pesan y son recuperables)."""
+        out = []
+        for (_local, _cam), bucket in self._candidates.items():
+            for c in bucket:
+                obs = []
+                for o in c.observations:
+                    try:
+                        emb = [float(v) for v in _as_vector(o.embedding)]
+                    except Exception:  # noqa: BLE001
+                        continue
+                    obs.append({
+                        "embedding": emb, "sharpness": float(o.sharpness),
+                        "det_score": float(o.det_score), "face_side": float(o.face_side),
+                        "pose": o.pose, "ts": float(o.ts), "key": o.key,
+                        "camera_id": o.camera_id, "yaw": float(o.yaw),
+                        "pitch": float(o.pitch),
+                    })
+                if not obs:
+                    continue
+                out.append({
+                    "key": c.key, "local_id": int(c.local_id),
+                    "camera_id": str(c.camera_id), "created": float(c.created),
+                    "last": float(c.last), "observations": obs,
+                })
+        return {"version": 1, "candidates": out}
+
+    def load_candidates(self, data: dict | None) -> int:
+        """Restaura candidatos persistidos (tolerante a datos corruptos)."""
+        if not isinstance(data, dict):
+            return 0
+        n = 0
+        for d in data.get("candidates") or []:
+            try:
+                cand = _Candidate(key=str(d["key"]), local_id=int(d["local_id"]),
+                                  camera_id=str(d["camera_id"]),
+                                  created=float(d["created"]))
+                cand.last = float(d.get("last") or cand.created)
+                for o in d.get("observations") or []:
+                    emb = np.asarray(o["embedding"], dtype=np.float32)
+                    if emb.size == 0:
+                        continue
+                    cand.observations.append(Observation(
+                        embedding=emb, sharpness=float(o.get("sharpness") or 0.0),
+                        det_score=float(o.get("det_score") or 0.0),
+                        face_side=float(o.get("face_side") or 0.0),
+                        pose=o.get("pose"), ts=float(o.get("ts") or 0.0),
+                        key=str(o.get("key") or ""),
+                        camera_id=str(o.get("camera_id") or ""),
+                        yaw=float(o.get("yaw") or 0.0),
+                        pitch=float(o.get("pitch") or 0.0)))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not cand.observations:
+                continue
+            self._candidates.setdefault(
+                (int(cand.local_id), str(cand.camera_id)), []).append(cand)
+            n += 1
+        self._enforce_candidate_cap(int(cand.local_id)) if n else None
+        return n
+
     def record_admission(self, accepted: bool, reason: str) -> None:
         """Registra el resultado de una admisión a galería (la aplica el worker)."""
         self.admission_reasons[reason] = self.admission_reasons.get(reason, 0) + 1
@@ -1329,6 +1438,7 @@ class AutonomousIdentityService:
             "profile_confirmed": self.profile_confirmed,
             "late_resolved": self.late_resolved,
             "late_birth_suppressed": self.late_birth_suppressed,
+            "provisional_tentative": self.provisional_tentative,
             "candidate_confirmed": self.candidate_confirmed,
             "candidate_expired": self.candidate_expired,
             "candidates_active": sum(len(v) for v in self._candidates.values()),
