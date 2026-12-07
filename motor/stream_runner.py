@@ -392,6 +392,8 @@ class StreamRunner:
     def _build_inference(self) -> None:
         from motor.core.camara_calib import config_para_camara
         from motor.core.config import Config
+        from motor.core.face_zones_store import cargar as cargar_zonas
+        from motor.core.face_zones_store import guardar as guardar_zonas
         from motor.core.identity_service import AutonomousIdentityService
         from motor.core.store import FaceStore
         from motor.local_publication_sink import PublicationSink
@@ -411,6 +413,16 @@ class StreamRunner:
         sink = PublicationSink(
             os.path.join(PROYECTO, "motor", "stream_published", f"{local}.jsonl"),
             file_publisher(PROYECTO), self.generation)
+
+        # F2 (spec 34): almacén de zonas de caras por cámara. Se carga una vez
+        # por proceso (caché por mtime) y se guarda de forma incremental desde
+        # el worker de inferencia.
+        def zones_for(cam: str):
+            return cargar_zonas(self.project_root, local, cam)
+
+        def zones_save(cam: str, model) -> None:
+            guardar_zonas(model, self.project_root, local, cam)
+
         self.inference_worker = InferenceWorker(
             broker=self.broker, supervisor=self.supervisor,
             buffer_for=self._buffer_for, release=self._release,
@@ -420,6 +432,7 @@ class StreamRunner:
             det_size_high=(int(getattr(cfg, "det_size", 1280)),
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
+            facezones_for=zones_for, facezones_save=zones_save,
         )
         self._prewarm_inference(cfg)
         self._prewarm_inference(cfg)
@@ -695,6 +708,10 @@ class StreamRunner:
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
             "inference": (self.inference_worker.stats()
                           if self.inference_worker else None),
+            # F2: estado de las zonas de caras por cámara (no rompe la clave
+            # `inference`; es información adicional para medir la fase).
+            "facezones": (self.inference_worker.facezones_status()
+                          if self.inference_worker else {}),
             "consolidation": self.consolidation_status(),
             "broker": self.broker.stats(),
             "spool": {
@@ -727,6 +744,11 @@ def _print_status(path: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Overrides de carga desde `.env` (sin tocar la unit de systemd):
+    #   RF_STREAM_MAX_FPS / RF_STREAM_MIN_GAP_MS / RF_STREAM_SHED_ABOVE /
+    #   RF_STREAM_CLIP_FRAMES. Un flag explícito en la línea de comandos manda.
+    from motor.core.env import get_float as _gf, get_int as _gi
+
     ap = argparse.ArgumentParser(description="Runner del pipeline de stream")
     ap.add_argument("--mode", choices=MODES, default="shadow")
     ap.add_argument("--camaras", default=None, help="ids separados por coma")
@@ -736,7 +758,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spool-root", default=None)
     ap.add_argument("--clip-root", default=None)
     ap.add_argument("--clip-retention-days", type=float, default=7.0)
-    ap.add_argument("--clip-frames", type=int, default=12,
+    ap.add_argument("--clip-frames", type=int,
+                    default=_gi(None, "RF_STREAM_CLIP_FRAMES", 12),
                     help="fotogramas JPEG por clip para el oráculo de pases (0 = off)")
     ap.add_argument("--status-file", default=os.path.join(PROYECTO, "motor/logs/stream_status.json"))
     ap.add_argument("--status-every", type=float, default=15.0)
@@ -749,7 +772,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="resolución de la primera etapa de detección")
     ap.add_argument("--inf-workers", type=int, default=3,
                     help="hilos de inferencia en authority")
-    ap.add_argument("--max-fps", type=float, default=8.0,
+    ap.add_argument("--max-fps", type=float,
+                    default=_gf(None, "RF_STREAM_MAX_FPS", 8.0),
                     help="tope de fps de decodificación/proceso por cámara (0 = sin "
                          "tope). Debe alinearse con el fps configurado en la cámara: "
                          "procesar por encima del fps real no añade frames y gasta CPU.")
@@ -758,9 +782,11 @@ def main(argv: list[str] | None = None) -> int:
                          "corruptos por pérdida UDP), 0=UDP")
     ap.add_argument("--max-event-s", type=float, default=180.0,
                     help="duración máxima de un evento antes de cerrarlo")
-    ap.add_argument("--shed-above", type=int, default=150,
+    ap.add_argument("--shed-above", type=int,
+                    default=_gi(None, "RF_STREAM_SHED_ABOVE", 150),
                     help="cola a partir de la cual se descartan mejoras (0 = nunca)")
-    ap.add_argument("--min-gap-ms", type=int, default=2000,
+    ap.add_argument("--min-gap-ms", type=int,
+                    default=_gi(None, "RF_STREAM_MIN_GAP_MS", 2000),
                     help="ritmo máximo por cámara entre candidatos (0 = sin tope)")
     ap.add_argument("--no-crossings", action="store_true",
                     help="no detectar cruces de línea (ahorra CPU; solo captura)")

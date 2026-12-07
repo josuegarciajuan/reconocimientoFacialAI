@@ -100,6 +100,11 @@ class MotionDetector:
         self.prevFrame = None
         self.motion_list: list = []      # buffer rodante (tamaño frames_a_analizar)
         self.boost = False               # modo asedio: umbral fino (alarmas)
+        # Unión normalizada (x1, y1, x2, y2) de los contornos significativos
+        # del ÚLTIMO frame analizado, o None. Lo usa el detector de caras para
+        # recortar a resolución nativa la zona donde realmente hay movimiento
+        # (spec 34, F2). No altera la firma de `process()`.
+        self.last_bbox_norm: tuple[float, float, float, float] | None = None
 
     def set_boost(self, activo: bool) -> None:
         """Activa/desactiva el modo asedio (alarmas "La Almenara").
@@ -162,8 +167,33 @@ class MotionDetector:
                          else max(1.0, self._dontCare() / 4.0))
                 if sum(a for a in areas if a >= floor) >= total:
                     motion = 1
+            # BBox de movimiento (unión de contornos significativos). Los
+            # "significativos" son los que el detector ya considera señal: área
+            # >= el mismo suelo que usa el multicontorno. Es barato (ya se
+            # calcularon las áreas) y no cambia la decisión de arriba.
+            floor = (self.cfg.count_min_area if self.cfg.count_min_area > 0
+                     else max(1.0, self._dontCare() / 4.0))
+            h, w = frame.shape[:2]
+            bx1 = by1 = float("inf")
+            bx2 = by2 = float("-inf")
+            for c, a in zip(cnts, areas):
+                if a < floor:
+                    continue
+                x, y, cw, ch = cv2.boundingRect(c)
+                bx1 = min(bx1, x)
+                by1 = min(by1, y)
+                bx2 = max(bx2, x + cw)
+                by2 = max(by2, y + ch)
+            if w > 0 and h > 0 and bx2 > bx1:
+                self.last_bbox_norm = (
+                    max(0.0, bx1 / w), max(0.0, by1 / h),
+                    min(1.0, bx2 / w), min(1.0, by2 / h),
+                )
+            else:
+                self.last_bbox_norm = None
         else:
             motion = 0
+            self.last_bbox_norm = None
 
         self.prevFrame = output
         self.motion_list.append(motion)
