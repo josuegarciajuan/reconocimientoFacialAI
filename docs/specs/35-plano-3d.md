@@ -75,10 +75,25 @@ Variables de entorno (`.env`, nunca en git):
 | `RF_PLANO3D_IMG_MAX` | Lado máximo de la imagen enviada al VLM (por defecto 1024). |
 | `RF_PLANO3D_VLM_TIMEOUT` / `RF_PLANO3D_TXT_TIMEOUT` | Timeouts en segundos. |
 
+### Caché
+
+- La **descripción del croquis** se guarda en `<maqueta>.json.desc.txt` junto con el
+  hash de la imagen: mientras el plano no cambie, no se vuelve a llamar al modelo de
+  visión (ahorra los ~5 min del paso más caro).
+- Las **vistas de cada cámara** se cachean en `<maqueta>.json.vistas.json` por
+  `id: mtime` del snapshot; solo se recalculan si la imagen cambia.
+
+### Requisito de permisos
+
+`admin/pages/config/planos/` (y `historial/`) deben ser escribibles por el usuario
+web: `chgrp www-data` + `chmod 775`. `deploy/deploy_prod.sh` ya lo aplica en cada
+despliegue (antes solo se hacía con `admin/fotos_camara/`).
+
 ### Coste real medido
 
-En `liveyourdre2`/`mail` (CPU, sin GPU) una sola llamada de visión tarda **~5 min**
-(carga alta del servidor). Por eso:
+En `liveyourdre2`/`mail` (CPU, sin GPU y con el motor de reconocimiento a plena
+carga) una sola llamada de visión tarda **~5-15 min** y una de texto (9B) **~15-25 min**
+para ~2.500 tokens. Por eso:
 
 - la descripción del croquis se hace **siempre** una sola vez;
 - «leer lo que ve cada cámara» está **desactivado por defecto** (añade una llamada
