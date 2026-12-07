@@ -256,6 +256,12 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
             <span id="plano3dEstadoTxt" class="text-xs text-gray-500 dark:text-gray-600"></span>
         </div>
 
+        <p class="text-xs text-gray-500 dark:text-gray-600 mt-2">
+            La generación se ejecuta en segundo plano: puedes cerrar esta ventana y seguir trabajando.
+            En este servidor (CPU, sin GPU) puede tardar bastante; mientras tanto puedes verla en el
+            visor 3D o retocar el JSON de abajo.
+        </p>
+
         <div id="plano3dProgresoWrap" class="p3d-progreso mt-3 hidden">
             <div class="p3d-progreso__barra"><span id="plano3dProgreso" style="width:0%"></span></div>
             <p class="text-xs text-gray-500 dark:text-gray-600 mt-1" id="plano3dPaso">Preparando…</p>
