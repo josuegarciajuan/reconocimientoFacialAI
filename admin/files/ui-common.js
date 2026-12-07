@@ -132,6 +132,83 @@
     im.src = RF_IMG_VACIO;
   }
 
+  /* Dibuja las líneas activas sobre la imagen del stream. El recuadro del
+     canvas se ajusta al área realmente ocupada por la imagen (object-fit:
+     contain) para que las líneas no se desalineen por el letterbox. */
+  function rfLiveDibujar(modal) {
+    var st = modal._rfLines;
+    var img = modal.querySelector(".live-modal__img");
+    var canvas = modal.querySelector(".live-modal__lines");
+    if (!st || !st.on || !st.data || !img || !canvas) {
+      return;
+    }
+    var boxW = img.clientWidth, boxH = img.clientHeight;
+    if (!boxW || !boxH) {
+      return;
+    }
+    var estado = st.data;
+    var iw = img.naturalWidth || estado.canvas.w;
+    var ih = img.naturalHeight || estado.canvas.h;
+    var escala = Math.min(boxW / iw, boxH / ih);
+    var dw = Math.max(1, Math.round(iw * escala));
+    var dh = Math.max(1, Math.round(ih * escala));
+    canvas.style.left = Math.round((boxW - dw) / 2) + "px";
+    canvas.style.top = Math.round((boxH - dh) / 2) + "px";
+    canvas.style.width = dw + "px";
+    canvas.style.height = dh + "px";
+    canvas.width = dw;
+    canvas.height = dh;
+
+    var ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, dw, dh);
+    var sx = dw / estado.canvas.w;
+    var sy = dh / estado.canvas.h;
+    ctx.lineWidth = Math.max(1.5, dw / 480);
+    ctx.font = Math.max(10, Math.round(dh / 40)) + "px sans-serif";
+    ctx.textBaseline = "bottom";
+
+    estado.lineas.forEach(function (l) {
+      ctx.strokeStyle = "#ff5a1f";
+      ctx.fillStyle = "#ffd07a";
+      ctx.beginPath();
+      ctx.moveTo(l.x1 * sx, l.y1 * sy);
+      ctx.lineTo(l.x2 * sx, l.y2 * sy);
+      ctx.stroke();
+      [ [l.x1, l.y1], [l.x2, l.y2] ].forEach(function (p) {
+        ctx.beginPath();
+        ctx.arc(p[0] * sx, p[1] * sy, Math.max(2.5, dw / 260), 0, Math.PI * 2);
+        ctx.fill();
+      });
+      if (l.nombre) {
+        ctx.fillText(l.nombre, l.x1 * sx + 4, l.y1 * sy - 4);
+      }
+    });
+  }
+
+  /* Carga (si hace falta) las líneas de la cámara activa y las pinta. */
+  function rfLiveCargarLineas(modal) {
+    var st = modal._rfLines;
+    if (!st || !st.on) {
+      return;
+    }
+    if (st.data && st.loadedCam === st.camId) {
+      rfLiveDibujar(modal);
+      return;
+    }
+    fetch("pages/camaras/lineas_ajax.php?camara=" + encodeURIComponent(st.camId), {
+      credentials: "same-origin"
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j && j.ok) {
+          st.data = j;
+          st.loadedCam = st.camId;
+          rfLiveDibujar(modal);
+        }
+      })
+      .catch(function () { /* sin líneas si falla la consulta */ });
+  }
+
   function rfCamModal(id, streamUrl, snapshotUrl, titulo) {
     titulo = titulo || "Cámara";
     var modal = doc.getElementById("rf-cam-modal");
@@ -148,13 +225,35 @@
         '<h3 class="media-modal__title mr-auto truncate"></h3>' +
         '<a href="javascript:;" data-dismiss="modal" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>' +
         "</div>" +
+        '<div class="live-modal__stage">' +
         '<img class="live-modal__img" alt="">' +
+        '<canvas class="live-modal__lines" aria-hidden="true" style="display:none"></canvas>' +
+        '<button type="button" class="live-modal__lines-toggle" aria-pressed="false" title="Mostrar u ocultar las líneas dibujadas de esta cámara">Líneas</button>' +
+        "</div>" +
         '<div class="stream-detail__meta">' +
         '<span class="text-xs text-gray-500 dark:text-gray-600">Stream en directo (MJPEG)</span>' +
         '<span class="ml-auto text-xs" id="rf-cam-hint"></span>' +
         "</div>" +
         "</div>";
       doc.body.appendChild(modal);
+
+      modal._rfLines = { on: false, data: null, camId: 0, loadedCam: 0 };
+
+      /* Botón de esquina: activa/desactiva el overlay de líneas. */
+      var toggle = modal.querySelector(".live-modal__lines-toggle");
+      var canvas = modal.querySelector(".live-modal__lines");
+      toggle.addEventListener("click", function () {
+        var st = modal._rfLines;
+        st.on = !st.on;
+        toggle.setAttribute("aria-pressed", st.on ? "true" : "false");
+        toggle.classList.toggle("is-on", st.on);
+        canvas.style.display = st.on ? "block" : "none";
+        if (st.on) {
+          rfLiveCargarLineas(modal);
+        }
+      });
+
+      win.addEventListener("resize", function () { rfLiveDibujar(modal); });
 
       /* Al cerrar (botón, clic fuera o Escape) se corta el MJPEG: si no, el
          <img> oculto seguía suscrito al ffmpeg de rf-live y podía pintar
@@ -181,10 +280,21 @@
       hint.textContent = "";
     }
 
+    if (!modal._rfLines) {
+      modal._rfLines = { on: false, data: null, camId: 0, loadedCam: 0 };
+    }
+    /* Nueva cámara: si las líneas eran de otra, se recargan al volver a pulsar. */
+    if (modal._rfLines.camId !== id) {
+      modal._rfLines.data = null;
+      modal._rfLines.loadedCam = 0;
+    }
+    modal._rfLines.camId = id;
+
     /* <img> NUEVO por apertura: reasignar src sobre el mismo nodo dejaba viva
        la conexión multipart anterior en varios navegadores (se veía otra
        cámara, distinta en cada clic). Reemplazarlo garantiza el aborto. */
-    var viejo = modal.querySelector(".live-modal__img");
+    var stage = modal.querySelector(".live-modal__stage");
+    var viejo = stage.querySelector(".live-modal__img");
     var img = doc.createElement("img");
     img.className = "live-modal__img";
     img.setAttribute("alt", titulo);
@@ -192,8 +302,10 @@
       rfPararStreamCamara(modal);
       viejo.parentNode.replaceChild(img, viejo);
     } else {
-      (modal.querySelector(".modal__content") || modal).appendChild(img);
+      stage.insertBefore(img, stage.firstChild);
     }
+
+    img.addEventListener("load", function () { rfLiveDibujar(modal); });
 
     img.onerror = function () {
       // El stream no está disponible: caer al último snapshot
@@ -207,6 +319,13 @@
     img.src = streamUrl + (streamUrl.indexOf("?") === -1 ? "?" : "&") + "_=" + Date.now();
 
     rfAbrirModal(modal.id);
+
+    /* Si el usuario dejó las líneas activas, se repintan para la nueva cámara. */
+    if (modal._rfLines.on) {
+      var canvas = modal.querySelector(".live-modal__lines");
+      if (canvas) { canvas.style.display = "block"; }
+      rfLiveCargarLineas(modal);
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -269,6 +388,8 @@
   function rfRefrescarSnapshots(intervaloMs) {
     intervaloMs = intervaloMs || 5000;
     var endpoint = "pages/camaras/estado_ajax.php";
+    var inicio = Date.now();
+    var GRACIA_MS = 20000;
 
     function ids() {
       var out = [];
@@ -279,7 +400,7 @@
       return out;
     }
 
-    function aplicar(mapa) {
+    function aplicarMtime(mapa) {
       doc.querySelectorAll(".cam-card__img[data-snapshot]").forEach(function (img) {
         var card = img.closest(".cam-card");
         var id = card ? card.getAttribute("data-camara-id") : null;
@@ -296,11 +417,98 @@
       });
     }
 
+    function botonReintentar(card, media) {
+      var btn = card.querySelector(".cam-card__retry");
+      if (btn) { return btn; }
+      /* La tarjeta ya es un <button>: el reintento va como span con rol de
+         botón para no anidar elementos interactivos. */
+      btn = doc.createElement("span");
+      btn.className = "cam-card__retry";
+      btn.setAttribute("role", "button");
+      btn.setAttribute("tabindex", "0");
+      btn.textContent = "Reintentar";
+      function lanzar(ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var id = card.getAttribute("data-camara-id");
+        btn.classList.add("is-busy");
+        btn.textContent = "Reintentando…";
+        fetch("pages/camaras/refrescar_ajax.php?camara=" + encodeURIComponent(id), {
+          credentials: "same-origin"
+        }).catch(function () {}).then(function () {
+          btn.classList.remove("is-busy");
+          btn.textContent = "Reintentar";
+        });
+      }
+      btn.addEventListener("click", lanzar);
+      btn.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") { lanzar(ev); }
+      });
+      (media || card).appendChild(btn);
+      return btn;
+    }
+
+    function aplicarEstado(estado) {
+      Object.keys(estado || {}).forEach(function (id) {
+        var card = doc.querySelector('.cam-card[data-camara-id="' + id + '"]');
+        if (!card) { return; }
+        var media = card.querySelector(".cam-card__media");
+        var status = card.querySelector("[data-cam-status]");
+        var ph = card.querySelector(".cam-card__placeholder");
+        if (!status) { return; }
+        /* El estado OFFLINE del bridge manda: no lo pisa el sondeo. */
+        if (status.getAttribute("data-bridge-offline") === "1") { return; }
+        var e = estado[id] || {};
+        status.classList.remove(
+          "cam-card__status--offline",
+          "cam-card__status--stale",
+          "cam-card__status--loading"
+        );
+        var txt;
+        if (e.existe === false) {
+          var esperando = (Date.now() - inicio) < GRACIA_MS;
+          if (esperando) {
+            txt = "CARGANDO";
+            status.classList.add("cam-card__status--loading");
+            if (ph) {
+              ph.style.display = "flex";
+              ph.textContent = "Cargando…";
+              ph.classList.remove("cam-card__placeholder--error");
+            }
+            return;
+          }
+          txt = "SIN SEÑAL";
+          status.classList.add("cam-card__status--offline");
+          if (media) { media.setAttribute("data-snap-existe", "0"); }
+          if (ph) {
+            ph.style.display = "flex";
+            ph.textContent = "Sin señal";
+            ph.classList.add("cam-card__placeholder--error");
+          }
+          botonReintentar(card, media);
+        } else if (e.fresco) {
+          txt = "EN VIVO";
+          if (media) { media.setAttribute("data-snap-existe", "1"); }
+          if (ph) { ph.style.display = "none"; }
+          var r = card.querySelector(".cam-card__retry");
+          if (r) { r.remove(); }
+        } else {
+          txt = "ÚLTIMA IMAGEN";
+          status.classList.add("cam-card__status--stale");
+          if (media) { media.setAttribute("data-snap-existe", "1"); }
+          if (ph) { ph.style.display = "none"; }
+        }
+        status.innerHTML = '<span class="live-dot" aria-hidden="true"></span> ' + txt;
+      });
+    }
+
     function refrescar() {
       var lista = ids();
       if (lista.length === 0) { return; }
       $.getJSON(endpoint, { ids: lista.join(",") }).done(function (r) {
-        if (r && r.ok && r.mtime) { aplicar(r.mtime); }
+        if (!r || !r.ok) { return; }
+        if (r.mtime) { aplicarMtime(r.mtime); }
+        if (r.estado) { aplicarEstado(r.estado); }
       });
     }
 
@@ -525,6 +733,35 @@
     win.addEventListener("resize", rfTipOcultar);
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Tablas server-side como tarjetas en móvil (opt-in .rf-cards-mobile) */
+  /* Copia el texto de cada <th> a data-label de las celdas para que el  */
+  /* CSS pueda pintar la etiqueta dentro de la tarjeta apilada.          */
+  /* ------------------------------------------------------------------ */
+  function rfCardsMobile() {
+    doc.querySelectorAll("table[data-datatable-source].rf-cards-mobile").forEach(function (table) {
+      function etiquetar() {
+        var ths = [];
+        table.querySelectorAll("thead th").forEach(function (th) {
+          ths.push((th.textContent || "").trim());
+        });
+        table.querySelectorAll("tbody tr").forEach(function (tr) {
+          var celdas = tr.children;
+          for (var i = 0; i < celdas.length; i++) {
+            if (!celdas[i].getAttribute("data-label")) {
+              celdas[i].setAttribute("data-label", ths[i] || "");
+            }
+          }
+        });
+      }
+      etiquetar();
+      var tb = table.querySelector("tbody");
+      if (tb && win.MutationObserver) {
+        new win.MutationObserver(etiquetar).observe(tb, { childList: true });
+      }
+    });
+  }
+
   /* Exposición global */
   win.rfToast = rfToast;
   win.rfLightbox = rfLightbox;
@@ -539,6 +776,7 @@
   $(function () {
     rfPanelDrawer();
     rfTipInit();
+    rfCardsMobile();
     if (doc.querySelectorAll(".cam-card__img[data-snapshot]").length > 0) {
       rfRefrescarSnapshots(5000);
     }

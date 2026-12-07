@@ -90,7 +90,7 @@ if ($sub === "editar") {
                     <td class="text-center border-b">
                         <div class="flex sm:justify-center">
                             <span class="rf-local-logo">
-                                <img alt="Logo de <?= htmlspecialchars($l["nombre"]); ?>" src="<?= htmlspecialchars($l["url_logo"]); ?>" onerror="this.style.display='none'">
+                                <img alt="Logo de <?= htmlspecialchars($l["nombre"]); ?>" src="<?= htmlspecialchars($l["url_logo"]); ?>" onerror="this.style.display='none';this.parentNode.classList.add('rf-local-logo--empty')">
                             </span>
                         </div>
                     </td>

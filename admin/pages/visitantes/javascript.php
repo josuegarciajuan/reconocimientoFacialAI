@@ -48,8 +48,7 @@
         [['separar',ids.join(',')],['aeste',destino],['move_key',crypto.randomUUID().replace(/-/g,'')],['csrf','<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>']].forEach(function(x){var i=document.createElement('input');i.type='hidden';i.name=x[0];i.value=x[1];f.appendChild(i);});
         document.body.appendChild(f); f.submit();
     }
-    
-    
+
    function buscar1(){
        var camara = document.getElementById("camara").value;
        var desde = document.getElementById("desde").value;
@@ -71,70 +70,45 @@
        }
 
        location.href = "?" + params.join("&");
+   }
 
-   } 
-   
    function cambiar_nombre(valor,persona_id){
-       //medianbte ajax guardo el nombre mientras, muestro el iocono de cargando
-            
-            cargador=document.getElementById("cargador"+persona_id);
-            cargador.setAttribute("style","display:inline");
-            
-            ajax = nuevoAjax();
-             urlllamada="pages/visitantes/acciones_ajax.php?a=1";
-             ajax.open("POST", urlllamada, true);
-             ajax.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
-            ajax.onreadystatechange = function () {
-                if (ajax.readyState == 4) {
-                    
-                    sleep(2000);
-                    cargador.setAttribute("style","display:none");
-                }
-            }
-             ajax.send("persona_id="+encodeURIComponent(persona_id)+"&valor="+encodeURIComponent(valor)+"&csrf=<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>");
-       
+       // Guardado inmediato del nombre con confirmación visible (éxito/error).
+       var cargador = document.getElementById("cargador"+persona_id);
+       if (cargador) cargador.setAttribute("style","display:inline");
+
+       var ajax = nuevoAjax();
+       ajax.open("POST", "pages/visitantes/acciones_ajax.php?a=1", true);
+       ajax.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+       ajax.onreadystatechange = function () {
+           if (ajax.readyState != 4) return;
+           if (cargador) cargador.setAttribute("style","display:none");
+           var ok = ajax.status >= 200 && ajax.status < 300 && String(ajax.responseText).trim() === "ok";
+           if (typeof rfToast === "function") {
+               rfToast(ok ? "Nombre guardado" : "No se pudo guardar el nombre", ok ? "ok" : "err");
+           }
+       };
+       ajax.send("persona_id="+encodeURIComponent(persona_id)+"&valor="+encodeURIComponent(valor)+"&csrf=<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>");
    }
-   
+
    function cambiar_trabajador(persona_id){
-       
-        cargador=document.getElementById("cargador2"+persona_id);
-        cargador.setAttribute("style","display:inline");
+       var cargador = document.getElementById("cargador2"+persona_id);
+       if (cargador) cargador.setAttribute("style","display:inline");
 
-       
-        trabajador_edit=document.getElementById("trabajador_edit");
-       
-       trabajador=0;
-       if(trabajador_edit.checked){
-           trabajador=1;
-       }else{
-           trabajador=0;
-       }
-       
-       
-        ajax = nuevoAjax();
-         urlllamada="pages/visitantes/acciones_ajax.php?a=2";
-         ajax.open("POST", urlllamada, true);
-         ajax.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
-        ajax.onreadystatechange = function () {
-            if (ajax.readyState == 4) {
+       var trabajador_edit = document.getElementById("trabajador_edit");
+       var trabajador = (trabajador_edit && trabajador_edit.checked) ? 1 : 0;
 
-                sleep(2000);
-                cargador.setAttribute("style","display:none");
-            }
-        }
-         ajax.send("persona_id="+encodeURIComponent(persona_id)+"&valor="+trabajador+"&csrf=<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>");
-       
-       
+       var ajax = nuevoAjax();
+       ajax.open("POST", "pages/visitantes/acciones_ajax.php?a=2", true);
+       ajax.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+       ajax.onreadystatechange = function () {
+           if (ajax.readyState != 4) return;
+           if (cargador) cargador.setAttribute("style","display:none");
+           var ok = ajax.status >= 200 && ajax.status < 300 && String(ajax.responseText).trim() === "ok";
+           if (typeof rfToast === "function") {
+               rfToast(ok ? "Estado de trabajador guardado" : "No se pudo guardar el estado", ok ? "ok" : "err");
+           }
+       };
+       ajax.send("persona_id="+encodeURIComponent(persona_id)+"&valor="+trabajador+"&csrf=<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>");
    }
-   
-    function sleep(ms) {
-      return new Promise(resolve => setTimeout(resolve, ms));
-    }
-    
-    
-    
-
-
-    
-    
 </script>
