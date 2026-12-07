@@ -175,6 +175,42 @@ Limitaciones: el modelo vive en memoria del worker y son varios hilos de inferen
 con un único escritor por cámara (lock en proceso); un recálculo externo no se ve
 hasta reiniciar. Con movimiento fuera de zona se paga el frame completo (exploración).
 
+#### Coste real de la inferencia (medido en `mail`, 2026-12-07)
+
+Micro-benchmark con el modelo real sobre un frame de 1080p:
+
+| Pasada | Tiempo |
+|---|---|
+| Detección a `det_size` 640 | **~460 ms** |
+| Detección a `det_size` 1280 (escalado) | **~1573 ms** |
+
+Con `RF_STREAM_MIN_GAP_MS=2000` y 11 cámaras, los eventos generan ~1,5-2
+candidatos/s, pero el proceso solo resuelve 0,4-0,9/s: la cola supera los 120 s
+y el watchdog (`stream_health.py`) reinicia `rf-stream` cada 2-4 min. Palancas
+aplicadas y medidas:
+
+| Ajuste | Efecto medido |
+|---|---|
+| Cámaras 25 → 10 fps (F1) | decodificación −60 % |
+| Clips: escribir el JPEG del búfer sin re-codificar | elimina 12 JPEG de 1080p/4MP por clip |
+| Búfer: JPEG a 2 fps y a plena calidad solo en candidatos (`RF_STREAM_BUFFER_FPS`) | menos codificación que la inferencia |
+| Cámaras 10 → **6 fps** | decodificación −40 % adicional |
+| `RF_STREAM_MIN_GAP_MS` 2000 → **8000** (operativo, en `.env`) | cola estable en ~30-50 s en vez de 120 s+ |
+
+Estado tras los ajustes (272 s): candidatos 0,66/s, procesados 0,55/s, cola 29
+(máximo 48 s), PSI CPU 48 % (avg10), salud `ok`, `detect_roi` aún 0 porque las
+zonas no alcanzan el gate (25 caras / 2 franjas horarias).
+
+**Conclusión honesta**: el cuello es la CPU de `mail` para 11 cámaras + panel +
+BD. Las siguientes palancas, por orden de impacto y sin hardware nuevo:
+
+1. **Escalado a 1280 sobre el recorte de la cara**, no sobre el frame completo
+   (hoy cuesta 1,1 s extra en ~25 % de las candidatas).
+2. **`det_size` de la pasada baja a 448-512** y medición del efecto en recall.
+3. **Perfilar `rf-stream`** (py-spy) para confirmar el reparto entre
+   decodificación, movimiento, cruces y codificación JPEG.
+4. F3: decisión por pase (menos candidatos, más evidencia por pase).
+
 ### F3-lite — Control de carga sin tocar systemd (implementado)
 
 El watchdog de salud detiene el runner si la cola de inferencia supera 120 s
@@ -187,6 +223,7 @@ crecía hasta reiniciar el servicio cada 2-4 min. Ahora, sin cambiar la unit:
 | `RF_STREAM_MAX_FPS` | 8 | tope de frames procesados por segundo |
 | `RF_STREAM_SHED_ABOVE` | 150 | cola a partir de la cual se descartan mejoras |
 | `RF_STREAM_CLIP_FRAMES` | 12 | fotogramas por clip para el oráculo |
+| `RF_STREAM_BUFFER_FPS` | 2 | JPEG de fotogramas no candidatos (búfer/clip) |
 
 Además, el capturador fija `OPENCV_FFMPEG_CAPTURE_OPTIONS` una sola vez por proceso
 (antes cada objeto la guardaba/restauraba y competía con los otros 10) y libera la
