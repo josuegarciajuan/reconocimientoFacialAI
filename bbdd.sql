@@ -85,8 +85,13 @@ CREATE TABLE IF NOT EXISTS personas(
   nombre varchar(1024) default '',
   cod_interno varchar(255),
   trabajador int(11) default 0,
+  estado ENUM('tentativa','confirmada','fusionada') NOT NULL DEFAULT 'confirmada',
+  fusionada_en int(11) DEFAULT NULL,
+  posible_duplicado_de int(11) DEFAULT NULL,
+  confirmada_en datetime DEFAULT NULL,
   created timestamp DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (id)
+  PRIMARY KEY (id),
+  KEY idx_personas_estado (estado)
 );
 
 drop table if exists estancias;
@@ -97,6 +102,7 @@ CREATE TABLE IF NOT EXISTS estancias(
   fecha_ini timestamp default CURRENT_TIMESTAMP,
   fecha_fin timestamp default CURRENT_TIMESTAMP,
   notificacion_vista int(11) default 0,
+  avistamiento_id int(11) DEFAULT NULL,
   created timestamp DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
 );
@@ -119,8 +125,11 @@ CREATE TABLE IF NOT EXISTS fotos(
   quality_label varchar(16) DEFAULT NULL,
   sr_applied tinyint(1) NOT NULL DEFAULT 0,
   display_upscaled tinyint(1) NOT NULL DEFAULT 0,
+  avistamiento_id int(11) DEFAULT NULL,
+  es_portada tinyint(1) NOT NULL DEFAULT 0,
   created timestamp DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (id)
+  PRIMARY KEY (id),
+  KEY idx_fotos_avist (avistamiento_id)
 );
 
 
@@ -138,4 +147,74 @@ CREATE TABLE IF NOT EXISTS cruces_lineas(
   PRIMARY KEY (id)
 );
 
+-- ---------------------------------------------------------------------------
+-- Avistamientos (spec 34, F4): un pase de una persona por una cámara.
+-- Es la unidad que nunca se pierde; la identidad es una asignación encima.
+-- Ver sql/2026-12-08-avistamientos.sql para la migración de instalaciones vivas.
+-- ---------------------------------------------------------------------------
+drop table if exists avistamientos;
+CREATE TABLE IF NOT EXISTS avistamientos(
+  id int(11) NOT NULL AUTO_INCREMENT,
+  local_id int(11) NOT NULL DEFAULT 1,
+  camara_id varchar(64) NOT NULL DEFAULT '',
+  clave varchar(191) NOT NULL,
+  event_id varchar(191) DEFAULT NULL,
+  track_key varchar(191) DEFAULT NULL,
+  ts_ini datetime(3) DEFAULT NULL,
+  ts_fin datetime(3) DEFAULT NULL,
+  n_frames int(11) NOT NULL DEFAULT 0,
+  n_caras int(11) NOT NULL DEFAULT 0,
+  mejor_lado_px float DEFAULT NULL,
+  mejor_nitidez float DEFAULT NULL,
+  mejor_faceness float DEFAULT NULL,
+  pose_mejor varchar(16) DEFAULT NULL,
+  calidad float DEFAULT NULL,
+  estado ENUM('asignado','tentativo','sin_rostro') NOT NULL DEFAULT 'asignado',
+  persona_id int(11) DEFAULT NULL,
+  confianza float DEFAULT NULL,
+  metodo varchar(32) DEFAULT NULL,
+  segunda_persona_id int(11) DEFAULT NULL,
+  segundo_score float DEFAULT NULL,
+  embedding_ref varchar(255) DEFAULT NULL,
+  decidido_en datetime(3) DEFAULT NULL,
+  created timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_avist_clave (clave),
+  KEY idx_avist_persona (persona_id),
+  KEY idx_avist_cam_ts (camara_id, ts_ini),
+  KEY idx_avist_estado (estado),
+  KEY idx_avist_local_ts (local_id, ts_ini)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+drop table if exists asignaciones_historial;
+CREATE TABLE IF NOT EXISTS asignaciones_historial(
+  id int(11) NOT NULL AUTO_INCREMENT,
+  avistamiento_id int(11) DEFAULT NULL,
+  persona_antes int(11) DEFAULT NULL,
+  persona_despues int(11) DEFAULT NULL,
+  fuente ENUM('auto','consolidacion','qwen','humano') NOT NULL DEFAULT 'auto',
+  score float DEFAULT NULL,
+  detalle varchar(255) DEFAULT NULL,
+  ts timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_hist_avist (avistamiento_id),
+  KEY idx_hist_personas (persona_antes, persona_despues)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+drop table if exists restricciones_identidad;
+CREATE TABLE IF NOT EXISTS restricciones_identidad(
+  id int(11) NOT NULL AUTO_INCREMENT,
+  local_id int(11) NOT NULL DEFAULT 1,
+  tipo ENUM('nunca_unir','siempre_unir') NOT NULL,
+  a_tipo ENUM('persona','avistamiento') NOT NULL,
+  a_id int(11) NOT NULL,
+  b_tipo ENUM('persona','avistamiento') NOT NULL,
+  b_id int(11) NOT NULL,
+  origen ENUM('coocurrencia','pista','continuidad','topologia','qwen','humano') NOT NULL DEFAULT 'coocurrencia',
+  fuerza ENUM('dura','debil') NOT NULL DEFAULT 'dura',
+  ts timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_restr_par (local_id, tipo, a_tipo, a_id, b_tipo, b_id),
+  KEY idx_restr_a (a_tipo, a_id),
+  KEY idx_restr_b (b_tipo, b_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
