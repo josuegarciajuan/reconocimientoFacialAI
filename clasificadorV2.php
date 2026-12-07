@@ -14,6 +14,7 @@ require_once("libs/vinculos.php");
 require_once("libs/photo_audit.php");
 require_once("libs/photo_ingest.php");
 require_once("libs/photo_images.php");
+require_once("libs/avistamientos.php");
 require_once("libs/embudo.php");
 require_once("libs/clasificador_backoff.php");
 
@@ -251,6 +252,17 @@ function procesa_foto($ruta, $elemento) {
 
     $persona = str_replace("'", "", $persona);
 
+    // F4: si el motor Python dejó un sidecar de avistamiento junto al JPEG, la
+    // ingesta la manda el sidecar (avistamiento + persona/estancia/foto) y no
+    // la ruta clásica. Sin sidecar, todo sigue exactamente igual que antes.
+    $sidecar = avist_leer_sidecar($ruta);
+    if ($sidecar !== null) {
+        if (procesa_foto_sidecar($sidecar, $ruta, $elemento, (string)$local_id, (string)$camara_id, (string)$identificador_unico, $datos)) {
+            return;
+        }
+        // Sidecar presente pero no utilizable: se continúa con la ruta clásica.
+    }
+
     $p = DB::selectOne("SELECT id FROM personas WHERE cod_interno = ?", [$persona]);
     if (!$p) {
         // persona nueva
@@ -280,19 +292,10 @@ function procesa_foto($ruta, $elemento) {
             [$persona_id, $camara_id, $fecha_ultima, $datos["entrada"]["fecha_completa_consegs"]]
         );
         if ($est) {
-            // Ampliar la estancia (ya filtrada por persona) y conservar SOLO una
-            // foto por estancia. Se mantiene la PRIMERA, por decisión de
-            // producto: "borrar todas para empezar de cero" = una foto por visita.
+            // Ampliar la estancia (ya filtrada por persona). F4: NO se borran
+            // fotos; la portada se recalcula al insertar (ver avist_recalcular_portada).
             DB::execute("UPDATE estancias SET fecha_fin = ? WHERE id = ?", [$datos["salida"]["fecha_completa_consegs"], $est["id"]]);
             $estancia_id = $est["id"];
-
-            $fotos = DB::select("SELECT id FROM fotos WHERE estancia_id = ? ORDER BY id ASC", [$estancia_id]);
-            foreach ($fotos as $i => $f) {
-                if ($i > 0) {
-                    @unlink(ruta_foto_publicada($f["id"]));
-                    DB::execute("DELETE FROM fotos WHERE id = ?", [$f["id"]]);
-                }
-            }
         } else {
             $estancia_id = DB::insert(
                 "INSERT INTO estancias (persona_id, camara_id, fecha_ini, fecha_fin) VALUES (?, ?, ?, ?)",
@@ -337,6 +340,12 @@ function procesa_foto($ruta, $elemento) {
     // sidecar was produced before the INSERT; consume it once fotos.id + fichero existen.
     ingest_photo_audit((int)$foto_id, $identificador_unico, (string)$local_id, (string)$camara_id);
 
+    // F4: ahora que el audit puede haber rellenado `original_sharpness` y
+    // `quality_label`, se recalcula la portada con la métrica real.
+    if ((int)$estancia_id > 0) {
+        avist_recalcular_portada((int)$estancia_id);
+    }
+
     // P0/WS1: latencia end-to-end (fotograma -> foto publicada en BD). El instante
     // del fotograma viene en el nombre del fichero (fecha_completa_consegs).
     $frame_ts = strtotime((string)($datos["entrada"]["fecha_completa_consegs"] ?? ""));
@@ -348,6 +357,105 @@ function procesa_foto($ruta, $elemento) {
             "e2e_s" => round(microtime(true) - $frame_ts, 3),
         ]);
     }
+}
+
+/**
+ * Ingesta guiada por sidecar (F4). Devuelve true si el sidecar quedó consumido
+ * (aunque la publicación fallara y se reintente), false si no era utilizable
+ * (el llamador debe seguir con la ruta clásica).
+ *
+ * Atomicidad: las filas se crean dentro de una transacción; el JPEG se mueve
+ * antes del commit. Si el rename falla -> rollback (no quedan filas); si el
+ * commit falla -> se devuelve el fichero a su origen y se propaga el error.
+ */
+function procesa_foto_sidecar(
+    array $sidecar,
+    string $ruta,
+    string $elemento,
+    string $local_id,
+    string $camara_id,
+    string $identificador_unico,
+    array $datos
+): bool {
+    $foto_id = null;
+    $tx = false;
+    $dest = "";
+    try {
+        if (!DB::inTransaction()) {
+            DB::beginTransaction();
+            $tx = true;
+        }
+        $avist_id = avist_ingestar($sidecar, $ruta, $local_id, $camara_id, $foto_id);
+        if ($avist_id === null || $foto_id === null) {
+            if ($tx) {
+                DB::rollBack();
+            }
+            return false;
+        }
+
+        asegura_dir_fotos();
+        $dest = ruta_foto_publicada($foto_id);
+        if (!@rename($ruta, $dest)) {
+            if ($tx) {
+                DB::rollBack();
+            }
+            error_log("[clasificadorV2] no se pudo publicar la foto {$foto_id}: {$ruta} -> {$dest}");
+            return true;
+        }
+        @chmod($dest, 0644);
+
+        if ($tx) {
+            try {
+                DB::commit();
+            } catch (Throwable $e) {
+                // El fichero ya está publicado pero sin fila: se devuelve al
+                // origen para que el reintento lo vuelva a intentar completo.
+                @rename($dest, $ruta);
+                if (DB::inTransaction()) {
+                    DB::rollBack();
+                }
+                throw $e;
+            }
+        }
+    } catch (Throwable $e) {
+        if ($tx && DB::inTransaction()) {
+            DB::rollBack();
+        }
+        throw $e;
+    }
+
+    if (!ingest_photo_original((int)$foto_id, $identificador_unico, $local_id, $camara_id)) {
+        error_log("[clasificadorV2] frame original no publicado foto={$foto_id} corr={$identificador_unico}");
+    }
+    ingest_photo_audit((int)$foto_id, $identificador_unico, $local_id, $camara_id);
+
+    $fila = DB::selectOne("SELECT estancia_id FROM fotos WHERE id = ?", [(int)$foto_id]);
+    $estancia_id = $fila ? (int)$fila["estancia_id"] : 0;
+    if ($estancia_id > 0) {
+        // Enlace con el vídeo de movimiento (misma cámara + solape), igual que
+        // la ruta clásica. El vinculador sigue siendo la red de seguridad.
+        $ini = avist_dt($sidecar["ts_ini"] ?? null)
+            ?? (string)($datos["entrada"]["fecha_completa_consegs"] ?? date("Y-m-d H:i:s"));
+        $fin = avist_dt($sidecar["ts_fin"] ?? null) ?? $ini;
+        vinculos_vincular_estancia(
+            ["id" => $estancia_id, "camara_id" => $camara_id,
+             "fecha_ini" => $ini, "fecha_fin" => $fin],
+            (int)CONFIG_VINCULO_MARGEN_SEGS
+        );
+        // Recalcular tras el audit (que rellena sharpness/quality de esta foto).
+        avist_recalcular_portada($estancia_id);
+    }
+
+    $frame_ts = strtotime((string)($datos["entrada"]["fecha_completa_consegs"] ?? ""));
+    if ($frame_ts) {
+        embudo_log_latencia($local_id, "bd", [
+            "cam" => $camara_id,
+            "foto_id" => (int)$foto_id,
+            "frame_ts" => $frame_ts,
+            "e2e_s" => round(microtime(true) - $frame_ts, 3),
+        ]);
+    }
+    return true;
 }
 
 function extrae_datos($file) {
