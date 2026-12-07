@@ -62,7 +62,9 @@ class CrossingConfig:
     area_max: float = 0.9 * 640 * 480     # descarta cambios globales (flash de luz)
     aspect_min: float = 0.2
     aspect_max: float = 5.0
-    min_track_frames: int = 3             # persistencia mínima del objeto (anti-parpadeo)
+    # Con pocos fps reales (1-3), exigir 3 frames pierde pasos rápidos. El lado
+    # estable ya filtra el ruido; 2 frames bastan para una transición válida.
+    min_track_frames: int = 2             # persistencia mínima del objeto (anti-parpadeo)
     track_ttl: int = 20                   # frames sin ver al objeto antes de olvidarlo
     track_ttl_s: float = 3.0              # ...o segundos (con pocos fps, evita tracks fantasma)
     iou_threshold: float = 0.25           # solape para asociar el mismo objeto entre frames
@@ -76,7 +78,7 @@ class CrossingConfig:
     # Asociación entre frames cuando el IoU es bajo (pocos fps / personas rápidas).
     gate_dist_min_px: float = 40.0        # desplazamiento mínimo admitido
     gate_dist_factor: float = 1.5         # × tamaño de la caja del track
-    gate_size_ratio: float = 0.5          # similitud de área mínima entre cajas
+    gate_size_ratio: float = 0.3          # similitud de área mínima entre cajas
     ref_dt: float = 0.125                 # dt de referencia (8 fps)
 
     @classmethod
@@ -244,6 +246,8 @@ class CrossingEngine:
         self.frames = 0
         self.crossings = 0
         self.rejected_outside_segment = 0
+        self.rejected_short_track = 0
+        self.rejected_dedup = 0
         self.by_line: dict[str, int] = {}
         self._last_cross: dict[str, float] = {}
 
@@ -342,9 +346,11 @@ class CrossingEngine:
 
         track.stable[line.line_id] = side
         if track.frames < self.cfg.min_track_frames:
+            self.rejected_short_track += 1
             return
         last = track.last_cross.get(line.line_id, -float("inf"))
         if ts - last < self.cfg.dedup_seconds:
+            self.rejected_dedup += 1
             return
 
         # Compatibilidad con el panel/legacy: dirección 1 = de distancia
@@ -400,6 +406,8 @@ class CrossingEngine:
             "tracks": len(self.tracks),
             "crossings": self.crossings,
             "rejected_outside_segment": self.rejected_outside_segment,
+            "rejected_short_track": self.rejected_short_track,
+            "rejected_dedup": self.rejected_dedup,
             "by_line": dict(self.by_line),
         }
 
