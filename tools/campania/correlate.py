@@ -230,10 +230,13 @@ def correlate_crossings(cam_data: dict, lineas: list[dict],
         return {"camera_id": cam, "lineas": [], "esperados": 0, "guardados": 0}
     # Eventos esperados a partir de las trayectorias de pases usables.
     esperados: list[dict] = []
+    # Un cruce es corporal, no facial: se calcula sobre TODOS los pases con
+    # trayectoria, aunque la cara no sea "utilizable" (SIN_CARA). Si no, se
+    # marcarían como espurios cruces reales de personas de espaldas.
     for p in cam_data.get("pases") or []:
-        if not p.get("usable"):
-            continue
         pts = p.get("points") or []
+        if len(pts) < 2:
+            continue
         for l in propias:
             for ev in crossings_from_points(
                     pts, l, frame_size, canvas=cfg.crossing_canvas,
