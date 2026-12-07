@@ -43,7 +43,7 @@
         </li>
 
         <li>
-            <a href="?page=camaras" class="menu menu--featured menu<?php if(isset($_GET["page"]) and $_GET["page"]=="camaras"){ echo "--active"; } ?>">
+            <a href="?page=camaras" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="camaras"){ echo "--active"; } ?>">
 
                 <div class="menu__icon menu__emoji">📡</div>
 
