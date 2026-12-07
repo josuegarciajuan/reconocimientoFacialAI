@@ -64,7 +64,7 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   a la resolución del fotograma y `point_to_canvas()` devuelve el cruce al
   lienzo. Así `x_cruce`/`y_cruce`, la foto y el segmento dibujado coinciden.
 - **Segmento finito**: el cruce solo cuenta si ocurre entre los extremos
-  dibujados (con `RF_CRUCE_SEGMENT_MARGIN`, por defecto 20 px de lienzo). Ya no
+  dibujados (con `RF_CRUCE_SEGMENT_MARGIN`, por defecto 10 px de lienzo). Ya no
   se acepta la prolongación infinita de la recta.
 - **Histéresis por lado estable**: se fija el lado cuando el objeto supera
   `hysteresis` a cada lado; un cruce exige cambiar de lado estable. El ruido
