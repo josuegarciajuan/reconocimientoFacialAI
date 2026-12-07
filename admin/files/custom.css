@@ -1565,40 +1565,11 @@ input:focus-visible {
   50%      { filter: drop-shadow(0 0 7px rgba(255, 90, 31, 0.7)); }
 }
 
-/* --- Píldora destacada (desktop) ----------------------------
-   Solo background + box-shadow: NO tocar animation/opacity/
-   transform del ancla (la intro de app.css anima esas props). */
-.dark .top-nav > ul li .top-menu--featured {
-  background: linear-gradient(135deg,
-      rgba(255, 90, 31, 0.20) 0%,
-      rgba(224, 60, 0, 0.06) 55%,
-      rgba(201, 162, 39, 0.12) 100%);
-  box-shadow:
-    inset 0 0 0 1px rgba(201, 162, 39, 0.5),  /* hairline oro */
-    0 0 10px -2px rgba(255, 90, 31, 0.55),    /* halo de brasa */
-    0 4px 14px -8px rgba(224, 60, 0, 0.7);    /* sombra de magma */
-}
-
-/* Mantiene el hairline oro cuando además está activo */
-.dark .top-nav > ul li .top-menu--featured.top-menu--active {
-  box-shadow:
-    inset 0 0 0 1px rgba(201, 162, 39, 0.7),
-    0 0 12px -2px rgba(255, 90, 31, 0.7),
-    0 6px 18px -8px rgba(224, 60, 0, 0.6);
-}
-
-/* --- Elemento destacado (drawer móvil) ----------------------- */
-.panel-drawer .menu.menu--featured {
-  background: linear-gradient(135deg,
-      rgba(255, 90, 31, 0.18) 0%,
-      rgba(224, 60, 0, 0.05) 55%,
-      rgba(201, 162, 39, 0.10) 100%);
-  box-shadow: inset 0 0 0 1px rgba(201, 162, 39, 0.45);
-}
-
-/* Hover: el ojo crece ligeramente (solo scale, GPU) */
-.dark .top-nav > ul li .top-menu--featured:hover .sauron-eye--menu,
-.panel-drawer .menu--featured:hover .sauron-eye--menu {
+/* --- Hover: el ojo de Sauron crece ligeramente (solo scale) --
+   El botón Live ya no lleva píldora fija (`--featured`): se resalta
+   solo con el estado activo real y el hover, como el resto del menú. */
+.dark .top-nav > ul li .top-menu:hover .sauron-eye--menu,
+.panel-drawer .menu:hover .sauron-eye--menu {
   scale: 1.14;
   transition: scale 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -1613,8 +1584,8 @@ input:focus-visible {
 }
 
 /* --- Foco visible para teclado ------------------------------- */
-.dark .top-nav > ul li .top-menu--featured:focus-visible,
-.panel-drawer .menu--featured:focus-visible {
+.dark .top-nav > ul li .top-menu:focus-visible,
+.panel-drawer .menu:focus-visible {
   outline: 2px solid var(--mordor-brasa);
   outline-offset: 2px;
 }

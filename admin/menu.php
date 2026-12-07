@@ -25,7 +25,7 @@
         </li>
 
         <li>
-            <a href="?page=camaras" class="top-menu top-menu--featured top-menu<?php if(isset($_GET["page"]) and $_GET["page"]=="camaras"){ echo "--active"; } ?>">
+            <a href="?page=camaras" class="top-menu top-menu<?php if(isset($_GET["page"]) and $_GET["page"]=="camaras"){ echo "--active"; } ?>">
                 <div class="menu__icon">
                     <svg class="sauron-eye sauron-eye--menu" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
                         <defs>

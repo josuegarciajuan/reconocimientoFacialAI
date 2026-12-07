@@ -129,13 +129,13 @@ $rf_tema_color = ($rf_tema === "mordor") ? "#16121a" : "#F5F3EC";
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
         <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Cinzel:wght@500;600;700;800&family=Cinzel+Decorative:wght@700;900&display=swap" rel="stylesheet">
         <link rel="stylesheet" href="./files/app.css">
-        <link rel="stylesheet" href="./files/custom.css?v=7">
+        <link rel="stylesheet" href="./files/custom.css?v=8">
         <link rel="stylesheet" href="./files/sections.css?v=20261207c">
         <?php if (($_GET["page"] ?? "dash") === "dash"): ?>
         <link rel="stylesheet" href="./files/dashboard.css?v=20260819">
         <?php endif; ?>
         <!-- Tema profesional "Iris" (claro). Cargado el último para ganar en cascada. -->
-        <link rel="stylesheet" href="./files/theme-pro.css?v=2">
+        <link rel="stylesheet" href="./files/theme-pro.css?v=3">
         <!-- END: CSS Assets-->
         <script type="text/javascript" src="./includes/jquery.js"></script>
         <script type="text/javascript" src="./includes/ajax.js"></script>
