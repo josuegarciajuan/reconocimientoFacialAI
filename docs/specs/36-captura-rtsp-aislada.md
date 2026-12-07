@@ -151,3 +151,77 @@ sola cámara y `restore --from <ts>` como rollback.
 - `motor/tests/test_stream_health.py`: planos separados y `restart_recommended`.
 - `motor/tests/test_auditoria_stream.py`: inventario sin URLs, diagnóstico,
   sonda, lock y CLI sin filtrar credenciales.
+
+## Resultado medido (2026-12-07, producción `mail`)
+
+Ventana final: 90 s, `RF_STREAM_CAPTURE_BACKEND=hybrid`,
+`RF_STREAM_ISOLATED_CAMERAS=17,19`, `RF_STREAM_DECODER_THREADS=1`.
+
+### Proceso
+
+| Métrica | Antes | Después (piloto) |
+|---|---|---|
+| CPU de `rf-stream` | ~554 % | 274–333 % |
+| Hilos del proceso | 145 | 64 |
+| PSI CPU `avg10` | ~78 % | 66–82 % (máquina compartida) |
+| Reinicios por salud en 2 h | 7 | 0 |
+| `RF_STREAM_CAPTURE_BACKEND` | — | `hybrid` (17,19 en proceso) |
+| Memoria | ~5,0 GB | 5,2 GB + 0,16/0,11 GB por hijo aislado |
+
+### Decodificado vs procesado por cámara (ventana de 60 s)
+
+| Cam | Backend | Decodificado | Procesado | Edad | p95 edad | Reconexiones | Errores atribuidos |
+|---|---|---:|---:|---:|---:|---:|---|
+| 14 | thread | 9,3 | 4,3 | 0,0 s | 0,00 s | 0 | — |
+| 15 | thread | 3,9 | 3,2 | 0,3 s | 0,00 s | 0 | — |
+| 16 | thread | 4,8 | 3,4 | 0,1 s | 0,01 s | 0 | — |
+| 17 | **isolated** | 6,0 | 1,9 | 1,1 s | 1,01 s | 0 | `read_timeout` 2 |
+| 18 | thread | 4,0 | 3,6 | 0,8 s | 0,00 s | 1 | `empty_read` 1 |
+| 19 | **isolated** | 4,0 | 2,4 | 0,3 s | 0,52 s | 0 | `read_timeout` 2 |
+| 20 | thread | 4,1 | 4,0 | 0,0 s | 0,00 s | 0 | — |
+| 21 | thread | 5,3 | 4,6 | 0,0 s | 0,00 s | 0 | — |
+| 22 | thread | 3,4 | 2,3 | 0,3 s | 0,00 s | 0 | — |
+| 23 | thread | 3,2 | 3,1 | 0,1 s | 0,02 s | 0 | — |
+| 24 | thread | 4,6 | 2,9 | 0,5 s | 0,00 s | 0 | — |
+
+Decodificado ≈ 6 fps reales en las cámaras configuradas a 6 fps (antes 3,8 de 25).
+El procesado sigue limitado por CPU (movimiento + cruces + JPEG + inferencia), no
+por la captura: el frame age se mantiene ≤ 1,1 s y el broker queda vacío.
+
+### Errores del decoder (journal, 90 s)
+
+| Familia | Antes (2 h) | Piloto (90 s) | Tasa/h |
+|---|---:|---:|---:|
+| `split_nal` | 7 | 0 | 0 |
+| `Could not find ref` (POC) | 118 | 2 | ~80 |
+| `bad cseq` | 0* | 0 | 0 |
+| `cu_qp` | 31 | 1 | ~40 |
+| `First slice missing` | — | 2 | ~80 |
+| `Duplicate POC` | — | 1 | ~40 |
+
+\* El contador de `cseq` ya era 0 con TCP; la spec 34 medía UDP.
+
+### Causa demostrada por cámara (17 y 19)
+
+La captura aislada permite leer el stderr de cada cámara. En 17 y 19 aparece:
+
+1. `RTP: PT=62: bad cseq …` (secuencia/payload-type anómalos);
+2. `First slice in a frame missing` y `Duplicate POC in a sequence`;
+3. el decoder se queda sin datos → `Stream timeout triggered after ~5039 ms`;
+4. reconexión (handshake RTSP medido: **~5,2 s** hasta abrir, 0,2 s al primer frame).
+
+Es decir: **anomalías RTP/encoder de la propia cámara**, no un fallo del pipeline.
+El runner no puede corregirlas sin tocar la cámara (códec/perfil/GOP/smart codec);
+esa decisión requiere backup previo y un piloto de una sola cámara.
+
+### Cámara 14
+
+La API declara 6 fps, pero el stream anuncia 25 fps y se decodifican 8–12. Está
+consumiendo CPU de forma desproporcionada; queda como primera candidata a revisar
+(códec/perfil) con backup y rollback.
+
+### Rollback aplicado y disponible
+
+- Piloto: quitar `RF_STREAM_CAPTURE_BACKEND`/`RF_STREAM_ISOLATED_CAMERAS` del
+  `.env` (copia previa en `/root/.env-backups/`) y `systemctl restart rf-stream`.
+- Código: commit inverso; `thread` sigue siendo el backend por defecto.
