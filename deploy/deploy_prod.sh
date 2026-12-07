@@ -90,6 +90,13 @@ mkdir -p admin/fotos_camara
 chown www-data:www-data admin/fotos_camara 2>/dev/null || true
 chmod 775 admin/fotos_camara
 
+# Directorio de planos: además de la imagen subida y el croquis, guarda la maqueta
+# 3D (plano3d_<local>.json), su estado de generación y el historial. El proceso web
+# debe poder escribir ahí (subir plano, generar 3D, guardar JSON).
+mkdir -p admin/pages/config/planos/historial
+chgrp www-data admin/pages/config/planos admin/pages/config/planos/historial 2>/dev/null || true
+chmod 775 admin/pages/config/planos admin/pages/config/planos/historial
+
 OLD=$(git rev-parse HEAD)
 echo "[deploy] HEAD antes:  ${OLD:0:7}"
 git fetch --quiet origin main
