@@ -190,7 +190,13 @@ class CameraWorker:
 
         motion_frame = self.resize(frame)
         motion, hay = self.motion.process(motion_frame)
-        jpeg = self.encoder(frame)
+        # El JPEG solo hace falta para el búfer: evidencia de eventos (clips) y
+        # fotogramas de candidatos a inferencia. Sin movimiento y sin evento
+        # abierto no aporta nada y codificar 1080p/4MP cuesta ~50-120 ms por
+        # frame: a 10 fps x 11 cámaras saturaba la CPU y hundía el ritmo real
+        # (medido 2026-12-07: 0,3-1 frames/s procesados). Con evento abierto o
+        # movimiento se codifica siempre, así que no se pierde evidencia.
+        jpeg = self.encoder(frame) if (hay or self.event_open) else b""
         self.buffer.push(
             self.frame_idx,
             ts,
