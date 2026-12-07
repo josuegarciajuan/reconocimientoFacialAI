@@ -80,7 +80,10 @@ Orden del menú (escritorio, móvil y Anillo):
 - **Presencias** (server-side): primera y última detección, persona + código
   interno, cámara, hasta dos miniaturas, calidad de la evidencia, vídeo,
   duración y acciones. Si la estancia sigue abierta, la última columna muestra
-  **Abierta** y la duración “en curso”. En móvil las filas se convierten en
+  **Abierta** y la duración “en curso”. **Una estancia solo está abierta si
+  `fecha_fin` es NULL/vacía o fecha cero** (`estancia_abierta()` en
+  `libs/fechas.php`): una detección única se guarda con `fecha_ini = fecha_fin`
+  y se muestra como cerrada (1 s), no como “en curso”. En móvil las filas se convierten en
   tarjetas con etiqueta de columna (`rf-cards-mobile`).
 - **Ficha de persona**: cabecera compacta (`.rf-persona-hero`) con métricas
   (presencias, cámaras, vídeos, cruces), cámara de origen por foto, auditoría y
