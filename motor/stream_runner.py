@@ -858,6 +858,8 @@ class StreamRunner:
                 "last_error": getattr(rt.worker, "last_error", ""),
                 "capture_dropped": int(getattr(rt.worker, "capture_dropped", 0)),
                 "capture_lag_s": float(getattr(rt.worker, "capture_lag_s", 0.0)),
+                "processed_fps_15s": rt.worker.processed_fps(15.0),
+                "processed_fps_60s": rt.worker.processed_fps(60.0),
                 "capture": dict(getattr(rt.worker, "capture_stats", {}) or {}),
             })
         spool_stats = self.spool.stats()

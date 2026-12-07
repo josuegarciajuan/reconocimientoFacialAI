@@ -9,6 +9,7 @@ importan de forma perezosa, de modo que la lógica sea testeable sin cámara.
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
 import re
 import time
@@ -168,6 +169,10 @@ class CameraWorker:
 
         self.frame_idx = 0
         self.frames = 0
+        # Muestras (monotónico, frames) para el FPS PROCESADO por ventana. Las
+        # tasas decodificadas las da el capturador; éstas miden lo que el
+        # worker llegó a procesar (movimiento/cruces/selector).
+        self._proc_samples: collections.deque[tuple[float, int]] = collections.deque()
         self.events = 0
         self.last_motion_ts = 0.0
         self.event_open = False
@@ -198,6 +203,10 @@ class CameraWorker:
         ts = self.clock() if ts is None else float(ts)
         self.frames += 1
         self.last_frame_ts = ts
+        ahora = time.monotonic()
+        self._proc_samples.append((ahora, self.frames))
+        while len(self._proc_samples) > 2 and self._proc_samples[0][0] < ahora - 120.0:
+            self._proc_samples.popleft()
 
         motion_frame = self.resize(frame)
         motion, hay = self.motion.process(motion_frame)
@@ -288,6 +297,23 @@ class CameraWorker:
 
         self.frame_idx += 1
         return emitted
+
+    def processed_fps(self, window_s: float = 60.0) -> float | None:
+        """Frames procesados por segundo en la ventana (incluye cola ociosa)."""
+        if len(self._proc_samples) < 2:
+            return None
+        ahora = time.monotonic()
+        inicio = ahora - max(1.0, float(window_s))
+        base = self._proc_samples[0]
+        for muestra in self._proc_samples:
+            if muestra[0] <= inicio:
+                base = muestra
+            else:
+                break
+        dt = ahora - base[0]
+        if dt <= 0:
+            return None
+        return round((self.frames - base[1]) / dt, 2)
 
     def _detect_crossings(self, motion_frame, frame, ts: float) -> list:
         """Ejecuta el tracker de cruces sobre el fotograma reducido.
