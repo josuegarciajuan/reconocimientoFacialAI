@@ -122,9 +122,26 @@ def rsync_args(p: dict, src: str, dst: str, *, rsh: str | None = None) -> list[s
 
 
 def pull_once(cfg: CampaniaConfig, *, db: bool = True) -> dict:
-    """Un ciclo de traída. Devuelve un dict con lo que ha pasado."""
+    """Un ciclo de traída. Devuelve un dict con lo que ha pasado.
+
+    Serializa con `flock`: el timer y una ejecución manual no pueden correr a la
+    vez (dos rsync con --remove-source-files se pelearían por los mismos ficheros
+    y devolverían rc 24 "file has vanished").
+    """
     data = ring_dir(cfg)
     os.makedirs(data, exist_ok=True)
+    lock_path = os.path.join(cfg.data_dir, "pull.lock")
+    try:
+        import fcntl
+        lock = open(lock_path, "a+")
+    except OSError:
+        lock = None
+    if lock is not None:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            return {"ok": True, "skipped": "locked"}
     p = _prod_params(cfg.root)
     if not p["host"]:
         return {"ok": False, "error": "RF_PROD_HOST no configurado"}
@@ -155,8 +172,15 @@ def pull_once(cfg: CampaniaConfig, *, db: bool = True) -> dict:
     except (subprocess.SubprocessError, OSError):
         pass
 
+    if lock is not None:
+        try:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+        except OSError:
+            pass
     out = {
-        "ok": r.returncode == 0,
+        "ok": r.returncode in (0, 24),
         "rc": r.returncode,
         "pruned_segments": len(borrados) // 2,
         "free_gb": round(free_gb(data), 1),

@@ -175,7 +175,8 @@ def evidencia_intervals(cam: str, avistamientos: list[dict],
 
 
 def correlate_pases(cam_data: dict, avistamientos: list[dict],
-                    cfg: CampaniaConfig, estancias: list[dict] | None = None) -> dict:
+                    cfg: CampaniaConfig, estancias: list[dict] | None = None,
+                    eval_cutoff: float | None = None) -> dict:
     cam = str(cam_data.get("camera_id") or "")
     avis = evidencia_intervals(cam, avistamientos or [], estancias or [])
     coverage = cam_data.get("coverage") or []
@@ -209,6 +210,10 @@ def correlate_pases(cam_data: dict, avistamientos: list[dict],
             fila["status"] = "PASS"
         elif not _in_coverage((ini + fin) / 2.0, coverage):
             fila["status"] = "NO_EVALUABLE"
+        elif eval_cutoff is not None and fin > eval_cutoff:
+            # La ingesta del clasificador va por detrás del snapshot de BD:
+            # todavía no se puede afirmar que el pase se haya perdido.
+            fila["status"] = "PENDIENTE"
         else:
             fila["status"] = "FAIL"
         filas.append(fila)
@@ -314,13 +319,17 @@ def evaluate(cfg: CampaniaConfig) -> dict:
     cruces = db.get("cruces") or []
     lineas = db.get("lineas") or []
 
+    snapshot_ts = float(db.get("generated_at") or 0.0)
+    eval_cutoff = (snapshot_ts - float(cfg.eval_delay_s)) if snapshot_ts else None
     informe = {"ok": True, "generated_at": time.time(),
+               "snapshot_ts": snapshot_ts, "eval_cutoff": eval_cutoff,
                "commit": _git_commit(cfg.root), "cameras": {}}
     for cam, cam_data in (pases_doc.get("cameras") or {}).items():
         cam_data = dict(cam_data)
         cam_data.setdefault("camera_id", cam)
         pases = correlate_pases(cam_data, avistamientos, cfg,
-                                estancias=db.get("estancias") or [])
+                                estancias=db.get("estancias") or [],
+                                eval_cutoff=eval_cutoff)
         cross = correlate_crossings(cam_data, lineas, cruces, cfg)
         pasables = [p for p in pases["pases"] if p["status"] != "SIN_CARA"]
         agg = {
@@ -329,6 +338,7 @@ def evaluate(cfg: CampaniaConfig) -> dict:
             "pass": sum(1 for p in pasables if p["status"] == "PASS"),
             "fail": sum(1 for p in pasables if p["status"] == "FAIL"),
             "no_evaluable": sum(1 for p in pasables if p["status"] == "NO_EVALUABLE"),
+            "pendiente": sum(1 for p in pasables if p["status"] == "PENDIENTE"),
             "sin_cara": sum(1 for p in pases["pases"] if p["status"] == "SIN_CARA"),
         }
         agg["recall"] = (round(agg["pass"] / agg["pases_exigibles"], 4)
@@ -340,7 +350,7 @@ def evaluate(cfg: CampaniaConfig) -> dict:
         }
 
     tot = {"pases_exigibles": 0, "pass": 0, "fail": 0,
-           "no_evaluable": 0, "sin_cara": 0}
+           "no_evaluable": 0, "pendiente": 0, "sin_cara": 0}
     for c in informe["cameras"].values():
         for k in tot:
             tot[k] += int(c["recall"].get(k) or 0)
@@ -352,7 +362,8 @@ def evaluate(cfg: CampaniaConfig) -> dict:
                                  for c in informe["cameras"].values())
     informe["total"] = tot
     informe["gates"] = {
-        "recall_100": (tot["fail"] == 0 and tot["pases_exigibles"] > 0),
+        "recall_100": (tot["fail"] == 0 and tot["pendiente"] == 0
+                       and tot["pases_exigibles"] > 0),
         "sin_cruces_perdidos": tot["cruces_perdidos"] == 0,
         "sin_cruces_espurios": tot["cruces_espurios"] == 0,
     }
