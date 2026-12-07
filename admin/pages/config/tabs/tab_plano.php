@@ -241,7 +241,8 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                   placeholder="Arriba a la izquierda, 2 salas: SA Archivo, SC Cocina. Los rectángulos con un punto negro son mesas con su silla…"><?= htmlspecialchars($p3d_texto); ?></textarea>
 
         <label class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 mt-2 cursor-pointer">
-            <input type="checkbox" id="plano3dSnapshots" checked> Leer también lo que ve cada cámara (más lento)
+            <input type="checkbox" id="plano3dSnapshots"> Leer también lo que ve cada cámara
+            <span class="text-xs text-gray-500 dark:text-gray-600">(más lento: varios minutos por cámara)</span>
         </label>
 
         <div class="mt-4 flex flex-wrap gap-2 items-center">
