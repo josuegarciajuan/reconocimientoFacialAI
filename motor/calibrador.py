@@ -498,11 +498,8 @@ def main() -> int:
         detector = MotionDetector(cfg_mov)
 
         # Cruces (ritual D) con los parámetros actuales (RF_CRUCE_*).
-        from dataclasses import replace as _replace  # noqa: PLC0415
-
         from motor.cruces import (CANVAS_HEIGHT, CANVAS_WIDTH,  # noqa: E402
-                                  CrossingConfig, CrossingEngine,
-                                  point_to_canvas, scale_line_to_frame)
+                                  CrossingConfig, CrossingEngine)
         cruce_cfg = CrossingConfig.from_env(ruta)
         lineas = _cargar_lineas(ruta, args.camara_id) if args.ritual == "D" else []
         cruce_engine = None
@@ -563,19 +560,16 @@ def main() -> int:
             if args.ritual == "D":
                 fh, fw = frame.shape[:2]
                 if cruce_engine is None and lineas:
-                    escala_m = ((fw / CANVAS_WIDTH) + (fh / CANVAS_HEIGHT)) / 2.0
-                    cfg_frame = _replace(
-                        cruce_cfg,
-                        segment_margin_px=cruce_cfg.segment_margin_px * escala_m)
                     cruce_engine = CrossingEngine(
-                        [scale_line_to_frame(l, fw, fh) for l in lineas], cfg_frame)
+                        lineas, cruce_cfg,
+                        coord_scale=(fw / CANVAS_WIDTH, fh / CANVAS_HEIGHT))
                 if cruce_engine is not None:
                     ts = (time.time() - t0)
                     for ev in cruce_engine.process(frame, ts):
-                        cx, cy = point_to_canvas(ev.x, ev.y, fw, fh)
                         cruces_detectados.append({
                             "linea": ev.line_id, "direccion": ev.direction,
-                            "x": round(cx), "y": round(cy), "t": round(ev.timestamp, 1),
+                            "x": round(ev.x), "y": round(ev.y),
+                            "t": round(ev.timestamp, 1),
                         })
 
             # ---- Caras (rituales A, B, F) ----

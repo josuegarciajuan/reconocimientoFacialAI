@@ -28,7 +28,6 @@ import random
 import subprocess
 import sys
 import time
-from dataclasses import replace
 from datetime import datetime, timedelta
 
 import cv2
@@ -41,7 +40,7 @@ from motor.core.model import analyze                       # noqa: E402
 from motor.core.quality import face_sharpness              # noqa: E402
 from motor.cruces import (CANVAS_HEIGHT, CANVAS_WIDTH, CrossingConfig,  # noqa: E402
                           CrossingEngine, Line, PersonDetector, bbox_iou,
-                          bbox_overlap, point_to_canvas)
+                          bbox_overlap)
 
 ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
@@ -383,21 +382,14 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_ini or 0))
         except Exception:  # noqa: BLE001
             pass
-    sx_linea = (frame_w / CANVAS_WIDTH) if CANVAS_WIDTH else 1.0
-    sy_linea = (frame_h / CANVAS_HEIGHT) if CANVAS_HEIGHT else 1.0
+    # El motor evalúa la geometría en el lienzo canónico; solo el vídeo se
+    # escala al espacio del panel para medir distancias y proyecciones.
     cruce_cfg = CrossingConfig.from_env(ruta)
-    # El margen del segmento se define en px del lienzo: se escala al vídeo.
-    cruce_cfg = replace(
-        cruce_cfg,
-        segment_margin_px=cruce_cfg.segment_margin_px * ((sx_linea + sy_linea) / 2.0),
-    )
-    lineas_frame = [
-        Line(l.x1 * sx_linea, l.y1 * sy_linea, l.x2 * sx_linea, l.y2 * sy_linea,
-             line_id=l.line_id)
-        for l in lineas
-    ]
+    coord_scale = ((frame_w / CANVAS_WIDTH) if CANVAS_WIDTH else 1.0,
+                   (frame_h / CANVAS_HEIGHT) if CANVAS_HEIGHT else 1.0)
     lineas_por_id = {str(l.line_id): l for l in lineas}
-    cruce_engine = CrossingEngine(lineas_frame, cruce_cfg) if lineas_frame else None
+    cruce_engine = (CrossingEngine(lineas, cruce_cfg, coord_scale=coord_scale)
+                    if lineas else None)
     persona_det = PersonDetector(cruce_cfg)
 
     # Gate de caras (opt-in): si el clip no tiene ninguna cara, se evita la inferencia.
@@ -434,8 +426,7 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
         # cruces de línea (un motor común para todas las líneas de la cámara)
         if cruce_engine is not None:
             for ev in cruce_engine.process(frame, ts):
-                # El evento sale en px del vídeo; BD y panel usan el lienzo.
-                ev.x, ev.y = point_to_canvas(ev.x, ev.y, frame_w, frame_h)
+                # El evento ya sale en coordenadas del lienzo (BD y panel).
                 linea = lineas_por_id.get(str(ev.line_id),
                                           Line(0, 0, 0, 0, line_id=ev.line_id))
                 guardar_cruce(ruta, ev, linea, fecha_base, efectos=efectos, eventos=eventos)

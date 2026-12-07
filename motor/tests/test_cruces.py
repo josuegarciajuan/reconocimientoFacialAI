@@ -5,6 +5,7 @@ import numpy as np
 from motor.cruces import (
     CrossingConfig,
     CrossingDetector,
+    CrossingEngine,
     Line,
     point_to_canvas,
     scale_line_to_frame,
@@ -113,6 +114,30 @@ def test_fast_object_without_iou_is_still_tracked():
     for i, x in enumerate((100, 140, 300, 500)):
         events.extend(det.process(_frame(x), i * 0.5))
     assert len(events) == 1
+
+
+def test_anisotropic_scaling_keeps_segment_in_canvas_space():
+    # Línea corta en el lienzo (y 250..350); el objeto cruza la recta a la
+    # altura y=500 del lienzo, fuera del segmento. Con el vídeo 1920×1080 el
+    # escalado por eje (2.56, 1.92) no debe "meter" el punto en el segmento.
+    line = Line(300, 250, 300, 350, "L1")
+    cfg = CrossingConfig()
+    engine = CrossingEngine([line], cfg, coord_scale=(2.56, 1.92))
+
+    def frame(x, y_frame=960):
+        f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        cv2.rectangle(f, (x, y_frame), (x + 60, y_frame + 60), (255, 255, 255), -1)
+        return f
+
+    for _ in range(20):
+        engine.process(np.zeros((1080, 1920, 3), np.uint8), 0.0)
+    events = []
+    ts = 0.0
+    for x in range(600, 1000, 40):
+        events.extend(engine.process(frame(x), ts))
+        ts += 0.1
+    assert events == []
+    assert engine.rejected_outside_segment >= 1
 
 
 def test_canvas_frame_roundtrip():

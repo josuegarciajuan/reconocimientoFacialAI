@@ -64,6 +64,7 @@ class CrossingConfig:
     aspect_max: float = 5.0
     min_track_frames: int = 3             # persistencia mínima del objeto (anti-parpadeo)
     track_ttl: int = 20                   # frames sin ver al objeto antes de olvidarlo
+    track_ttl_s: float = 3.0              # ...o segundos (con pocos fps, evita tracks fantasma)
     iou_threshold: float = 0.25           # solape para asociar el mismo objeto entre frames
     hysteresis: float = 10.0              # px a cada lado para fijar el lado ESTABLE
     dedup_seconds: float = 0.0            # 0 = permitir varios cruces simultáneos
@@ -221,9 +222,17 @@ class CrossingEngine:
     (antes había un MOG2 por línea).
     """
 
-    def __init__(self, lines: list[Line], cfg: CrossingConfig | None = None):
+    def __init__(self, lines: list[Line], cfg: CrossingConfig | None = None,
+                 coord_scale: tuple[float, float] = (1.0, 1.0)):
+        # `coord_scale` = (sx, sy) del fotograma al lienzo del panel. Las LÍNEAS
+        # se reciben ya en coordenadas del lienzo y la geometría (distancias,
+        # proyección, histéresis) se evalúa SIEMPRE en ese espacio. El panel
+        # estira la imagen a 750×562 (no es un escalado uniforme), así que
+        # evaluar en píxeles del vídeo deformaría ángulos y proyecciones.
         self.lines = list(lines)
         self.cfg = cfg or CrossingConfig()
+        self.coord_scale = (float(coord_scale[0]) or 1.0,
+                            float(coord_scale[1]) or 1.0)
         self.fgbg = cv2.createBackgroundSubtractorMOG2(
             history=self.cfg.history,
             varThreshold=self.cfg.var_threshold,
@@ -305,7 +314,9 @@ class CrossingEngine:
 
     def _eval_line(self, track: _Track, line: Line, frame, ts: float,
                    events: list[CrossingEvent]) -> None:
-        dist = signed_distance(line, track.centroid)
+        sx, sy = self.coord_scale
+        punto = (track.centroid[0] / sx, track.centroid[1] / sy)
+        dist = signed_distance(line, punto)
         if dist >= self.cfg.hysteresis:
             side = 1
         elif dist <= -self.cfg.hysteresis:
@@ -321,7 +332,7 @@ class CrossingEngine:
             return
 
         # Cambio de lado estable: comprobar el segmento dibujado.
-        t = project_param(line, track.centroid)
+        t = project_param(line, punto)
         length = math.hypot(line.x2 - line.x1, line.y2 - line.y1) or 1.0
         margen = self.cfg.segment_margin_px / length
         if not (-margen <= t <= 1.0 + margen):
@@ -342,7 +353,7 @@ class CrossingEngine:
         events.append(CrossingEvent(
             line_id=line.line_id,
             direction=direction,
-            x=track.centroid[0], y=track.centroid[1],
+            x=punto[0], y=punto[1],
             timestamp=ts, frame=frame.copy(),
         ))
         self.crossings += 1
@@ -376,7 +387,11 @@ class CrossingEngine:
                 self.tracks.append(_Track(self._next_id, bb, centroid, ts))
                 self._next_id += 1
 
-        self.tracks = [t for t in self.tracks if t.stale <= self.cfg.track_ttl]
+        self.tracks = [
+            t for t in self.tracks
+            if t.stale <= self.cfg.track_ttl
+            and (ts - t.last_ts) <= max(0.0, self.cfg.track_ttl_s)
+        ]
         return events
 
     def stats(self) -> dict:
