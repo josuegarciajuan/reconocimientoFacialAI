@@ -658,7 +658,9 @@ class InferenceWorker:
 
     @staticmethod
     def _summary(samples) -> dict:
-        vals = sorted(float(v) for v in samples)
+        # Copia antes de iterar: los hilos de inferencia añaden muestras al
+        # mismo deque mientras el hilo de estado lo resume (deque mutado).
+        vals = sorted(float(v) for v in list(samples))
         if not vals:
             return {"n": 0, "p50": 0.0, "p95": 0.0, "max": 0.0, "avg": 0.0}
 
