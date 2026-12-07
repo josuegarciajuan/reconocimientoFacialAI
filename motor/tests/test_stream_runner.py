@@ -101,6 +101,24 @@ def test_status_includes_health(tmp_path):
     st = runner.status()
     assert st["health"]["state"] in ("ok", "degraded", "critical")
     assert isinstance(st["health"]["reasons"], list)
+    assert "restart_required" in st["health"]
+
+
+def test_status_exposes_stop_reason(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    assert runner.status()["lifecycle"]["stop_reason"] is None
+    runner.stop_reason = "health: todas las cámaras sin frames"
+    assert "cámaras" in runner.status()["lifecycle"]["stop_reason"]
+
+
+def test_broker_bounds_are_configurable(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path),
+                          broker_max_items=12, broker_max_per_camera=1,
+                          max_frame_age_s=17.0)
+    st = runner.status()["broker"]
+    assert st["max_items"] == 12
+    assert st["max_per_camera"] == 1
+    assert st["max_frame_age_s"] == 17.0
 
 
 def test_shadow_has_no_clip_writer(tmp_path):

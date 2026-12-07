@@ -1068,11 +1068,17 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
 
+    # Último estado bueno: al parar NO se recalcula la salud con los hilos ya
+    # terminados (eso pintaba un `critical: sin workers` falso que podía hacer
+    # que un vigilante externo reiniciara en bucle).
+    last: dict = {}
+
     def _status_loop():
         while not stop.is_set():
             try:
                 st = runner.status()
                 write_status(args.status_file, st)
+                last["st"] = st
                 # Solo se detiene ante un fallo REAL (`restart_required`). La
                 # saturación recuperable queda como `degraded`: el backpressure
                 # ya descarta trabajo obsoleto y reiniciar no arregla nada.
@@ -1094,7 +1100,16 @@ def main(argv: list[str] | None = None) -> int:
     if not runner.stop_reason and args.minutes:
         runner.stop_reason = "deadline"
     stop.set()
-    write_status(args.status_file, runner.status())
+    # Estado final: se conserva el último bueno (saturación/fallo reales) y solo
+    # se anota la causa de la parada. Recalcular aquí con los hilos ya cerrados
+    # marcaría "sin workers" siempre.
+    final = dict(last.get("st") or runner.status())
+    final["lifecycle"] = {"stop_reason": runner.stop_reason or None,
+                          "stopping": True}
+    final["ts"] = time.time()
+    write_status(args.status_file, final)
+    print(f"[stream] parada: {runner.stop_reason or 'sin motivo registrado'}",
+          file=sys.stderr)
     return 0
 
 
