@@ -587,7 +587,10 @@ function plano3d_lanzar(int $local_id, string $texto, bool $sin_snapshots = fals
     if ($sin_snapshots) {
         $cmd .= " --sin-snapshots";
     }
-    $cmd .= " >> " . escapeshellarg($log) . " 2>&1 & echo $!";
+    // setsid + nohup: el proceso sobrevive al cierre de la petición web
+    // (el pipeline puede tardar muchos minutos en un servidor cargado).
+    $cmd = "setsid nohup " . $cmd . " >> " . escapeshellarg($log)
+         . " 2>&1 < /dev/null & echo $!";
 
     $pid = (int)shell_exec($cmd);
     $st = plano3d_estado_leer($local_id);
