@@ -24,6 +24,14 @@ $local_id_js = (int)($_SESSION["local_id"] ?? 0);
 $plano_activo_url = plano_url($local_id_js);
 $plano_dibujo_url = plano_dibujo_url($local_id_js);
 
+/* Cache-buster por mtime: al sustituir un plano el navegador no debe seguir
+   mostrando la imagen vieja. */
+$plano_activo_v = 0;
+if ($plano_activo_url !== "") {
+    $plano_abs = plano_dir() . basename($plano_activo_url);
+    if (is_file($plano_abs)) { $plano_activo_v = (int)filemtime($plano_abs); }
+}
+
 /* Normalizador latin1→UTF-8 para json_encode (la BD es latin1). */
 $rf_utf8 = function ($v) {
     $v = (string)$v;
@@ -100,6 +108,7 @@ $plano_completo = plano_completo($local_id_js);
 <script>
 
 var PLANO_ACTIVO_URL = <?= json_encode($plano_activo_url ?? ""); ?>;
+var PLANO_ACTIVO_V = <?= (int)$plano_activo_v; ?>;
 var PLANO_DIBUJO_URL = <?= json_encode($plano_dibujo_url ?? ""); ?>;
 var LOCAL_ID = <?= $local_id_js; ?>;
 var FORGE_TAB = <?= json_encode($tab); ?>;
@@ -172,6 +181,7 @@ var Yunque = {
     senderoDrag: null,        // arrastre de punto intermedio de sendero: {sid, pi}
     modoSenderos: false,
     estilo: "recto",
+    aviso: "",
 };
 
 /* Dibuja el plano base + cámaras + líneas + nodos + senderos en cache. */
@@ -295,12 +305,33 @@ function YunqueDibujar() {
     }
     YunquePintarBase(bctx);
     YunqueRender();
+    if (Yunque.aviso) { YunquePintarAviso(ctx, Yunque.aviso); }
+}
+
+/* Aviso visible sobre el lienzo (plano ausente o ilegible). */
+function YunqueAvisoPlano(texto) {
+    Yunque.aviso = texto || "";
+    if (Yunque.ctx && Yunque.canvas) { YunqueRender(); YunquePintarAviso(Yunque.ctx, Yunque.aviso); }
+}
+
+function YunquePintarAviso(ctx, texto) {
+    if (!texto) return;
+    var W = Yunque.canvas.width, H = Yunque.canvas.height;
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.fillRect(0, 0, W, 74);
+    ctx.fillStyle = "#ffd07a";
+    ctx.font = "18px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(texto, W / 2, 44);
+    ctx.restore();
 }
 
 function YunqueRender() {
     var ctx = Yunque.ctx;
     ctx.clearRect(0, 0, Yunque.canvas.width, Yunque.canvas.height);
     if (Yunque.baseCache) ctx.drawImage(Yunque.baseCache, 0, 0);
+    if (Yunque.aviso) YunquePintarAviso(ctx, Yunque.aviso);
 
     // resaltado de nodo seleccionado (senderos)
     if (Yunque.nodoSel1) {
@@ -336,7 +367,7 @@ function YunqueRenderSidebar() {
         var c = FORGE_CAMS[i];
         if (c.colocada) continue;
         html.push('<div class="yunque-cam-fuera" draggable="true" data-cam-id="' + c.id + '">'
-            + '<img src="fotos_camara/' + c.id + '.png" onerror="this.onerror=null;this.style.opacity=0.2" alt="">'
+            + '<img src="fotos_camara/' + c.id + '.jpg" onerror="this.onerror=null;this.style.opacity=0.2" alt="">'
             + '<span>' + ForgeEsc(c.desc) + '</span></div>');
     }
     cont.innerHTML = html.length ? html.join("") : '<p class="text-xs text-gray-500 dark:text-gray-600">Todas las cámaras están en el plano.</p>';
@@ -741,19 +772,26 @@ function TrazadorCargarFoto(camId, lineaEditId) {
     ajax.send(null);
 
     var ctx = Trazador.ctx, W = Trazador.canvas.width, H = Trazador.canvas.height;
+    var hint = document.getElementById("lineaHint");
+    if (hint) hint.textContent = "Cargando imagen de la cámara… (dos clics por línea: inicio y fin)";
     var tries = 0;
     var img = new Image();
     (function intenta() {
         img.onload = function () {
             ctx.clearRect(0, 0, W, H);
             ctx.drawImage(img, 0, 0, W, H);
+            if (hint) hint.textContent = "Dos clics por línea: primer clic = inicio, segundo clic = fin. Escribe el nombre de cada línea en su recuadro.";
             TrazadorCargarLineas(camId, lineaEditId);
         };
         img.onerror = function () {
-            if (++tries < 12) setTimeout(intenta, 1500);
-            else { ctx.fillStyle = "#16121a"; ctx.fillRect(0, 0, W, H); }
+            if (++tries < 12) { setTimeout(intenta, 1500); return; }
+            ctx.fillStyle = "#16121a"; ctx.fillRect(0, 0, W, H);
+            ctx.fillStyle = "#c9a227"; ctx.font = "16px sans-serif";
+            ctx.fillText("Sin imagen de la cámara.", 20, 40);
+            ctx.fillText("Enciéndela en Configuración y reintenta.", 20, 66);
+            if (hint) hint.textContent = "No se pudo cargar la imagen de la cámara. Revisa que esté encendida.";
         };
-        img.src = "fotos_camara/" + camId + ".png?t=" + Math.floor(Date.now() / 1000);
+        img.src = "fotos_camara/" + camId + ".jpg?t=" + Math.floor(Date.now() / 1000);
     })();
 }
 
@@ -1299,14 +1337,15 @@ document.addEventListener("DOMContentLoaded", function () {
             Yunque.canvas.addEventListener("mouseup", YunqueOnMouseUp);
             Yunque.canvas.addEventListener("mouseleave", YunqueOnMouseUp);
 
-            // cargar plano activo
+            // cargar plano activo (con cache-buster por mtime)
             if (PLANO_ACTIVO_URL) {
                 Yunque.planoImg = new Image();
                 Yunque.planoImg.onload = function () { YunqueDibujar(); };
-                Yunque.planoImg.onerror = function () { YunqueDibujar(); };
-                Yunque.planoImg.src = PLANO_ACTIVO_URL;
+                Yunque.planoImg.onerror = function () { YunqueDibujar(); YunqueAvisoPlano("No se pudo cargar la imagen del plano. Revisa que el archivo exista y tenga permisos."); };
+                Yunque.planoImg.src = PLANO_ACTIVO_URL + (PLANO_ACTIVO_V ? ("?v=" + PLANO_ACTIVO_V) : "");
             } else {
                 YunqueDibujar();
+                YunqueAvisoPlano("Este local no tiene plano. Sube una imagen o dibuja un croquis desde la columna izquierda.");
             }
             YunqueRenderSidebar();
             YunqueRenderEstado();

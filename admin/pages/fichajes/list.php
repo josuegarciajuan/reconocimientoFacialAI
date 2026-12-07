@@ -10,6 +10,7 @@
 require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/fechas.php";
 require_once __DIR__ . "/../../../libs/fotos.php";
+require_once __DIR__ . "/../../../libs/face_thumb.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
 
 $local_id = (int)$_SESSION["local_id"];
@@ -35,7 +36,7 @@ $trabajadores = DB::select(
     <div class="filter-bar mt-4 sm:mt-0">
         <div class="filter-item">
             <label for="persona_id">Trabajador</label>
-            <select class="input border" id="persona_id">
+            <select class="input border" id="persona_id" data-advance="1">
                 <option value="-" <?php if (!$persona_filtro) { echo "selected='selected'"; } ?>>Todos</option>
                 <?php foreach ($trabajadores as $t): ?>
                     <option value="<?= $t["id"]; ?>" <?php if ($persona_filtro === (int)$t["id"]) { echo "selected='selected'"; } ?>><?= htmlspecialchars(persona_label($t["nombre"], $t["cod_interno"])); ?></option>
@@ -44,11 +45,11 @@ $trabajadores = DB::select(
         </div>
         <div class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="desde" value="<?= $desde; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="desde" data-advance="1" value="<?= $desde; ?>">
         </div>
         <div class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" value="<?= $hasta; ?>">
+            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" data-advance="1" value="<?= $hasta; ?>">
         </div>
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscar()">Buscar</button>
     </div>
@@ -104,9 +105,6 @@ $trabajadores = DB::select(
         foreach ($rows as $r) {
             $nombre = persona_label($r["nombre"], $r["cod_interno"]);
 
-            $foto_entrada = $r["entrada_estancia_id"] ? foto_estancia_url((int)$r["entrada_estancia_id"]) : "";
-            $foto_salida  = $r["salida_estancia_id"] ? foto_estancia_url((int)$r["salida_estancia_id"], true) : "";
-
             $entrada_fmt = $r["entrada_hora"] ? date("d/m/Y H:i", strtotime($r["entrada_hora"])) : "—";
             $salida_fmt  = $r["salida_hora"] ? date("d/m/Y H:i", strtotime($r["salida_hora"])) : "—";
 
@@ -126,20 +124,14 @@ $trabajadores = DB::select(
                 <td class="text-center border-b"><?= htmlspecialchars($entrada_fmt); ?></td>
                 <td class="text-center border-b"><?= (int)$r["entrada_camara_id"] > 0 ? camara_link((int)$r["entrada_camara_id"], $r["cam_entrada"] ?? "—") : "—"; ?></td>
                 <td class="text-center border-b">
-                    <?php if ($foto_entrada !== ""): ?>
-                    <img alt="Foto de entrada de <?= htmlspecialchars($nombre); ?>" onclick="verFoto('<?= $js_quote($foto_entrada); ?>','Entrada · <?= $js_quote($nombre); ?>')" onerror="this.style.display='none'" class="img-thumb cursor-pointer" src="<?= htmlspecialchars($foto_entrada); ?>">
-                    <?php else: ?>
-                    <span class="text-gray-500 dark:text-gray-500">—</span>
-                    <?php endif; ?>
+                    <?php $fid_e = $r["entrada_estancia_id"] ? foto_estancia_primera_id((int)$r["entrada_estancia_id"]) : 0; ?>
+                    <?php echo $fid_e > 0 ? '<span class="inline-block">' . rf_face_thumb($fid_e, "Entrada", "Foto de entrada de " . $nombre, "rf-face-thumb--xs") . '</span>' : '<span class="text-gray-500 dark:text-gray-500">—</span>'; ?>
                 </td>
                 <td class="text-center border-b"><?= htmlspecialchars($salida_fmt); ?></td>
                 <td class="text-center border-b"><?= (int)$r["salida_camara_id"] > 0 ? camara_link((int)$r["salida_camara_id"], $r["cam_salida"] ?? "—") : "—"; ?></td>
                 <td class="text-center border-b">
-                    <?php if ($foto_salida !== ""): ?>
-                    <img alt="Foto de salida de <?= htmlspecialchars($nombre); ?>" onclick="verFoto('<?= $js_quote($foto_salida); ?>','Salida · <?= $js_quote($nombre); ?>')" onerror="this.style.display='none'" class="img-thumb cursor-pointer" src="<?= htmlspecialchars($foto_salida); ?>">
-                    <?php else: ?>
-                    <span class="text-gray-500 dark:text-gray-500">—</span>
-                    <?php endif; ?>
+                    <?php $fid_s = $r["salida_estancia_id"] ? foto_estancia_primera_id((int)$r["salida_estancia_id"], true) : 0; ?>
+                    <?php echo $fid_s > 0 ? '<span class="inline-block">' . rf_face_thumb($fid_s, "Salida", "Foto de salida de " . $nombre, "rf-face-thumb--xs") . '</span>' : '<span class="text-gray-500 dark:text-gray-500">—</span>'; ?>
                 </td>
                 <td class="text-center border-b"><?= htmlspecialchars($duracion); ?></td>
                 <td class="text-center border-b"><?= $estado_html; ?></td>

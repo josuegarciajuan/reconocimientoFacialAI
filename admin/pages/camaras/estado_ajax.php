@@ -17,6 +17,7 @@
 @session_start();
 require_once __DIR__ . "/../../../config/rutas.php";
 require_once __DIR__ . "/../../../libs/db.php";
+require_once __DIR__ . "/../../../libs/snapshots.php";
 
 header("Content-Type: application/json; charset=utf-8");
 header("Cache-Control: no-store, no-cache, must-revalidate");
@@ -45,12 +46,22 @@ if (empty($ids)) {
 }
 
 $mtime = [];
+$estado = [];
+$ahora = time();
 foreach ($filas as $fila) {
     $id = (int)$fila["id"];
-    $foto = RUTA_PROYECTO . "admin/fotos_camara/" . $id . ".jpg";
-    if (is_file($foto)) {
-        $mtime[(string)$id] = (int)filemtime($foto);
+    $info = snapshot_info($id);
+    if ($info["existe"]) {
+        $mtime[(string)$id] = $info["mtime"];
+        $estado[(string)$id] = [
+            "existe" => true,
+            "mtime"  => $info["mtime"],
+            "edad"   => $info["edad"],
+            "fresco" => $info["edad"] <= 30,
+        ];
+    } else {
+        $estado[(string)$id] = ["existe" => false, "mtime" => 0, "edad" => -1, "fresco" => false];
     }
 }
 
-echo json_encode(["ok" => true, "mtime" => $mtime], JSON_UNESCAPED_UNICODE);
+echo json_encode(["ok" => true, "mtime" => $mtime, "estado" => $estado], JSON_UNESCAPED_UNICODE);

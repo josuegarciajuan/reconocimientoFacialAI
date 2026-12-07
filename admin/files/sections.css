@@ -1026,3 +1026,375 @@
   font-size: 0.7rem;
   opacity: 0.85;
 }
+
+/* --- Logo de local (listado de locales) --------------------- */
+/* Acota el logo para que una imagen grande no desproporcione la fila. */
+.rf-local-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  max-width: 44px;
+  max-height: 44px;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid rgba(201, 162, 39, 0.25);
+  background: rgba(0, 0, 0, 0.25);
+  flex: none;
+}
+
+.rf-local-logo img,
+img.rf-local-logo {
+  width: 100%;
+  height: 100%;
+  max-width: 44px;
+  max-height: 44px;
+  object-fit: contain;
+  display: block;
+}
+
+.rf-local-logo--empty::after {
+  content: "🏰";
+  font-size: 1.1rem;
+  opacity: 0.7;
+}
+
+/* --- Estado "Sin señal" de una tarjeta de cámara ----------- */
+.cam-card__placeholder--error {
+  color: #f3d38a;
+  background: rgba(0, 0, 0, 0.35);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* ============================================================
+   Barra de filtros adaptable (filterbar.js)
+   ============================================================ */
+.rf-filterbar {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+  padding: 0.9rem 1rem;
+  border-radius: 12px;
+  border: 1px solid rgba(201, 162, 39, 0.18);
+  background: rgba(0, 0, 0, 0.18);
+}
+
+.rf-filterbar .filter-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.rf-filterbar .filter-item label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 700;
+  color: var(--mordor-humo);
+}
+
+.rf-filterbar .filter-item .input,
+.rf-filterbar .filter-item select,
+.rf-filterbar .filter-item input[type="text"],
+.rf-filterbar .filter-item .datepicker {
+  min-width: 9rem;
+}
+
+.rf-filterbar .button {
+  align-self: flex-end;
+}
+
+.rf-filterbar__more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  width: 100%;
+  padding-top: 0.5rem;
+  border-top: 1px dashed rgba(201, 162, 39, 0.2);
+}
+
+.rf-filterbar__more[hidden] {
+  display: none;
+}
+
+.rf-filterbar__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  align-self: flex-end;
+  padding: 0.45rem 0.8rem;
+  border-radius: 8px;
+  border: 1px solid rgba(201, 162, 39, 0.35);
+  background: transparent;
+  color: var(--mordor-ceniza);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rf-filterbar__toggle.is-open {
+  background: rgba(201, 162, 39, 0.12);
+}
+
+.rf-filterbar__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.1rem;
+  height: 1.1rem;
+  padding: 0 0.25rem;
+  border-radius: 9999px;
+  background: var(--mordor-brasa);
+  color: #1a1207;
+  font-size: 0.68rem;
+  font-weight: 800;
+}
+
+.rf-filterbar__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  width: 100%;
+}
+
+.rf-filterbar__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.5rem;
+  border-radius: 9999px;
+  border: 1px solid rgba(201, 162, 39, 0.3);
+  background: rgba(201, 162, 39, 0.08);
+  font-size: 0.72rem;
+  color: var(--mordor-ceniza);
+}
+
+.rf-filterbar__chip b {
+  font-weight: 700;
+}
+
+.rf-filterbar__chip button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.7rem;
+  line-height: 1;
+  padding: 0 0.1rem;
+  opacity: 0.75;
+}
+
+.rf-filterbar__chip button:hover {
+  opacity: 1;
+}
+
+.rf-filterbar__clear {
+  align-self: flex-end;
+  padding: 0.4rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid rgba(224, 86, 60, 0.4);
+  background: transparent;
+  color: #ffd2c9;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rf-filterbar__clear[hidden] {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .rf-filterbar {
+    gap: 0.6rem;
+  }
+  .rf-filterbar .filter-item {
+    flex: 1 1 100%;
+  }
+  .rf-filterbar .filter-item .input,
+  .rf-filterbar .filter-item select,
+  .rf-filterbar .filter-item .datepicker {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+/* ============================================================
+   Componente Cara / Foto completa (reutilizable)
+   ============================================================ */
+.rf-photo-card {
+  position: relative;
+}
+
+.rf-photo-card__cam {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 0.68rem;
+  color: var(--mordor-oro);
+  opacity: 0.9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rf-face-thumb {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #000;
+}
+
+.rf-face-thumb > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  cursor: pointer;
+  transition: transform 0.2s ease;
+}
+
+.rf-face-thumb:hover > img,
+.rf-face-thumb:focus-within > img {
+  transform: scale(1.03);
+}
+
+.rf-face-actions {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  padding: 0.4rem;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0));
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+  pointer-events: none;
+}
+
+.rf-face-thumb:hover .rf-face-actions,
+.rf-face-thumb:focus-within .rf-face-actions {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.rf-face-actions button {
+  flex: 1 1 auto;
+  padding: 0.3rem 0.45rem;
+  border-radius: 6px;
+  border: 1px solid rgba(201, 162, 39, 0.55);
+  background: rgba(0, 0, 0, 0.55);
+  color: #ffe6b0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rf-face-actions button:hover,
+.rf-face-actions button:focus-visible {
+  background: rgba(201, 162, 39, 0.25);
+}
+
+.rf-face-actions__off {
+  flex: 1 1 auto;
+  text-align: center;
+  font-size: 0.62rem;
+  color: #b9b2a2;
+  padding: 0.3rem 0.2rem;
+}
+
+/* En pantallas táctiles no hay hover: mostrar acciones al enfocar/tocar. */
+@media (hover: none) {
+  .rf-face-actions {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.9), rgba(0, 0, 0, 0.15));
+  }
+  .rf-face-thumb:hover > img {
+    transform: none;
+  }
+}
+
+/* Cabecera compacta de la ficha de persona */
+.rf-persona-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.9rem 1rem;
+}
+.rf-persona-hero__media img {
+  width: 84px;
+  height: 84px;
+  object-fit: cover;
+  border-radius: 12px;
+}
+.rf-persona-hero__data {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.rf-persona-hero__name {
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+.rf-persona-hero__meta {
+  font-size: 0.78rem;
+  color: var(--mordor-humo);
+}
+.rf-persona-hero__metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-left: auto;
+}
+.rf-persona-hero__metric {
+  min-width: 74px;
+  text-align: center;
+  padding: 0.35rem 0.5rem;
+  border-radius: 8px;
+  border: 1px solid rgba(201, 162, 39, 0.2);
+  background: rgba(0, 0, 0, 0.2);
+}
+.rf-persona-hero__metric b {
+  display: block;
+  font-size: 1.05rem;
+  color: var(--mordor-oro);
+}
+.rf-persona-hero__metric span {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--mordor-humo);
+}
+
+/* Variante compacta para tablas/listados */
+.rf-face-thumb--xs {
+  width: 56px;
+  height: 56px;
+  display: inline-block;
+}
+.rf-face-thumb--xs .rf-face-actions {
+  padding: 0.15rem;
+  gap: 0.15rem;
+}
+.rf-face-thumb--xs .rf-face-actions button {
+  font-size: 0.55rem;
+  padding: 0.15rem 0.2rem;
+}
+.rf-face-thumb--xs .rf-face-actions__off {
+  font-size: 0.5rem;
+  padding: 0.15rem 0.1rem;
+}

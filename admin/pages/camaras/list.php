@@ -17,41 +17,10 @@
 require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
 require_once __DIR__ . "/../../../libs/camara_perfil.php";
+require_once __DIR__ . "/../../../libs/snapshots.php";
 
 $local_id = (int)($_SESSION["local_id"] ?? 0);
 $camaras = DB::select("SELECT * FROM camaras WHERE local_id = ? AND sistema = 0 AND encendida = 1 ORDER BY orden ASC, descripcion ASC", [$local_id]);
-
-/**
- * Ancho en píxeles del snapshot de la rejilla (JPEG). 640 basta para las
- * tarjetas y reduce el peso ~20-50x frente al PNG a resolución completa.
- */
-function snapshot_ancho(): int
-{
-    $ancho = (int)(getenv("RF_SNAP_WIDTH") ?: 640);
-    return $ancho >= 160 ? $ancho : 640;
-}
-
-/**
- * Lanza dofoto.py en segundo plano si el snapshot es antiguo o no existe.
- * Máximo 1 refresco por cámara cada 15s (evita golpear el RTSP en cada F5) y
- * `flock -n` por cámara para que varias pestañas/peticiones no lancen procesos
- * duplicados sobre el mismo RTSP.
- */
-function refrescar_snapshot(int $camara_id, string $url_conexion): void
-{
-    $foto = RUTA_PROYECTO . "admin/fotos_camara/" . $camara_id . ".jpg";
-    if (is_file($foto) && (time() - filemtime($foto)) < 15) {
-        return;
-    }
-    $lock = RUTA_PROYECTO . "admin/fotos_camara/" . $camara_id . ".lock";
-    $cmd = escapeshellarg(RUTA_PYTHON)
-         . " " . escapeshellarg(RUTA_PROYECTO . "motor/dofoto.py")
-         . " " . $camara_id
-         . " " . escapeshellarg($url_conexion)
-         . " " . escapeshellarg(RUTA_PROYECTO)
-         . " " . snapshot_ancho();
-    exec("flock -n " . escapeshellarg($lock) . " " . $cmd . " > /dev/null 2>&1 &");
-}
 
 /**
  * Token HMAC de corta validez para el stream MJPEG de una cámara
@@ -150,13 +119,12 @@ $ph_uri = "data:image/svg+xml;base64," . base64_encode(
         $estado_bridge = camara_bridge_estado($url_conexion);
         $perfil_cam = rf_camara_perfil_resumen($url_conexion);
 
-        refrescar_snapshot($camara_id, $url_conexion);
+        snapshot_refrescar($camara_id, $url_conexion);
+        $snap = snapshot_info($camara_id);
+        $existe = $snap["existe"];
+        $ts = $snap["mtime"];
 
-        $foto = RUTA_PROYECTO . "admin/fotos_camara/" . $camara_id . ".jpg";
-        $existe = is_file($foto);
-        $ts = $existe ? (int)filemtime($foto) : 0;
-
-        $snapshot_base = "fotos_camara/" . $camara_id . ".jpg";
+        $snapshot_base = $snap["url"];
         $snapshot_uri = $snapshot_base . "?v=" . $ts;
 
         $stream_url = "../live?id=" . $camara_id;
@@ -177,7 +145,7 @@ $ph_uri = "data:image/svg+xml;base64," . base64_encode(
             data-camara-id="<?= $camara_id; ?>"
             aria-label="Cámara en directo: <?= htmlspecialchars($descripcion, ENT_QUOTES); ?>"
             onclick="rfCamModal(...<?= htmlspecialchars($js_args, ENT_QUOTES); ?>)">
-        <span class="cam-card__media block">
+        <span class="cam-card__media block" data-snap-existe="<?= $existe ? "1" : "0"; ?>">
             <?php if (!$existe): ?>
             <span class="cam-card__placeholder absolute inset-0 flex items-center justify-center empty-state__hint">Cargando…</span>
             <?php endif; ?>
@@ -233,9 +201,25 @@ $ph_uri = "data:image/svg+xml;base64," . base64_encode(
 </div>
 
 <script>
-    /* Placeholder "Cargando…": visible mientras el snapshot aún no existe;
-       se oculta cuando llega la imagen real (dofoto.py o el refresco de 15s). */
+    /* Placeholder "Cargando…": visible mientras el snapshot aún no existe.
+       Se oculta cuando llega la imagen real. Si tras varios intentos el
+       snapshot sigue sin aparecer, el estado deja de ser "Cargando…" y pasa a
+       "Sin señal" para no dejar tarjetas con fondo negro indefinidamente. */
     $(function () {
+        function marcarSinSenal(media, ph) {
+            if (!media || media.getAttribute("data-snap-existe") === "1") { return; }
+            if (ph) {
+                ph.style.display = "flex";
+                ph.textContent = "Sin señal";
+                ph.classList.add("cam-card__placeholder--error");
+            }
+            var status = media.querySelector(".cam-card__status");
+            if (status) {
+                status.classList.add("cam-card__status--offline");
+                status.innerHTML = '<span class="live-dot" aria-hidden="true"></span> SIN SEÑAL';
+            }
+        }
+
         document.querySelectorAll(".cam-card__media .cam-card__img[data-snapshot]").forEach(function (img) {
             var media = img.closest(".cam-card__media");
             var ph = media ? media.querySelector(".cam-card__placeholder") : null;
@@ -257,6 +241,17 @@ $ph_uri = "data:image/svg+xml;base64," . base64_encode(
                 }
             });
         });
+
+        /* Si a los ~20s la tarjeta sigue sin snapshot real, mostrar "Sin señal". */
+        setTimeout(function () {
+            document.querySelectorAll(".cam-card__media[data-snap-existe='0']").forEach(function (media) {
+                if (media.getAttribute("data-snap-existe") !== "0") { return; }
+                var ph = media.querySelector(".cam-card__placeholder");
+                if (ph && ph.style.display !== "none") {
+                    marcarSinSenal(media, ph);
+                }
+            });
+        }, 20000);
     });
 </script>
 

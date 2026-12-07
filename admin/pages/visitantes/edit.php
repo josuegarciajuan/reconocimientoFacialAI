@@ -62,6 +62,10 @@ foreach ($event_rows as $event) {
     $audit_events_by_foto[(int)$event["foto_id"]][] = $event;
 }
 $estancias = DB::select("SELECT * FROM estancias WHERE persona_id = ? ORDER BY id ASC", [$persona_id]);
+$cam_nombre = [];
+foreach ($camaras as $c) {
+    $cam_nombre[(int)$c["id"]] = camara_label((string)$c["descripcion"]);
+}
 foreach ($estancias as $e) {
     $fotos = DB::select(
         "SELECT id, original_width, original_height, processed_width, processed_height,
@@ -71,7 +75,14 @@ foreach ($estancias as $e) {
         [(int)$e["id"]]
     );
     if ($fotos) {
-        $galeria[] = ["fecha_ini" => $e["fecha_ini"], "fecha_fin" => $e["fecha_fin"], "fotos" => $fotos];
+        $cam_id_e = (int)$e["camara_id"];
+        $galeria[] = [
+            "fecha_ini" => $e["fecha_ini"],
+            "fecha_fin" => $e["fecha_fin"],
+            "camara_id" => $cam_id_e,
+            "camara"    => $cam_nombre[$cam_id_e] ?? ("Cámara " . $cam_id_e),
+            "fotos"     => $fotos,
+        ];
     }
 }
 
@@ -89,50 +100,50 @@ $videos_persona = DB::select(
 // cruces de línea atribuidos a la persona (FK nullable)
 $cruces_cnt = DB::selectOne("SELECT COUNT(*) AS n FROM cruces_lineas WHERE persona_id = ?", [$persona_id]);
 $num_cruces = $cruces_cnt ? (int)$cruces_cnt["n"] : 0;
+
+// métricas resumidas para la cabecera compacta
+$num_presencias = count($estancias);
+$num_camaras_vistas = 0;
+foreach ($counts as $n_cam) { if ($n_cam > 0) { $num_camaras_vistas++; } }
+$num_videos = count($videos_persona);
+$ultima_vista = "";
+if ($estancias) {
+    $ult = end($estancias);
+    $ts_ult = strtotime((string)$ult["fecha_ini"]);
+    $ultima_vista = $ts_ult ? date("d/m/Y H:i", $ts_ult) : (string)$ult["fecha_ini"];
+}
 ?>
 
-<div class="intro-y flex items-center mt-8">
-    <h2 class="text-lg font-medium mr-auto">Usuario: <?= htmlspecialchars($nombre_pers); ?></h2>
-</div>
-
-<div class="intro-y box px-5 pt-5 mt-5">
-    <div class="flex flex-col lg:flex-row border-b border-gray-200 dark:border-dark-5 pb-5 -mx-5">
-        <div class="flex flex-1 px-5 items-center justify-center lg:justify-start">
-            <img alt="Foto de perfil de <?= htmlspecialchars($persona["nombre"]); ?>" class="rounded-full w-32 h-32 object-cover" src="<?= htmlspecialchars($imagen_perfil_src); ?>" onerror="this.onerror=null;this.src='./files/logo-sauron.png';">
+<div class="intro-y box mt-5">
+    <div class="rf-persona-hero">
+        <div class="rf-persona-hero__media">
+            <img alt="Foto de perfil de <?= htmlspecialchars($persona["nombre"]); ?>" src="<?= htmlspecialchars($imagen_perfil_src); ?>" onerror="this.onerror=null;this.src='./files/logo-sauron.png';">
             <?php if ($avatar_url !== ""): ?>
-            <img alt="Avatar (cabeza recortada) de <?= htmlspecialchars($persona["nombre"]); ?>"
+            <img alt="Avatar de <?= htmlspecialchars($persona["nombre"]); ?>"
                  title="<?= htmlspecialchars(rf_term("avatar-monigote"), ENT_QUOTES); ?>"
-                 class="ml-3 rounded-full w-16 h-16 object-contain bg-gray-900 dark:bg-gray-800 border border-gray-700"
+                 style="width:44px;height:44px;object-fit:contain;border-radius:9999px;background:#111;border:1px solid #333;margin-top:-24px;margin-left:56px;position:relative"
                  src="<?= htmlspecialchars($avatar_url); ?>">
             <?php endif; ?>
         </div>
 
-        <div class="flex mt-6 lg:mt-0 items-center lg:items-start flex-1 flex-col justify-center text-gray-600 dark:text-gray-300 px-5 border-l border-r border-gray-200 dark:border-dark-5 border-t lg:border-t-0 pt-5 lg:pt-0">
-            <div class="truncate sm:whitespace-normal flex items-center">
-                &nbsp;ID:&nbsp;<b><?= $persona_id; ?></b>
-            </div>
-            <div class="truncate sm:whitespace-normal flex items-center">
-                &nbsp;Código interno:&nbsp;<b><?= htmlspecialchars($persona["cod_interno"]); ?></b>
-            </div>
-            <br />
-            <div class="truncate sm:whitespace-normal flex items-center">
-                &nbsp;Nombre:&nbsp;<input type="text" class="input border w-full" value="<?= htmlspecialchars($persona["nombre"]); ?>" onblur="cambiar_nombre(this.value,<?= $persona_id; ?>)" style="max-width:16rem">
+        <div class="rf-persona-hero__data">
+            <span class="rf-persona-hero__name"><?= htmlspecialchars($nombre_pers); ?></span>
+            <span class="rf-persona-hero__meta">ID <?= $persona_id; ?> · Código <?= htmlspecialchars($persona["cod_interno"]); ?><?= $ultima_vista !== "" ? " · Última vista " . htmlspecialchars($ultima_vista) : ""; ?></span>
+            <div class="flex flex-wrap items-center gap-2 mt-1">
+                <input type="text" class="input border" value="<?= htmlspecialchars($persona["nombre"]); ?>" onblur="cambiar_nombre(this.value,<?= $persona_id; ?>)" style="max-width:16rem" aria-label="Nombre">
+                <label class="flex items-center gap-1 text-xs text-gray-600 dark:text-gray-300 cursor-pointer">
+                    <input type="checkbox" name="trabajador_edit" id="trabajador_edit" value="1" <?php if ((int)$persona["trabajador"] === 1) { echo "checked='checked'"; } ?> onclick="cambiar_trabajador(<?= $persona_id; ?>)"> Trabajador
+                </label>
                 <span style="display:none" id="cargador<?= $persona_id; ?>"></span>
-            </div>
-            <div class="truncate sm:whitespace-normal flex items-center">
-                &nbsp;Es Trabajador:&nbsp;
-                <input type="checkbox" name="trabajador_edit" id="trabajador_edit" value="1" <?php if ((int)$persona["trabajador"] === 1) { echo "checked='checked'"; } ?> onclick="cambiar_trabajador(<?= $persona_id; ?>)">
                 <span style="display:none" id="cargador2<?= $persona_id; ?>"></span>
             </div>
         </div>
 
-        <div class="flex mt-6 lg:mt-0 items-center lg:items-start flex-1 flex-col justify-center text-gray-600 px-5 pt-5">
-            <?php foreach ($camaras as $c): ?>
-                <div class="text-center rounded-md" style="padding:8px">
-                    <div class="font-semibold text-theme-1 text-lg"><?= $counts[$c["id"]] ?? 0; ?></div>
-                    <div class="text-gray-600"><?= htmlspecialchars(camara_label($c["descripcion"])); ?></div>
-                </div>
-            <?php endforeach; ?>
+        <div class="rf-persona-hero__metrics">
+            <div class="rf-persona-hero__metric"><b><?= $num_presencias; ?></b><span>Presencias</span></div>
+            <div class="rf-persona-hero__metric"><b><?= $num_camaras_vistas; ?></b><span>Cámaras</span></div>
+            <div class="rf-persona-hero__metric"><b><?= $num_videos; ?></b><span>Vídeos</span></div>
+            <div class="rf-persona-hero__metric"><b><?= $num_cruces; ?></b><span>Cruces</span></div>
         </div>
     </div>
 
@@ -182,60 +193,61 @@ $num_cruces = $cruces_cnt ? (int)$cruces_cnt["n"] : 0;
                             $original_img = foto_original_url((int)$fid);
                             if ($img === "") { continue; } // fila sin fichero (foto no publicada)
                     ?>
-                        <div class="box p-3">
+                        <div class="box p-2 rf-photo-card">
                             <label class="flex items-center gap-1 text-xs mb-1 cursor-pointer">
                                 <input type="checkbox" class="rf-foto-check" data-fid="<?= (int)$fid; ?>" onchange="rfActualizarConteo()"> seleccionar
                             </label>
-                             <div class="text-xs text-center text-gray-600 dark:text-gray-300 truncate mb-2"><?= htmlspecialchars($fecha); ?></div>
-                             <div class="grid grid-cols-2 gap-2">
-                                 <div>
-                                     <div class="text-xs text-center text-gray-500 mb-1">Procesado</div>
-                                     <img src="<?= htmlspecialchars($img); ?>" alt="Retrato procesado <?= $fid; ?> del <?= htmlspecialchars($fecha); ?>"
-                                          onclick="verFoto('<?= $js_quote($img); ?>','<?= $js_quote($fecha . ' · procesado'); ?>')"
-                                          class="w-full object-cover rounded cursor-pointer" style="aspect-ratio:1/1">
+                             <div class="text-xs text-center text-gray-600 dark:text-gray-300 mb-1">
+                                 <span class="truncate block"><?= htmlspecialchars($fecha); ?></span>
+                                 <span class="rf-photo-card__cam" title="Cámara de origen">📷 <?= htmlspecialchars($g["camara"]); ?></span>
+                             </div>
+                             <div class="rf-face-thumb">
+                                 <img src="<?= htmlspecialchars($img); ?>" alt="Retrato <?= $fid; ?> de <?= htmlspecialchars($fecha); ?>"
+                                      onclick="verFoto('<?= $js_quote($img); ?>','<?= $js_quote($fecha . ' · cara'); ?>')">
+                                 <div class="rf-face-actions">
+                                     <button type="button" onclick="event.stopPropagation();verFoto('<?= $js_quote($img); ?>','<?= $js_quote($fecha . ' · cara'); ?>')">Cara</button>
+                                     <?php if ($original_img !== ""): ?>
+                                     <button type="button" onclick="event.stopPropagation();verFoto('<?= $js_quote($original_img); ?>','<?= $js_quote($fecha . ' · foto completa'); ?>')">Foto completa</button>
+                                     <?php else: ?>
+                                     <span class="rf-face-actions__off" title="El frame completo de esta foto no está disponible">Sin foto completa</span>
+                                     <?php endif; ?>
                                  </div>
-                                 <?php if ($original_img !== ""): ?>
-                                 <div>
-                                     <div class="text-xs text-center text-gray-500 mb-1">Frame original</div>
-                                     <img src="<?= htmlspecialchars($original_img); ?>" alt="Frame original <?= $fid; ?> del <?= htmlspecialchars($fecha); ?>"
-                                          onclick="verFoto('<?= $js_quote($original_img); ?>','<?= $js_quote($fecha . ' · frame original'); ?>')"
-                                          class="w-full object-cover rounded cursor-pointer" style="aspect-ratio:1/1">
-                                 </div>
-                                 <?php endif; ?>
                              </div>
                              <?php if ($foto["quality_label"] !== null): ?>
-                                 <div class="text-xs mt-2 text-gray-600 dark:text-gray-300">
+                                 <div class="text-xs mt-1 text-gray-600 dark:text-gray-300">
                                      Calidad: <b><?= htmlspecialchars((string)$foto["quality_label"]); ?></b>
-                                     · <?= (int)$foto["original_width"] ?>×<?= (int)$foto["original_height"] ?> original
-                                     · <?= (int)$foto["processed_width"] ?>×<?= (int)$foto["processed_height"] ?> procesado
-                                     <?php if ((int)$foto["display_upscaled"] === 1): ?> · ampliado para display<?php endif; ?>
+                                     · <?= (int)$foto["original_width"] ?>×<?= (int)$foto["original_height"] ?>
+                                     <?php if ((int)$foto["display_upscaled"] === 1): ?> · ampliado<?php endif; ?>
                                  </div>
                              <?php endif; ?>
                             <?php if (isset($audit_by_foto[(int)$fid]) || isset($audit_events_by_foto[(int)$fid])): ?>
-                                <div class="text-xs mt-2 text-gray-600 dark:text-gray-300">
+                                <details class="rf-photo-audit text-xs mt-1 text-gray-600 dark:text-gray-300">
+                                    <summary>Auditoría técnica</summary>
                                     <?php foreach (($audit_by_foto[(int)$fid] ?? []) as $audit): ?>
                                         <div>Clasificación <?= $audit["classification_phase"] === "post_move" ? "post-move" : "original"; ?>: <b><?= htmlspecialchars($audit["classification"]); ?></b></div>
                                         <?php $attrs = json_decode((string)$audit["attributes_json"], true); ?>
                                         <?php if (is_array($attrs) && is_array($attrs["attributes"] ?? null)): ?>
-                                            <div class="mt-1">Apariencia visible: <?= htmlspecialchars(json_encode($attrs["attributes"], JSON_UNESCAPED_UNICODE)); ?></div>
+                                            <div class="mt-1">Apariencia: <?= htmlspecialchars(json_encode($attrs["attributes"], JSON_UNESCAPED_UNICODE)); ?></div>
                                         <?php endif; ?>
                                     <?php endforeach; ?>
                                     <?php foreach (($audit_events_by_foto[(int)$fid] ?? []) as $event): ?>
-                                        <div>Movimiento (append-only): <b><?= htmlspecialchars($event["event_type"]); ?></b>
+                                        <div>Movimiento: <b><?= htmlspecialchars($event["event_type"]); ?></b>
                                             · <?= htmlspecialchars((string)$event["event_at"]); ?>
                                             · <?= htmlspecialchars((string)$event["from_person_code"]); ?> → <?= htmlspecialchars((string)$event["to_person_code"]); ?></div>
                                     <?php endforeach; ?>
-                                </div>
+                                </details>
                             <?php endif; ?>
-                            <label class="field-label mt-3" for="mover_<?= $fid; ?>">Mover imagen</label>
-                            <select id="mover_<?= $fid; ?>" class="input border w-full mt-1" onchange="mover_img(<?= (int)$fid; ?>,this.value)">
-                                <option>Mover Imagen</option>
-                                <option value="0">NUEVA PERSONA</option>
-                                <?php foreach ($personas_list as $p): ?>
-                                    <?php $pn = ($p["nombre"] !== "") ? $p["nombre"] : $p["cod_interno"]; ?>
-                                    <option value="<?= (int)$p["id"]; ?>"><?= htmlspecialchars($pn); ?></option>
-                                <?php endforeach; ?>
-                            </select>
+                            <details class="rf-photo-move mt-1">
+                                <summary class="text-xs text-gray-500 cursor-pointer">Mover imagen</summary>
+                                <select id="mover_<?= $fid; ?>" class="input border w-full mt-1" onchange="mover_img(<?= (int)$fid; ?>,this.value)">
+                                    <option>Mover Imagen</option>
+                                    <option value="0">NUEVA PERSONA</option>
+                                    <?php foreach ($personas_list as $p): ?>
+                                        <?php $pn = ($p["nombre"] !== "") ? $p["nombre"] : $p["cod_interno"]; ?>
+                                        <option value="<?= (int)$p["id"]; ?>"><?= htmlspecialchars($pn); ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </details>
                         </div>
                     <?php
                         }

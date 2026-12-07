@@ -42,7 +42,7 @@ $js_quote = function ($s) {
 ?>
 
 <div class="intro-y flex flex-col sm:flex-row items-center mt-8">
-    <h2 class="text-lg font-medium mr-auto">Listado Visitantes</h2>
+    <h2 class="text-lg font-medium mr-auto"><?= rf_term_html("nav-visitantes"); ?></h2>
     <div class="filter-bar mt-4 sm:mt-0">
 
         <span class="filter-item">
@@ -62,12 +62,12 @@ $js_quote = function ($s) {
 
         <span class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input w-56 border" id="desde" value="<?= $desde; ?>">
+            <input data-timepicker="true" class="datepicker input w-56 border" id="desde" data-advance="1" value="<?= $desde; ?>">
         </span>
 
         <span class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input w-56 border" id="hasta" value="<?= $hasta; ?>">
+            <input data-timepicker="true" class="datepicker input w-56 border" id="hasta" data-advance="1" value="<?= $hasta; ?>">
         </span>
 
         <span class="filter-item">
@@ -80,7 +80,7 @@ $js_quote = function ($s) {
 
 <div class="intro-y datatable-wrapper box p-5 mt-5">
     <div class="table-wrap">
-    <table class="table table-report table-report--bordered display datatable w-full" data-datatable-source="visitantes" data-filters="camara,desde,hasta,buscador">
+    <table class="table table-report table-report--bordered display datatable w-full" data-datatable-source="visitantes" data-empty-filters="desde,hasta" data-filters="camara,desde,hasta,buscador">
         <thead>
             <tr>
                 <th class="border-b-2 text-center">IMAGEN</th>
