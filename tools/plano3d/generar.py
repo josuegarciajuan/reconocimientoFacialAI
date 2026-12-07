@@ -254,6 +254,66 @@ CAMARAS (id de base de datos | numero en el croquis | nombre | posicion px en el
 """
 
 
+
+def _num(v, d=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return float(d)
+
+
+def _punto(p):
+    if not isinstance(p, (list, tuple)) or len(p) < 2:
+        return None
+    return [round(_num(p[0]), 3), round(_num(p[1]), 3)]
+
+
+def sanear_maqueta(maq: dict) -> dict:
+    """Deja la maqueta en la forma mínima que acepta plano3d_validar() de PHP.
+
+    Un LLM puede olvidar el contorno del forjado o devolver listas como null;
+    aquí se completan con lo que haya (cajas envolventes) para no perder el
+    trabajo de varios minutos.
+    """
+    plantas = [p for p in (maq.get("plantas") or []) if isinstance(p, dict)]
+    for i, pl in enumerate(plantas):
+        pl["id"] = int(_num(pl.get("id"), i))
+        pl["nombre"] = str(pl.get("nombre") or ("Planta %d" % pl["id"]))
+        pl["cota"] = round(_num(pl.get("cota"), 0.0), 3)
+        pl["alto"] = round(min(12.0, max(1.8, _num(pl.get("alto"), 2.7))), 3)
+        for k in ("salas", "muros", "puertas", "escaleras", "mobiliario", "camaras"):
+            if not isinstance(pl.get(k), list):
+                pl[k] = []
+        pl["salas"] = [s for s in pl["salas"] if isinstance(s, dict)]
+        pl["muros"] = [m for m in pl["muros"] if isinstance(m, dict)]
+        pl["mobiliario"] = [m for m in pl["mobiliario"] if isinstance(m, dict)]
+        pl["camaras"] = [c for c in pl["camaras"] if isinstance(c, dict)]
+
+        contorno = []
+        for p in (pl.get("contorno") or []):
+            pt = _punto(p)
+            if pt:
+                contorno.append(pt)
+        if len(contorno) < 3:
+            xs, zs = [], []
+            for s in pl["salas"]:
+                for p in (s.get("contorno") or []):
+                    pt = _punto(p)
+                    if pt:
+                        xs.append(pt[0]); zs.append(pt[1])
+            for m in pl["muros"]:
+                xs += [_num(m.get("x1")), _num(m.get("x2"))]
+                zs += [_num(m.get("z1")), _num(m.get("z2"))]
+            if xs and zs:
+                contorno = [[min(xs), min(zs)], [max(xs), min(zs)],
+                            [max(xs), max(zs)], [min(xs), max(zs)]]
+            else:
+                contorno = [[0, 0], [20, 0], [20, 14], [0, 14]]
+        pl["contorno"] = contorno
+    maq["plantas"] = plantas
+    return maq
+
+
 # ---------------------------------------------------------------------------
 # principal
 # ---------------------------------------------------------------------------
@@ -399,6 +459,10 @@ def main() -> int:
 
         # Completar metadatos y asegurar que no falta ninguna cámara.
         est.paso("normalizando", 85, "Ajustando la maqueta…")
+        maqueta = sanear_maqueta(maqueta)
+        if not maqueta.get("plantas"):
+            est.fin("error", "La respuesta del modelo no contenía plantas utilizables.")
+            return 2
         maqueta["version"] = 1
         maqueta["local_id"] = int(args.local)
         maqueta["unidades"] = "m"
