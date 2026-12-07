@@ -127,11 +127,11 @@ def _dim(path: str) -> tuple:
 # ---------------------------------------------------------------------------
 def chat(base: str, model: str, prompt: str, images: Optional[List[str]],
          timeout: int, json_mode: bool = False, num_predict: int = 900,
-         temperature: float = 0.0) -> str:
+         temperature: float = 0.0, num_ctx: int = 8192) -> str:
     payload: Dict[str, Any] = {
         "model": model,
         "stream": False,
-        "options": {"temperature": temperature, "num_predict": num_predict},
+        "options": {"temperature": temperature, "num_predict": num_predict, "num_ctx": num_ctx},
         "messages": [{"role": "user", "content": prompt}],
     }
     if images:
@@ -307,7 +307,7 @@ def main() -> int:
             est.paso("croquis", 10, "Analizando el croquis con el modelo de visión…")
             try:
                 desc_croquis = chat(args.base, args.vlm, PROMPT_CROQUIS, [plano_img],
-                                    timeout=VLM_TIMEOUT, num_predict=700)
+                                    timeout=VLM_TIMEOUT, num_predict=600, num_ctx=6144)
                 if plano_hash and desc_croquis:
                     try:
                         with open(desc_cache, "w", encoding="utf-8") as fh:
@@ -347,7 +347,7 @@ def main() -> int:
                 try:
                     vistas[cid] = chat(args.base, args.vlm, PROMPT_VISTA,
                                        [_b64(jpg, SNAP_MAX)], timeout=VLM_TIMEOUT,
-                                       num_predict=80).strip().replace("\n", " ")
+                                       num_predict=70, num_ctx=4096).strip().replace("\n", " ")
                     if vistas[cid]:
                         vistas_cache[clave] = vistas[cid]
                         try:
@@ -381,7 +381,8 @@ def main() -> int:
         for intento in range(2):
             try:
                 raw = chat(args.base, args.texto_model, prompt, None,
-                           timeout=TXT_TIMEOUT, json_mode=True, num_predict=3500)
+                           timeout=TXT_TIMEOUT, json_mode=True, num_predict=2800,
+                           num_ctx=8192)
                 maqueta = _json_de(raw)
             except Exception as exc:
                 est.data["mensaje"] = "Error del modelo de texto: %s" % exc
