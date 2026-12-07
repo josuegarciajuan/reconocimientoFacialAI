@@ -4,7 +4,7 @@
  * Lee `plano3d_<local>.json` (vía acciones_ajax.php?a=23) y dibuja:
  *   - plantas apiladas según su cota,
  *   - forjado, salas, muros, puertas, escaleras y mobiliario,
- *   - cámaras como conos rosas, clicables (snapshot en vivo).
+ *   - cámaras como conos rosas con su número, clicables (snapshot en vivo).
  *
  * Se monta con `crearVisor(contenedor, maqueta, opciones)` y devuelve un
  * objeto de control para que la pestaña Plano cambie de planta o enfoque una
@@ -13,6 +13,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 
 const COLORES = {
   forjado: 0x9a9484,
@@ -71,6 +72,15 @@ function forjadoDePuntos(puntos, color, alturaRecorte) {
   mesh.position.y = alturaRecorte || 0;
   mesh.receiveShadow = true;
   return mesh;
+}
+
+function etiquetaCamara(texto, altura) {
+  const el = document.createElement('div');
+  el.className = 'p3d-cam-label';
+  el.textContent = texto;
+  const obj = new CSS2DObject(el);
+  if (altura !== undefined) obj.position.y = altura;
+  return obj;
 }
 
 function rumboAVector(rumbo) {
@@ -200,6 +210,11 @@ function montarCamara(cam, plantaAlto, onClic) {
   const mastil = caja(0.05, y, 0.05, 0x6e7681);
   mastil.position.y = y / 2;
   g.add(mastil);
+
+  const et = etiquetaCamara(cam.num ? String(cam.num) : (cam.nombre || ''), y + 0.32);
+  et.element.dataset.camaraId = String(cam.id);
+  et.element.title = cam.nombre || '';
+  g.add(et);
 
   const zona = new THREE.Mesh(
     new THREE.SphereGeometry(0.45, 10, 8),
@@ -334,6 +349,14 @@ export function crearVisor(contenedor, maqueta, opciones) {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   contenedor.appendChild(renderer.domElement);
 
+  const renderEtiquetas = new CSS2DRenderer();
+  renderEtiquetas.domElement.style.position = 'absolute';
+  renderEtiquetas.domElement.style.top = '0';
+  renderEtiquetas.domElement.style.left = '0';
+  renderEtiquetas.domElement.style.pointerEvents = 'none';
+  renderEtiquetas.setSize(ancho(), altoEl());
+  contenedor.appendChild(renderEtiquetas.domElement);
+
   const cam = new THREE.PerspectiveCamera(45, ancho() / altoEl(), 0.1, 500);
 
   escena.add(new THREE.HemisphereLight(0xffffff, 0x2a2f38, 1.15));
@@ -396,12 +419,14 @@ export function crearVisor(contenedor, maqueta, opciones) {
       pendiente = false;
       controles.update();
       renderer.render(escena, cam);
+      renderEtiquetas.render(escena, cam);
     });
   }
   controles.addEventListener('change', pintar);
 
   function redimensionar() {
     renderer.setSize(ancho(), altoEl(), false);
+    renderEtiquetas.setSize(ancho(), altoEl());
     cam.aspect = ancho() / altoEl();
     cam.updateProjectionMatrix();
     pintar();
