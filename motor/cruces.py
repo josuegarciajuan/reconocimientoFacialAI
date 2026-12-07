@@ -74,7 +74,7 @@ class CrossingConfig:
     var_threshold: float = 25.0           # MOG2 (más bajo = más sensible)
     detect_shadows: bool = False
     # Cruce solo dentro del segmento dibujado (+ margen en px a cada extremo).
-    segment_margin_px: float = 20.0
+    segment_margin_px: float = 10.0
     # Asociación entre frames cuando el IoU es bajo (pocos fps / personas rápidas).
     gate_dist_min_px: float = 40.0        # desplazamiento mínimo admitido
     gate_dist_factor: float = 1.5         # × tamaño de la caja del track
