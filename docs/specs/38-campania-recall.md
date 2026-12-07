@@ -198,5 +198,8 @@ constancia (`spool_pruned`) si el puller se retrasa.
   sube `RF_CAMPANIA_FPS` solo para ella.
 - Los cruces de referencia usan el **centro de la cara**, no el cuerpo completo;
   para líneas muy bajas puede requerir revisión manual.
-- El oráculo es intensivo en CPU; por eso es resumible, con caché por segmento
-  y corre como timer de baja prioridad.
+- El oráculo es intensivo en CPU; por eso es resumible (caché por segmento),
+  usa `det_size` 640 sobre los segmentos de ≤1400 px, limita hilos
+  (`RF_ORT_THREADS=2`) y corre en baja prioridad. Puede ir por detrás del
+  directo: el **recall final** se evalúa cuando la campaña se para y el oráculo
+  drena los segmentos pendientes.

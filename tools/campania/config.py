@@ -67,13 +67,16 @@ class CampaniaConfig:
     # Oráculo
     oracle_det_size: int = 640
     oracle_det_size_large: int = 1280
-    oracle_large_side: int = 900
+    oracle_large_side: int = 1400
     oracle_min_det: float = 0.5
     oracle_min_side_px: float = 24.0
     oracle_min_faceness: float = 0.0
     pase_iou_min: float = 0.3
     pase_max_gap_s: float = 1.5
     pase_dist_factor: float = 2.5
+    # `oracle_large_side`: por encima de este lado se usa det_size grande (1280,
+    # ~1,5 s/frame). Los segmentos guardados a 1280 usan 640 (~0,2 s), que es lo
+    # que cuesta que el oráculo siga el ritmo de 11 cámaras.
     # Fracción de píxeles que deben cambiar para que se invoque al detector.
     motion_min: float = 0.002
 
@@ -124,7 +127,7 @@ def load_config(root: str | None = None) -> CampaniaConfig:
         spool_max_gb=_env_float("RF_CAMPANIA_SPOOL_MAX_GB", 2.0),
         oracle_det_size=_env_int("RF_CAMPANIA_ORACLE_DET", 640),
         oracle_det_size_large=_env_int("RF_CAMPANIA_ORACLE_DET_LARGE", 1280),
-        oracle_large_side=_env_int("RF_CAMPANIA_ORACLE_LARGE_SIDE", 900),
+        oracle_large_side=_env_int("RF_CAMPANIA_ORACLE_LARGE_SIDE", 1400),
         oracle_min_det=_env_float("RF_CAMPANIA_ORACLE_MIN_DET", 0.5),
         oracle_min_side_px=_env_float("RF_CAMPANIA_ORACLE_MIN_SIDE_PX", 24.0),
         oracle_min_faceness=_env_float("RF_CAMPANIA_ORACLE_MIN_FACENESS", 0.0),
