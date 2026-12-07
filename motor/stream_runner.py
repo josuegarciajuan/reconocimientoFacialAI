@@ -282,6 +282,9 @@ class StreamRunner:
         self.max_frame_age_s = max(0.0, float(max_frame_age_s))
         self.overflow_spool_age_s = max(0.0, float(overflow_spool_age_s))
         self.stop_reason = ""
+        # Verdadero cuando el runner está parando: los hilos de inferencia
+        # mueren a propósito y el estado final NO debe parecer un fallo real.
+        self._stopping = False
         # Contadores de descarte (se inicializan antes del broker: su callback
         # de evicción puede dispararse en cuanto haya cola).
         self.accepted = 0
@@ -745,6 +748,7 @@ class StreamRunner:
                 time.sleep(0.5)
         finally:
             stop.set()
+            self._stopping = True
             for th in self._inf_threads:
                 th.join(timeout=10)
             for rt in self.runtimes:
@@ -830,7 +834,9 @@ class StreamRunner:
             return None
         stats = self.inference_worker.stats()
         threads = list(self._inference_threads)
-        if threads:
+        # Durante la parada los hilos se están uniendo: reportarlos como
+        # "muertos" convertiría cada reinicio en un falso `restart_required`.
+        if threads and not self._stopping:
             stats["workers"] = {
                 "threads": len(threads),
                 "alive": sum(1 for th in threads if th.is_alive()),
