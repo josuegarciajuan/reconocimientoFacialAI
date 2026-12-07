@@ -184,6 +184,7 @@ class StreamRunner:
         prewarm: bool = True,
         max_fps: float = 8.0,
         capture_tcp: bool = True,
+        buffer_fps: float | None = None,
         max_event_s: float = 180.0,
         shed_above: int = 150,
         selector_min_gap_ms: int = 2000,
@@ -228,6 +229,8 @@ class StreamRunner:
         # Transporte RTSP del capturador: TCP por defecto (UDP perdía paquetes
         # y generaba frames corruptos con estas cámaras Dahua).
         self.capture_tcp = bool(capture_tcp)
+        # Ritmo de JPEG de fotogramas no candidatos (búfer/clip).
+        self.buffer_fps = float(buffer_fps) if buffer_fps is not None else 2.0
         self.max_event_s = float(max_event_s)
         # Backpressure: a partir de esta cola se descartan mejoras sin perder
         # el primer fotograma de cada evento (0 desactiva el descarte).
@@ -317,6 +320,7 @@ class StreamRunner:
             max_event_s=self.max_event_s,
             crossing_tracker=tracker,
             capture_factory=self._make_capture_factory(),
+            buffer_fps=self.buffer_fps,
             on_crossing=(
                 (lambda evs, frame, ts, cam=spec.camera_id:
                  self._on_crossings(cam, evs, frame, ts))
@@ -777,6 +781,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="tope de fps de decodificación/proceso por cámara (0 = sin "
                          "tope). Debe alinearse con el fps configurado en la cámara: "
                          "procesar por encima del fps real no añade frames y gasta CPU.")
+    ap.add_argument("--buffer-fps", type=float,
+                    default=_gf(None, "RF_STREAM_BUFFER_FPS", 2.0),
+                    help="fps de JPEG de fotogramas no candidatos (búfer/clip)")
     ap.add_argument("--capture-tcp", type=int, choices=(0, 1), default=1,
                     help="transporte RTSP del capturador: 1=TCP (defecto, evita frames "
                          "corruptos por pérdida UDP), 0=UDP")
@@ -818,7 +825,7 @@ def main(argv: list[str] | None = None) -> int:
             det_size_low=args.det_low,
             inference_workers=args.inf_workers,
             max_fps=args.max_fps,
-            capture_tcp=bool(args.capture_tcp),
+            capture_tcp=bool(args.capture_tcp), buffer_fps=args.buffer_fps,
             max_event_s=args.max_event_s,
             shed_above=args.shed_above,
             selector_min_gap_ms=args.min_gap_ms,

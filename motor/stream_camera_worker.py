@@ -102,6 +102,7 @@ class CameraWorker:
         reconnect_backoff_s: float = 1.0,
         reconnect_backoff_max_s: float = 30.0,
         reconnect_attempts: int = 5,
+        buffer_fps: float = 2.0,
         capture_factory: Callable | None = None,
     ):
         self.local_id = int(local_id)
@@ -138,6 +139,12 @@ class CameraWorker:
         # Obsoleto: se conserva por compatibilidad con llamadas antiguas, pero
         # ya NO limita los reintentos (la reconexión es infinita con backoff).
         self.reconnect_attempts = max(1, int(reconnect_attempts))
+        # Ritmo de codificación JPEG de fotogramas NO candidatos (los que solo
+        # sirven al búfer/clip). Codificar todos los frames con movimiento a
+        # 10 fps x 11 cámaras costaba varios núcleos: medido 2026-12-07. Los
+        # fotogramas que sí son candidatos se codifican SIEMPRE (a su calidad).
+        self.buffer_fps = max(0.0, float(buffer_fps or 0.0))
+        self._last_enc_ts = 0.0
 
         # Si se inyecta, `run()` usa un capturador con hilo propio
         # (LatestFrameCapture) en lugar del bucle síncrono `cap.read()`.
@@ -191,13 +198,20 @@ class CameraWorker:
 
         motion_frame = self.resize(frame)
         motion, hay = self.motion.process(motion_frame)
-        # El JPEG solo hace falta para el búfer: evidencia de eventos (clips) y
-        # fotogramas de candidatos a inferencia. Sin movimiento y sin evento
-        # abierto no aporta nada y codificar 1080p/4MP cuesta ~50-120 ms por
-        # frame: a 10 fps x 11 cámaras saturaba la CPU y hundía el ritmo real
-        # (medido 2026-12-07: 0,3-1 frames/s procesados). Con evento abierto o
-        # movimiento se codifica siempre, así que no se pierde evidencia.
-        jpeg = self.encoder(frame) if (hay or self.event_open) else b""
+        # El JPEG solo hace falta para el búfer: fotograma del candidato y
+        # evidencia del clip. Sin movimiento ni evento no se codifica nada. Con
+        # movimiento/evento se codifica a `buffer_fps` (por defecto 2/s) y, si
+        # el frame acaba siendo candidato, se recodifica a toda calidad justo
+        # después (ver más abajo): así el coste de JPEG no compite con la
+        # inferencia (a 10 fps x 11 cámaras eran varios núcleos).
+        interes = bool(hay or self.event_open)
+        if interes and self.buffer_fps > 0:
+            need_bg = (ts - self._last_enc_ts) >= (1.0 / self.buffer_fps)
+        else:
+            need_bg = False
+        jpeg = self.encoder(frame) if need_bg else b""
+        if need_bg:
+            self._last_enc_ts = ts
         self.buffer.push(
             self.frame_idx,
             ts,
@@ -252,6 +266,15 @@ class CameraWorker:
                 roi = getattr(self.motion, "last_bbox_norm", None)
                 if roi is not None:
                     candidate = dataclasses.replace(candidate, roi=tuple(roi))
+                if not jpeg:
+                    # El candidato necesita su fotograma a plena calidad: se
+                    # codifica ahora y se SUSTITUYE el del búfer (mismo índice).
+                    jpeg = self.encoder(frame)
+                    self.buffer.push(
+                        self.frame_idx, ts, jpeg, quality=0.0,
+                        motion_ratio=float(motion or 0),
+                    )
+                    self._last_enc_ts = ts
                 self.buffer.pin(candidate.frame_idx)
                 self._event_candidates.append(candidate)
                 emitted.append(candidate)
