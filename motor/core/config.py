@@ -1122,7 +1122,8 @@ class Config:
             ruta, "RF_IDENTITY_LATE_BIRTH_POLICY",
             cfg.identity_late_birth_policy).strip().lower()
         cfg.identity_late_birth_policy = (
-            late_policy if late_policy in ("confirmed", "always") else "confirmed")
+            late_policy if late_policy in ("confirmed", "always", "tentative")
+            else "confirmed")
         cfg.identity_candidate_cos = get_float(
             ruta, "RF_IDENTITY_CANDIDATE_COS", cfg.identity_candidate_cos)
         cfg.identity_candidate_min_obs = get_int(
