@@ -360,8 +360,9 @@ def process_video(local_id: str, camara_id: str, fichero: str, ruta: str,
     # el worker no habla con `ws.php`.
     if lineas is None:
         lineas = cargar_lineas(camara_id)
-    detectores = [CrossingDetector(l, CrossingConfig()) for l in lineas]
-    persona_det = PersonDetector(CrossingConfig())
+    cruce_cfg = CrossingConfig.from_env(ruta)
+    detectores = [CrossingDetector(l, cruce_cfg) for l in lineas]
+    persona_det = PersonDetector(cruce_cfg)
     fecha_base = fecha_base_video(fichero)
 
     cap = cv2.VideoCapture(video_path)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
+
 from motor.core.candidate_selector import CandidateSelector, SelectorConfig
 from motor.core.stream_buffer import StreamRingBuffer
 from motor.stream_camera_worker import CameraWorker
@@ -123,6 +125,51 @@ def test_mark_crossing_and_alarm():
     motion.feed = True
     w.process_frame("f")
     assert set(emitted[0].reasons) >= {"crossing", "alarm"}
+
+
+def test_crossing_opens_event_and_marks_evidence():
+    clock = Clock()
+    recibidos = []
+
+    class FakeTracker:
+        def __init__(self):
+            self.calls = 0
+
+        def process(self, frame, ts, original_size=None):
+            self.calls += 1
+            return ["cruce"] if self.calls == 1 else []
+
+    tracker = FakeTracker()
+    w, buf, motion, emitted, closed = _worker(
+        clock, crossing_tracker=tracker,
+        on_crossing=lambda evs, frame, ts: recibidos.append((evs, frame, ts)),
+    )
+    frame = np.zeros((20, 20, 3), dtype=np.uint8)
+    out = w.process_frame(frame)          # sin movimiento: solo el cruce
+    assert w.crossings == 1
+    assert w.event_open is True           # el cruce abre evento por sí solo
+    assert len(out) == 1
+    assert out[0].keep_evidence is True
+    assert "crossing" in out[0].reasons
+    assert recibidos and recibidos[0][0] == ["cruce"]
+    assert recibidos[0][1] is frame
+
+
+def test_crossing_failure_never_breaks_capture():
+    clock = Clock()
+    motion_feed = []
+
+    class BrokenTracker:
+        def process(self, frame, ts, original_size=None):
+            raise RuntimeError("fallo simulado")
+
+    w, buf, motion, emitted, closed = _worker(
+        clock, crossing_tracker=BrokenTracker())
+    motion.feed = True
+    motion_feed.append(w.process_frame(np.zeros((20, 20, 3), dtype=np.uint8)))
+    assert "fallo simulado" in w.last_crossing_error
+    assert emitted, "la captura debe seguir emitiendo candidatos"
+    assert w.event_open is True
 
 
 def test_release_candidate_unpins():

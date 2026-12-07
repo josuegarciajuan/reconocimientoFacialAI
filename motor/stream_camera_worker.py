@@ -92,6 +92,8 @@ class CameraWorker:
         clock: Callable[[], float] = time.time,
         event_end_grace_s: float = 1.5,
         max_event_s: float = 180.0,
+        crossing_tracker=None,
+        on_crossing: Callable | None = None,
         resize_scale: float = 0.5,
         fps: int = 12,
         open_timeout_ms: int = 5000,
@@ -108,6 +110,12 @@ class CameraWorker:
         self.on_candidate = on_candidate
         self.on_event_closed = on_event_closed
         self.motion = motion_detector
+        # Detección de cruces sobre el mismo fotograma reducido que usa el
+        # movimiento. `on_crossing(events, frame_original, ts)` persiste/marca.
+        self.crossing_tracker = crossing_tracker
+        self.on_crossing = on_crossing
+        self.crossings = 0
+        self.last_crossing_error = ""
         self.encoder = encoder or _default_encoder()
         self.resize = resize or _default_resize(resize_scale)
         self.quality_fn = quality_fn or (lambda frame: 0.0)
@@ -180,6 +188,21 @@ class CameraWorker:
 
         emitted: list[FrameCandidate] = []
 
+        # Cruces de línea ANTES de abrir/cerrar el evento: si el cruce es el
+        # primer indicio (el detector de movimiento puede ir por detrás), la
+        # marca queda adherida al evento que se abre en este mismo fotograma.
+        eventos_cruce = self._detect_crossings(motion_frame, frame, ts)
+        if eventos_cruce:
+            self.crossings += len(eventos_cruce)
+            self.mark_crossing()
+            if self.on_crossing is not None:
+                try:
+                    self.on_crossing(eventos_cruce, frame, ts)
+                except Exception as exc:  # noqa: BLE001 — nunca romper la captura
+                    self.last_crossing_error = str(exc)[:200]
+            if not self.event_open:
+                self._open_event(ts)
+
         if hay and not self.event_open:
             self._open_event(ts)
 
@@ -213,6 +236,23 @@ class CameraWorker:
 
         self.frame_idx += 1
         return emitted
+
+    def _detect_crossings(self, motion_frame, frame, ts: float) -> list:
+        """Ejecuta el tracker de cruces sobre el fotograma reducido.
+
+        Devuelve los eventos del instante. Cualquier fallo del detector se
+        registra y se ignora: la captura y la inferencia tienen prioridad.
+        """
+        if self.crossing_tracker is None:
+            return []
+        shape = getattr(frame, "shape", None)
+        original_size = (int(shape[1]), int(shape[0])) if shape else None
+        try:
+            return self.crossing_tracker.process(
+                motion_frame, ts, original_size=original_size) or []
+        except Exception as exc:  # noqa: BLE001
+            self.last_crossing_error = str(exc)[:200]
+            return []
 
     def _open_event(self, ts: float) -> None:
         self.events += 1

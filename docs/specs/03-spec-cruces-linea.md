@@ -45,3 +45,35 @@ pasos cercanos.
 - [ ] Dirección correcta en entrada/salida.
 - [ ] Foto del cruce coincide con el instante del paso.
 - [ ] Calibración reproducible sobre vídeos de test (comando documentado).
+
+## 6. Cruces en el pipeline de stream (authority)
+
+Cuando `RF_STREAM_MODE=authority`, el motor no analiza clips: `rf-stream`
+(`motor/stream_runner.py`) lee RTSP en directo y el pipeline clásico
+(`rf-detector`/`procesa_video.py`) queda apagado. La detección de cruces se
+ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`:
+
+- **Líneas**: se cargan por cámara con `ws.php listado_lineas` +
+  `coordenadas_linea`, igual que el pipeline clásico. Se refrescan cada 5 min
+  (una línea dibujada en el panel empieza a detectar sin reiniciar el servicio).
+- **Detección**: un `CrossingDetector` (MOG2 + tracking) por línea sobre el
+  fotograma reducido del stream (`--resize`, 0.5 por defecto). `area_min`,
+  `area_max` y `hysteresis` se escalan con la resolución para conservar el
+  mismo criterio que a resolución completa.
+- **Coordenadas**: el evento se devuelve en píxeles del fotograma ORIGINAL, de
+  modo que `x_cruce`/`y_cruce` y la foto coinciden con lo dibujado en el panel.
+- **Efectos** (solo `authority`): foto en
+  `motor/fotos_lineas/<linea_id>/<uid>.jpg` y registro en `cruces_lineas` vía
+  `ws.php guarda_cruce`, con el mismo contrato que `procesa_video.py`. En
+  `shadow` solo se cuentan (no se escribe evidencia).
+- **Marcas**: cada cruce llama a `CameraWorker.mark_crossing()`, así el evento
+  de movimiento conserva evidencia y clip aunque la cara llegue después.
+- **Calibración**: `RF_CRUCE_AREA_MIN`, `RF_CRUCE_MIN_TRACK_FRAMES` y
+  `RF_CRUCE_VAR_THRESHOLD` se aplican también en el pipeline clásico
+  (`CrossingConfig.from_env`).
+- **Control**: `--no-crossings` desactiva la detección en `rf-stream` (ahorro de
+  CPU); el estado del runner publica `crossings.total/saved/errors/by_camera`.
+
+Estado en producción (2026-12-07): con `authority` activo y 8 líneas
+configuradas, los cruces quedaban a 0 porque el detector solo estaba conectado
+al pipeline clásico. Esta sección documenta la conexión que lo corrige.

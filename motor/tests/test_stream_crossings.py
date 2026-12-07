@@ -1,0 +1,139 @@
+"""Tests de la detección de cruces sobre el stream en directo."""
+from __future__ import annotations
+
+import subprocess
+
+import cv2
+import numpy as np
+
+from motor.core.stream_crossings import (
+    CameraCrossingTracker,
+    StreamCrossing,
+    persist_crossing,
+)
+from motor.cruces import Line
+
+
+def _blank(w=640, h=480):
+    return np.zeros((h, w, 3), dtype=np.uint8)
+
+
+def _frame(obj_x, w=640, h=480, size=40, y=200):
+    f = _blank(w, h)
+    cv2.rectangle(f, (obj_x, y), (obj_x + size, y + size), (255, 255, 255), -1)
+    return f
+
+
+def _warm(tracker, n=20, ts=0.0, w=640, h=480):
+    for _ in range(n):
+        tracker.process(_blank(w, h), ts)
+        ts += 0.1
+    return ts
+
+
+def test_crossing_full_resolution_returns_event():
+    line = Line(320, 0, 320, 480, "L1")
+    tracker = CameraCrossingTracker("17", [line])
+    ts = _warm(tracker)
+    events = []
+    for x in range(100, 500, 8):
+        events.extend(tracker.process(_frame(x), ts))
+        ts += 0.1
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.camera_id == "17"
+    assert ev.line.line_id == "L1"
+    assert ev.direction in (1, 2)
+    # El cruce ocurre junto a la línea (x≈320) en coordenadas originales.
+    assert 280 <= ev.x <= 360
+
+
+def test_crossing_on_reduced_frame_scales_lines_and_area():
+    # La línea está en coordenadas del fotograma COMPLETO (x=320), pero el
+    # stream procesa una copia a la mitad. El área del objeto también cae 4x:
+    # sin escalar `area_min` (800) no habría cruce.
+    line = Line(320, 0, 320, 480, "L1")
+    tracker = CameraCrossingTracker("17", [line])
+    ts = _warm(tracker, w=320, h=240)
+    events = []
+    for x in range(50, 250, 4):          # x*2 = 100..500 en original
+        small = _frame(x, w=320, h=240, size=20, y=100)
+        events.extend(tracker.process(
+            small, ts, original_size=(640, 480)))
+        ts += 0.1
+    assert len(events) == 1
+    ev = events[0]
+    # x se devuelve en coordenadas originales (la línea está en 320).
+    assert 280 <= ev.x <= 360
+
+
+def test_no_crossing_when_object_stops_before_line():
+    line = Line(320, 0, 320, 480, "L1")
+    tracker = CameraCrossingTracker("17", [line])
+    ts = _warm(tracker)
+    events = []
+    for x in range(100, 260, 8):
+        events.extend(tracker.process(_frame(x), ts))
+        ts += 0.1
+    assert events == []
+
+
+def test_refresh_picks_up_new_lines_without_restart():
+    reloj = [1000.0]
+
+    def clock():
+        return reloj[0]
+
+    lineas = [Line(320, 0, 320, 480, "L1")]
+    tracker = CameraCrossingTracker(
+        "17", lineas, lines_provider=lambda cam: list(lineas),
+        refresh_s=10.0, clock=clock,
+    )
+    ts = _warm(tracker, 5)
+    assert len(tracker.lineas) == 1
+    lineas.append(Line(500, 0, 500, 480, "L2"))
+    reloj[0] += 11.0                     # vence el refresco
+    tracker.process(_blank(), ts)
+    assert [l.line_id for l in tracker.lineas] == ["L1", "L2"]
+    # El mismo fotograma reconstruye los detectores con la línea nueva.
+    assert len(tracker._detectors) == 2
+
+
+def test_persist_saves_photo_and_registers_crossing(tmp_path, monkeypatch):
+    llamadas = []
+
+    class Proc:
+        returncode = 0
+        stdout = ""
+
+    def fake_run(cmd, **kwargs):
+        llamadas.append(cmd)
+        return Proc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    line = Line(10, 0, 10, 100, "L7")
+    sc = StreamCrossing("17", line, 1, 42.0, 55.0, 1700000000.0)
+    frame = np.full((20, 20, 3), 255, dtype=np.uint8)
+
+    assert persist_crossing(str(tmp_path), sc, frame) is True
+    fotos = list((tmp_path / "motor/fotos_lineas/L7").glob("*.jpg"))
+    assert len(fotos) == 1
+    cmd = llamadas[0]
+    assert "guarda_cruce" in cmd
+    assert "L7" in cmd and "1" in cmd
+    assert "42" in cmd and "55" in cmd
+    assert fotos[0].stem in cmd          # el uid de la foto es el identificador
+
+
+def test_persist_removes_photo_when_insert_fails(tmp_path, monkeypatch):
+    class Proc:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: Proc())
+    line = Line(10, 0, 10, 100, "L7")
+    sc = StreamCrossing("17", line, 2, 42.0, 55.0, 1700000000.0)
+    frame = np.full((20, 20, 3), 255, dtype=np.uint8)
+
+    assert persist_crossing(str(tmp_path), sc, frame) is False
+    assert list((tmp_path / "motor/fotos_lineas/L7").glob("*.jpg")) == []
