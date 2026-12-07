@@ -434,7 +434,12 @@ def _revertir_cambios_colaterales(transport, url: str, http_port: int,
                     and not k.endswith((".Width", ".Height", ".resolution"))]
         if not revertir:
             break
-        _set_config(transport, url, revertir, http_port)
+        try:
+            _set_config(transport, url, revertir, http_port)
+        except CamaraError:
+            # Algunos firmware rechazan (HTTP 400) claves de corrientes extra:
+            # no es motivo para abortar el cambio del main.
+            break
         revertidas = revertir
     return revertidas
 
@@ -515,7 +520,10 @@ def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
         "revertidas": revertidas,
         "colaterales": sorted(colaterales),
         "resolucion_propagada": sorted(resolucion_propagada),
-        "verificado": verificacion_ok and not colaterales,
+        # `verificado` = lo PEDIDO quedó aplicado. Los colaterales se informan
+        # (substreams cuyo fps/bitrate se reajusta o no se puede revertir en
+        # algún firmware); no invalidan el cambio del main.
+        "verificado": verificacion_ok,
     }
 
 
