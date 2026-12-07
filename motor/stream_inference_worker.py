@@ -33,6 +33,7 @@ from motor.core.identity_service import (
     MATCH,
     PROVISIONAL,
     REINFORCE,
+    AdmissionCandidate,
     AutonomousIdentityService,
     Observation,
 )
@@ -822,25 +823,25 @@ class InferenceWorker:
                     pass
             return status
 
-        # Admisión: inmediata (1 embedding) o alta tardía (los mejores de la
-        # sesión, para no crear personas con una sola plantilla).
-        embs = list(decision.embeddings or [])
-        if not embs and ctx.get("embedding") is not None:
-            embs = [(ctx.get("embedding"), ctx.get("sharpness") or 0.0)]
-        else:
-            embs = [(e, float(ctx.get("sharpness") or 0.0)) for e in embs]
-        try:
-            secure_score = float(decision.score) >= float(
-                self.identity.secure_threshold())
-        except Exception:  # noqa: BLE001
-            secure_score = False
+        # Admisión: candidatos con SUS metadatos (pose/tamaño/calidad propios),
+        # no vectores sueltos que heredaban los de la representante.
+        cands = list(getattr(decision, "candidates", []) or [])
+        if not cands and ctx.get("embedding") is not None:
+            cands = [AdmissionCandidate(
+                embedding=ctx.get("embedding"),
+                sharpness=float(ctx.get("sharpness") or 0.0),
+                face_side=float(ctx.get("side") or 0.0),
+                pose=ctx.get("pose"), yaw=float(ctx.get("yaw") or 0.0),
+                pitch=float(ctx.get("pitch") or 0.0),
+                key=str(ctx.get("rep_key") or ""))]
+        # Evidencia de admisión: la del match por galería, o la de la
+        # continuidad verificada (memoria de cámara / refuerzo de sesión).
+        adm_score = float(getattr(decision, "admission_score", 0.0) or 0.0)
+        if adm_score <= 0.0 and decision.action in (MATCH, REINFORCE):
+            adm_score = float(decision.score or 0.0)
+        verified = bool(getattr(decision, "admission_verified", False))
+        secure_score = adm_score >= float(self.identity.secure_threshold())
         from motor.core.identity_service import POSE_FRONTAL, pose_class
-        frontal = True
-        if ctx.get("_obs") is not None:
-            frontal = pose_class(ctx["_obs"], self.cfg) == POSE_FRONTAL
-        elif ctx.get("pose") is not None:
-            frontal = str(ctx.get("pose")) in (
-                "f", "m45i", "m45d", "arr", "aba")
         try:
             from motor.core.zones import silhouette_descriptor
             sil = silhouette_descriptor(ctx["face"]) if ctx.get("face") else None
@@ -848,19 +849,25 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             sil = None
         bootstrap = decision.action == PROVISIONAL and not ctx.get("profile_only")
-        for emb, sharp in embs:
-            self._pose_cache[person] = str(ctx.get("pose") or "")
+        for cand in cands:
+            obs_c = Observation(
+                embedding=cand.embedding, sharpness=float(cand.sharpness),
+                face_side=float(cand.face_side), pose=cand.pose,
+                yaw=float(cand.yaw), pitch=float(cand.pitch))
+            frontal = pose_class(obs_c, self.cfg) == POSE_FRONTAL
+            self._pose_cache[person] = str(cand.pose or "")
             self._admit(
-                person, emb, float(sharp), float(ctx.get("side") or 0.0),
+                person, cand.embedding, float(cand.sharpness),
+                float(cand.face_side or ctx.get("side") or 0.0),
                 bootstrap=bootstrap, secure=secure_score,
                 camera_id=str(ctx.get("camera_id") or ""),
                 frame_idx=int(ctx.get("frame_idx") or 0),
-                session_verified=(decision.action in (MATCH, REINFORCE)),
+                session_verified=(verified or decision.action in (MATCH, REINFORCE)),
                 frontal=frontal, sil=sil,
-                score=float(decision.score or 0.0),
+                score=adm_score,
             )
         self._admit_torso(person, ctx.get("torso"),
-                          frontal=frontal)
+                          frontal=(decision.action in (MATCH, REINFORCE)))
 
         if decision.action == MATCH:
             self.matches += 1

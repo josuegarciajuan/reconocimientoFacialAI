@@ -118,7 +118,8 @@ def test_sesion_caducada_se_resuelve_y_se_publica():
     """Una pista que caduca sin confirmar NO se tira: queda en `pending` y el
     worker la publica con su mejor recorte."""
     clock = Clock()
-    cfg = _cfg(identity_session_ttl_s=1.0, identity_session_min_obs=2)
+    cfg = _cfg(identity_session_ttl_s=1.0, identity_session_min_obs=2,
+               identity_late_birth_policy="always")
     store = FakeStore({})
     svc = AutonomousIdentityService(store, cfg, clock=clock,
                                     code_factory=lambda: "LATE1")
