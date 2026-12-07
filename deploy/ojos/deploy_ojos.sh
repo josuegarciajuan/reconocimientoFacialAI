@@ -96,7 +96,7 @@ if [ "$NO_RESTART" = 1 ]; then
     exit 0
 fi
 
-SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo"
+SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-stream"
 
 # ¿Motor deliberadamente en standby? (capturador disabled + inactive).
 # Mismo criterio que deploy_prod.sh: un despliegue no debe reactivar el motor
