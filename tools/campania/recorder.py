@@ -145,13 +145,14 @@ class CameraSegmentWriter:
         self._failures: list[dict] = []
 
     def write(self, frame, ts: float) -> bool:
-        if cv2 is None:  # pragma: no cover
+        if cv2 is None or frame is None:  # pragma: no cover
             return False
-        if frame is not None and (self._width, self._height) != (frame.shape[1], frame.shape[0]):
-            if self._writer is not None:
-                return False  # resolución cambió: cerrar y rotar
+        # Reencuadrar ANTES de comparar tamaños: `_width/_height` guardan la
+        # resolución ya reescalada. Comparar con el frame crudo hacía que toda
+        # cámara que necesita reescalado (14 y 19) rotara un segmento por
+        # fotograma.
         try:
-            if cv2 is not None and frame.shape[1] > self.cfg.max_long_side:
+            if frame.shape[1] > self.cfg.max_long_side:
                 alto, ancho = frame.shape[:2]
                 nuevo_ancho = int(self.cfg.max_long_side)
                 nuevo_alto = max(1, int(round(alto * nuevo_ancho / ancho)))
@@ -160,6 +161,8 @@ class CameraSegmentWriter:
         except Exception:
             return False
         alto, ancho = frame.shape[:2]
+        if self._writer is not None and (self._width, self._height) != (ancho, alto):
+            return False  # resolución cambió: cerrar y rotar
         if self._writer is None:
             os.makedirs(os.path.dirname(self._tmp), exist_ok=True)
             fourcc = cv2.VideoWriter_fourcc(*(self.cfg.fourcc or "XVID")[:4].ljust(4))
