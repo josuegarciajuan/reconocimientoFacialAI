@@ -53,10 +53,20 @@ from urllib.request import (
     build_opener,
 )
 
-# Permite reutilizar el saneador de errores del motor (misma política de no
-# filtrar credenciales) sin duplicar la lógica.
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from motor.stream_camera_worker import sanitize_error  # noqa: E402
+# La herramienta es AUTOCONTENIDA a propósito: debe poder ejecutarse con el
+# `python3` del sistema de producción (3.9), sin importar el motor (que usa
+# `dataclass(slots=True)`, solo 3.10+). El saneador de credenciales se replica
+# aquí con la misma política que `motor.stream_camera_worker.sanitize_error`.
+_AUTH_URL_RE = re.compile(r"(?:rtsp|https?)://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def sanitize_error(exc: BaseException | str, url: str | None = None) -> str:
+    """Texto corto sin URL ni credenciales (nunca loguear `user:pass@host`)."""
+    msg = str(exc or "").strip()
+    text = msg or "error"
+    if url:
+        text = text.replace(url, "<url>")
+    return _AUTH_URL_RE.sub("<url>", text)[:200]
 
 # --- CGI de Dahua ---------------------------------------------------------
 CGI_ENCODE = "configManager.cgi?action=getConfig&name=Encode"
