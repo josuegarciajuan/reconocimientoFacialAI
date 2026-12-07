@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Embudo de captura del stream, POR CÁMARA (SOLO LECTURA).
+
+Responde, cámara a cámara, dónde se pierde un pase entre el movimiento y la
+publicación. Lee tres fuentes que ya existen en producción y no escribe nada:
+
+  1. ``motor/logs/stream_status.json``  — estado del runner: eventos de
+     movimiento por cámara, candidatos (aceptados/duplicados/llenos/shed) y
+     contadores globales de inferencia/identidad.
+  2. ``motor/stream_published/<local>.jsonl`` — ledger de publicaciones: una
+     línea por decisión aplicada (``match``/``provisional``/``reinforce``) con
+     cámara, ``event_id``, motivo, pose, tamaño de cara y scores.
+  3. ``motor/stream_clips/<local>/<cam>/*.json`` — sidecars de los clips de
+     evidencia: ``reasons`` incluye ``"face"`` cuando el evento tenía cara.
+
+Con eso calcula, por cámara:
+
+  - eventos de movimiento (status; si falta, eventos observados en sidecars),
+  - eventos con cara (distinct ``event_id`` con ``"face"`` en ``reasons``),
+  - caras decididas y decisiones por acción (``match``/``provisional``/
+    ``reinforce``/``defer``/``discard``) con su motivo,
+  - avistamientos publicados (``event_id`` distintos con verdict publicado),
+  - ``recall_publicado = publicados / eventos_con_cara``.
+
+Limitación conocida: el ledger solo registra decisiones PUBLICADAS. ``defer`` y
+``discard`` nunca llegan al sink, así que sus totales reales se leen del estado
+global (``inference.identity.defer_reasons``/``discard_reasons``) y se muestran
+en la cabecera. En la tabla por cámara esas dos columnas solo se rellenan si el
+ledger llegara a incluirlas (queda preparado para futuras versiones).
+
+Uso:
+    python3 -m motor.audit.embudo_pases --ruta . --local-id 1
+    python3 -m motor.audit.embudo_pases --ruta . --local-id 1 --json
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import glob
+import json
+import os
+import sys
+
+ACCIONES = ("match", "provisional", "reinforce", "defer", "discard")
+VERDICTOS_PUBLICADOS = ("match", "provisional", "reinforce")
+
+
+# ---------------------------------------------------------------------------
+# Lectura de fuentes (tolerante a ficheros ausentes o corruptos)
+# ---------------------------------------------------------------------------
+
+
+def cargar_status(ruta: str) -> dict:
+    """Estado del runner (``{}`` si no existe o está corrupto)."""
+    path = os.path.join(ruta, "motor", "logs", "stream_status.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def cargar_ledger(ruta: str, local_id: str) -> list[dict]:
+    """Registros del ledger de publicaciones (ignora líneas corruptas)."""
+    path = os.path.join(ruta, "motor", "stream_published", f"{local_id}.jsonl")
+    out: list[dict] = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+    except OSError:
+        pass
+    return out
+
+
+def cargar_sidecars(ruta: str, local_id: str) -> list[dict]:
+    """Sidecars de clip de la instancia, con la cámara normalizada a texto."""
+    patron = os.path.join(ruta, "motor", "stream_clips", str(local_id), "*", "*.json")
+    out: list[dict] = []
+    for path in glob.glob(patron):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        cam = meta.get("camera_id")
+        if cam is None:
+            cam = os.path.basename(os.path.dirname(path))
+        meta = dict(meta)
+        meta["_camera"] = str(cam)
+        meta["_path"] = path
+        out.append(meta)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Construcción del embudo (función pura sobre las tres fuentes)
+# ---------------------------------------------------------------------------
+
+
+def _camara_vacia() -> dict:
+    return {
+        "eventos_movimiento": 0,
+        "eventos_con_cara": 0,
+        "caras_decididas": 0,
+        "acciones": {a: 0 for a in ACCIONES},
+        "motivos": {},
+        "eventos_publicados": set(),
+    }
+
+
+def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
+                     local_id: str) -> dict:
+    """Embudo por cámara + totales globales a partir de las tres fuentes.
+
+    Devuelve un dict con ``global``, ``camaras`` (lista ordenada por cámara) y
+    ``total``. Los conjuntos internos se convierten en conteos.
+    """
+    cams: dict[str, dict] = {}
+
+    def _cam(cid) -> dict:
+        return cams.setdefault(str(cid), _camara_vacia())
+
+    # 1) Eventos de movimiento y candidatos: estado del runner.
+    for cam in status.get("cameras") or []:
+        if not isinstance(cam, dict):
+            continue
+        cid = cam.get("camera_id")
+        if cid is None:
+            continue
+        d = _cam(cid)
+        try:
+            d["eventos_movimiento"] += int(cam.get("events") or 0)
+        except (TypeError, ValueError):
+            pass
+
+    # 2) Eventos con cara y eventos observados: sidecars de clip.
+    eventos_sidecar: dict[str, set[str]] = collections.defaultdict(set)
+    eventos_face: dict[str, set[str]] = collections.defaultdict(set)
+    for meta in sidecars:
+        cid = str(meta.get("_camera") or meta.get("camera_id") or "")
+        if not cid:
+            continue
+        ev = str(meta.get("event_id") or "")
+        if not ev:
+            continue
+        eventos_sidecar[cid].add(ev)
+        if "face" in (meta.get("reasons") or []):
+            eventos_face[cid].add(ev)
+    for cid, evs in eventos_sidecar.items():
+        d = _cam(cid)
+        # Si el status no reporta eventos de esta cámara, el sidecar es la
+        # mejor cota inferior de eventos de movimiento.
+        if d["eventos_movimiento"] == 0:
+            d["eventos_movimiento"] = len(evs)
+        d["eventos_con_cara"] = len(eventos_face.get(cid, ()))
+
+    # 3) Decisiones y publicaciones: ledger.
+    for rec in ledger:
+        cid = str(rec.get("camera_id") or "")
+        if not cid:
+            continue
+        d = _cam(cid)
+        d["caras_decididas"] += 1
+        verdict = str(rec.get("verdict") or "")
+        if verdict in d["acciones"]:
+            d["acciones"][verdict] += 1
+        reason = str(rec.get("reason") or "")
+        clave = f"{verdict}:{reason}" if reason else verdict
+        d["motivos"][clave] = d["motivos"].get(clave, 0) + 1
+        ev = str(rec.get("event_id") or "")
+        if verdict in VERDICTOS_PUBLICADOS and ev:
+            d["eventos_publicados"].add(ev)
+
+    # Cierre: publicados y recall.
+    filas = []
+    total = _camara_vacia()
+    for cid in sorted(cams, key=lambda c: (len(c), c)):
+        d = cams[cid]
+        publicados = len(d["eventos_publicados"])
+        recall = (round(publicados / d["eventos_con_cara"], 3)
+                  if d["eventos_con_cara"] else None)
+        fila = {
+            "camera_id": cid,
+            "eventos_movimiento": int(d["eventos_movimiento"]),
+            "eventos_con_cara": int(d["eventos_con_cara"]),
+            "caras_decididas": int(d["caras_decididas"]),
+            "acciones": dict(d["acciones"]),
+            "motivos": dict(sorted(d["motivos"].items())),
+            "eventos_publicados": publicados,
+            "recall_publicado": recall,
+        }
+        filas.append(fila)
+        total["eventos_movimiento"] += fila["eventos_movimiento"]
+        total["eventos_con_cara"] += fila["eventos_con_cara"]
+        total["caras_decididas"] += fila["caras_decididas"]
+        for a in ACCIONES:
+            total["acciones"][a] += fila["acciones"][a]
+        for k, v in fila["motivos"].items():
+            total["motivos"][k] = total["motivos"].get(k, 0) + v
+        total["eventos_publicados"].update(d["eventos_publicados"])
+
+    publicados_total = len(total["eventos_publicados"])
+    total_fila = {
+        "eventos_movimiento": total["eventos_movimiento"],
+        "eventos_con_cara": total["eventos_con_cara"],
+        "caras_decididas": total["caras_decididas"],
+        "acciones": total["acciones"],
+        "motivos": dict(sorted(total["motivos"].items())),
+        "eventos_publicados": publicados_total,
+        "recall_publicado": (round(publicados_total / total["eventos_con_cara"], 3)
+                             if total["eventos_con_cara"] else None),
+    }
+
+    # Global: estado del runner (contadores no desglosados por cámara).
+    inferencia = status.get("inference") or {}
+    identidad = (inferencia.get("identity") or {}) if isinstance(inferencia, dict) else {}
+    glob = {
+        "local_id": str(local_id),
+        "modo": status.get("mode"),
+        "generacion": status.get("generation"),
+        "elapsed_s": status.get("elapsed_s"),
+        "candidatos": dict(status.get("candidates") or {}),
+        "eventos": dict(status.get("events") or {}),
+        "caras_detectadas": inferencia.get("faces"),
+        "decisiones": {
+            "match": inferencia.get("matches"),
+            "provisional": inferencia.get("provisional"),
+            "reinforce": inferencia.get("reinforced"),
+            "defer": inferencia.get("deferred"),
+            "discard": inferencia.get("discarded"),
+        },
+        "defer_reasons": dict(identidad.get("defer_reasons") or {}),
+        "discard_reasons": dict(identidad.get("discard_reasons") or {}),
+    }
+    return {"global": glob, "camaras": filas, "total": total_fila}
+
+
+# ---------------------------------------------------------------------------
+# Presentación
+# ---------------------------------------------------------------------------
+
+
+def _tabla(cabeceras: list[str], filas: list[list]) -> str:
+    """Tabla de texto con anchos calculados (sin dependencias)."""
+    celdas = [[str(c) for c in cabeceras]]
+    celdas += [[("—" if v is None else str(v)) for v in fila] for fila in filas]
+    anchos = [max(len(fila[i]) for fila in celdas) for i in range(len(cabeceras))]
+    lineas = []
+    for i, fila in enumerate(celdas):
+        lineas.append("  ".join(c.ljust(anchos[j]) for j, c in enumerate(fila)))
+        if i == 0:
+            lineas.append("  ".join("-" * a for a in anchos))
+    return "\n".join(lineas)
+
+
+def imprimir(rep: dict) -> None:
+    """Imprime el embudo legible: cabecera global + tabla por cámara + motivos."""
+    g = rep.get("global") or {}
+    t = rep.get("total") or {}
+    print(f"== Embudo del stream — local {g.get('local_id')} ==")
+    print(f"modo={g.get('modo')}  generación={g.get('generacion')}  "
+          f"transcurrido={g.get('elapsed_s')} s")
+    ev = g.get("eventos") or {}
+    cand = g.get("candidatos") or {}
+    print(f"eventos de movimiento (status): {ev.get('total')} · "
+          f"con evidencia: {ev.get('kept_evidence')}")
+    print(f"candidatos: aceptados={cand.get('accepted')} "
+          f"duplicados={cand.get('duplicates')} llenos={cand.get('full')} "
+          f"shed(backpressure)={cand.get('shed')}")
+    print(f"caras detectadas: {g.get('caras_detectadas')}")
+    dec = g.get("decisiones") or {}
+    print("decisiones globales: " + " · ".join(
+        f"{k}={v}" for k, v in dec.items()))
+    if g.get("defer_reasons"):
+        print(f"  motivos de defer: {g['defer_reasons']}")
+    if g.get("discard_reasons"):
+        print(f"  motivos de discard: {g['discard_reasons']}")
+    print()
+    print("Por cámara (defer/discard solo si el ledger los registra; "
+          "los totales reales están arriba):")
+    filas = []
+    for c in rep.get("camaras") or []:
+        acc = c.get("acciones") or {}
+        filas.append([
+            c["camera_id"], c["eventos_movimiento"], c["eventos_con_cara"],
+            c["caras_decididas"], acc.get("match", 0), acc.get("provisional", 0),
+            acc.get("reinforce", 0), acc.get("defer", 0), acc.get("discard", 0),
+            c["eventos_publicados"], c["recall_publicado"],
+        ])
+    acc = t.get("acciones") or {}
+    filas.append([
+        "TOTAL", t.get("eventos_movimiento"), t.get("eventos_con_cara"),
+        t.get("caras_decididas"), acc.get("match", 0), acc.get("provisional", 0),
+        acc.get("reinforce", 0), acc.get("defer", 0), acc.get("discard", 0),
+        t.get("eventos_publicados"), t.get("recall_publicado"),
+    ])
+    print(_tabla(
+        ["Cámara", "eventos", "con_cara", "caras", "match", "prov", "refor",
+         "defer", "discard", "publicados", "recall"],
+        filas))
+    motivos = [(c["camera_id"], c.get("motivos") or {}) for c in
+               (rep.get("camaras") or []) if c.get("motivos")]
+    if motivos:
+        print("\nMotivos por cámara:")
+        for cid, m in motivos:
+            detalle = ", ".join(f"{k}={v}" for k, v in m.items())
+            print(f"  cam {cid}: {detalle}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ruta", default=".", help="raíz del proyecto (default '.')")
+    ap.add_argument("--local-id", default="1", help="instancia local (default 1)")
+    ap.add_argument("--json", action="store_true", help="salida JSON")
+    args = ap.parse_args(argv)
+
+    status = cargar_status(args.ruta)
+    ledger = cargar_ledger(args.ruta, args.local_id)
+    sidecars = cargar_sidecars(args.ruta, args.local_id)
+    rep = construir_embudo(status, ledger, sidecars, args.local_id)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=1))
+    else:
+        if not status and not ledger and not sidecars:
+            print("aviso: no se encontraron fuentes (status/ledger/sidecars) "
+                  f"bajo {os.path.abspath(args.ruta)}", file=sys.stderr)
+        imprimir(rep)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

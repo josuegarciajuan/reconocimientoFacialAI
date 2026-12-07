@@ -1,0 +1,161 @@
+# 34 — Cero pases perdidos, cero infiltraciones, cero duplicados
+
+Estado: **en curso** (F0 y F1 implementadas 2026-12-07; F2-F6 planificadas)
+Ámbito: `motor/stream_camera_worker.py`, `motor/core/stream_capture.py`,
+`motor/audit/embudo_pases.py`, `motor/audit/medir_captura.py`,
+`motor/audit/oraculo_pases.py`, `tools/camaras_dahua.py`, `motor/core/identity_service.py`,
+`clasificadorV2.php`, esquema de BD.
+
+## Objetivo
+
+1. **Ninguna cara que pase por delante de una cámara se pierde.**
+2. Clasificación **sin infiltraciones ni duplicados**.
+3. **Todo automático**, sin intervención humana. No existen pases "sin identificar".
+4. Sin cambio de hardware (sin GPU). Se admite cambiar la **configuración** de las cámaras.
+5. Reconfirmación con IA **local** (`qwen3.5:9b` en Ollama de `mail`), nunca servicios externos.
+6. Se admite cualquier cambio de esquema necesario.
+
+## Principios de diseño
+
+1. **El avistamiento (pase) es la unidad que nunca se pierde**; la identidad es una
+   asignación reversible encima.
+2. **Asimetría de errores**: un duplicado se corrige solo (fusión); una infiltración
+   contamina la galería y se retroalimenta. Por eso solo se asigna a una persona existente
+   con evidencia clara; si hay duda se crea persona **tentativa "posible duplicado de X"**
+   y la consolidación automática decide después.
+3. **Más y mejor evidencia antes que umbrales más finos**: mejores píxeles (captura),
+   más caras por pase (cobertura) y decisión por pase (centroide).
+4. **Nada se borra** hasta que la identidad está estable; todo cambio deja historial.
+5. Toda fase va tras flags `RF_*` reversibles y se mide en el trío
+   **recall de pases / duplicados / infiltración**.
+
+## Diagnóstico medido (2026-12-07, solo lectura)
+
+### Captura
+| Hecho | Valor |
+|---|---|
+| Cámaras | 11 Dahua OEM: XS-IPT744SWHA-2U (2 MP) en 15-18, 20, 21, 24; XS-IPDM885AW-4 (4 MP) en 22, 23; la 19 admite 4 MP; la 14 no responde a la API |
+| Configuración actual | main stream 1920×1080, **HEVC CBR 1536 kbps, 25 fps** (~60 kbit/fotograma) |
+| Lector stream | **~3,8 fps efectivos** por cámara (800 frames / 210 s) frente a 25 emitidos |
+| Transporte | El worker de stream **no fuerza TCP** |
+| Errores en 6 h (`journalctl -u rf-stream`) | 638 `RTP bad cseq` + 611 `Could not find ref with POC` + 263 `cu_qp` |
+| OSD | Cámara 19: el OSD de fecha cruza las caras (ver spec 33) |
+
+### CPU
+| Máquina | CPU | Estado |
+|---|---|---|
+| `mail` (prod) | 10 núcleos EPYC, 58 GB | load 24, PSI 86 %; `rf-stream` ≈5 núcleos; inferencia ≈0,5 frames/s, cola 119 con 117 s de retraso |
+| `liveyourdre2` | 10 núcleos Xeon 6230R, 18 GB | load ~4, **swap 10/11 GB usado** |
+
+### Pipeline (código)
+- El selector emite como máximo 1 candidato cada 2 s por cámara (`min_gap_ms=2000`); la
+  calidad del candidato es siempre 0 porque `quality_fn` no se inyecta.
+- El detector ve el frame reducido a 640 px (una cara de 30 px queda en ~10 px); solo 1 de
+  cada 4 negativos escala a 1280.
+- El búfer guarda JPEG q80 y la inferencia usa esa recompresión.
+- Los descartes por calidad no dejan rastro (`DISCARD` sin recorte ni ledger).
+- `late_birth=confirmed`: un pase visto una vez sin match queda como candidato en RAM
+  (TTL 900 s) y no se publica si no reaparece; un reinicio lo borra (no hay `close()` al parar).
+- Backpressure ≥150 descarta también `POSSIBLE_NEW_PERSON`.
+- `clasificadorV2.php` **borra todas las fotos de una estancia menos la primera**.
+- Producción en ~6 min: 163 caras → 88 descartadas (`small_face` 57, `low_faceness` 26),
+  56 diferidas, **22 publicadas**; 16 suprimidas y 0 confirmadas.
+
+### IA local
+- Servicio `ia` (`/root/ia`) usa **Ollama en `mail`** (loopback 11434; túnel 127.0.0.1:11500
+  desde `liveyourdre2`). Modelos con visión: `qwen3.5:9b` (alias `local-vision`,
+  `local:foto`), `qwen3.5:35b`, `qwen2.5vl:3b`.
+- `rf` ya apunta a `http://localhost:11434` con `motor/core/vlm_local.py`.
+
+## Fases
+
+### F0 — Línea base y oráculo automático (implementado)
+- `motor/audit/embudo_pases.py`: embudo por cámara (eventos, eventos con cara, candidatos,
+  caras, decisiones y motivos, publicados, `recall_publicado`).
+- `motor/audit/medir_captura.py`: fps efectivo por cámara, reconexiones, errores de decoder
+  del journal, distribución de `face_side`/`det_score`/pose de lo publicado.
+- `motor/audit/oraculo_pases.py`: pasada densa offline sobre los clips (detección a 1280) y
+  agrupación en pases; cruce con el ledger para medir **recall real de pases** sin etiquetar.
+
+### F1 — Captura: píxeles buenos y CPU liberada (implementado)
+- `tools/camaras_dahua.py`: `backup` / `apply` / `restore` / `show` sobre la API CGI Dahua
+  (Encode + VideoWidget + getDeviceType), con verificación releyendo la config. Nunca
+  imprime credenciales.
+- `motor/core/stream_capture.py`: capturador con **RTSP por TCP** y **último fotograma**
+  (descarta intermedios, no acumula retraso), reconexión infinita con backoff, métricas.
+- `motor/stream_camera_worker.py`: usa el capturador nuevo; `frame_ts` = captura real.
+- `motor/stream_runner.py`: métricas `capture_dropped`/`capture_lag_s` en `status()` y flag
+  `--capture-tcp`.
+
+Ajustes de cámara objetivo (aplicar con `camaras_dahua.py`, con backup y piloto en la 22):
+
+| Cámaras | Resolución | FPS | Bitrate | GOP |
+|---|---|---|---|---|
+| 2 MP (15-18, 20, 21, 24) | 1920×1080 | 10 | 4096 kbps | 20 |
+| 4 MP (19, 22, 23) | 2688×1520 | 10 | 6144 kbps | 20 |
+| 19 | además, mover el OSD | | | |
+
+Motivo: 25→10 fps decodifica un 60 % menos (libera CPU) y con 2,7× más bitrate cada
+fotograma sale ~6× más nítido. Las caras de 4 MP son 1,4× más grandes de lado.
+
+### F2 — Zona de caras autocalibrada + detección a resolución nativa (planificado)
+`motor/core/face_zones.py`: mapa de calor por cámara → 1-3 zonas (98 % de detecciones) +
+mapa de tamaño por banda vertical → factor de ampliación `clamp(64/lado, 1, 2.5)`.
+Se activa con ≥50 caras; recálculo nocturno; reinicio si `vigilar_deriva` detecta movida.
+Exploración `RF_FACEZONE_EXPLORE_EVERY` para no quedarse ciego. `MotionDetector` devuelve
+también el bbox de movimiento; el detector recorta zona∩movimiento a resolución nativa.
+
+### F3 — Más evidencia por pase y decisión por pase (planificado)
+- `quality_fn` inyectado (`FrameQualityScorer`) y `min_gap_ms` configurable (700 ms).
+- Ráfaga de 4 frames al ver una cara; pre-roll de 1 s al abrir evento.
+- Backpressure solo descarta `QUALITY_IMPROVEMENT`; `POSSIBLE_NEW_PERSON` va al spool.
+- Al morir una pista se llama `identity.close()`; `_expire` en temporizador propio; volcado
+  de sesiones y candidatos al parar el servicio.
+
+### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
+Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,
+`restricciones_identidad`; columnas `personas.estado`/`fusionada_en`/`posible_duplicado_de`,
+`fotos.avistamiento_id`/`es_portada`. El stream escribe un sidecar por avistamiento que
+ingiere `clasificadorV2.php`; **se elimina el borrado de fotos**. Se sustituye la supresión
+de `late_birth=confirmed` por `PROVISIONAL` tentativa (nunca "sin identificar").
+
+### F5 — Consolidación automática: restricciones, calibración, topología y qwen (planificado)
+Restricciones automáticas (coocurrencia = `nunca_unir`; misma pista = `siempre_unir`),
+calibración logística por cámara con etiquetas gratis, tiempos de tránsito entre cámaras,
+apariencia del mismo día como desempate, y qwen como juez **offline** de la banda gris
+(solo con `p ≥ p_baja`, confianza ≥ 0,8 y sin restricción). Antes de activar: medir
+precisión y latencia de `qwen3.5:9b` frente a `qwen2.5vl:3b` en `mail`.
+
+### F6 — Reconfirmación facial adicional (planificado, solo si hace falta)
+Segundo embedding (AdaFace) evaluado en banco para la banda gris y super-resolución
+multi-fotograma de las mejores caras alineadas de un pase.
+
+## Métricas y gates
+
+| Métrica | Fuente | Objetivo |
+|---|---|---|
+| Errores RTP/HEVC por hora | `medir_captura` | ≈0 |
+| PSI CPU `mail` | `/proc/pressure/cpu` | <60 % |
+| Recall de pases | `oraculo_pases` | ≥98 % (F3), ≥99 % (F5) |
+| Pases registrados | avistamientos vs oráculo | 100 % |
+| Infiltración | `auditar_fotos_vs_persona` | 0 |
+| Personas por individuo (48 h) | `metricas_ronda` | ≤1,05 |
+| Falsos merges | historial + restricciones | 0 |
+
+Ninguna fase se da por buena si empeora cualquiera de las tres métricas de identidad.
+
+## Reversibilidad
+- Captura: `tools/camaras_dahua.py restore --cam N --from <ts>`.
+- Lector: `--capture-tcp 0` y `--max-fps` restaura el comportamiento anterior.
+- Identidad y esquema: flags `RF_*` y migración aditiva (nada se borra).
+
+## Operación
+```bash
+# línea base y seguimiento
+python3 -m motor.audit.embudo_pases --ruta . --local-id 1
+python3 -m motor.audit.medir_captura --ruta . --local-id 1 --since "-6h"
+python3 -m motor.audit.oraculo_pases --ruta . --local-id 1 --analyze auto
+# cámaras
+python3 tools/camaras_dahua.py backup --all
+python3 tools/camaras_dahua.py apply --cam 22 --fps 10 --bitrate 6144 --res 2688x1520 --gop 20
+```

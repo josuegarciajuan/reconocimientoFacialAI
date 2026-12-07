@@ -80,12 +80,22 @@ class ClipWriter:
         max_queue: int = 32,
         retention_days: float = 7.0,
         clock: Callable[[], float] = time.time,
+        frames_dump: int = 0,
+        frames_quality: int = 80,
     ):
         self.root = str(root)
         self.encoder = encoder or _default_encoder
         self.max_queue = max(1, int(max_queue))
         self.retention_s = float(retention_days) * 86400.0
         self.clock = clock
+        # `frames_dump` > 0 guarda hasta N fotogramas repartidos del clip como
+        # JPEG en `<root>/<local>/<cam>/<clip_id>/`. Sin esto el sidecar solo
+        # lleva el NÚMERO de frames y el oráculo offline (`motor/audit/
+        # oraculo_pases.py`) no puede re-analizar el clip: la verdad de
+        # referencia para medir recall de pases quedaría a ciegas.
+        self.frames_dump = max(0, int(frames_dump))
+        self.frames_quality = min(100, max(1, int(frames_quality)))
+        self.frames_written = 0
         self._queue: "collections.deque[ClipJob]" = collections.deque()
         self._mutex = threading.Lock()
         self.encoded = 0
@@ -142,6 +152,9 @@ class ClipWriter:
             self.failed += 1
             return False
         os.replace(tmp, out)
+        frame_paths: list[str] = []
+        if self.frames_dump and job.frames:
+            frame_paths = self._dump_frames(job, out)
         try:
             with open(out + ".json", "w", encoding="utf-8") as fh:
                 json.dump({
@@ -152,12 +165,58 @@ class ClipWriter:
                     "frames": len(job.frames),
                     "fps": job.fps,
                     "created": self.clock(),
+                    "frame_paths": frame_paths,
+                    "frame_ts": [float(f[1]) for f in job.frames],
                     **job.meta,
                 }, fh, ensure_ascii=False)
         except OSError:
             pass
         self.encoded += 1
         return True
+
+    def _dump_frames(self, job: ClipJob, out: str) -> list[str]:
+        """Guarda `frames_dump` fotogramas repartidos del clip (rutas absolutas).
+
+        Muestreo uniforme (incluye siempre el primero y el último) para que el
+        oráculo vea el clip completo y no solo el inicio. Los ficheros quedan
+        junto al MP4 en `<clip_id>/`; `cleanup()` borra el directorio con el clip.
+        """
+        import os as _os
+
+        n = len(job.frames)
+        k = min(self.frames_dump, n)
+        if k <= 0:
+            return []
+        # índices repartidos 0..n-1, sin repetir
+        idxs = sorted({round(i * (n - 1) / max(1, k - 1)) for i in range(k)}) if k > 1 else [0]
+        folder = _os.path.splitext(out)[0]
+        _os.makedirs(folder, exist_ok=True)
+        paths: list[str] = []
+        try:
+            import cv2
+            import numpy as np
+        except Exception:  # noqa: BLE001 — sin cv2 no hay volcado, no rompe el clip
+            return paths
+        params = [cv2.IMWRITE_JPEG_QUALITY, self.frames_quality]
+        for i in idxs:
+            frame_idx, ts, jpeg = job.frames[i]
+            img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                continue
+            name = f"{int(frame_idx):06d}_{int(float(ts) * 1000)}.jpg"
+            path = _os.path.join(folder, name)
+            ok, buf = cv2.imencode(".jpg", img, params)
+            if not ok:
+                continue
+            try:
+                with open(path, "wb") as fh:
+                    fh.write(buf.tobytes())
+            except OSError:
+                continue
+            paths.append(path)
+        self.frames_written += len(paths)
+        return paths
+
 
     # -- retención ------------------------------------------------------
 
@@ -173,7 +232,53 @@ class ClipWriter:
                     os.remove(side)
             except OSError:
                 pass
+            # Carpetas de fotogramas volcados (`frames_dump`): viven junto al MP4
+            # y deben caducar con él.
+            folder = os.path.splitext(p)[0]
+            if os.path.isdir(folder):
+                try:
+                    import shutil
+
+                    shutil.rmtree(folder, ignore_errors=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        # Huérfanos: carpetas de frames cuyo MP4 ya no existe y superan retención.
+        if self.frames_dump:
+            self._cleanup_orphan_frame_dirs(now)
         return res
+
+    def _cleanup_orphan_frame_dirs(self, now: float | None = None) -> int:
+        """Borra carpetas `<clip_id>/` sin MP4 y más antiguas que la retención."""
+        import shutil
+
+        now = self.clock() if now is None else float(now)
+        removed = 0
+        try:
+            for local_dir in os.scandir(self.root):
+                if not local_dir.is_dir():
+                    continue
+                for cam_dir in os.scandir(local_dir.path):
+                    if not cam_dir.is_dir():
+                        continue
+                    for item in os.scandir(cam_dir.path):
+                        if not item.is_dir():
+                            continue
+                        try:
+                            age = now - item.stat().st_mtime
+                        except OSError:
+                            continue
+                        if age < self.retention_s:
+                            continue
+                        if os.path.isfile(item.path + ".mp4"):
+                            continue
+                        shutil.rmtree(item.path, ignore_errors=True)
+                        removed += 1
+        except OSError:
+            pass
+        except Exception:  # noqa: BLE001 — la retención nunca rompe el pipeline
+            pass
+        return removed
+
 
     def stats(self) -> dict:
         return {
@@ -183,4 +288,6 @@ class ClipWriter:
             "failed": self.failed,
             "dropped": self.dropped,
             "retention_days": round(self.retention_s / 86400.0, 2),
+            "frames_dump": self.frames_dump,
+            "frames_written": self.frames_written,
         }

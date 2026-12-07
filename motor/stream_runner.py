@@ -169,6 +169,7 @@ class StreamRunner:
         spool_root: str | None = None,
         clip_root: str | None = None,
         clip_retention_days: float = 7.0,
+        clip_frames_dump: int = 12,
         generation: str | None = None,
         instance: str = "rf",
         resize: float = 0.5,
@@ -182,6 +183,7 @@ class StreamRunner:
         warmup_s: float = 240.0,
         prewarm: bool = True,
         max_fps: float = 8.0,
+        capture_tcp: bool = True,
         max_event_s: float = 180.0,
         shed_above: int = 150,
         selector_min_gap_ms: int = 2000,
@@ -223,6 +225,9 @@ class StreamRunner:
         # Tope de fps de decodificación: 11 RTSP a 12 fps saturaban la CPU y
         # dejaban sin tiempo a la inferencia. 8 fps conserva el movimiento.
         self.max_fps = float(max_fps)
+        # Transporte RTSP del capturador: TCP por defecto (UDP perdía paquetes
+        # y generaba frames corruptos con estas cámaras Dahua).
+        self.capture_tcp = bool(capture_tcp)
         self.max_event_s = float(max_event_s)
         # Backpressure: a partir de esta cola se descartan mejoras sin perder
         # el primer fotograma de cada evento (0 desactiva el descarte).
@@ -241,7 +246,12 @@ class StreamRunner:
             root = spool_root or os.path.join(PROYECTO, "motor", "stream_spool")
             self.spool = EvidenceSpool(root)
             croot = clip_root or os.path.join(PROYECTO, "motor", "stream_clips")
-            self.clip_writer = ClipWriter(croot, retention_days=clip_retention_days)
+            # `clip_frames_dump`: guarda N fotogramas de cada clip como JPEG
+            # para que el oráculo offline (`motor/audit/oraculo_pases.py`) pueda
+            # re-analizar la evidencia y medir recall real de pases. 0 = off.
+            self.clip_writer = ClipWriter(
+                croot, retention_days=clip_retention_days,
+                frames_dump=clip_frames_dump)
         else:
             self.spool = NullSpool()
             self.clip_writer = None
@@ -306,6 +316,7 @@ class StreamRunner:
             fps=min(spec.fps, self.max_fps) if self.max_fps else spec.fps,
             max_event_s=self.max_event_s,
             crossing_tracker=tracker,
+            capture_factory=self._make_capture_factory(),
             on_crossing=(
                 (lambda evs, frame, ts, cam=spec.camera_id:
                  self._on_crossings(cam, evs, frame, ts))
@@ -314,6 +325,24 @@ class StreamRunner:
         holder["w"] = worker
         return CameraRuntime(spec=spec, worker=worker, buffer=buffer,
                              crossing_tracker=tracker)
+
+    def _make_capture_factory(self) -> Callable:
+        """Fábrica de capturadores de última-foto (un hilo lector por cámara).
+
+        Se crea perezosamente aquí para no importar OpenCV en tests que sólo
+        construyen el runner y consultan `status()` sin arrancar cámaras.
+        """
+        transport = "tcp" if self.capture_tcp else "udp"
+
+        def factory(url: str, open_ms: int, read_ms: int):
+            from motor.core.stream_capture import LatestFrameCapture
+
+            return LatestFrameCapture(
+                url, open_timeout_ms=open_ms, read_timeout_ms=read_ms,
+                rtsp_transport=transport,
+            )
+
+        return factory
 
     def _build_crossing_tracker(self, spec: CameraSpec):
         """Tracker de cruces de la cámara (None si no hay proveedor de líneas)."""
@@ -640,6 +669,8 @@ class StreamRunner:
                                 if last_frame_ts > 0 else None),
                 "reconnects": int(getattr(rt.worker, "reconnects", 0)),
                 "last_error": getattr(rt.worker, "last_error", ""),
+                "capture_dropped": int(getattr(rt.worker, "capture_dropped", 0)),
+                "capture_lag_s": float(getattr(rt.worker, "capture_lag_s", 0.0)),
             })
         spool_stats = self.spool.stats()
         status = {
@@ -701,6 +732,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spool-root", default=None)
     ap.add_argument("--clip-root", default=None)
     ap.add_argument("--clip-retention-days", type=float, default=7.0)
+    ap.add_argument("--clip-frames", type=int, default=12,
+                    help="fotogramas JPEG por clip para el oráculo de pases (0 = off)")
     ap.add_argument("--status-file", default=os.path.join(PROYECTO, "motor/logs/stream_status.json"))
     ap.add_argument("--status-every", type=float, default=15.0)
     ap.add_argument("--status", action="store_true", help="imprime el último estado y sale")
@@ -713,7 +746,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--inf-workers", type=int, default=3,
                     help="hilos de inferencia en authority")
     ap.add_argument("--max-fps", type=float, default=8.0,
-                    help="tope de fps de decodificación por cámara (0 = sin tope)")
+                    help="tope de fps de decodificación/proceso por cámara (0 = sin "
+                         "tope). Debe alinearse con el fps configurado en la cámara: "
+                         "procesar por encima del fps real no añade frames y gasta CPU.")
+    ap.add_argument("--capture-tcp", type=int, choices=(0, 1), default=1,
+                    help="transporte RTSP del capturador: 1=TCP (defecto, evita frames "
+                         "corruptos por pérdida UDP), 0=UDP")
     ap.add_argument("--max-event-s", type=float, default=180.0,
                     help="duración máxima de un evento antes de cerrarlo")
     ap.add_argument("--shed-above", type=int, default=150,
@@ -744,11 +782,13 @@ def main(argv: list[str] | None = None) -> int:
         runner = StreamRunner(
             specs, mode=args.mode, spool_root=args.spool_root,
             clip_root=args.clip_root, clip_retention_days=args.clip_retention_days,
+            clip_frames_dump=args.clip_frames,
             resize=args.resize,
             inference=(args.mode == "authority" and not args.no_inference),
             det_size_low=args.det_low,
             inference_workers=args.inf_workers,
             max_fps=args.max_fps,
+            capture_tcp=bool(args.capture_tcp),
             max_event_s=args.max_event_s,
             shed_above=args.shed_above,
             selector_min_gap_ms=args.min_gap_ms,
