@@ -343,3 +343,28 @@ def test_status_incluye_metricas_de_captura(tmp_path):
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
     cam = runner.status()["cameras"][0]
     assert "capture" in cam and isinstance(cam["capture"], dict)
+
+
+def test_estado_final_durante_parada_no_es_fallo_de_workers(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+
+    class Worker:
+        def stats(self):
+            return {"pending": 0, "processed": 0}
+
+        def health(self):
+            return {"heartbeat_age_s": 1.0}
+
+        def facezones_status(self):
+            return {}
+
+    runner.inference_worker = Worker()
+    hilo = __import__("threading").Thread(target=lambda: None)
+    runner._inference_threads = [hilo]
+    runner._stopping = True
+    assert "workers" not in runner._inference_status()
+    runner._stopping = False
+    hilo.start()
+    hilo.join()
+    workers = runner._inference_status()["workers"]
+    assert workers["threads"] == 1 and workers["alive"] == 0
