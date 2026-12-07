@@ -313,6 +313,68 @@ def test_worker_recovers_after_saturation(tmp_path):
     assert len(sink.calls) == 50       # la misma identidad, siempre fresca
 
 
+def test_status_metrics_survive_concurrent_mutation(tmp_path):
+    """`processed_fps` y `stats()` no pueden romper con deque mutado.
+
+    El hilo de captura añade muestras a `_proc_samples` y los hilos de
+    inferencia a las series de latencia mientras el hilo de estado las resume:
+    iterar el deque en vivo lanzaba `RuntimeError: deque mutated during
+    iteration` y el runner dejaba de escribir el estado (y de evaluar salud).
+    """
+    import threading
+
+    # Camera worker: productor de muestras en paralelo al resumen.
+    buf = StreamRingBuffer()
+    worker = CameraWorker(
+        local_id=1, camera_id="17", buffer=buf,
+        selector=CandidateSelector(SelectorConfig(bucket_ms=100)),
+        on_candidate=lambda c: None, on_event_closed=lambda e: None,
+        motion_detector=FakeMotion(False),
+        encoder=lambda f: b"j", resize=lambda f: f,
+        quality_fn=lambda f: 0.0,
+    )
+    stop = threading.Event()
+
+    def producer():
+        import time as _t
+        while not stop.is_set():
+            worker._proc_samples.append((_t.monotonic(), worker.frames))
+            worker.frames += 1
+            # Ventana acotada, como en producción (el deque se recorta solo).
+            while len(worker._proc_samples) > 50:
+                worker._proc_samples.popleft()
+
+    th = threading.Thread(target=producer, daemon=True)
+    th.start()
+    try:
+        for _ in range(2000):
+            worker.processed_fps(60.0)   # nunca debe lanzar
+    finally:
+        stop.set()
+        th.join(timeout=2)
+
+    # Worker de inferencia: series de latencia mutadas mientras se resumen.
+    now = time.time()
+    w, _broker = _inference_worker(tmp_path, [_cand(f"c{i}", i, now) for i in range(5)])
+    stop2 = threading.Event()
+
+    def producer2():
+        while not stop2.is_set():
+            w._latency.append(1.0)
+            w._frame_age.append(2.0)
+            w._queue_wait.append(0.5)
+            w._end_to_end.append(3.0)
+
+    th2 = threading.Thread(target=producer2, daemon=True)
+    th2.start()
+    try:
+        for _ in range(2000):
+            assert w.stats()["latency_s"]["n"] >= 0
+    finally:
+        stop2.set()
+        th2.join(timeout=2)
+
+
 def test_latency_metrics_are_reported(tmp_path):
     now = time.time()
     w, _broker = _inference_worker(tmp_path, [_cand("c0", 0, now)])

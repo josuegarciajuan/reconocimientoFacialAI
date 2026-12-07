@@ -299,13 +299,19 @@ class CameraWorker:
         return emitted
 
     def processed_fps(self, window_s: float = 60.0) -> float | None:
-        """Frames procesados por segundo en la ventana (incluye cola ociosa)."""
-        if len(self._proc_samples) < 2:
+        """Frames procesados por segundo en la ventana (incluye cola ociosa).
+
+        Se itera una COPIA: el hilo de captura añade muestras a la vez y
+        `deque mutated during iteration` abortaba el ciclo de estado (el runner
+        dejaba de escribir `stream_status.json` y de evaluar la salud).
+        """
+        muestras = list(self._proc_samples)
+        if len(muestras) < 2:
             return None
         ahora = time.monotonic()
         inicio = ahora - max(1.0, float(window_s))
-        base = self._proc_samples[0]
-        for muestra in self._proc_samples:
+        base = muestras[0]
+        for muestra in muestras:
             if muestra[0] <= inicio:
                 base = muestra
             else:
