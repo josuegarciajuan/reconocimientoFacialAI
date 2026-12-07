@@ -35,6 +35,15 @@ def _now() -> float:
     return time.time()
 
 
+def capture_options(timeout_s: float) -> str:
+    """Opciones de FFmpeg para OpenCV.
+
+    `timeout` va en **microsegundos**: con milisegundos el socket expira al
+    instante y ninguna cámara abre (bug detectado en el smoke de producción).
+    """
+    return f"rtsp_transport;tcp|timeout;{int(float(timeout_s) * 1_000_000)}"
+
+
 class RecorderState:
     """Estado compartido entre hilos (con lock y escritura atómica)."""
 
@@ -224,9 +233,8 @@ class CameraRecorder(threading.Thread):
         if self.cfg.substream:
             urls.append(("substream", substream_url(self.url)))
         urls.append(("main", self.url))
-        os.environ.setdefault(
-            "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-            f"rtsp_transport;tcp|timeout;{int(self.cfg.read_timeout_s * 1000)}")
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                              capture_options(self.cfg.read_timeout_s))
         for source, url in urls:
             if self.stop_event.is_set():
                 return None, None
