@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Generador del plano 3D de un local (Fase 2026-12-07).
+
+Entrada:
+  * texto libre escrito por el usuario explicando el croquis,
+  * la imagen del plano/croquis activo,
+  * el inventario de cámaras (id de BD, nombre, posición en px del plano),
+  * (opcional) el snapshot JPEG de cada cámara.
+
+Salida:
+  * `plano3d_<local>.json` con la maqueta en METROS que consume el visor,
+  * `plano3d_<local>.estado.json` con el progreso (lo lee la pestaña Plano).
+
+El trabajo se hace en dos pasos con el VLM local (Ollama):
+  1. descripción del croquis y de lo que ve cada cámara (qwen2.5vl);
+  2. maqueta JSON estricta a partir de esas descripciones + el texto del usuario
+     (modelo de texto, por defecto qwen3.5).
+
+Se lanza en segundo plano desde el panel; nunca bloquea la petición web.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from typing import Any, Dict, List, Optional
+
+import requests
+
+try:
+    from PIL import Image
+except Exception:  # pragma: no cover
+    Image = None  # type: ignore
+
+DEF_BASE = os.environ.get("RF_VLM_BASE_URL", "http://localhost:11434")
+DEF_VLM = os.environ.get("RF_VLM_MODEL", "qwen2.5vl:3b")
+DEF_TXT = os.environ.get("RF_PLANO3D_MODEL", "qwen3.5:9b")
+
+IMG_MAX = int(os.environ.get("RF_PLANO3D_IMG_MAX", "1024"))
+SNAP_MAX = int(os.environ.get("RF_PLANO3D_SNAP_MAX", "640"))
+VLM_TIMEOUT = int(os.environ.get("RF_PLANO3D_VLM_TIMEOUT", "900"))
+TXT_TIMEOUT = int(os.environ.get("RF_PLANO3D_TXT_TIMEOUT", "900"))
+
+
+# ---------------------------------------------------------------------------
+# estado
+# ---------------------------------------------------------------------------
+class Estado:
+    def __init__(self, path: Optional[str], pid: int):
+        self.path = path
+        self.data: Dict[str, Any] = {
+            "estado": "generando",
+            "paso": "inicio",
+            "progreso": 0,
+            "mensaje": "",
+            "pid": pid,
+            "inicio": int(time.time()),
+            "fin": 0,
+        }
+        self.escribir()
+
+    def escribir(self) -> None:
+        if not self.path:
+            return
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def paso(self, nombre: str, progreso: int, mensaje: str = "") -> None:
+        self.data["paso"] = nombre
+        self.data["progreso"] = int(progreso)
+        if mensaje:
+            self.data["mensaje"] = mensaje
+        self.escribir()
+
+    def fin(self, estado: str, mensaje: str = "") -> None:
+        self.data["estado"] = estado
+        self.data["progreso"] = 100 if estado == "listo" else self.data.get("progreso", 0)
+        self.data["mensaje"] = mensaje
+        self.data["fin"] = int(time.time())
+        self.escribir()
+
+
+# ---------------------------------------------------------------------------
+# imágenes
+# ---------------------------------------------------------------------------
+def _b64(path: str, max_side: int) -> str:
+    """Base64 de la imagen, redimensionada para no disparar los tokens del VLM."""
+    raw = open(path, "rb").read()
+    if Image is None:
+        return base64.b64encode(raw).decode()
+    try:
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        im.thumbnail((max_side, max_side), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=82, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        return base64.b64encode(raw).decode()
+
+
+def _dim(path: str) -> tuple:
+    if Image is None:
+        return (0, 0)
+    try:
+        with Image.open(path) as im:
+            return im.size
+    except Exception:
+        return (0, 0)
+
+
+# ---------------------------------------------------------------------------
+# ollama
+# ---------------------------------------------------------------------------
+def chat(base: str, model: str, prompt: str, images: Optional[List[str]],
+         timeout: int, json_mode: bool = False, num_predict: int = 900,
+         temperature: float = 0.0) -> str:
+    payload: Dict[str, Any] = {
+        "model": model,
+        "stream": False,
+        "options": {"temperature": temperature, "num_predict": num_predict},
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if images:
+        payload["messages"][0]["images"] = images
+    if json_mode:
+        payload["format"] = "json"
+    r = requests.post(base.rstrip("/") + "/api/chat", json=payload, timeout=timeout)
+    r.raise_for_status()
+    return (r.json().get("message") or {}).get("content", "") or ""
+
+
+def _json_de(texto: str) -> Optional[dict]:
+    """Extrae el primer objeto JSON de una respuesta (a veces viene con texto)."""
+    texto = (texto or "").strip()
+    if not texto:
+        return None
+    try:
+        d = json.loads(texto)
+        return d if isinstance(d, dict) else None
+    except Exception:
+        pass
+    # Bloque ```json ... ```
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", texto, re.S)
+    if m:
+        try:
+            return json.loads(m.group(1))
+        except Exception:
+            pass
+    # Primer objeto balanceado.
+    ini = texto.find("{")
+    if ini < 0:
+        return None
+    prof = 0
+    for i in range(ini, len(texto)):
+        if texto[i] == "{":
+            prof += 1
+        elif texto[i] == "}":
+            prof -= 1
+            if prof == 0:
+                try:
+                    return json.loads(texto[ini:i + 1])
+                except Exception:
+                    return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# prompts
+# ---------------------------------------------------------------------------
+PROMPT_CROQUIS = """Eres un arquitecto tecnico. Analiza el croquis de oficina de la imagen
+(foto de papel cuadriculado, hecho a mano) y describelo con precision para
+poder reconstruirlo en 3D. Responde en espanol, en texto plano, sin listas
+enormes. Incluye:
+1. Forma general del local y proporciones (ancho x fondo aproximados).
+2. Cada sala con su codigo y su posicion (arriba-izquierda, etc.).
+3. Donde estan las mesas y cuantas sillas tiene cada una.
+4. Armarios, fotocopiadora, mostrador, cafetera, estanterias.
+5. Escaleras: forma, orientacion y si conectan con una planta inferior.
+6. Banos, puertas y la entrada principal.
+7. Cada triangulo rosa con su numero y hacia donde apunta la parte ancha.
+Se maximo 350 palabras."""
+
+PROMPT_VISTA = """Describe en una sola frase (maximo 25 palabras, espanol) que zona
+de una oficina se ve en esta imagen de camara de vigilancia: muebles, puerta,
+pasillo, escalera, sala... No describas personas ni datos personales."""
+
+PROMPT_MAQUETA = """Eres un delineante. A partir de las descripciones de un croquis de
+oficina y de lo que ve cada camara, escribe la maqueta 3D del local en JSON.
+
+Devuelve SOLO JSON con esta forma exacta (metros, numeros, sin comentarios):
+{{
+  "nombre": "texto",
+  "plantas": [
+    {{
+      "id": 0,
+      "nombre": "texto",
+      "cota": 0,
+      "alto": 2.7,
+      "contorno": [[0,0],[20,0],[20,14],[0,14]],
+      "salas": [{{"codigo":"SA","nombre":"Archivo","contorno":[[0,0],[4,0],[4,4],[0,4]]}}],
+      "muros": [{{"x1":0,"z1":0,"x2":20,"z2":0,"alto":2.7,"grosor":0.14}}],
+      "puertas": [{{"x":10,"z":0,"ancho":0.9,"eje":"x"}}],
+      "escaleras": [{{"x0":12,"z0":4,"x1":14,"z1":9,"cota_ini":0,"cota_fin":2.7,"peldaños":14}}],
+      "mobiliario": [
+        {{"tipo":"mesa","x":6,"z":8,"w":1.6,"d":0.8,"alto":0.74,"giro":0,
+          "sillas":[{{"x":6,"z":7.2,"giro":0}},{{"x":6,"z":8.8,"giro":180}}]}},
+        {{"tipo":"armario","x":0.4,"z":5,"w":0.6,"d":2.0,"alto":2.0,"giro":0}},
+        {{"tipo":"fotocopiadora","x":15,"z":1,"w":0.8,"d":0.7,"alto":1.1,"giro":0}},
+        {{"tipo":"mostrador","x":14,"z":5,"w":2.4,"d":0.8,"alto":1.05,"giro":0}},
+        {{"tipo":"cafetera","x":17,"z":10,"w":0.5,"d":0.5,"alto":1.4,"giro":0}}
+      ],
+      "camaras": [
+        {{"id":20,"num":1,"nombre":"Archivo","x":2,"z":0.3,"alto":2.4,"rumbo":135,"fov":68,"alcance":8}}
+      ]
+    }}
+  ]
+}}
+
+Reglas:
+- Coordenadas: x crece hacia la derecha y z hacia abajo, igual que en el croquis.
+- rumbo de cada camara en grados: 0 = +x (derecha), 90 = +z (abajo), 180 = -x, 270 = -z.
+- Los ids de camara son OBLIGATORIOS y deben ser exactamente los de la lista dada.
+- Todas las salas del croquis deben aparecer; los muros deben cerrar el local.
+- Si el croquis tiene dos plantas (una zona marcada aparte que se ve desde una
+  camara), crea dos entradas en "plantas" con cotas 0 y 2.7 y su escalera.
+- Usa medidas realistas de oficina (mesa 1.6x0.8, puerta 0.9, techo 2.7).
+
+TEXTO DEL USUARIO:
+---
+{texto}
+---
+
+DESCRIPCION DEL CROQUIS (vision):
+---
+{croquis}
+---
+
+CAMARAS (id de base de datos | numero en el croquis | nombre | posicion px en el plano | lo que ve):
+{camaras}
+"""
+
+
+# ---------------------------------------------------------------------------
+# principal
+# ---------------------------------------------------------------------------
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--local", type=int, required=True)
+    ap.add_argument("--texto-file", required=True)
+    ap.add_argument("--plano-file", required=True)
+    ap.add_argument("--camaras-json", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--estado-file", default="")
+    ap.add_argument("--snapshots-dir", default="")
+    ap.add_argument("--base", default=DEF_BASE)
+    ap.add_argument("--vlm", default=DEF_VLM)
+    ap.add_argument("--texto-model", default=DEF_TXT)
+    ap.add_argument("--sin-vlm", action="store_true")
+    ap.add_argument("--sin-snapshots", action="store_true")
+    args = ap.parse_args()
+
+    est = Estado(args.estado_file or None, os.getpid())
+
+    try:
+        texto = open(args.texto_file, encoding="utf-8", errors="ignore").read().strip() \
+            if os.path.isfile(args.texto_file) else ""
+        cams = json.load(open(args.camaras_json, encoding="utf-8")) \
+            if os.path.isfile(args.camaras_json) else []
+        if not isinstance(cams, list):
+            cams = []
+
+        plano_img = _b64(args.plano_file, IMG_MAX) if os.path.isfile(args.plano_file) else ""
+        ancho_px, alto_px = _dim(args.plano_file) if os.path.isfile(args.plano_file) else (0, 0)
+
+        usar_vlm = (not args.sin_vlm) and bool(plano_img)
+        desc_croquis = ""
+        if usar_vlm:
+            est.paso("croquis", 10, "Analizando el croquis con el modelo de visión…")
+            try:
+                desc_croquis = chat(args.base, args.vlm, PROMPT_CROQUIS, [plano_img],
+                                    timeout=VLM_TIMEOUT, num_predict=700)
+            except Exception as exc:  # pragma: no cover
+                desc_croquis = ""
+                est.data["mensaje"] = "Aviso: el modelo de visión falló (%s)." % exc
+
+        # Descripción de lo que ve cada cámara.
+        vistas: Dict[int, str] = {}
+        if (not args.sin_snapshots) and args.snapshots_dir and os.path.isdir(args.snapshots_dir) and usar_vlm:
+            total = max(1, len(cams))
+            for i, c in enumerate(cams):
+                cid = int(c.get("id") or 0)
+                if cid <= 0:
+                    continue
+                jpg = os.path.join(args.snapshots_dir, str(cid) + ".jpg")
+                if not os.path.isfile(jpg) or os.path.getsize(jpg) < 1024:
+                    continue
+                est.paso("camaras", 15 + int(30 * i / total),
+                         "Leyendo la cámara %s (%d/%d)…" % (c.get("nombre") or cid, i + 1, total))
+                try:
+                    vistas[cid] = chat(args.base, args.vlm, PROMPT_VISTA,
+                                       [_b64(jpg, SNAP_MAX)], timeout=VLM_TIMEOUT,
+                                       num_predict=80).strip().replace("\n", " ")
+                except Exception:
+                    vistas[cid] = ""
+
+        # Inventario para el prompt.
+        lineas = []
+        for c in cams:
+            cid = int(c.get("id") or 0)
+            lineas.append("%d | %s | %s | px(%s,%s) | %s" % (
+                cid,
+                c.get("num") or "-",
+                c.get("nombre") or "",
+                c.get("x_px") if c.get("x_px") is not None else "?",
+                c.get("y_px") if c.get("y_px") is not None else "?",
+                (vistas.get(cid) or "sin imagen")[:160],
+            ))
+        prompt = PROMPT_MAQUETA.format(
+            texto=texto or "(sin texto: dedúcelo solo del croquis)",
+            croquis=desc_croquis or "(sin descripción de visión)",
+            camaras="\n".join(lineas) or "(sin cámaras)",
+        )
+
+        est.paso("maqueta", 55, "Componiendo la maqueta 3D…")
+        maqueta = None
+        for intento in range(2):
+            try:
+                raw = chat(args.base, args.texto_model, prompt, None,
+                           timeout=TXT_TIMEOUT, json_mode=True, num_predict=3500)
+                maqueta = _json_de(raw)
+            except Exception as exc:
+                est.data["mensaje"] = "Error del modelo de texto: %s" % exc
+                maqueta = None
+            if maqueta and isinstance(maqueta.get("plantas"), list) and maqueta["plantas"]:
+                break
+            if intento == 0:
+                est.paso("maqueta", 70, "Respuesta incompleta; reintentando…")
+                prompt = prompt + "\n\nDEVUELVE SOLO EL JSON. Nada de explicaciones."
+
+        if not maqueta or not isinstance(maqueta.get("plantas"), list) or not maqueta["plantas"]:
+            est.fin("error", "El modelo no devolvió una maqueta JSON válida. Prueba a detallar más el texto.")
+            return 2
+
+        # Completar metadatos y asegurar que no falta ninguna cámara.
+        est.paso("normalizando", 85, "Ajustando la maqueta…")
+        maqueta["version"] = 1
+        maqueta["local_id"] = int(args.local)
+        maqueta["unidades"] = "m"
+        maqueta["nombre"] = str(maqueta.get("nombre") or ("Local %d" % args.local))
+        maqueta["plano2d"] = {
+            "archivo": os.path.basename(args.plano_file),
+            "ancho": ancho_px,
+            "alto": alto_px,
+        }
+        maqueta["fuente"] = {
+            "tipo": "llm",
+            "texto": texto[:4000],
+            "descripcion": desc_croquis[:4000],
+            "modelo": "%s + %s" % (args.vlm, args.texto_model),
+        }
+        maqueta["escala_px_m"] = float(maqueta.get("escala_px_m") or 0.0) or 0.0125
+
+        # Cámaras: añadir las que falten en la primera planta con su px.
+        planta0 = maqueta["plantas"][0]
+        planta0.setdefault("camaras", [])
+        presentes = {int(c.get("id") or 0) for c in planta0["camaras"] if isinstance(c, dict)}
+        for c in cams:
+            cid = int(c.get("id") or 0)
+            if cid <= 0 or cid in presentes:
+                continue
+            planta0["camaras"].append({
+                "id": cid,
+                "num": int(c.get("num") or 0),
+                "nombre": c.get("nombre") or "",
+                "x": 0.0, "z": 0.0, "alto": 2.4, "rumbo": 0, "fov": 68, "alcance": 8.0,
+                "plano_px": [int(c.get("x_px") or 0), int(c.get("y_px") or 0)],
+            })
+        for c in planta0["camaras"]:
+            if not isinstance(c, dict):
+                continue
+            cid = int(c.get("id") or 0)
+            if vistas.get(cid):
+                c["vista"] = vistas[cid][:600]
+
+        tmp = args.out + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(maqueta, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, args.out)
+
+        est.fin("listo", "Maqueta 3D generada. Revísala y ajústala si hace falta.")
+        return 0
+
+    except Exception as exc:  # pragma: no cover
+        est.fin("error", "Fallo inesperado: %s" % exc)
+        sys.stderr.write(traceback.format_exc())
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
