@@ -9,6 +9,13 @@ WorkingDirectory=/root/reconocimientoFacial
 EnvironmentFile=-/root/reconocimientoFacial/.env
 Environment=PYTHONPATH=/root/reconocimientoFacial
 Environment=RF_PROFILE=0
+# Topes de hilos: el oráculo no debe acaparar los 10 núcleos del servidor de
+# desarrollo (que también atiende otras tareas). Mismos topes que rf-stream.
+Environment=RF_ORT_THREADS=2
+Environment=RF_CV_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
 ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m tools.campania oracle --max-segments 200
 Nice=10
 TimeoutStartSec=3600
