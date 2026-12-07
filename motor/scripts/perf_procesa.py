@@ -31,9 +31,8 @@ sys.path.insert(0, PROYECTO)
 from motor.core.config import Config            # noqa: E402
 from motor.core.model import analyze, get_app    # noqa: E402
 from motor.core.quality import face_sharpness   # noqa: E402
-from motor.cruces import (CrossingConfig, CrossingDetector, Line,  # noqa: E402
-                          scale_line_to_frame,
-                          PersonDetector)
+from motor.cruces import (CANVAS_HEIGHT, CANVAS_WIDTH,  # noqa: E402
+                          CrossingConfig, CrossingEngine, Line, PersonDetector)
 
 
 def _fmt(seg: float) -> str:
@@ -63,6 +62,7 @@ def main() -> int:
     shutil.copy2(args.video, tmp)
 
     lineas: list[Line] = []
+    fw = fh = 0
     if args.lineas:
         sonda = cv2.VideoCapture(tmp)
         fw = int(sonda.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
@@ -71,9 +71,12 @@ def main() -> int:
         for i, ln in enumerate([x for x in args.lineas.split(";") if x.strip()]):
             x1, y1, x2, y2 = (float(v) for v in ln.split(","))
             # Las coordenadas del CLI son del lienzo del panel (750×562).
-            lineas.append(scale_line_to_frame(Line(x1, y1, x2, y2, line_id=str(i)),
-                                              fw, fh))
-    detectores = [CrossingDetector(l, CrossingConfig()) for l in lineas]
+            lineas.append(Line(x1, y1, x2, y2, line_id=str(i)))
+    engine = None
+    if lineas and fw > 0 and fh > 0:
+        engine = CrossingEngine(
+            lineas, CrossingConfig(),
+            coord_scale=(fw / CANVAS_WIDTH, fh / CANVAS_HEIGHT))
     persona = PersonDetector(CrossingConfig())
 
     # Arranque de modelos (carga ONNX + compilación OpenVINO), medido aparte.
@@ -111,11 +114,10 @@ def main() -> int:
             break
         ts = nframes / fps
 
-        if detectores:
+        if engine is not None:
             a = time.perf_counter()
-            for det, ln in zip(detectores, lineas):
-                for _ev in det.process(frame, ts):
-                    ncross += 1
+            for _ev in engine.process(frame, ts):
+                ncross += 1
             t["cruces"] += time.perf_counter() - a
 
         if nframes % face_every == 0:

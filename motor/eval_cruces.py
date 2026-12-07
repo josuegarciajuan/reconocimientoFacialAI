@@ -20,8 +20,8 @@ import cv2
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from motor.cruces import (CrossingConfig, CrossingDetector, Line,  # noqa: E402
-                          point_to_canvas, scale_line_to_frame)
+from motor.cruces import (CANVAS_HEIGHT, CANVAS_WIDTH,  # noqa: E402
+                          CrossingConfig, CrossingEngine, Line)
 
 
 def main() -> int:
@@ -52,12 +52,14 @@ def main() -> int:
             frame_w, frame_h = 750, 562
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
-    # Las coordenadas del panel (750×562) se llevan a la resolución del vídeo.
-    line_canvas = Line(args.x1, args.y1, args.x2, args.y2, "test")
-    line = scale_line_to_frame(line_canvas, frame_w, frame_h)
+    # Las coordenadas del panel (750×562) son el espacio canónico; el motor
+    # convierte cada centroide del vídeo a ese espacio para medir.
+    line = Line(args.x1, args.y1, args.x2, args.y2, "test")
     cfg = CrossingConfig(area_min=args.area_min, min_track_frames=args.min_track_frames,
                          dedup_seconds=args.dedup)
-    det = CrossingDetector(line, cfg)
+    det = CrossingEngine([line], cfg,
+                         coord_scale=(frame_w / CANVAS_WIDTH,
+                                      frame_h / CANVAS_HEIGHT))
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 10.0
     frame_idx = 0
@@ -69,10 +71,9 @@ def main() -> int:
         ts = frame_idx / fps
         evs = det.process(frame, ts)
         for e in evs:
-            cx, cy = point_to_canvas(e.x, e.y, frame_w, frame_h)
             crossings.append((frame_idx, e))
             print(f"CRUCE en frame {frame_idx} (t={e.timestamp:.2f}s) direccion={e.direction} "
-                  f"en lienzo ({cx:.0f},{cy:.0f}) / video ({e.x:.0f},{e.y:.0f})")
+                  f"en lienzo ({e.x:.0f},{e.y:.0f})")
             if args.out_dir:
                 os.makedirs(args.out_dir, exist_ok=True)
                 cv2.imwrite(os.path.join(args.out_dir, f"cruce_{frame_idx:06d}.jpg"), e.frame)

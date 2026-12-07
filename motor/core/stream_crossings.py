@@ -161,7 +161,7 @@ class CameraCrossingTracker:
     # -- construcción del motor ----------------------------------------
 
     def _rebuild(self, proc_w: int, proc_h: int, orig_w: int, orig_h: int) -> None:
-        # Lienzo del panel -> fotograma procesado.
+        # Escala fotograma procesado -> lienzo del panel (por eje).
         sx = (proc_w / CANVAS_WIDTH) if CANVAS_WIDTH else 1.0
         sy = (proc_h / CANVAS_HEIGHT) if CANVAS_HEIGHT else 1.0
         # `area_min/max` están en px² del fotograma completo; el stream procesa
@@ -172,14 +172,9 @@ class CameraCrossingTracker:
             self.base_cfg,
             area_min=self.base_cfg.area_min * factor_area,
             area_max=self.base_cfg.area_max * factor_area,
-            # El margen del segmento se configura en px del lienzo.
-            segment_margin_px=self.base_cfg.segment_margin_px * ((sx + sy) / 2.0),
         )
-        lineas_frame = [
-            Line(l.x1 * sx, l.y1 * sy, l.x2 * sx, l.y2 * sy, line_id=l.line_id)
-            for l in self.lineas
-        ]
-        self._engine = CrossingEngine(lineas_frame, cfg)
+        # Las líneas y la geometría se quedan en el lienzo canónico.
+        self._engine = CrossingEngine(self.lineas, cfg, coord_scale=(sx, sy))
         self._sx, self._sy = sx, sy
         self._dims = (proc_w, proc_h, orig_w, orig_h)
 
@@ -211,13 +206,14 @@ class CameraCrossingTracker:
         lineas_por_id = {str(l.line_id): l for l in self.lineas}
         eventos: list[StreamCrossing] = []
         for ev in engine.process(frame, ts):
+            # El motor ya devuelve el punto en el espacio del lienzo.
             eventos.append(StreamCrossing(
                 camera_id=self.camera_id,
                 line=lineas_por_id.get(str(ev.line_id), Line(0, 0, 0, 0,
                                                              line_id=ev.line_id)),
                 direction=int(ev.direction),
-                x=float(ev.x) / self._sx if self._sx else float(ev.x),
-                y=float(ev.y) / self._sy if self._sy else float(ev.y),
+                x=float(ev.x),
+                y=float(ev.y),
                 ts=float(ts),
             ))
         self.total += len(eventos)
