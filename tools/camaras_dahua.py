@@ -247,7 +247,8 @@ def _cgi_url(url: str, cgi: str, http_port: int = 80) -> str:
     if usuario or contrasena:
         userinfo = f"{quote(usuario, safe='')}:{quote(contrasena, safe='')}@"
     puerto = f":{int(http_port)}" if http_port and int(http_port) != 80 else ""
-    return f"http://{userinfo}{host}{puerto}/{cgi}"
+    # Dahua expone la API CGI bajo `/cgi-bin/` (sin el prefijo responde 404).
+    return f"http://{userinfo}{host}{puerto}/cgi-bin/{cgi}"
 
 
 def default_transport(url: str, timeout: float = 15.0) -> str:
