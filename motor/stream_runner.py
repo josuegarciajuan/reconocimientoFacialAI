@@ -31,7 +31,7 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Sequence
 
 # Permite ejecutar el runner como script (`python motor/stream_runner.py`)
 # además de como módulo (`-m motor.stream_runner`).
@@ -46,6 +46,11 @@ from motor.core.pipeline_contracts import (
     new_run_generation,
 )
 from motor.core.stream_buffer import StreamRingBuffer
+from motor.core.stream_crossings import (
+    CameraCrossingTracker,
+    load_lineas_from_ws,
+    persist_crossing,
+)
 from motor.core.stream_health import evaluate as evaluate_health
 from motor.evidence_clip_writer import ClipWriter
 from motor.stream_camera_worker import CameraWorker, sanitize_error
@@ -149,6 +154,7 @@ class CameraRuntime:
     buffer: StreamRingBuffer
     error: str = ""
     thread: threading.Thread | None = None
+    crossing_tracker: CameraCrossingTracker | None = None
 
 
 class StreamRunner:
@@ -178,9 +184,22 @@ class StreamRunner:
         max_event_s: float = 180.0,
         shed_above: int = 150,
         selector_min_gap_ms: int = 2000,
+        project_root: str | None = None,
+        lines_provider: Callable[[str], Sequence] | None = None,
+        crossing_persist: Callable | None = None,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
+        self.project_root = os.path.abspath(project_root or PROYECTO)
+        # Cruces de línea: sin proveedor de líneas no se activa nada (tests y
+        # hosts sin BD siguen funcionando igual que antes).
+        self.lines_provider = lines_provider
+        self._crossing_persist = crossing_persist or persist_crossing
+        self.crossings_total = 0
+        self.crossings_saved = 0
+        self.crossings_errors = 0
+        self.crossings_by_camera: dict[str, int] = {}
+        self._cross_lock = threading.Lock()
         self.mode = mode
         self.generation = generation or new_run_generation()
         self.instance = instance
@@ -264,6 +283,7 @@ class StreamRunner:
             dilate=spec.dilate if spec.dilate is not None else 2,
         ))
 
+        tracker = self._build_crossing_tracker(spec)
         holder: dict[str, CameraWorker] = {}
         worker = CameraWorker(
             local_id=spec.local_id,
@@ -277,9 +297,37 @@ class StreamRunner:
             resize_scale=self.resize,
             fps=min(spec.fps, self.max_fps) if self.max_fps else spec.fps,
             max_event_s=self.max_event_s,
+            crossing_tracker=tracker,
+            on_crossing=(
+                (lambda evs, frame, ts, cam=spec.camera_id:
+                 self._on_crossings(cam, evs, frame, ts))
+                if tracker is not None else None),
         )
         holder["w"] = worker
-        return CameraRuntime(spec=spec, worker=worker, buffer=buffer)
+        return CameraRuntime(spec=spec, worker=worker, buffer=buffer,
+                             crossing_tracker=tracker)
+
+    def _build_crossing_tracker(self, spec: CameraSpec):
+        """Tracker de cruces de la cámara (None si no hay proveedor de líneas)."""
+        if self.lines_provider is None:
+            return None
+        from motor.cruces import CrossingConfig
+
+        try:
+            lineas = list(self.lines_provider(spec.camera_id) or [])
+        except Exception:  # noqa: BLE001 — sin BD: cámaras sin cruces, no caída
+            lineas = []
+        # Se crea tracker aunque no haya líneas: el refresco periódico recoge las
+        # que se dibujen después en el panel sin reiniciar el servicio.
+        try:
+            cfg = CrossingConfig.from_env(self.project_root)
+        except Exception:  # noqa: BLE001
+            cfg = CrossingConfig()
+        return CameraCrossingTracker(
+            spec.camera_id, lineas, cfg,
+            lines_provider=self.lines_provider,
+            refresh_s=300.0,
+        )
 
     # -- inferencia -----------------------------------------------------
 
@@ -395,6 +443,32 @@ class StreamRunner:
         if event.get("keep_evidence"):
             self.events_kept += 1
         self.supervisor.on_event_closed(worker, event)
+
+    def _on_crossings(self, camera_id: str, events, frame, ts: float) -> None:
+        """Contabiliza los cruces y, en authority, los registra en BD.
+
+        En shadow solo se cuentan (igual que los candidatos): medir no debe
+        escribir evidencia que luego haya que purgar.
+        """
+        n = len(events or [])
+        if not n:
+            return
+        cam = str(camera_id)
+        with self._cross_lock:
+            self.crossings_total += n
+            self.crossings_by_camera[cam] = self.crossings_by_camera.get(cam, 0) + n
+        if self.mode != "authority":
+            return
+        for sc in events:
+            try:
+                ok = bool(self._crossing_persist(self.project_root, sc, frame))
+            except Exception:  # noqa: BLE001 — un cruce no puede tumbar el runner
+                ok = False
+            with self._cross_lock:
+                if ok:
+                    self.crossings_saved += 1
+                else:
+                    self.crossings_errors += 1
 
     # -- ejecución ------------------------------------------------------
 
@@ -524,6 +598,8 @@ class StreamRunner:
                 **rt.spec.public(),
                 "frames": rt.worker.frames,
                 "events": rt.worker.events,
+                "crossings": int(getattr(rt.worker, "crossings", 0)),
+                "crossing_error": getattr(rt.worker, "last_crossing_error", ""),
                 "buffer": rt.buffer.stats(),
                 "error": rt.error,
                 "last_frame_ts": last_frame_ts or None,
@@ -547,6 +623,16 @@ class StreamRunner:
                 "shed": self.shed,
             },
             "events": {"total": self.events, "kept_evidence": self.events_kept},
+            "crossings": {
+                "enabled": self.lines_provider is not None,
+                "lines": sum(len(rt.crossing_tracker.lineas)
+                             for rt in self.runtimes
+                             if rt.crossing_tracker is not None),
+                "total": self.crossings_total,
+                "saved": self.crossings_saved,
+                "errors": self.crossings_errors,
+                "by_camera": dict(self.crossings_by_camera),
+            },
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
             "inference": (self.inference_worker.stats()
                           if self.inference_worker else None),
@@ -610,6 +696,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="cola a partir de la cual se descartan mejoras (0 = nunca)")
     ap.add_argument("--min-gap-ms", type=int, default=2000,
                     help="ritmo máximo por cámara entre candidatos (0 = sin tope)")
+    ap.add_argument("--no-crossings", action="store_true",
+                    help="no detectar cruces de línea (ahorra CPU; solo captura)")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -624,6 +712,10 @@ def main(argv: list[str] | None = None) -> int:
         print("sin cámaras disponibles", file=sys.stderr)
         return 2
 
+    lines_provider = None
+    if not args.no_crossings:
+        lines_provider = lambda cam: load_lineas_from_ws(cam, PROYECTO)  # noqa: E731
+
     try:
         runner = StreamRunner(
             specs, mode=args.mode, spool_root=args.spool_root,
@@ -636,6 +728,8 @@ def main(argv: list[str] | None = None) -> int:
             max_event_s=args.max_event_s,
             shed_above=args.shed_above,
             selector_min_gap_ms=args.min_gap_ms,
+            project_root=PROYECTO,
+            lines_provider=lines_provider,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

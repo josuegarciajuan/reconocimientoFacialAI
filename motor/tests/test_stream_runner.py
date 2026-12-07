@@ -108,6 +108,55 @@ def test_shadow_has_no_clip_writer(tmp_path):
     assert runner.status()["clips"] is None
 
 
+def test_crossing_tracker_built_when_lines_exist(tmp_path):
+    from motor.cruces import Line
+
+    runner = StreamRunner(
+        [_spec()], mode="shadow", spool_root=str(tmp_path),
+        lines_provider=lambda cam: [Line(320, 0, 320, 480, "L1")],
+    )
+    assert runner.runtimes[0].crossing_tracker is not None
+    assert runner.status()["crossings"]["enabled"] is True
+    assert runner.status()["crossings"]["lines"] == 1
+
+
+def test_no_crossing_tracker_without_provider(tmp_path):
+    runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    assert runner.runtimes[0].crossing_tracker is None
+    assert runner.status()["crossings"]["enabled"] is False
+
+
+def test_crossings_persisted_only_in_authority(tmp_path):
+    from motor.core.stream_crossings import StreamCrossing
+    from motor.cruces import Line
+
+    sc = StreamCrossing("17", Line(1, 0, 1, 10, "L1"), 1, 2.0, 3.0, 1000.0)
+    guardados = []
+
+    def persist(ruta, crossing, frame):
+        guardados.append(crossing)
+        return True
+
+    auth = StreamRunner(
+        [_spec()], mode="authority", spool_root=str(tmp_path / "a"),
+        legacy_check=lambda: False, lines_provider=lambda cam: [],
+        crossing_persist=persist,
+    )
+    auth._on_crossings("17", [sc], object(), 1000.0)
+    assert auth.crossings_total == 1
+    assert auth.crossings_saved == 1
+    assert len(guardados) == 1
+
+    shadow = StreamRunner(
+        [_spec()], mode="shadow", spool_root=str(tmp_path / "s"),
+        lines_provider=lambda cam: [], crossing_persist=persist,
+    )
+    shadow._on_crossings("17", [sc], object(), 1000.0)
+    assert shadow.crossings_total == 1
+    assert shadow.crossings_saved == 0
+    assert len(guardados) == 1          # shadow no escribe evidencia
+
+
 def test_invalid_mode_rejected():
     with pytest.raises(ValueError):
         StreamRunner([_spec()], mode="turbo")
