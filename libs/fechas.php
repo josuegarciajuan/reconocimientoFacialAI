@@ -37,6 +37,22 @@ function rango_a_sql($str, $defecto) {
 }
 
 /**
+ * ¿La estancia sigue abierta?
+ *
+ * El motor registra una presencia de UNA sola detección con
+ * `fecha_ini = fecha_fin` (ver `clasificadorV2.php`), así que igualdad de
+ * fechas NO significa "abierta": es una presencia puntual ya cerrada. Solo es
+ * abierta si no hay fecha de fin (NULL/vacía) o es una fecha cero.
+ */
+function estancia_abierta($fecha_fin): bool {
+    $fin = trim((string)$fecha_fin);
+    if ($fin === "") {
+        return true;
+    }
+    return strpos($fin, "0000-00-00") === 0;
+}
+
+/**
  * Duración legible a partir de segundos.
  */
 function formato_duracion($s) {
