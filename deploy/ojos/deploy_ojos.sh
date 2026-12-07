@@ -28,6 +28,11 @@ done
 [ "$(id -u)" -eq 0 ] || { echo "ERROR: ejecuta como root" >&2; exit 2; }
 mkdir -p "$SECRETS_DIR"; chmod 700 "$SECRETS_DIR"
 
+# Directorio runtime de snapshots (Live + trazador), escribible por el web.
+mkdir -p "$DIR/admin/fotos_camara"
+chown www-data:www-data "$DIR/admin/fotos_camara" 2>/dev/null || true
+chmod 775 "$DIR/admin/fotos_camara"
+
 OLD="$(git -C "$DIR" rev-parse HEAD)"
 if [ "$NO_PULL" = 0 ]; then
     git -C "$DIR" fetch --quiet origin main

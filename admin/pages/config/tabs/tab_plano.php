@@ -5,7 +5,20 @@
  *  - Derecha: cámaras fuera del plano (arrastrables) + líneas de la cámara seleccionada.
  * Variables disponibles: $plano_act_cfg, $plano_subida_cfg, $plano_dibujo_cfg.
  */
+
+$plano_activo_rel = plano_url($local_id_cfg);
+$plano_activo_abs = $plano_activo_rel !== "" ? plano_dir() . basename($plano_activo_rel) : "";
+$plano_activo_mtime = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? (int)filemtime($plano_activo_abs) : 0;
+$plano_activo_dim = ($plano_activo_abs !== "" && is_file($plano_activo_abs)) ? @getimagesize($plano_activo_abs) : null;
 ?>
+
+<?php if (isset($_GET["ok"])): ?>
+<div class="box p-3 mb-3 text-sm" style="border-color:rgba(46,158,68,.5)">Plano actualizado correctamente.</div>
+<?php elseif (isset($_GET["err"])): ?>
+<div class="box p-3 mb-3 text-sm" style="border-color:rgba(224,86,60,.6)">
+    No se pudo guardar el plano (<?= htmlspecialchars((string)$_GET["err"]); ?>). Se conserva el anterior.
+</div>
+<?php endif; ?>
 
 <div class="grid grid-cols-12 gap-6 items-start">
 
@@ -29,6 +42,20 @@
             <p class="text-xs text-gray-500 dark:text-gray-600 mt-1 mb-3">
                 El plano marcado es el fondo del lienzo. La pestaña sin archivo todavía no puede activarse.
             </p>
+
+            <p class="text-xs text-gray-500 dark:text-gray-600 mb-2">
+                Plano activo:
+                <b><?= $plano_activo_rel !== "" ? htmlspecialchars(basename($plano_activo_rel)) : "ninguno"; ?></b>
+                <?php if ($plano_activo_mtime > 0): ?> · <?= date("d/m/Y H:i", $plano_activo_mtime); ?><?php endif; ?>
+                <?php if (is_array($plano_activo_dim)): ?> · <?= (int)$plano_activo_dim[0]; ?>×<?= (int)$plano_activo_dim[1]; ?><?php endif; ?>
+            </p>
+            <?php if ($plano_activo_rel !== ""): ?>
+            <a href="<?= htmlspecialchars($plano_activo_rel . "?v=" . $plano_activo_mtime); ?>" target="_blank" rel="noopener"
+               class="block mb-3 rounded overflow-hidden border" style="border-color:rgba(201,162,39,.25)">
+                <img src="<?= htmlspecialchars($plano_activo_rel . "?v=" . $plano_activo_mtime); ?>"
+                     alt="Vista previa del plano activo" loading="lazy" style="display:block;width:100%;max-height:200px;object-fit:contain;background:#000">
+            </a>
+            <?php endif; ?>
 
             <form action="?page=config&tab=plano&accion=plano" method="POST" enctype="multipart/form-data" name="formplano" id="formplano">
                 <label for="plano" class="field-label">Imagen del plano</label>

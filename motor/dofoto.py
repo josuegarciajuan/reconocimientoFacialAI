@@ -27,6 +27,9 @@ from motor.core.camara_perfil import camera_id_from_url, latest_jpeg_url  # noqa
 
 filename = RUTA_PROYECTO + "admin/fotos_camara/" + CAMARA_ID + ".jpg"
 tmp = filename + ".tmp.jpg"
+# El directorio es runtime (gitignored): se crea si no existe para que el
+# snapshot no falle en silencio en una instalación nueva.
+os.makedirs(os.path.dirname(filename), exist_ok=True)
 
 
 def _guardar_bytes(data):

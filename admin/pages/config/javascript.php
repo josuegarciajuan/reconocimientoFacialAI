@@ -184,10 +184,10 @@ var Yunque = {
     aviso: "",
 };
 
-/* Dibuja el plano base + cámaras + líneas + nodos + senderos en cache. */
+/* Dibuja cámaras + líneas + nodos + senderos sobre el plano ya pintado.
+   NO limpia el lienzo: YunqueDibujar dibuja antes la imagen del plano y un
+   clearRect aquí la borraría (era la causa de que el plano nunca se viera). */
 function YunquePintarBase(bctx) {
-    bctx.clearRect(0, 0, Yunque.canvas.width, Yunque.canvas.height);
-
     // cámaras colocadas (2 estados: completa vs no completada)
     for (var i = 0; i < FORGE_CAMS.length; i++) {
         var c = FORGE_CAMS[i];
