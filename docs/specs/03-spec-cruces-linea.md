@@ -70,11 +70,13 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   `hysteresis` a cada lado; un cruce exige cambiar de lado estable **y
   mantenerse `RF_CRUCE_STABLE_CONFIRM` lecturas seguidas** (2 por defecto), de
   modo que un pico aislado del bounding box no cuenta como paso.
-- **Dedup de eventos por línea**: dos cruces con puntos a menos de
-  `RF_CRUCE_DEDUP_RADIUS` (60 px de lienzo) y separados menos de
-  `RF_CRUCE_DEDUP_SECONDS` (5 s) son el mismo paso (fragmentos del blob, varios
-  tracks del mismo objeto) y solo se guarda uno. Personas simultáneas por
-  puntos distintos de la línea no se descartan.
+- **Dedup de eventos por línea**: un cruce por línea y ventana
+  `RF_CRUCE_DEDUP_SECONDS` (2 s por defecto). Con 1-2 fps reales un mismo cuerpo
+  se fragmenta en varios blobs (y su reflejo en un cristal) que cruzan la línea
+  proyectando en puntos muy distintos, incluso en los extremos, así que el
+  criterio fiable es temporal, no de distancia. `RF_CRUCE_DEDUP_RADIUS` (0 =
+  sin límite) permite además exigir cercanía si se quiere separar personas
+  simultáneas en líneas largas.
 - **Cooldown por track**: un mismo track no vuelve a cruzar la misma línea en
   `RF_CRUCE_TRACK_COOLDOWN` (60 s). Evita que una persona sentada o parada junto
   a la línea registre cruces repetidos por oscilación del bbox; un paso real
