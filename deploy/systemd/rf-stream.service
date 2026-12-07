@@ -15,7 +15,17 @@ WorkingDirectory=/root/reconocimientoFacial
 # El .env puede fijar RF_STREAM_MODE=authority; si no, arranca en shadow.
 EnvironmentFile=-/root/reconocimientoFacial/.env
 Environment=PYTHONPATH=/root/reconocimientoFacial
+# El .env manda sobre estas líneas (systemd aplica EnvironmentFile después).
 Environment=RF_STREAM_MODE=shadow
+# Topes de hilos: 11 capturas + 3 inferencias con los pools por defecto
+# (ONNX intra-op = cores físicos por sesión, OpenCV y BLAS propios) dejaban el
+# proceso en ~550 % CPU con PSI alto y robaban turno a la inferencia.
+# `motor/core/threads.py` aplica estos topes al arrancar el runner.
+Environment=RF_ORT_THREADS=2
+Environment=RF_CV_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
 ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --status-file /root/reconocimientoFacial/motor/logs/stream_status.json
 # Se reinicia también si el watchdog detiene el proceso por salud crítica
 # (sale con 0), pero con límite de intentos para no entrar en bucle si el

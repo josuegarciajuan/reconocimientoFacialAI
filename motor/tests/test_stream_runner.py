@@ -179,9 +179,12 @@ def test_invalid_mode_rejected():
 
 
 def test_on_candidate_counts_accept_and_duplicate(tmp_path):
+    import time as _t
+
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
+    now = _t.time()
     buf = StreamRingBuffer()
-    buf.push(0, 1000.0, b"j" * 10, quality=0.0)
+    buf.push(0, now, b"j" * 10, quality=0.0)
     buf.pin(0)
 
     class W:
@@ -191,7 +194,7 @@ def test_on_candidate_counts_accept_and_duplicate(tmp_path):
 
     from motor.core.pipeline_contracts import FrameCandidate
     c = FrameCandidate(candidate_id="evt:c0", event_id="evt", local_id=1,
-                       camera_id="17", frame_idx=0, frame_ts=1000.0, bucket_idx=0)
+                       camera_id="17", frame_idx=0, frame_ts=now, bucket_idx=0)
     w = W()
     runner._on_candidate(w, c)
     runner._on_candidate(w, c)          # duplicado
@@ -200,10 +203,13 @@ def test_on_candidate_counts_accept_and_duplicate(tmp_path):
 
 
 def test_shadow_candidates_are_completed_and_released(tmp_path):
+    import time as _t
+
+    now = _t.time()
     runner = StreamRunner([_spec()], mode="shadow", spool_root=str(tmp_path))
     buf = StreamRingBuffer()
     for i in range(2):
-        buf.push(i, 1000.0 + i, b"j" * 10)
+        buf.push(i, now + i, b"j" * 10)
         buf.pin(i)
 
     class W:
@@ -217,7 +223,7 @@ def test_shadow_candidates_are_completed_and_released(tmp_path):
     w = W()
     for i in range(2):
         c = FrameCandidate(candidate_id=f"evt:c{i}", event_id="evt", local_id=1,
-                           camera_id="17", frame_idx=i, frame_ts=1000.0 + i, bucket_idx=i)
+                           camera_id="17", frame_idx=i, frame_ts=now + i, bucket_idx=i)
         runner._on_candidate(w, c)
     assert runner.accepted == 2
     assert sorted(w.released) == ["evt:c0", "evt:c1"]
@@ -264,10 +270,30 @@ def test_backend_thread_por_defecto(tmp_path):
     assert runner.usa_captura_aislada("17") is False
 
 
-def test_backend_hybrid_aisla_solo_las_indicadas(tmp_path):
-    from motor.stream_capture_isolated import IsolatedFrameCapture
-    from motor.core.stream_capture import LatestFrameCapture
+def test_backend_hybrid_aisla_solo_las_indicadas(tmp_path, monkeypatch):
+    import motor.core.stream_capture as sc
+    import motor.stream_capture_isolated as iso
 
+    class FakeIso:
+        def __init__(self, url, **kw):
+            self.kind = "isolated"
+            self.rtsp_transport = kw.get("rtsp_transport")
+            self.n_threads = kw.get("n_threads")
+
+        def stop(self):
+            pass
+
+    class FakeLast:
+        def __init__(self, url, **kw):
+            self.kind = "thread"
+            self.rtsp_transport = kw.get("rtsp_transport")
+            self.n_threads = kw.get("n_threads")
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(iso, "IsolatedFrameCapture", FakeIso)
+    monkeypatch.setattr(sc, "LatestFrameCapture", FakeLast)
     runner = StreamRunner(
         [_spec("17"), _spec("24")], mode="shadow", spool_root=str(tmp_path),
         capture_backend="hybrid", isolated_cameras=["17"])
@@ -275,8 +301,8 @@ def test_backend_hybrid_aisla_solo_las_indicadas(tmp_path):
     assert runner.usa_captura_aislada("24") is False
     f17 = runner._make_capture_factory(runner.runtimes[0].spec)
     f24 = runner._make_capture_factory(runner.runtimes[1].spec)
-    assert isinstance(f17("rtsp://h/1", 1000, 1000), IsolatedFrameCapture)
-    assert isinstance(f24("rtsp://h/2", 1000, 1000), LatestFrameCapture)
+    assert f17("rtsp://h/1", 1000, 1000).kind == "isolated"
+    assert f24("rtsp://h/2", 1000, 1000).kind == "thread"
 
 
 def test_backend_invalido_rechazado(tmp_path):

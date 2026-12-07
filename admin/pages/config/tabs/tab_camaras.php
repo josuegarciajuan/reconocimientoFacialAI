@@ -39,8 +39,8 @@ $globales_ui = [
     "RF_CRUCE_VAR_THRESHOLD" => ["label" => "Sensibilidad MOG2 de cruce", "factory" => "25", "desc" => "varThreshold del fondo: más bajo = más sensible a cambios."],
     "RF_CRUCE_SEGMENT_MARGIN" => ["label" => "Margen de los extremos de la línea (px)", "factory" => "10", "desc" => "Tolerancia en los extremos del segmento dibujado para aceptar un cruce (px del lienzo 750×562)."],
     "RF_CRUCE_STABLE_CONFIRM" => ["label" => "Lecturas para confirmar un cruce", "factory" => "2", "desc" => "Cambios de lado que deben repetirse en lecturas seguidas para contar como paso (anti-ruido)."],
-    "RF_CRUCE_DEDUP_SECONDS" => ["label" => "Ventana de dedup de cruces (s)", "factory" => "3", "desc" => "Cruces del mismo punto dentro de esta ventana se consideran un solo paso."],
-    "RF_CRUCE_DEDUP_RADIUS" => ["label" => "Radio de dedup de cruces (px)", "factory" => "40", "desc" => "Distancia en el lienzo 750×562 por debajo de la cual dos cruces de la misma línea son el mismo paso."],
+    "RF_CRUCE_DEDUP_SECONDS" => ["label" => "Ventana de dedup de cruces (s)", "factory" => "5", "desc" => "Cruces del mismo punto dentro de esta ventana se consideran un solo paso."],
+    "RF_CRUCE_DEDUP_RADIUS" => ["label" => "Radio de dedup de cruces (px)", "factory" => "60", "desc" => "Distancia en el lienzo 750×562 por debajo de la cual dos cruces de la misma línea son el mismo paso."],
     "RF_CRUCE_TRACK_COOLDOWN" => ["label" => "Cooldown por track (s)", "factory" => "60", "desc" => "Tiempo mínimo para que un mismo objeto vuelva a cruzar la misma línea (evita oscilación de personas paradas)."],
 ];
 $reco_glob = $camara_sel ? calib_recomendaciones((int) $camara_sel["id"]) : [];

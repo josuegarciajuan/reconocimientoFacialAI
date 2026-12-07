@@ -7,6 +7,7 @@ busto nativo que sustituye al crop tight de display.
 from __future__ import annotations
 
 from types import SimpleNamespace
+import time
 
 import numpy as np
 
@@ -136,7 +137,7 @@ def _cand():
     from motor.core.pipeline_contracts import FrameCandidate
 
     return FrameCandidate(candidate_id="evt:c0", event_id="evt", local_id=1,
-                          camera_id="17", frame_idx=0, frame_ts=1000.0,
+                          camera_id="17", frame_idx=0, frame_ts=time.time(),
                           bucket_idx=0)
 
 

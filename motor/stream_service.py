@@ -2,8 +2,11 @@
 
 Mantiene la regla clave del diseño: un candidato **nunca** se pierde en
 silencio. Si el broker acepta, el frame queda reservado hasta que se consume; si
-se satura, se persiste el paquete compacto en el spool; si está duplicado, se
-libera.
+el broker lo descarta por frescura o capacidad, se libera el fotograma y se
+cuenta la causa; si está duplicado, se libera.
+
+La evidencia ya aceptada (cruces, clips, paquetes persistidos) nunca se toca:
+el backpressure solo afecta a trabajo de inferencia que aún no ha empezado.
 
 Módulo testeable con workers y spool inyectados (sin RTSP ni modelos).
 """
@@ -33,6 +36,7 @@ class StreamSupervisor:
         clip_writer=None,
         clip_fps: int = 12,
         persist_on_close: bool = False,
+        release: Callable[[FrameCandidate], None] | None = None,
     ):
         self.spool = spool
         self.broker = broker
@@ -50,6 +54,11 @@ class StreamSupervisor:
         self._persisted: set[str] = set()
         self.clips_submitted = 0
         self.clips_dropped = 0
+        # Liberación del fotograma sin depender del worker (el broker puede
+        # descartar un candidato por frescura fuera del hilo de la cámara).
+        self._release = release
+        self.evicted_stale = 0
+        self.evicted_replaced = 0
 
     # -- candidatos -----------------------------------------------------
 
@@ -62,12 +71,34 @@ class StreamSupervisor:
         elif res is SubmitResult.FULL:
             self._persist(worker, [candidate], candidate.event_id, ())
             worker.release_candidate(candidate)
+        elif res in (SubmitResult.STALE, SubmitResult.DROPPED):
+            # El broker ya lo retiró: no se persiste (sería trabajo obsoleto) y
+            # el fotograma se libera inmediatamente.
+            worker.release_candidate(candidate)
         return res
 
     def drop_candidate(self, worker, candidate: FrameCandidate) -> None:
         """Descarta un candidato por backpressure (sin spool ni inferencia)."""
         self._queued.discard(candidate.candidate_id)
         worker.release_candidate(candidate)
+
+    def drop_evicted(self, candidate: FrameCandidate, reason: str = "") -> None:
+        """El broker retiró un candidato pendiente (frescura o capacidad).
+
+        Se libra el fotograma fijado del búfer para que la memoria quede acotada
+        y se cuenta la causa. La evidencia ya aceptada (clips, cruces, paquetes
+        persistidos) no se toca.
+        """
+        self._queued.discard(candidate.candidate_id)
+        if reason == "stale":
+            self.evicted_stale += 1
+        else:
+            self.evicted_replaced += 1
+        if self._release is not None:
+            try:
+                self._release(candidate)
+            except Exception:  # noqa: BLE001 — una métrica nunca rompe el flujo
+                pass
 
     def complete_candidate(self, worker, candidate: FrameCandidate) -> None:
         """El consumidor terminó con el candidato: liberar el frame."""
@@ -167,6 +198,8 @@ class StreamSupervisor:
             "spool": dataclasses.asdict(self.spool.stats()),
             "queued": len(self._queued),
             "persisted": len(self._persisted),
+            "evicted_stale": self.evicted_stale,
+            "evicted_replaced": self.evicted_replaced,
             "clips": {
                 "submitted": self.clips_submitted,
                 "dropped": self.clips_dropped,

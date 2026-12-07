@@ -5,6 +5,8 @@ los expone en `stats()["profile_ms"]`. Sin el flag no mide NADA (dict vacío).
 """
 from __future__ import annotations
 
+import time
+
 from types import SimpleNamespace
 
 import numpy as np
@@ -86,7 +88,7 @@ def _worker(tmp_path, *, profile: bool):
     store = FakeStore({"P1": [_unit([1, 0, 0, 0])]})
     sink = FakeSink()
     cand = FrameCandidate(candidate_id="evt:c0", event_id="evt", local_id=1,
-                          camera_id="17", frame_idx=0, frame_ts=1000.0,
+                          camera_id="17", frame_idx=0, frame_ts=time.time(),
                           bucket_idx=0)
     img = np.zeros((600, 800, 3), dtype=np.uint8)
     full_shape = img.shape[:2]
