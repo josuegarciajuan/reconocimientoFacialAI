@@ -54,6 +54,7 @@ CALIB_CAMARA_TIPOS: dict[str, type] = {
     "identity_min_sharpness": float,
     "identity_excellent_sharpness": float,
     "identity_min_det_score": float,
+    "identity_min_emb_norm": float,
     "identity_admit_min_score": float,
     # Pistas / sesiones (fps y flujo de gente de esa cámara)
     "identity_track_iou": float,
@@ -89,6 +90,7 @@ CALIB_CAMARA_RANGOS: dict[str, tuple[float, float]] = {
     "identity_min_sharpness": (0, 500),
     "identity_excellent_sharpness": (0, 500),
     "identity_min_det_score": (0.05, 0.99),
+    "identity_min_emb_norm": (0.0, 30.0),
     "identity_admit_min_score": (0.05, 1.0),
     "identity_track_iou": (0.0, 1.0),
     "identity_track_center_dist": (0.0, 3.0),
@@ -464,6 +466,14 @@ class Config:
     identity_min_sharpness: float = 25.0      # nitidez mínima (face_sharpness)
     identity_min_face_side: float = 30.0      # lado mínimo del bbox (px originales)
     identity_min_det_score: float = 0.55      # confianza mínima del detector
+    # "Faceness" (2026-12-07, docs/specs/33): norma del embedding ArcFace SIN
+    # normalizar. Es un indicador de calidad/visibilidad de la cara: con nuca,
+    # coronilla, oclusión (poste, OSD de fecha) o cara de espaldas el detector
+    # aún dispara con det 0,55-0,60 pero el embedding sale "vacío" (norma baja)
+    # y esos vectores basura se parecen ENTRE SÍ (cos 0,40-0,47): formaban una
+    # persona-imán que mezclaba a varias. Medido en producción (mail, 179
+    # fotos): caras válidas 19,1-28; nucas/oclusiones/OSD 9,5-18,4. 0 = off.
+    identity_min_emb_norm: float = 18.5       # RF_IDENTITY_MIN_EMB_NORM
     # Coherencia entre observaciones de la MISMA sesión (misma cámara/pista):
     # dos caras compatibles por encima de esto son la misma persona. La
     # comparación se hace contra el CENTROIDE de la sesión, no contra una
@@ -923,6 +933,8 @@ class Config:
             ruta, "RF_IDENTITY_MIN_FACE_SIDE", cfg.identity_min_face_side)
         cfg.identity_min_det_score = get_float(
             ruta, "RF_IDENTITY_MIN_DET_SCORE", cfg.identity_min_det_score)
+        cfg.identity_min_emb_norm = get_float(
+            ruta, "RF_IDENTITY_MIN_EMB_NORM", cfg.identity_min_emb_norm)
         cfg.identity_session_cos = get_float(
             ruta, "RF_IDENTITY_SESSION_COS", cfg.identity_session_cos)
         cfg.identity_session_ttl_s = get_float(

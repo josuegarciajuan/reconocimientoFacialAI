@@ -70,6 +70,18 @@ def _unit(embedding) -> np.ndarray:
     return v / n if n > 0 else v
 
 
+def _emb_norm(face) -> float | None:
+    """Norma del embedding crudo de `face` (docs/specs/33), o None."""
+    v = getattr(face, "emb_norm", None)
+    if v is None:
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v else None
+
+
 def should_admit(store, person, embedding, sharpness, face_side, cfg, *,
                  bootstrap: bool = False, secure: bool = False,
                  session_verified: bool = False) -> tuple[bool, str]:
@@ -697,6 +709,7 @@ class InferenceWorker:
             key=f"{candidate.event_id}:{candidate.frame_idx}:{idx}",
             camera_id=str(candidate.camera_id),
             sharpness_norm=sharpness_norm,
+            emb_norm=_emb_norm(face),
         )
         camera_id = str(candidate.camera_id)
         frame_idx = int(candidate.frame_idx)

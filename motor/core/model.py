@@ -25,6 +25,9 @@ class Face:
     pose: tuple[float, float, float]         # (yaw, pitch, roll) en grados
     landmarks: Optional[np.ndarray] = None   # (106, 2) si está disponible
     kps: Optional[np.ndarray] = None         # (5, 2) landmarks de detección (para re-embedding SR)
+    # Norma del embedding ArcFace antes de normalizar ("faceness"): baja con
+    # nuca/oclusión/OSD. None si el modelo no expone el vector crudo.
+    emb_norm: Optional[float] = None
 
     @property
     def yaw(self) -> float:
@@ -173,8 +176,15 @@ def _to_face(f) -> Face:
             kps = np.asarray(f.kps, dtype=np.float32)
     except Exception:
         kps = None
+    emb_norm = None
+    try:
+        raw = getattr(f, "embedding", None)
+        if raw is not None:
+            emb_norm = float(np.linalg.norm(np.asarray(raw, dtype=np.float32)))
+    except Exception:
+        emb_norm = None
     return Face(bbox=bbox, det_score=float(f.det_score), embedding=emb, pose=pose,
-                landmarks=lm, kps=kps)
+                landmarks=lm, kps=kps, emb_norm=emb_norm)
 
 
 def analyze(img: np.ndarray, det_size: tuple[int, int] = (640, 640), min_score: float = 0.5) -> list[Face]:
