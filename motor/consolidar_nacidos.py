@@ -99,6 +99,180 @@ def enqueue(ruta: str, local_id: str, cod: str, pose: str | None = None) -> None
 
 
 # ---------------------------------------------------------------------------
+# ledger de pases (fuente de la evidencia de continuidad, spec 36)
+# ---------------------------------------------------------------------------
+
+def _ledger_path(ruta: str, local_id: str) -> str:
+    return os.path.join(ruta, "motor/stream_published", f"{local_id}.jsonl")
+
+
+def _read_passes(ruta: str, local_id: str, max_rows: int = 5000) -> list[dict]:
+    """Filas publicadas normalizadas a `{ts, camera_id, person, bbox, ...}`.
+
+    Es la fuente de evidencia para la continuidad: el ledger ya se escribe en
+    `PublicationSink` y ahora incluye `second_person` (spec 36). Tolera líneas
+    a medias (un append concurrente) y filas sin persona.
+
+    `max_rows`: el ledger crece sin límite (append-only). La continuidad solo
+    necesita pases recientes, así que se lee la COLA del fichero (~`max_rows`
+    líneas) en vez de todo: el coste de cada barrido queda acotado aunque el
+    servicio lleve semanas en marcha.
+    """
+    path = _ledger_path(ruta, local_id)
+    if not os.path.exists(path):
+        return []
+    lines: list[str] = []
+    try:
+        size = os.path.getsize(path)
+        # ~1 KB por línea de sobra para bbox + metadatos; se recorta a la cola.
+        start = max(0, size - max(1, int(max_rows)) * 1024)
+        with open(path, "rb") as fh:
+            if start > 0:
+                fh.seek(start)
+                fh.readline()            # descarta la línea parcial del corte
+            raw = fh.read()
+        lines = raw.decode("utf-8", errors="replace").splitlines()[-max_rows:]
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        person = rec.get("person")
+        if not person:
+            continue
+        try:
+            ts = float(rec.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "ts": ts,
+            "camera_id": str(rec.get("camera_id") or ""),
+            "person": str(person),
+            "bbox": rec.get("bbox") or [],
+            "face_side": _safe_float(rec.get("face_side"), 0.0),
+            "score": _safe_float(rec.get("score"), 0.0),
+            "second": _safe_float(rec.get("second"), 0.0),
+            "second_person": (str(rec.get("second_person"))
+                              if rec.get("second_person") else None),
+        })
+    return out
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return out if np.isfinite(out) else float(default)
+
+
+def _gallery_scorer(store: FaceStore):
+    """Coseno de CENTROIDES entre dos personas, cacheado por par (spec 36).
+
+    Es el coseno que usa `continuity.continuity_links` cuando corre dentro del
+    servicio: el ledger histórico no trae `second_person` y el coseno de una
+    sola foto de nacimiento (0,20-0,25) no distingue de un impostor. El centroide
+    sí: medido en producción, el duplicado 3↔5 da 0,33 y un impostor limpio
+    (1↔6) 0,16.
+    """
+    from motor.core.matching import person_centroid  # noqa: E402
+
+    cache: dict[frozenset, float] = {}
+
+    def _score(a: str, b: str) -> float:
+        key = frozenset((a, b))
+        if key in cache:
+            return cache[key]
+        ca = person_centroid(store, a)
+        cb = person_centroid(store, b)
+        val = float(np.dot(ca, cb)) if ca is not None and cb is not None else 0.0
+        cache[key] = val
+        return val
+
+    return _score
+
+
+def _gallery_count(store: FaceStore) -> int:
+    """Nº total de encodings: firma barata de "la galería cambió"."""
+    try:
+        return int(sum(store.count(p) for p in store.persons()))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _groups_from_pairs(pairs, store: FaceStore) -> list[list[str]]:
+    """Une pares (frozenset) en grupos conexos de personas EXISTENTES."""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    for pair in pairs:
+        members = [str(m) for m in pair]
+        if len(members) < 2:
+            continue
+        if any(store.person(m) is None for m in members):
+            continue
+        base = find(members[0])
+        for m in members[1:]:
+            other = find(m)
+            if other != base:
+                parent[other] = base
+    buckets: dict[str, list[str]] = {}
+    for node in parent:
+        buckets.setdefault(find(node), []).append(node)
+    return [sorted(v) for v in buckets.values() if len(v) >= 2]
+
+
+def _runnerup_pairs(rows: list[dict], cfg: Config) -> set[frozenset]:
+    """Pares con "segundo persistente" (spec 36).
+
+    Para `a` cuenta los pases cuyo `second_person == b` y `second >=
+    dup_runnerup_min_cos`. Exige `dup_runnerup_min_obs` (3). Además, si `b`
+    tiene pases propios, su segundo NO debe apuntar de forma persistente a una
+    TERCERA persona: eso evita encadenar a→b→c por un puente. La simetría
+    estricta (a→b y b→a) no vale: en un corte de pista el pase que vuelve suele
+    ser el único que "ve" al anterior, y la medida real es unilateral.
+    """
+    need = max(1, int(getattr(cfg, "dup_runnerup_min_obs", 3)))
+    min_cos = float(getattr(cfg, "dup_runnerup_min_cos", 0.17))
+    counts: dict[tuple[str, str], int] = {}
+    for r in rows:
+        a = str(r.get("person") or "")
+        b = str(r.get("second_person") or "")
+        if not a or not b or a == b:
+            continue
+        if _safe_float(r.get("second"), 0.0) < min_cos:
+            continue
+        counts[(a, b)] = counts.get((a, b), 0) + 1
+    pairs: set[frozenset] = set()
+    for (a, b), n in counts.items():
+        if n < need:
+            continue
+        # Puente: si `b` apunta persistentemente a otra persona, no fusionar.
+        bridge = any(cnt >= need for (src, _dst), cnt in counts.items()
+                     if src == b and _dst != a)
+        if bridge:
+            continue
+        pairs.add(frozenset((a, b)))
+    return pairs
+
+
+# ---------------------------------------------------------------------------
 # decisión pura (testeable sin BD)
 # ---------------------------------------------------------------------------
 
@@ -246,31 +420,91 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
 
 def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                  log=print, apply: bool = True) -> int:
-    """Barrido de grupos de duplicados ya existentes en la galería (A2).
+    """Barrido de grupos de duplicados ya existentes en la galería (A2/spec 36).
 
-    La consolidación por nacimiento no ve duplicados que llevan tiempo creados:
-    con 3+ copias del mismo individuo el margen top1-top2 nunca se cumple.
-    Este barrido agrupa por enlace COMPLETO (sin arrastrar individuos distintos
-    por transitividad) y respeta la guarda de coocurrencia (misma cámara a la
-    vez = personas distintas). Devuelve el nº de fusiones (o propuestas si
-    `apply=False`).
+    Tres fuentes de evidencia, todas reversibles por flag:
+
+    1. `dup_groups` (coseno de centroides >= `identity_dup_group_cos`): copias
+       que la consolidación por nacimiento no ve porque con 3+ copias el margen
+       top1-top2 nunca se cumple.
+    2. `continuity.continuity_links` sobre el ledger de pases
+       (`stream_published/<local>.jsonl`): corte de pista = mismo cuerpo, misma
+       cámara, <= 20 s, misma posición y coseno >= 0,18. Es el patrón medido en
+       producción (3↔5: 9,9 s, 0,02 lados, IoU 0,64) y el que `dup_groups` NO
+       ve (centroides 0,19-0,33 < 0,35). `RF_CONSOLIDATE_CONTINUITY`.
+    3. "Segundo persistente" (apagado por defecto): >= 3 pases de `a` cuyo
+       `second_person == b` con `second >= 0,17`. `RF_CONSOLIDATE_RUNNERUP`.
+
+    La guarda de bloqueo pasa a `continuity.blocking_pairs`: solo bloquea pares
+    en la MISMA cámara, <= ventana y en posiciones DISTINTAS (dos cuerpos a la
+    vez). Un corte de pista nunca se bloquea. El destino es `canonical_member`.
+    Devuelve el nº de fusiones (o propuestas si `apply=False`).
     """
-    if not bool(getattr(cfg, "consolidation_groups", True)):
-        return 0
-    from motor.core.feedback import cooccurring_pairs  # noqa: E402
+    from motor.core import continuity  # noqa: E402
     from motor.core.matching import canonical_member, dup_groups  # noqa: E402
 
+    do_groups = bool(getattr(cfg, "consolidation_groups", True))
+    do_cont = bool(getattr(cfg, "consolidate_continuity", True))
+    do_runner = bool(getattr(cfg, "consolidate_runnerup", False))
+    if not (do_groups or do_cont or do_runner):
+        return 0
+
+    rows: list[dict] = []
+    if do_cont or do_runner:
+        try:
+            rows = _read_passes(ruta, local_id)
+        except Exception:  # noqa: BLE001 — sin ledger no hay continuidad
+            rows = []
     try:
-        blocked = cooccurring_pairs(ruta, local_id, cfg.cooccur_window_s)
+        blocked = continuity.blocking_pairs(rows, cfg) if rows else set()
     except Exception:  # noqa: BLE001
         blocked = set()
-    groups = dup_groups(store, cos=float(getattr(
-        cfg, "identity_dup_group_cos", 0.50)))
+
+    # (miembros, operación). Si un grupo llega por varias vías se fusiona una
+    # sola vez, conservando la etiqueta más específica para el journal.
+    jobs: list[tuple[list[str], str]] = []
+    cont_pairs: set[frozenset] = set()
+    if do_groups:
+        try:
+            for group in dup_groups(store, cos=float(getattr(
+                    cfg, "identity_dup_group_cos", 0.50))):
+                jobs.append((list(group), "merge_group"))
+        except Exception:  # noqa: BLE001
+            pass
+    if do_cont and rows:
+        try:
+            links = continuity.continuity_links(
+                rows, cfg, score_fn=_gallery_scorer(store))
+            cont_pairs = {frozenset((l["a"], l["b"])) for l in links}
+            for group in _groups_from_pairs(cont_pairs, store):
+                jobs.append((group, "merge_continuity"))
+        except Exception as exc:  # noqa: BLE001
+            log(f"[consolidar] continuidad no evaluada: {exc}")
+    if do_runner and rows:
+        try:
+            for group in _groups_from_pairs(_runnerup_pairs(rows, cfg), store):
+                jobs.append((group, "merge_runnerup"))
+        except Exception as exc:  # noqa: BLE001
+            log(f"[consolidar] runner-up no evaluado: {exc}")
+
+    # Invariante spec 36: un par con evidencia de continuidad NUNCA se bloquea,
+    # aunque otro par de pases de las mismas personas esté lejos (p. ej. dos
+    # cuerpos que se cruzan y luego uno vuelve al mismo punto).
+    blocked -= cont_pairs
+
+    # Prioridad: continuidad/runner-up por delante del grupo genérico.
+    priority = {"merge_continuity": 0, "merge_runnerup": 1, "merge_group": 2}
+    jobs.sort(key=lambda j: priority.get(j[1], 9))
+    seen: set[frozenset] = set()
     ops = 0
-    for group in groups:
+    for group, op in jobs:
         members = [c for c in group if store.person(c) is not None]
         if len(members) < 2:
             continue
+        key = frozenset(members)
+        if key in seen:
+            continue
+        seen.add(key)
         canon = canonical_member(store, members)
         if canon is None:
             continue
@@ -278,15 +512,15 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             if other == canon:
                 continue
             if frozenset((canon, other)) in blocked:
-                log(f"[consolidar] grupo: {other} co-ocurre con {canon} "
+                log(f"[consolidar] {op}: {other} co-ocurre con {canon} "
                     f"(personas distintas), no se fusiona")
                 continue
             if not apply:
-                log(f"[consolidar] grupo: se fusionaría {other} -> {canon}")
+                log(f"[consolidar] {op}: se fusionaría {other} -> {canon}")
                 ops += 1
                 continue
             if _merge_pair(ruta, local_id, store, other, canon, log=log,
-                           op="merge_group"):
+                           op=op):
                 ops += 1
     return ops
 
@@ -305,25 +539,63 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
 
     Devuelve el nº de operaciones (merges + confirmaciones). No bloquea: si
     una entrada no está lista aún, se deja para la siguiente pasada.
+
+    Spec 36:
+      - La guarda de bloqueo ya no es "misma cámara a la vez" sin más, sino
+        `continuity.blocking_pairs` (posiciones DISTINTAS); un corte de pista
+        nunca se bloquea.
+      - Una provisional con `poses < pending_min_poses` NO se confirma como
+        nueva antes de `pending_tentative_s` (30 min): antes, 4 intentos a 60 s
+        la daban por definitiva con poses=1 y el corte de pista ya no se podía
+        fusionar. Se mantienen los plazos duros (`pending_hard_deadline_s`,
+        `confirm_after_s`) pero respetando ese mínimo.
+      - Un intento solo cuenta si la galería (`last_gallery_n`) o la evidencia
+        (`last_evidence_n`, filas del ledger) cambiaron desde el último: así una
+        cola quieta no "quema" intentos ni confirma por agotamiento.
     """
     entries = _read_queue(ruta, local_id)
     if not entries:
         return 0
     now = time.time()
     pending_cods = {e["cod"] for e in entries}
-    # Fase 3: pares co-ocurrentes (misma cámara a la vez = personas distintas)
-    # que NUNCA deben fusionarse.
-    from motor.core.feedback import cooccurring_pairs  # noqa: E402
-    blocked = cooccurring_pairs(ruta, local_id, cfg.cooccur_window_s)
+    from motor.core import continuity  # noqa: E402
+    try:
+        rows = _read_passes(ruta, local_id)
+    except Exception:  # noqa: BLE001
+        rows = []
+    try:
+        blocked = continuity.blocking_pairs(rows, cfg)
+    except Exception:  # noqa: BLE001
+        blocked = set()
+    # Un par con continuidad NUNCA se bloquea (invariante spec 36), aunque otro
+    # par de pases de esas personas esté lejos en la imagen.
+    if rows:
+        try:
+            blocked -= {frozenset((l["a"], l["b"]))
+                        for l in continuity.continuity_links(
+                            rows, cfg, score_fn=_gallery_scorer(store))}
+        except Exception:  # noqa: BLE001
+            pass
+    gallery_n = _gallery_count(store)
+    evidence_n = len(rows)
     done = 0
     for e in entries:
         cod = e["cod"]
         age = now - float(e.get("ts", now))
         attempts = int(e.get("attempts", 0))
         poses = _distinct_poses(store, cod)
+        try:
+            last_gallery = int(e.get("last_gallery_n", -1))
+        except (TypeError, ValueError):
+            last_gallery = -1
+        try:
+            last_evidence = int(e.get("last_evidence_n", -1))
+        except (TypeError, ValueError):
+            last_evidence = -1
+        changed = (last_gallery != gallery_n or last_evidence != evidence_n)
         ready = (poses >= cfg.pending_min_poses
                  or age >= cfg.pending_max_wait_s
-                 or attempts >= cfg.pending_max_attempts
+                 or (attempts >= cfg.pending_max_attempts and changed)
                  or age >= cfg.pending_hard_deadline_s)
         if not ready:
             continue
@@ -346,16 +618,27 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                                           blocked=blocked)
             cand_pending = cand is not None
         if cand is None:
-            e["attempts"] = attempts + 1
+            # El intento solo se cuenta si hay evidencia nueva (spec 36): una
+            # cola quieta no agota `pending_max_attempts` artificialmente.
+            if changed:
+                e["attempts"] = attempts + 1
+                e["last_gallery_n"] = gallery_n
+                e["last_evidence_n"] = evidence_n
             # Confirmación por TIEMPO: una provisional sin pareja segura no debe
             # quedar pendiente para siempre (identidad autónoma = nada colgando).
             por_tiempo = (confirm_after_s is not None
                           and age >= float(confirm_after_s))
-            if (attempts + 1 > cfg.pending_max_attempts
-                    or age >= cfg.pending_hard_deadline_s or por_tiempo):
+            por_intentos = (changed and (attempts + 1) > cfg.pending_max_attempts)
+            por_plazo = age >= cfg.pending_hard_deadline_s
+            # Mínimo de poses/tiempo: no dar por "nueva definitiva" una ficha
+            # de una sola pose antes de `pending_tentative_s`; si no, el corte
+            # de pista se consolida antes de que la continuidad pueda medirlo.
+            tentative_ok = (poses >= cfg.pending_min_poses
+                            or age >= cfg.pending_tentative_s)
+            if (por_intentos or por_plazo or por_tiempo) and tentative_ok:
                 e["confirmed"] = True
                 log(f"[consolidar] {cod} confirmada como persona NUEVA definitiva "
-                    f"(intentos={attempts + 1}, poses={poses}"
+                    f"(intentos={int(e.get('attempts', 0))}, poses={poses}"
                     f"{', por tiempo' if por_tiempo else ''})")
                 done += 1
             continue
@@ -393,7 +676,11 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         p = store.person(cod)
         age = now - float(e.get("ts", now))
         attempts = int(e.get("attempts", 0))
-        if p is None or e.get("confirmed") or attempts > cfg.pending_max_attempts:
+        poses = _distinct_poses(store, cod)
+        tentative_ok = (poses >= cfg.pending_min_poses
+                        or age >= cfg.pending_tentative_s)
+        if (p is None or e.get("confirmed")
+                or (attempts > cfg.pending_max_attempts and tentative_ok)):
             continue
         remaining.append(e)
     _write_queue(ruta, local_id, remaining)

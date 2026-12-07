@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 
 import numpy as np
 
@@ -422,6 +423,22 @@ class InferenceWorker:
         self.loops = 0
         # Ruta del JSON de candidatos sin identidad (persistencia entre reinicios).
         self.candidates_path = candidates_path
+
+        # Spec 36: pases recientes en memoria (no se leen ficheros en el camino
+        # caliente) y ledger de evidencia por identidad. El deque es la guarda de
+        # nacimiento: un pase que vuelve a la MISMA posición de otro reciente de
+        # otra persona es un corte de pista, no una persona nueva.
+        self._recent_passes: deque = deque(maxlen=200)
+        self._recent_lock = threading.Lock()
+        self.evidence = None
+        if bool(getattr(cfg, "identity_evidence", True)):
+            try:
+                from motor.core.identity_evidence import EvidenceStore
+                self.evidence = EvidenceStore(
+                    self.review_root or PROYECTO, int(local_id),
+                    cap=int(getattr(cfg, "identity_evidence_cap", 80) or 80))
+            except Exception:  # noqa: BLE001 — instrumentar nunca rompe el stream
+                self.evidence = None
 
         # F2 (spec 34): zonas de caras autocalibradas. `facezones_for(cam)` y
         # `facezones_save(cam, modelo)` los inyecta el runner (almacén en disco).
@@ -1445,7 +1462,7 @@ class InferenceWorker:
             self._apply_decision(decision, {
                 "crop": crop, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
-                "ts": candidate.frame_ts, "bbox": bbox, "frame_idx": frame_idx,
+                "ts": ts, "bbox": bbox, "frame_idx": frame_idx,
                 "side": side, "pose": pose_label, "yaw": yaw, "pitch": pitch,
                 "profile_only": profile_only, "session_key": session_key,
                 "embedding": embedding, "sharpness": sharpness, "face": face,
@@ -1480,7 +1497,16 @@ class InferenceWorker:
             res = self.cascade.birth_check(
                 scores=scores, pose_label=pose_label,
                 sharpness=float(obs.sharpness), torso_desc=torso_desc,
-                silueta=sil, session_size=int(decision.observations or 1))
+                silueta=sil, session_size=int(decision.observations or 1),
+                # Spec 36: guarda de corte de pista. `current` es el pase que
+                # ahora nacería; `recent_passes` son los ya publicados (deque en
+                # memoria, sin E/S). Si hay continuidad física con otra persona
+                # y margen biométrico, la escalera la asigna en vez de crear.
+                recent_passes=self.recent_passes(),
+                current={"ts": float(getattr(obs, "ts", 0.0) or 0.0),
+                         "camera_id": str(camera_id),
+                         "bbox": list(bbox or []),
+                         "face_side": float(getattr(obs, "face_side", 0.0) or 0.0)})
         except Exception:  # noqa: BLE001 — nunca bloquea el nacimiento
             return decision
         self.birth_checked += 1
@@ -1514,6 +1540,10 @@ class InferenceWorker:
                    "obs": int(decision.observations or 0),
                    "assign": res.get("person"), "score": res.get("score"),
                    "ambiguous": bool(res.get("ambiguous")),
+                   # Spec 36: por qué se asignó (continuidad física vs escalera)
+                   # y el detalle medido (dt, dist_side, iou) para validarla.
+                   "assigned_by": res.get("assigned_by"),
+                   "detail": res.get("detail"),
                    "cands": res.get("candidates")}
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -1562,6 +1592,9 @@ class InferenceWorker:
                 "person": person,
                 "score": float(decision.score or 0.0),
                 "second": float(decision.second or 0.0),
+                # Spec 36: el 2º mejor CON identidad, para poder medir y
+                # fusionar un parecido persistente (no solo el número).
+                "second_person": getattr(decision, "second_person", None),
                 "det_score": float(getattr(ctx.get("face"), "det_score", 0.0) or 0.0),
                 "face_side": float(ctx.get("side") or 0.0),
                 "pose": ctx.get("pose"),
@@ -1634,6 +1667,10 @@ class InferenceWorker:
         self._admit_torso(person, ctx.get("torso"),
                           frontal=(decision.action in (MATCH, REINFORCE)))
 
+        # Spec 36: evidencia del pase (solo si se aplicó de verdad). Marca el
+        # nacimiento para que el cap nunca lo descarte; el resto son pases.
+        self._record_evidence(decision, ctx, person)
+
         if decision.action == MATCH:
             self.matches += 1
         elif decision.action == PROVISIONAL:
@@ -1642,6 +1679,52 @@ class InferenceWorker:
         elif decision.action == REINFORCE:
             self.reinforced += 1
         return status
+
+    # -- evidencia y continuidad (spec 36) -------------------------------
+
+    def recent_passes(self) -> list[dict]:
+        """Últimos pases publicados en memoria (máx. 200), copia segura.
+
+        Es la guarda de nacimiento: no se leen ficheros en el camino caliente.
+        Cada entrada: {ts, camera_id, person, bbox, face_side}.
+        """
+        try:
+            with self._recent_lock:
+                return [dict(p) for p in self._recent_passes]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _record_evidence(self, decision, ctx: dict, person: str) -> None:
+        """Añade el pase al deque y al ledger de evidencia. Nunca lanza."""
+        try:
+            ts = float(ctx.get("ts") or self.clock())
+            camera_id = str(ctx.get("camera_id") or "")
+            bbox = [float(v) for v in (ctx.get("bbox") or []) if v is not None]
+            side = float(ctx.get("side") or 0.0)
+            with self._recent_lock:
+                self._recent_passes.append({
+                    "ts": ts, "camera_id": camera_id, "person": str(person),
+                    "bbox": bbox, "face_side": side})
+            if self.evidence is None:
+                return
+            emb = ctx.get("embedding")
+            if emb is None:
+                rep = getattr(decision, "representative", None)
+                emb = getattr(rep, "embedding", None) if rep is not None else None
+            if emb is None:
+                return
+            self.evidence.add(
+                person, ts=ts, camera_id=camera_id,
+                event_id=str(ctx.get("event_id") or ""), bbox=bbox, side=side,
+                pose=ctx.get("pose"), yaw=float(ctx.get("yaw") or 0.0),
+                pitch=float(ctx.get("pitch") or 0.0),
+                score=float(getattr(decision, "score", 0.0) or 0.0),
+                second=float(getattr(decision, "second", 0.0) or 0.0),
+                second_person=getattr(decision, "second_person", None),
+                embedding=emb,
+                kind=("birth" if decision.action == PROVISIONAL else "pass"))
+        except Exception:  # noqa: BLE001 — instrumentar nunca rompe el stream
+            pass
 
     def _drain_pending(self) -> None:
         """Publica las decisiones tardías de sesiones caducadas/cerradas.
@@ -1806,6 +1889,13 @@ class InferenceWorker:
             pass
         self._drain_pending()
         self._persist_candidates()
+        # Spec 36: el ledger de evidencia se vuelca en el parado ordenado (el
+        # camino caliente solo escribe cada pocos segundos).
+        try:
+            if self.evidence is not None:
+                self.evidence.flush()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _persist_candidates(self) -> None:
         """Guarda los candidatos en disco (sobreviven a un reinicio)."""
@@ -1886,6 +1976,10 @@ class InferenceWorker:
             },
             "lock_wait_s": round(float(self.lock_wait_s), 3),
             "cascade": self.cascade.stats() if self.cascade is not None else {},
+            # Spec 36: tamaño del ledger de pases (si está apagado, {}).
+            "evidence": (self.evidence.stats()
+                         if getattr(self, "evidence", None) is not None else {}),
+            "recent_passes": len(getattr(self, "_recent_passes", ()) or ()),
             "pending": self.broker.pending(),
             "identity": self.identity.stats(),
         }

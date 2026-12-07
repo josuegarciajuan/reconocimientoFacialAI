@@ -99,6 +99,9 @@ class PublicationSink:
             "reason": decision.get("reason", ""),
             "score": decision.get("score", 0.0),
             "second": decision.get("second", 0.0),
+            # Spec 36: a quién apunta el segundo. Sin esto la consolidación no
+            # puede medir el "parecido persistente" (ficha 4 -> 2; ficha 3 -> 5).
+            "second_person": decision.get("second_person"),
             "det_score": decision.get("det_score", 0.0),
             "face_side": decision.get("face_side", 0.0),
             "pose": decision.get("pose"),
