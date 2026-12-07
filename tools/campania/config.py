@@ -73,6 +73,9 @@ class CampaniaConfig:
     oracle_min_faceness: float = 0.0
     pase_iou_min: float = 0.3
     pase_max_gap_s: float = 1.5
+    pase_dist_factor: float = 2.5
+    # Fracción de píxeles que deben cambiar para que se invoque al detector.
+    motion_min: float = 0.002
 
     # Correlación
     match_window_s: float = 2.5
@@ -122,6 +125,8 @@ def load_config(root: str | None = None) -> CampaniaConfig:
         oracle_min_det=_env_float("RF_CAMPANIA_ORACLE_MIN_DET", 0.5),
         oracle_min_side_px=_env_float("RF_CAMPANIA_ORACLE_MIN_SIDE_PX", 24.0),
         oracle_min_faceness=_env_float("RF_CAMPANIA_ORACLE_MIN_FACENESS", 0.0),
+        pase_dist_factor=_env_float("RF_CAMPANIA_PASE_DIST_FACTOR", 2.5),
+        motion_min=_env_float("RF_CAMPANIA_MOTION_MIN", 0.002),
         match_window_s=_env_float("RF_CAMPANIA_MATCH_WINDOW_S", 2.5),
         crossing_window_s=_env_float("RF_CAMPANIA_CROSSING_WINDOW_S", 3.0),
     )
