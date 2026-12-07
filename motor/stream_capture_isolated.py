@@ -474,6 +474,20 @@ class IsolatedFrameCapture:
         self.metrics.frame_delivered(lag_s=lag)
         return (True, frame, float(ts), self.dropped)
 
+    # Atributos que `CameraWorker._sync_capture` lee como getattr: sin ellos el
+    # estado mostraría reconexiones a 0 aunque el hijo las acumule.
+    @property
+    def reconnects(self) -> int:
+        return int(self.metrics.reconnect_count)
+
+    @property
+    def frames_read(self) -> int:
+        return int(self.metrics.frames_decoded)
+
+    @property
+    def last_error(self) -> str:
+        return str(self.metrics.last_error or "")
+
     def stats(self) -> dict:
         snap = self.metrics.snapshot()
         return {
@@ -616,6 +630,10 @@ class IsolatedFrameCapture:
         self._conn = parent_conn
         self._stop_evt = stop_evt
         self._proc = proc
+        # Clave: la secuencia del hijo nuevo vuelve a empezar en 1. Sin este
+        # reset, `_aplicar_frame` descartaría TODOS sus frames (seq <= último).
+        self._reset_sequence()
+        self.metrics.set_state("connecting")
         if self._opener is None:
             # Con spawn, el padre debe soltar el extremo del hijo para que el
             # EOF del pipe funcione si el proceso muere.
@@ -752,12 +770,20 @@ class IsolatedFrameCapture:
             self._has_new = True
             self._cond.notify_all()
 
+    def _reset_sequence(self) -> None:
+        """Reinicia la secuencia vista: un productor nuevo empieza en 1."""
+        with self._cond:
+            self._last_seq = 0
+            self._pending = None
+            self._has_new = False
+
     def _close_shm(self) -> None:
         with self._cond:
             pair, self._shm = self._shm, None
             viejos, self._retired = self._retired, []
             self._has_new = False
             self._pending = None
+            self._last_seq = 0
         for par in [pair, *viejos]:
             if par is not None:
                 par.close()

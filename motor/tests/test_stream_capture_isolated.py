@@ -232,3 +232,43 @@ def test_spawn_real_entrega_frames_y_cierra_limpio():
     finally:
         cap.stop()
     assert cap._proc is not None and not cap._proc.is_alive()
+
+
+def test_seq_se_reinicia_al_relanzar_el_hijo():
+    """Regresión: tras reiniciar el hijo, sus frames (seq desde 1) se aceptan."""
+    from motor.stream_capture_isolated import _ShmPair
+
+    cap = _captura(lambda u, om, rm: FakeCam([]), autostart=False)
+    pair = _ShmPair((2, 2, 3))
+    pair.read = lambda slot: np.zeros((2, 2, 3), np.uint8)
+    try:
+        with cap._cond:
+            cap._shm = pair
+            cap._has_new = False
+        cap._aplicar_frame({"t": "frame", "seq": 50, "slot": 0,
+                            "ts": time.time()})
+        assert cap.read_latest(0.0)[0] is True
+        # El hijo muere y se relanza: la secuencia vuelve a 1.
+        cap._reset_sequence()
+        cap._aplicar_frame({"t": "frame", "seq": 1, "slot": 0,
+                            "ts": time.time()})
+        assert cap.read_latest(0.0)[0] is True
+    finally:
+        with cap._cond:
+            cap._shm = None
+        pair.close()
+
+
+def test_reconnect_y_frames_read_expuestos_como_atributos():
+    cap = _captura(lambda u, om, rm: FakeCam(_frames(10)))
+    try:
+        assert _esperar_frame(cap)[0] is not None
+        # Los totales del hijo llegan en su snapshot periódico (~0,5 s).
+        limite = time.time() + 3.0
+        while time.time() < limite and cap.frames_read < 1:
+            time.sleep(0.05)
+        assert isinstance(cap.reconnects, int)
+        assert cap.frames_read >= 1
+        assert cap.last_error == ""
+    finally:
+        cap.stop()
