@@ -301,6 +301,22 @@ def _default_analyze(img, det_size, min_score):
     return analyze(img, det_size=det_size, min_score=min_score)
 
 
+def _frame_size(img) -> tuple[float, float]:
+    """(ancho, alto) del fotograma, o (0, 0) si no es una imagen válida.
+
+    Se usa para normalizar el bbox del filtro de objetos (spec 41). Nunca lanza:
+    en tests y publicaciones tardías `img` puede no ser un ndarray.
+    """
+    shape = getattr(img, "shape", None)
+    try:
+        h, w = float(shape[0]), float(shape[1])
+    except (TypeError, ValueError, IndexError):
+        return 0.0, 0.0
+    if h <= 0 or w <= 0:
+        return 0.0, 0.0
+    return w, h
+
+
 def album_filename(camera_id: str, ts: float, foto_id: str) -> str:
     """Nombre canónico que `clasificadorV2.php::extrae_datos()` sabe interpretar.
 
@@ -690,6 +706,12 @@ class InferenceWorker:
             self.heartbeat_ts = float(clock())
         if not hasattr(self, "loops"):
             self.loops = 0
+        # Spec 41: el filtro de objetos se evalúa en `_apply_decision`, que
+        # también usan los tests con worker construido a mano.
+        if not hasattr(self, "_object_cache"):
+            self._object_cache = {}
+        if not hasattr(self, "objects_suppressed"):
+            self.objects_suppressed = 0
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -1510,6 +1532,8 @@ class InferenceWorker:
             sharpness_norm=sharpness_norm,
             emb_norm=_emb_norm(face),
             bbox=list(bbox or []),
+            frame_w=_frame_size(img)[0],
+            frame_h=_frame_size(img)[1],
         )
         camera_id = str(candidate.camera_id)
         frame_idx = int(candidate.frame_idx)
@@ -1575,20 +1599,8 @@ class InferenceWorker:
                 self._stash_crop(session_key, obs.key, img, face, bbox)
                 return
 
-            # Spec 41: antes de crear una identidad nueva, comprobar si la
-            # detección cae en una región de OBJETO confirmada (foto enmarcada).
-            # Solo afecta a nacimientos: un match a una identidad existente se
-            # publica igual (evita perder a una persona real delante del marco).
-            if (decision.action == PROVISIONAL
-                    and not person
-                    and bool(getattr(self.cfg, "object_registry_suppress", True))):
-                obj = self._match_object(
-                    camera_id, bbox, getattr(img, "shape", None))
-                if obj is not None:
-                    self._suppress_object(decision, obs, session_key, camera_id,
-                                          bbox, sharpness, obj)
-                    return
-
+            # El filtro de objetos confirmados se evalúa en `_apply_decision`
+            # (una sola vez) para cubrir también la publicación tardía.
             person = person or decision.person
             if not person:
                 return
@@ -1606,6 +1618,7 @@ class InferenceWorker:
                 "profile_only": profile_only, "session_key": session_key,
                 "embedding": embedding, "sharpness": sharpness, "face": face,
                 "torso": torso_desc,
+                "frame_shape": getattr(img, "shape", None),
             })
         finally:
             self._decision_lock.release()
@@ -1700,6 +1713,21 @@ class InferenceWorker:
         person = decision.person
         if not person:
             return "noop"
+
+        # Spec 41: filtro de OBJETOS confirmados. Va aquí (y no solo en el
+        # camino inmediato) porque una foto inmóvil se publica a menudo como
+        # decisión TARDÍA de sesión: comprobarlo en `_handle` dejaba pasar
+        # justo el caso que queremos evitar. Solo afecta a NACIMIENTOS
+        # (PROVISIONAL): un match a una identidad existente se publica igual.
+        if (decision.action == PROVISIONAL
+                and bool(getattr(self.cfg, "object_registry_suppress", True))):
+            obj = self._match_object(
+                str(ctx.get("camera_id") or ""), ctx.get("bbox"),
+                ctx.get("frame_shape"))
+            if obj is not None:
+                self._suppress_object(decision, ctx, obj)
+                return "object"
+
         rep_key = (ctx.get("rep_key") or
                    f"{ctx.get('event_id')}:{ctx.get('frame_idx')}:0")
         crop = ctx.get("crop") or b""
@@ -1913,32 +1941,34 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001 — nunca rompe el stream
             return None
 
-    def _suppress_object(self, decision, obs, session_key: str, camera_id: str,
-                         bbox, sharpness: float, obj: dict) -> None:
+    def _suppress_object(self, decision, ctx: dict, obj: dict) -> None:
         """Un objeto confirmado no crea identidad: evidencia y contador.
 
         La observación NO se pierde: se escribe en `motor/object_evidence/` para
         poder auditar qué se descartó y demostrar que el objeto no se movió.
         """
         person = getattr(decision, "person", None)
+        session_key = (ctx.get("session_key")
+                       or getattr(decision, "session_key", None) or "")
         if person and session_key:
             try:
-                self.identity.revert_provisional(session_key, person)
+                self.identity.revert_provisional(str(session_key), person)
             except Exception:  # noqa: BLE001
                 pass
         self.objects_suppressed += 1
         try:
             row = {
-                "ts": float(getattr(obs, "ts", 0.0) or time.time()),
-                "camera_id": str(camera_id),
-                "bbox": [float(v) for v in (bbox or [])],
-                "side": float(getattr(obs, "face_side", 0.0) or 0.0),
-                "pose": getattr(obs, "pose", None),
-                "sharpness": float(sharpness or 0.0),
+                "ts": float(ctx.get("ts") or time.time()),
+                "camera_id": str(ctx.get("camera_id") or ""),
+                "bbox": [float(v) for v in (ctx.get("bbox") or [])],
+                "side": float(ctx.get("side") or 0.0),
+                "pose": ctx.get("pose"),
+                "sharpness": float(ctx.get("sharpness") or 0.0),
                 "object_id": str(obj.get("id") or ""),
                 "label": str(obj.get("label") or ""),
                 "score": float(getattr(decision, "score", 0.0) or 0.0),
-                "session_key": str(session_key or ""),
+                "session_key": str(session_key),
+                "late": bool(ctx.get("late")),
             }
             path = os.path.join(self.review_root or PROYECTO, "motor",
                                 "object_evidence",
@@ -1992,6 +2022,12 @@ class InferenceWorker:
                 # sus metadatos y reevaluar candidatos en la publicación tardía.
                 "embedding": getattr(rep, "embedding", None),
                 "sharpness": rep.sharpness,
+                # Sin el tamaño del fotograma el filtro de objetos no puede
+                # normalizar el bbox en una publicación tardía (spec 41).
+                "frame_shape": ((float(getattr(rep, "frame_h", 0.0) or 0.0),
+                                 float(getattr(rep, "frame_w", 0.0) or 0.0), 3)
+                                if getattr(rep, "frame_w", 0.0)
+                                and getattr(rep, "frame_h", 0.0) else None),
                 "rep_key": rep.key, "late": True,
             })
             self.late_published += 1

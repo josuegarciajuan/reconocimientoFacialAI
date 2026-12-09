@@ -176,6 +176,11 @@ class Observation:
     # mismo cuerpo en el mismo sitio (p. ej. dos nacimientos a 5 s). Se conserva
     # para la sesión, la evidencia y la escalera previa al nacimiento.
     bbox: object = None
+    # Tamaño del fotograma del que salió la caja (spec 41). Sin él, una
+    # publicación TARDÍA no puede normalizar el bbox y el filtro de objetos
+    # confirmados no puede evaluarse (la foto enmarcada se publicaba por esa vía).
+    frame_w: float = 0.0
+    frame_h: float = 0.0
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
