@@ -1612,9 +1612,22 @@ img.rf-local-logo {
   cursor: pointer;
 }
 
+/* Etiqueta de línea de vigilancia (CSS2D) */
+.p3d-linea-label {
+  font-family: inherit;
+  color: #fff;
+  white-space: nowrap;
+  font-size: 0.58rem;
+  font-weight: 600;
+  background: rgba(46, 158, 68, 0.9);
+  padding: 1px 5px;
+  border-radius: 999px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+  pointer-events: none;
+}
+
 /* Tarjeta de la cámara seleccionada */
-.p3d-cam {
-  margin-top: 0.6rem;
+.p3d-cam {  margin-top: 0.6rem;
   border: 1px solid var(--mordor-humo);
   border-radius: 10px;
   overflow: hidden;

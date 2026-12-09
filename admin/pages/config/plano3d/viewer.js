@@ -101,6 +101,76 @@ function rumboAVector(rumbo) {
   return new THREE.Vector3(Math.cos(r), 0, Math.sin(r));
 }
 
+/* --- Capa de líneas de vigilancia (Fase 2026-12-09) --- */
+
+const COLOR_LINEA = {
+  verificada: 0x2e9e44,
+  sin_verificar: 0xf0a500,
+  pendiente: 0xe0563c,
+  deriva: 0xff6d3a,
+};
+
+function colorEstado(estado) {
+  return COLOR_LINEA[estado] || COLOR_LINEA.pendiente;
+}
+
+/**
+ * Construye el objeto visual de una línea: trazo sólido en el suelo +
+ * cortina vertical translúcida + etiqueta. Devuelve un Group con los dos
+ * extremos en `userData`.
+ */
+function montarLineaVisual(linea) {
+  const g = new THREE.Group();
+  const cota = linea.cota || 0;
+  const alto = Math.max(0.4, Math.min(6, linea.alto || 2));
+  const ax = linea.ax, az = linea.az, bx = linea.bx, bz = linea.bz;
+  const mid = new THREE.Vector3((ax + bx) / 2, cota, (az + bz) / 2);
+  const dx = bx - ax;
+  const dz = bz - az;
+  const largo = Math.hypot(dx, dz);
+  const ang = Math.atan2(dz, dx);
+
+  // Trazo en el suelo.
+  const suelo = new THREE.Mesh(
+    new THREE.BoxGeometry(Math.max(0.05, largo), 0.05, 0.12),
+    new THREE.MeshBasicMaterial({ color: colorEstado(linea.estado) })
+  );
+  suelo.position.copy(mid);
+  suelo.position.y = cota + 0.04;
+  suelo.rotation.y = -ang;
+  g.add(suelo);
+
+  // Cortina vertical translúcida.
+  const cortina = new THREE.Mesh(
+    new THREE.PlaneGeometry(Math.max(0.05, largo), alto),
+    new THREE.MeshBasicMaterial({
+      color: colorEstado(linea.estado),
+      transparent: true,
+      opacity: 0.22,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+  );
+  cortina.position.set(mid.x, cota + alto / 2, mid.z);
+  cortina.rotation.y = -ang;
+  g.add(cortina);
+
+  // Etiqueta con el nombre de la línea.
+  const el = document.createElement('div');
+  el.className = 'p3d-linea-label';
+  el.textContent = linea.linea_nombre || ('Línea ' + linea.linea_id);
+  const et = new CSS2DObject(el);
+  et.position.set(mid.x, cota + alto + 0.2, mid.z);
+  g.add(et);
+
+  g.userData.lineaId = linea.linea_id;
+  g.userData.estado = linea.estado;
+  g.userData.suelo = suelo;
+  g.userData.cortina = cortina;
+  g.userData.label = et;
+  return g;
+}
+
 /** Mesa con sus sillas. */
 function montarMesa(item) {
   const g = new THREE.Group();
@@ -430,6 +500,16 @@ export function crearVisor(contenedor, maqueta, opciones) {
     raiz.add(g);
   });
 
+  /* Capa de líneas de vigilancia (independiente de las plantas). */
+  const capaLineas = new THREE.Group();
+  capaLineas.name = 'lineas3d';
+  capaLineas.visible = false;
+  raiz.add(capaLineas);
+  const lineasPorId = new Map();
+  const datosLineas = new Map();
+  let edicion = null; // {lineaId, cota, alto, a:Mesh, b:Mesh, g:Group}
+  const onLineaEditada = typeof opts.onLineaEditada === 'function' ? opts.onLineaEditada : null;
+
   const tam = Math.max(maxX - minX, maxZ - minZ, 8);
   cam.position.set(tam * 0.62, tam * 0.68, tam * 0.72);
   cam.lookAt(0, Math.min(2.4, maxY / 2), 0);
@@ -535,8 +615,9 @@ export function crearVisor(contenedor, maqueta, opciones) {
   renderer.domElement.addEventListener('pointerleave', () => {
     renderer.domElement.style.cursor = '';
   });
-  renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
+  renderer.domElement.addEventListener('pointerdown', (e) => { if (edicion) return; down = { x: e.clientX, y: e.clientY }; });
   renderer.domElement.addEventListener('pointerup', (e) => {
+    if (edicion) return;
     if (!down) return;
     const movido = Math.hypot(e.clientX - down.x, e.clientY - down.y);
     down = null;
@@ -546,6 +627,89 @@ export function crearVisor(contenedor, maqueta, opciones) {
     marcarCamara(id);
     if (onClic) onClic(id);
   });
+
+  /* ---------- Edición cenital de una línea (dos tiradores) ---------- */
+  let arrastre = null;
+  function ratonNormalizado(e) {
+    const r = renderer.domElement.getBoundingClientRect();
+    raton.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+    raton.y = -((e.clientY - r.top) / r.height) * 2 + 1;
+    return r;
+  }
+  function puntoEnSuelo(e, cota) {
+    ratonNormalizado(e);
+    raycaster.setFromCamera(raton, cam);
+    const plano = new THREE.Plane(new THREE.Vector3(0, 1, 0), -cota);
+    const p = new THREE.Vector3();
+    if (!raycaster.ray.intersectPlane(plano, p)) return null;
+    raiz.updateMatrixWorld();
+    return raiz.worldToLocal(p.clone());
+  }
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    if (!edicion) return;
+    ratonNormalizado(e);
+    raycaster.setFromCamera(raton, cam);
+    const hits = raycaster.intersectObjects([edicion.a, edicion.b], false);
+    if (!hits.length) return;
+    arrastre = hits[0].object.userData.handle;
+    controles.enabled = false;
+    renderer.domElement.setPointerCapture?.(e.pointerId);
+  });
+  renderer.domElement.addEventListener('pointermove', (e) => {
+    if (!edicion || !arrastre) return;
+    const p = puntoEnSuelo(e, edicion.cota);
+    if (!p) return;
+    const h = arrastre === 'a' ? edicion.a : edicion.b;
+    h.position.set(p.x, edicion.cota + 0.12, p.z);
+    actualizarEdicion();
+    pintar();
+  });
+  renderer.domElement.addEventListener('pointerup', () => {
+    if (arrastre) {
+      arrastre = null;
+      controles.enabled = true;
+      if (onLineaEditada) onLineaEditada(coordsEdicion());
+    }
+  });
+
+  function coordsEdicion() {
+    if (!edicion) return null;
+    return {
+      linea_id: edicion.lineaId,
+      ax: +edicion.a.position.x.toFixed(3),
+      az: +edicion.a.position.z.toFixed(3),
+      bx: +edicion.b.position.x.toFixed(3),
+      bz: +edicion.b.position.z.toFixed(3),
+      cota: edicion.cota,
+      alto: edicion.alto,
+      planta_id: edicion.plantaId,
+    };
+  }
+
+  function quitarEdicion() {
+    if (!edicion) return;
+    capaLineas.remove(edicion.g);
+    capaLineas.remove(edicion.a);
+    capaLineas.remove(edicion.b);
+    edicion = null;
+    arrastre = null;
+    controles.enabled = true;
+  }
+
+  function actualizarEdicion() {
+    if (!edicion) return;
+    const ax = edicion.a.position.x, az = edicion.a.position.z;
+    const bx = edicion.b.position.x, bz = edicion.b.position.z;
+    capaLineas.remove(edicion.g);
+    const nuevo = montarLineaVisual({
+      linea_id: edicion.lineaId,
+      linea_nombre: edicion.nombre,
+      estado: 'verificada',
+      ax, az, bx, bz, cota: edicion.cota, alto: edicion.alto,
+    });
+    edicion.g = nuevo;
+    capaLineas.add(nuevo);
+  }
 
   pintar();
 
@@ -572,9 +736,90 @@ export function crearVisor(contenedor, maqueta, opciones) {
       controles.update();
       pintar();
     },
+    /* ---------------- Capa de líneas de vigilancia ---------------- */
+    /** Redibuja la capa de líneas con los datos recibidos del endpoint. */
+    fijarLineas(datos) {
+      quitarEdicion();
+      lineasPorId.clear();
+      datosLineas.clear();
+      while (capaLineas.children.length) {
+        const c = capaLineas.children.pop();
+        c.traverse?.((o) => { o.geometry?.dispose?.(); o.material?.dispose?.(); });
+        if (c.element) c.element.remove();
+      }
+      (datos || []).forEach((l) => {
+        if (!Number.isFinite(l.ax) || !Number.isFinite(l.az)
+            || !Number.isFinite(l.bx) || !Number.isFinite(l.bz)) return;
+        const g = montarLineaVisual(l);
+        capaLineas.add(g);
+        lineasPorId.set(String(l.linea_id), g);
+        datosLineas.set(String(l.linea_id), l);
+      });
+      pintar();
+    },
+    /** Muestra u oculta toda la capa de líneas. */
+    mostrarLineas(visible) {
+      capaLineas.visible = !!visible;
+      if (!visible) quitarEdicion();
+      pintar();
+    },
+    /** ¿Está visible la capa? */
+    lineasVisibles() { return capaLineas.visible; },
+    /** Actualiza color/estado de una línea ya dibujada. */
+    actualizarEstadoLinea(id, estado, confianza) {
+      const g = lineasPorId.get(String(id));
+      const dato = datosLineas.get(String(id));
+      if (!g) return;
+      const col = colorEstado(estado);
+      if (g.userData.suelo) g.userData.suelo.material.color.setHex(col);
+      if (g.userData.cortina) g.userData.cortina.material.color.setHex(col);
+      g.userData.estado = estado;
+      if (dato) { dato.estado = estado; if (confianza !== undefined) dato.confianza = confianza; }
+      pintar();
+    },
+    /** Entra en modo edición cenital de una línea (dos tiradores en el suelo). */
+    editarLinea(id) {
+      const l = datosLineas.get(String(id));
+      if (!l) return false;
+      quitarEdicion();
+      const cota = Number(l.cota) || 0;
+      const alto = Number(l.alto) || 2;
+      const plantaId = Number(l.planta_id) || 0;
+      // Vista cenital sobre la planta de la línea.
+      const grupoPlanta = grupos[plantaId];
+      if (grupoPlanta) {
+        Object.keys(grupos).forEach((k) => { grupos[k].visible = String(k) === String(plantaId); });
+      }
+      const yBase = grupoPlanta ? (grupoPlanta.position.y || 0) : cota;
+      controles.target.set((l.ax + l.bx) / 2 - cx, yBase, (l.az + l.bz) / 2 - cz);
+      cam.position.set((l.ax + l.bx) / 2 - cx, yBase + Math.max(10, tam * 0.9), (l.az + l.bz) / 2 - cz + 0.01);
+      controles.update();
+
+      const mkHandle = (x, z, handle) => {
+        const m = new THREE.Mesh(
+          new THREE.SphereGeometry(0.28, 16, 12),
+          new THREE.MeshBasicMaterial({ color: 0xffffff })
+        );
+        m.position.set(x, cota + 0.12, z);
+        m.userData.handle = handle;
+        capaLineas.add(m);
+        return m;
+      };
+      const a = mkHandle(l.ax, l.az, 'a');
+      const b = mkHandle(l.bx, l.bz, 'b');
+      const g = montarLineaVisual({ ...l, estado: 'verificada' });
+      capaLineas.add(g);
+      edicion = { lineaId: l.linea_id, nombre: l.linea_nombre, cota, alto, plantaId, a, b, g };
+      pintar();
+      return true;
+    },
+    /** Coordenadas actuales de la línea en edición (o null). */
+    lineaEnEdicion() { return coordsEdicion(); },
+    /** Sale del modo edición sin guardar. */
+    finalizarEdicion() { quitarEdicion(); pintar(); },
+
     /** Vista actual del visor, serializable (posición, objetivo y zoom). */
-    vistaActual() {
-      return {
+    vistaActual() {      return {
         posicion: { x: cam.position.x, y: cam.position.y, z: cam.position.z },
         target: { x: controles.target.x, y: controles.target.y, z: controles.target.z },
         zoom: cam.zoom,
