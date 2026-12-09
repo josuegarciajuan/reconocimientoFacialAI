@@ -52,6 +52,17 @@ foreach (['case "listar"', 'case "preparar"', 'case "verificar"', 'case "guardar
 exige(strpos($ajax, 'local_id = ?') !== false, 'endpoint acota por local');
 exige(strpos($ajax, '$_SESSION["local_id"]') !== false, 'endpoint usa el local de la sesión');
 exige(strpos($ajax, 'plano3d_frame_verify.py') !== false, 'endpoint llama a la verificación visual');
+exige(strpos($ajax, 'case "calibrar_camara"') !== false, 'endpoint implementa calibración asistida');
+exige(strpos($ajax, 'algoritmo_version') !== false, 'endpoint versiona el algoritmo');
+
+/* --- Visor: color negro, etiquetas limpias, gestión de puntos --- */
+$visorTxt = leer('admin/pages/config/plano3d/viewer.js');
+exige(strpos($visorTxt, '0x000000') !== false, 'la línea se dibuja en negro');
+exige(strpos($visorTxt, 'eliminarLineaGroup') !== false, 'el visor retira etiquetas DOM al limpiar');
+exige(strpos($visorTxt, 'puntosDeLinea') !== false, 'el visor soporta polilíneas');
+$css = leer('admin/files/sections.css');
+exige(strpos($css, '.p3d-linea-label') !== false && strpos($css, 'background: rgba(0, 0, 0') !== false,
+    'la etiqueta de línea es negra');
 
 /* --- Visor --- */
 $viewer = leer('admin/pages/config/plano3d/viewer.js');
@@ -71,5 +82,13 @@ exige(is_file($root . '/motor/core/plano3d_geometry.py'), 'existe la geometría 
 exige(is_file($root . '/motor/core/plano3d_frame_verify.py'), 'existe la verificación de encuadre');
 exige(is_file($root . '/motor/tests/test_plano3d_geometry.py'), 'existe el test de geometría');
 exige(is_file($root . '/motor/tests/test_plano3d_frame_verify.py'), 'existe el test de verificación');
+$geo = leer('motor/core/plano3d_geometry.py');
+exige(strpos($geo, 'ALGORITMO_VERSION') !== false, 'geometría versionada');
+exige(strpos($geo, 'calibrar_homografia') !== false, 'geometría resuelve homografía');
+exige(strpos($geo, 'cam_mount_height') !== false, 'geometría usa cota+alto');
+
+/* --- Migración v2 --- */
+exige(is_file($root . '/sql/2026-12-09-plano3d-lineas-v2.sql'), 'existe la migración v2');
+exige(strpos(leer('sql/2026-12-09-plano3d-lineas-v2.sql'), 'homografia') !== false, 'migración v2 añade homografía');
 
 echo "plano3d_lineas_contrato_test.php: OK\n";

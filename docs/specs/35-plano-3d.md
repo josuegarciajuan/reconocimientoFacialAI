@@ -174,3 +174,28 @@ Endpoint: `admin/pages/config/plano3d/lineas_ajax.php` (`listar`, `preparar`,
 `verificar`, `guardar`, `recalibrar`), siempre acotado al `local_id` de sesión.
 Tests: `tests/plano3d_lineas_contrato_test.php`,
 `motor/tests/test_plano3d_geometry.py`, `motor/tests/test_plano3d_frame_verify.py`.
+
+### Corrección v2 (2026-12-09) — precisión y estabilidad
+
+Tras las primeras pruebas reales se corrigieron fallos de fondo:
+
+- **Altura de cámara**: ahora `cota_de_planta + alto_de_montaje`. Antes una cámara de
+  la planta 1 quedaba por debajo del suelo y el rayo nunca cortaba.
+- **Escala de croquis**: las líneas del plano (750×562) se escalan a la resolución real
+  del croquis (`plano2d.ancho/alto`) antes de aplicar la afinidad.
+- **Afinidad completa**: `plano_px → (x,z)` con 6 parámetros (rotación + escala +
+  traslación), ajustada por mínimos cuadrados con las cámaras colocadas.
+- **Pitch por defecto correcto**: se apunta al suelo a la distancia `alcance`; `fov_v`
+  derivado del horizontal y la relación de aspecto.
+- **Polilínea** (`plano3d_lineas.puntos`) recortada al contorno/huecos de la planta.
+- **Versionado**: `algoritmo_version` invalida y recalcula filas antiguas la próxima vez
+  que se abre; `origen='manual'` nunca se sobrescribe.
+- **Calibración asistida** (`a=calibrar_camara`): con 4+ pares imagen↔plano se calcula
+  una homografía suelo↔imagen (`plano3d_camara_calib.homografia`) y las líneas de esa
+  cámara se resuelven invirtiéndola (mucho más fiable que suponer la inclinación).
+- **Verificación honesta**: comprobar el directo ya NO asciende una geometría automática
+  dudosa a «verificada» ni reescribe la confianza; solo ajusta el estado de líneas ya
+  fiables (plano2d/calibrada/manual) entre `verificada` y `deriva`.
+- **Interfaz**: mostrar/ocultar reutiliza la capa (no recalcula); se añaden botones
+  «Recalcular» y «Calibrar cámara». Las líneas y etiquetas son **negras** (etiqueta con
+  texto blanco), y al ocultar se retiran también las etiquetas DOM (fin de duplicados).

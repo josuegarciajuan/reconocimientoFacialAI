@@ -1,20 +1,24 @@
 <?php
 
 /*
- * admin/pages/config/plano3d/lineas_ajax.php — Líneas de vigilancia en el 3D.
+ * admin/pages/config/plano3d/lineas_ajax.php — Líneas de vigilancia en el 3D (v2).
  *
  * Operaciones (GET/POST):
  *   a=listar                      → líneas + calibraciones + resumen del local
- *   a=preparar                    → genera propuestas geométricas de las líneas
- *                                    sin posición y crea fotogramas de referencia
- *   a=verificar&camara=N          → captura fresca de ESA cámara, compara con la
- *                                    referencia y actualiza el estado de sus líneas
- *   a=guardar    (JSON POST)      → corrección manual {linea_id, ax,az,bx,bz,planta_id,cota,alto}
- *   a=recalibrar (JSON POST)      → {linea_id} borra su posición; {camara} borra la
- *                                    referencia visual y la calibración óptica
+ *   a=preparar                    → (re)calcula la geometría de las líneas
+ *                                    pendientes o con algoritmo antiguo y crea
+ *                                    fotogramas de referencia por cámara
+ *   a=calibrar_camara (JSON POST) → {camara, puntos:[{img:[u,v], world:[x,z]}]}
+ *                                    calibración asistida suelo↔imagen; guarda la
+ *                                    homografía y recalcula las líneas de esa cámara
+ *   a=verificar&camara=N          → comprueba si la cámara se movió; NO altera la
+ *                                    geometría ni inventa confianza
+ *   a=guardar    (JSON POST)      → corrección manual {linea_id, ax,az,bx,bz,...}
+ *   a=recalibrar (JSON POST)      → {linea_id} borra geometría; {camara} borra
+ *                                    calibración+referencia y vuelve a pendiente
  *
- * Seguridad: toda operación se acota al `local_id` de la sesión; las cámaras y
- * líneas ajenas responden 404. No se expone nunca la URL RTSP.
+ * Seguridad: toda operación se acota al `local_id` de la sesión; cámaras y
+ * líneas ajenas responden 404. Nunca se expone la URL RTSP.
  */
 
 @session_start();
@@ -65,8 +69,7 @@ function l3d_run_py(string $script, array $payload, int $timeout = 40): ?array
     return is_array($data) ? $data : null;
 }
 
-/** Captura SÍNCRONA de un snapshot fresco (dofoto.py con timeout). Si falla,
- *  deja el snapshot anterior (no lo borra). Devuelve true si la imagen es fresca. */
+/** Captura SÍNCRONA de un snapshot fresco (dofoto.py con timeout). */
 function l3d_capturar_fresco(array $cam): bool
 {
     $id = (int)$cam["id"];
@@ -75,7 +78,6 @@ function l3d_capturar_fresco(array $cam): bool
         return false;
     }
     $abs = snapshot_abs($id);
-    $antes = is_file($abs) ? (int)filemtime($abs) : 0;
     $py = RUTA_PYTHON;
     $dofoto = rtrim(RUTA_PROYECTO, "/") . "/motor/dofoto.py";
     if (!is_file($dofoto)) {
@@ -86,43 +88,99 @@ function l3d_capturar_fresco(array $cam): bool
         . " " . escapeshellarg(rtrim(RUTA_PROYECTO, "/")) . " 640 2>/dev/null";
     @exec($cmd);
     clearstatcache(true, $abs);
-    $despues = is_file($abs) ? (int)filemtime($abs) : 0;
-    return $despues > 0;
+    return is_file($abs) && filemtime($abs) > 0;
+}
+
+/** Cámaras de la maqueta listas para el módulo de geometría. */
+function l3d_camaras_py(?array $maqueta): array
+{
+    $out = [];
+    foreach (lineas3d_camaras_maqueta($maqueta) as $cid => $c) {
+        $out[(string)$cid] = $c + ["id" => $cid];
+    }
+    return $out;
+}
+
+/** Calibraciones listas para el módulo de geometría (incluye homografía). */
+function l3d_calib_py(array $calib): array
+{
+    $out = [];
+    foreach ($calib as $cid => $c) {
+        $out[(string)$cid] = [
+            "pitch"      => (float)($c["pitch"] ?? 0),
+            "fov_h"      => (float)($c["fov_h"] ?? 68),
+            "fov_v"      => (float)($c["fov_v"] ?? 43),
+            "homografia" => $c["homografia"] ?? null,
+        ];
+    }
+    return $out;
+}
+
+/**
+ * Recalcula la geometría 3D de un conjunto de líneas y la guarda.
+ * @param array $lineas filas de lineas3d_datos_local()
+ * @return int nº de líneas guardadas
+ */
+function l3d_recalcular(int $local, array $lineas, ?array $maqueta, array $calib): int
+{
+    if (!$lineas || $maqueta === null) {
+        return 0;
+    }
+    $res = l3d_run_py("motor/core/plano3d_geometry.py", [
+        "maqueta" => $maqueta,
+        "camaras" => l3d_camaras_py($maqueta),
+        "calib"   => l3d_calib_py($calib),
+        "lineas"  => array_values($lineas),
+    ], 60);
+    if (!$res || empty($res["lineas"])) {
+        return 0;
+    }
+    $n = 0;
+    foreach ($res["lineas"] as $p) {
+        if (!empty($p["omitida"]) || empty($p["linea_id"])) {
+            continue;
+        }
+        $r = lineas3d_guardar_linea($local, (int)$p["linea_id"], $p);
+        if (!empty($r["ok"])) {
+            $n++;
+        }
+    }
+    return $n;
 }
 
 /** Construye el payload común del visor. */
 function l3d_payload(int $local): array
 {
     $maqueta = plano3d_cargar($local, $errs);
-    $cam_map = lineas3d_camaras_maqueta($maqueta);
     $lineas = lineas3d_datos_local($local);
     $calib = lineas3d_calib_local($local);
     $hash = lineas3d_maqueta_hash($maqueta);
 
-    // Nombres/ids reales de las cámaras con líneas.
     $ids = [];
     foreach ($lineas as $l) {
         $ids[(int)$l["camara_id"]] = true;
     }
+    $cam_map = lineas3d_camaras_maqueta($maqueta);
     $camaras = [];
     foreach (array_keys($ids) as $cid) {
-        $row = DB::selectOne("SELECT id, descripcion, url_conexion FROM camaras WHERE id = ? AND local_id = ?", [$cid, $local]);
+        $row = DB::selectOne("SELECT id, descripcion FROM camaras WHERE id = ? AND local_id = ?", [$cid, $local]);
         $pl = $cam_map[$cid] ?? null;
         $camaras[$cid] = [
-            "id"       => $cid,
-            "nombre"   => $pl ? $pl["nombre"] : (string)($row["descripcion"] ?? ""),
-            "maqueta"  => $pl, // null si no está colocada en el 3D
+            "id"      => $cid,
+            "nombre"  => $pl ? $pl["nombre"] : (string)($row["descripcion"] ?? ""),
+            "maqueta" => $pl,
         ];
     }
     return [
-        "ok"        => true,
-        "local"     => $local,
-        "existe3d"  => $maqueta !== null,
-        "hash"      => $hash,
-        "camaras"   => $camaras,
-        "calib"     => $calib,
-        "lineas"    => $lineas,
-        "resumen"   => lineas3d_resumen($lineas),
+        "ok"       => true,
+        "local"    => $local,
+        "existe3d" => $maqueta !== null,
+        "hash"     => $hash,
+        "camaras"  => $camaras,
+        "calib"    => $calib,
+        "lineas"   => $lineas,
+        "resumen"  => lineas3d_resumen($lineas),
+        "algoritmo_version" => LINEAS3D_ALGORITMO_VERSION,
     ];
 }
 
@@ -139,12 +197,11 @@ switch ($accion) {
             echo json_encode(["ok" => false, "error" => "No hay maqueta 3D del local."]);
             break;
         }
-        $cam_map = lineas3d_camaras_maqueta($maqueta);
         $lineas = lineas3d_datos_local($local);
         $calib = lineas3d_calib_local($local);
         $hash = lineas3d_maqueta_hash($maqueta);
 
-        // 1) Fotograma de referencia por cámara (el actual, fresco si se puede).
+        // 1) Fotograma de referencia por cámara (solo si falta).
         $ref_creadas = 0;
         $vistos = [];
         foreach ($lineas as $l) {
@@ -157,79 +214,60 @@ switch ($accion) {
             if (is_file($ref)) {
                 continue;
             }
-            $cam = DB::selectOne(
-                "SELECT id, url_conexion FROM camaras WHERE id = ? AND local_id = ?",
-                [$cid, $local]
-            );
+            $cam = DB::selectOne("SELECT id, url_conexion FROM camaras WHERE id = ? AND local_id = ?", [$cid, $local]);
             if (!$cam) {
                 continue;
             }
             l3d_capturar_fresco($cam);
-            $snap = snapshot_abs($cid);
-            if (is_file($snap)) {
-                @copy($snap, $ref);
+            if (is_file(snapshot_abs($cid))) {
+                @copy(snapshot_abs($cid), $ref);
                 $ref_creadas++;
             }
         }
 
-        // 2) Propuestas para líneas sin posición 3D.
+        // 2) Calibración óptica por defecto si no existe o es del algoritmo viejo.
+        //    Se respeta cualquier calibración con homografía o ya actualizada.
+        $cam_map = lineas3d_camaras_maqueta($maqueta);
+        foreach ($cam_map as $cid => $c) {
+            $ex = $calib[$cid] ?? null;
+            $tiene_h = $ex && !empty($ex["homografia"]);
+            $ver = $ex ? (int)($ex["algoritmo_version"] ?? 0) : 0;
+            if ($ex && ($tiene_h || $ver >= LINEAS3D_ALGORITMO_VERSION)) {
+                continue;
+            }
+            $mount = (float)$c["cota"] + (float)$c["alto"];
+            $pitch = rad2deg(atan2(max(0.01, $mount - (float)$c["cota"]), max(1.0, (float)$c["alcance"])));
+            $fovv = rad2deg(2 * atan(tan(deg2rad((float)$c["fov"]) / 2) * 562 / 750));
+            lineas3d_calib_guardar($local, (int)$cid, [
+                "planta_id"    => $c["planta_id"],
+                "pitch"        => $pitch,
+                "fov_h"        => $c["fov"],
+                "fov_v"        => $fovv,
+                "cam_x"        => $c["x"],
+                "cam_z"        => $c["z"],
+                "cam_alto"     => $c["alto"],
+                "cam_rumbo"    => $c["rumbo"],
+                "maqueta_hash" => $hash,
+                "confianza"    => 0.4,
+                "algoritmo_version" => LINEAS3D_ALGORITMO_VERSION,
+            ]);
+        }
+        $calib = lineas3d_calib_local($local);
+
+        // 3) Recalcular líneas pendientes o con algoritmo antiguo (salvo manuales).
         $pendientes = [];
         foreach ($lineas as $l) {
-            if (empty($l["pl3_id"])) {
+            $origen = (string)($l["pl3_origen"] ?? "");
+            if ($origen === "manual") {
+                continue;
+            }
+            $ver = (int)($l["pl3_algoritmo_version"] ?? 0);
+            if (empty($l["pl3_id"]) || $ver < LINEAS3D_ALGORITMO_VERSION) {
                 $pendientes[] = $l;
             }
         }
-        $guardadas = 0;
-        if ($pendientes) {
-            $camaras_py = [];
-            foreach ($cam_map as $cid => $c) {
-                $camaras_py[(string)$cid] = $c + ["id" => $cid];
-            }
-            // FOV/calib por cámara para el cálculo.
-            $calib_py = [];
-            foreach ($calib as $cid => $c) {
-                $calib_py[(string)$cid] = [
-                    "pitch" => (float)$c["pitch"],
-                    "fov_h" => (float)$c["fov_h"],
-                    "fov_v" => (float)$c["fov_v"],
-                ];
-            }
-            $res = l3d_run_py("motor/core/plano3d_geometry.py", [
-                "maqueta" => $maqueta,
-                "camaras" => $camaras_py,
-                "calib"   => $calib_py,
-                "lineas"  => $pendientes,
-            ], 40);
-            if ($res && !empty($res["lineas"])) {
-                foreach ($res["lineas"] as $p) {
-                    if (!empty($p["omitida"]) || empty($p["linea_id"])) {
-                        continue;
-                    }
-                    $r = lineas3d_guardar_linea($local, (int)$p["linea_id"], $p);
-                    if (!empty($r["ok"])) {
-                        $guardadas++;
-                    }
-                }
-            }
-            // Guarda calibración óptica estimada por cámara si no existía.
-            foreach ($cam_map as $cid => $c) {
-                if (isset($calib[$cid])) {
-                    continue;
-                }
-                lineas3d_calib_guardar($local, (int)$cid, [
-                    "planta_id"   => $c["planta_id"],
-                    "pitch"       => 0.0,
-                    "fov_h"       => $c["fov"],
-                    "fov_v"       => 0.0,
-                    "cam_x"       => $c["x"],
-                    "cam_z"       => $c["z"],
-                    "cam_alto"    => $c["alto"],
-                    "cam_rumbo"   => $c["rumbo"],
-                    "maqueta_hash"=> $hash,
-                    "confianza"   => 0.5,
-                ]);
-            }
-        }
+        $guardadas = l3d_recalcular($local, $pendientes, $maqueta, $calib);
+
         $payload = l3d_payload($local);
         $payload["preparadas"] = $guardadas;
         $payload["referencias"] = $ref_creadas;
@@ -237,19 +275,74 @@ switch ($accion) {
         break;
     }
 
-    case "verificar": {
-        $cid = (int)($_GET["camara"] ?? 0);
-        $cam = DB::selectOne(
-            "SELECT id, url_conexion FROM camaras WHERE id = ? AND local_id = ?",
-            [$cid, $local]
-        );
+    case "calibrar_camara": {
+        $body = json_decode((string)file_get_contents("php://input"), true);
+        if (!is_array($body)) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "Datos inválidos."]);
+            break;
+        }
+        $cid = (int)($body["camara"] ?? 0);
+        $cam = DB::selectOne("SELECT id FROM camaras WHERE id = ? AND local_id = ?", [$cid, $local]);
         if (!$cam) {
             http_response_code(404);
             echo json_encode(["ok" => false, "error" => "Cámara no encontrada en este local."]);
             break;
         }
-        // Asegura referencia: si no existe, se crea con esta captura y se deja
-        // "sin verificar" (no hay contra qué comparar todavía).
+        $puntos = is_array($body["puntos"] ?? null) ? $body["puntos"] : [];
+        $maqueta_cal = plano3d_cargar($local, $errs);
+        $res = l3d_run_py("motor/core/plano3d_geometry.py", [
+            "accion"   => "calibrar",
+            "puntos"   => $puntos,
+            "maqueta"  => $maqueta_cal,
+            "camaras"  => l3d_camaras_py($maqueta_cal),
+        ], 30);
+        if (!$res || empty($res["ok"]) || empty($res["h"])) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "No se pudo resolver la homografía (¿menos de 4 puntos válidos?)."]);
+            break;
+        }
+        $err = (float)($res["error"] ?? 999);
+        // Confianza de la calibración por error de reproyección (px).
+        $conf = $err <= 4 ? 0.95 : ($err <= 10 ? 0.8 : ($err <= 20 ? 0.6 : 0.35));
+        $maqueta = plano3d_cargar($local, $errs);
+        $cam_map = lineas3d_camaras_maqueta($maqueta);
+        $cm = $cam_map[$cid] ?? null;
+        lineas3d_calib_guardar($local, $cid, [
+            "planta_id"    => $cm["planta_id"] ?? 0,
+            "pitch"        => 0.0,
+            "fov_h"        => $cm["fov"] ?? 68,
+            "fov_v"        => 0.0,
+            "cam_x"        => $cm["x"] ?? 0,
+            "cam_z"        => $cm["z"] ?? 0,
+            "cam_alto"     => $cm["alto"] ?? 2.4,
+            "cam_rumbo"    => $cm["rumbo"] ?? 0,
+            "maqueta_hash" => lineas3d_maqueta_hash($maqueta),
+            "confianza"    => $conf,
+            "homografia"   => $res["h"],
+            "algoritmo_version" => LINEAS3D_ALGORITMO_VERSION,
+        ]);
+        // Recalcula las líneas de esa cámara con la nueva homografía.
+        $calib = lineas3d_calib_local($local);
+        $propias = array_values(array_filter(lineas3d_datos_local($local), static function ($l) use ($cid) {
+            return (int)$l["camara_id"] === $cid;
+        }));
+        $n = l3d_recalcular($local, $propias, $maqueta, $calib);
+        $payload = l3d_payload($local);
+        $payload["recalculadas"] = $n;
+        $payload["error_px"] = $err;
+        echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "verificar": {
+        $cid = (int)($_GET["camara"] ?? 0);
+        $cam = DB::selectOne("SELECT id, url_conexion FROM camaras WHERE id = ? AND local_id = ?", [$cid, $local]);
+        if (!$cam) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Cámara no encontrada en este local."]);
+            break;
+        }
         $ref = lineas3d_ref_frame_path($cid);
         $fresca = l3d_capturar_fresco($cam);
         $snap = snapshot_abs($cid);
@@ -260,59 +353,39 @@ switch ($accion) {
             echo json_encode([
                 "ok" => true, "camara" => $cid, "confidence" => 0.0,
                 "estado" => "sin_verificar", "metodo" => "referencia-creada",
-                "mensaje" => "Se guardó el fotograma de referencia; pulsa de nuevo para verificar.",
+                "mensaje" => "Fotograma de referencia guardado.",
                 "lineas" => [],
             ], JSON_UNESCAPED_UNICODE);
             break;
         }
-
-        $ver = l3d_run_py("motor/core/plano3d_frame_verify.py", [
-            "ref" => $ref,
-            "cur" => $snap,
-        ], 30);
+        $ver = l3d_run_py("motor/core/plano3d_frame_verify.py", ["ref" => $ref, "cur" => $snap], 30);
         $conf = $ver && isset($ver["confidence"]) ? (float)$ver["confidence"] : 0.0;
         $drift = $ver["drift_px"] ?? null;
-        $estado_cam = "sin_verificar";
-        if ($ver && ($ver["metodo"] ?? "") === "orb" && $drift !== null) {
-            $estado_cam = $conf >= 0.62 ? "verificada" : "deriva";
-        } elseif ($conf >= 0.75) {
-            $estado_cam = "verificada";
-        }
+        $deriva = ($ver && ($ver["metodo"] ?? "") === "orb" && $drift !== null && $conf < 0.62);
 
-        // Actualiza todas las líneas de esa cámara.
-        $lineas_cam = DB::select("SELECT linea_id FROM plano3d_lineas WHERE camara_id = ? AND local_id = ?", [$cid, $local]);
+        /* La verificación de directo SOLO ajusta el estado de líneas cuya
+           geometría ya era fiable (plano2d/calibrada/manual). Nunca asciende
+           una geometría automática dudosa ni reescribe su confianza. */
+        $lineas_cam = DB::select("SELECT * FROM plano3d_lineas WHERE camara_id = ? AND local_id = ?", [$cid, $local]);
         $actualizadas = [];
-        foreach ($lineas_cam as $lc) {
-            $lid = (int)$lc["linea_id"];
-            $pl = DB::selectOne("SELECT * FROM plano3d_lineas WHERE linea_id = ?", [$lid]);
-            if (!$pl) {
+        foreach ($lineas_cam as $pl) {
+            $origen = (string)$pl["origen"];
+            $estado = (string)$pl["estado"];
+            if ($origen === "auto" || $estado === "pendiente") {
                 continue;
             }
-            $nuevo = $estado_cam;
-            if ($estado_cam === "deriva") {
-                $nuevo = "deriva";
-            }
-            $nueva_conf = $estado_cam === "verificada"
-                ? max((float)$pl["confianza"], $conf)
-                : min((float)$pl["confianza"], max(0.2, $conf));
-            lineas3d_guardar_linea($local, $lid, [
-                "ax" => (float)$pl["ax"], "az" => (float)$pl["az"],
-                "bx" => (float)$pl["bx"], "bz" => (float)$pl["bz"],
-                "cota" => (float)$pl["cota"], "alto" => (float)$pl["alto"],
-                "planta_id" => (int)$pl["planta_id"],
-                "confianza" => $nueva_conf,
-                "estado" => $nuevo,
-                "origen" => (string)$pl["origen"],
-                "verificada_en" => $estado_cam === "verificada" ? date("Y-m-d H:i:s") : null,
-            ]);
-            $actualizadas[] = ["linea_id" => $lid, "estado" => $nuevo, "confianza" => $nueva_conf];
+            $nuevo = $deriva ? "deriva" : "verificada";
+            DB::execute(
+                "UPDATE plano3d_lineas SET estado=?, verificada_en=?, updated=NOW() WHERE linea_id=?",
+                [$nuevo, $deriva ? null : date("Y-m-d H:i:s"), (int)$pl["linea_id"]]
+            );
+            $actualizadas[] = ["linea_id" => (int)$pl["linea_id"], "estado" => $nuevo,
+                               "confianza" => (float)$pl["confianza"]];
         }
         echo json_encode([
-            "ok" => true,
-            "camara" => $cid,
-            "confidence" => round($conf, 3),
-            "drift_px" => $drift,
-            "estado" => $estado_cam,
+            "ok" => true, "camara" => $cid,
+            "confidence" => round($conf, 3), "drift_px" => $drift,
+            "estado" => $deriva ? "deriva" : "ok",
             "metodo" => $ver["metodo"] ?? "none",
             "fresca" => $fresca,
             "lineas" => $actualizadas,
@@ -334,10 +407,12 @@ switch ($accion) {
             "planta_id" => $body["planta_id"] ?? 0,
             "cota" => $body["cota"] ?? 0,
             "alto" => $body["alto"] ?? 2.0,
+            "puntos" => $body["puntos"] ?? null,
             "confianza" => 1.0,
             "estado" => "verificada",
             "origen" => "manual",
             "verificada_en" => date("Y-m-d H:i:s"),
+            "algoritmo_version" => LINEAS3D_ALGORITMO_VERSION,
         ]);
         echo json_encode($r, JSON_UNESCAPED_UNICODE);
         break;
@@ -356,10 +431,8 @@ switch ($accion) {
             }
             @unlink(lineas3d_ref_frame_path($cid));
             DB::execute("DELETE FROM plano3d_camara_calib WHERE camara_id = ? AND local_id = ?", [$cid, $local]);
-            // Sus líneas vuelven a pendiente (se conservan las posiciones hasta
-            // que el usuario pulse «preparar» de nuevo).
             DB::execute(
-                "UPDATE plano3d_lineas SET estado='pendiente', confianza=0 WHERE camara_id=? AND local_id=?",
+                "UPDATE plano3d_lineas SET estado='pendiente', algoritmo_version=0 WHERE camara_id=? AND local_id=? AND origen<>'manual'",
                 [$cid, $local]
             );
             echo json_encode(["ok" => true]);
