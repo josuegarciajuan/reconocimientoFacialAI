@@ -76,6 +76,7 @@ motor/venv/bin/python -m pytest motor/tests -q        # tests del motor (29)
 motor/venv/bin/python -m motor.eval.eval              # métricas TAR/FAR (set en motor/eval/data/)
 php tests/fichajes_conciliador_test.php               # lógica de conciliación de fichajes (13)
 php tests/vinculos_test.php                           # lógica de vínculos vídeos↔estancias↔cruces (18)
+php tests/datatables_date_range_test.php              # fechas de panel normalizadas en listados server-side
 ```
 
 ## Documentación
