@@ -482,3 +482,39 @@ def test_file_publisher_writes_album(tmp_path):
     assert len(files) == 1 and files[0].read_bytes() == b"jpgdata"
     assert files[0].name.split("_")[0] == "17"
     assert "fid1" in files[0].name
+
+
+def test_file_publisher_escribe_frame_nativo_en_staging(tmp_path):
+    """El frame nativo va a motor/photo_evidence/<local>/<cam>/<foto_id>.jpg (ADR-0003)."""
+    pub = file_publisher(str(tmp_path))
+    pub({"person": "P1", "camera_id": "17", "local_id": 1, "event_id": "evt",
+         "ts": 1796221484.0, "foto_id": "fid2", "crop": b"crop", "frame": b"frame-nativo"})
+    ev = tmp_path / "motor" / "photo_evidence" / "1" / "17" / "fid2.jpg"
+    assert ev.read_bytes() == b"frame-nativo"
+    assert not list((tmp_path / "motor" / "photo_evidence").rglob(".*.tmp"))
+
+
+def test_file_publisher_sin_frame_no_crea_evidencia(tmp_path):
+    pub = file_publisher(str(tmp_path))
+    pub({"person": "P1", "camera_id": "17", "local_id": 1, "event_id": "evt",
+         "ts": 1796221484.0, "foto_id": "fid3", "crop": b"crop", "frame": b""})
+    assert not (tmp_path / "motor" / "photo_evidence").exists()
+
+
+def test_evidence_jpeg_acota_lado_y_respeta_desactivado():
+    import numpy as np
+    from motor.core.config import Config
+    from motor.stream_inference_worker import evidence_jpeg
+
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    cfg = Config()
+    cfg.save_original_frame = True
+    cfg.evidence_max_side = 1280
+    cfg.evidence_jpeg_quality = 80
+    data = evidence_jpeg(img, cfg)
+    import cv2
+    out = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    assert max(out.shape[:2]) == 1280
+
+    cfg.save_original_frame = False
+    assert evidence_jpeg(img, cfg) == b""
