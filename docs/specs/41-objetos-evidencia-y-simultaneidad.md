@@ -70,6 +70,15 @@ Registro por instancia y cámara de regiones donde hay un objeto conocido:
 - Una detección cuyo **centro** cae en una región confirmada y activa **no crea
   identidad nueva**: se revierte la provisional, se escribe una fila en
   `motor/object_evidence/<local>.jsonl` y se incrementa `objects_suppressed`.
+- El filtro se evalúa en `_apply_decision`, el único punto donde se publica una
+  identidad. **No** basta comprobarlo en el camino inmediato: una foto inmóvil
+  suele resolverse como decisión **tardía** de sesión caducada
+  (`defer` → `pending` → `_apply_decision`), y esa vía creaba las identidades
+  duplicadas. `Observation` lleva `frame_w`/`frame_h` para poder normalizar el
+  bbox también en la publicación tardía.
+- Verificado con datos reales: reconstruyendo el store **sin** las fichas 14/16/17
+  y reinyectando su propio embedding/bbox, las tres se resuelven como tardías y
+  la decisión final es `object` con **cero** publicaciones.
 - **Un match seguro a una identidad existente se publica igual**: una persona
   real que pasa delante del marco no se pierde.
 - Sin regiones registradas no cambia nada (`RF_OBJECT_REGISTRY_SUPPRESS=1` es
