@@ -22,22 +22,8 @@ require_once __DIR__ . "/../../../libs/snapshots.php";
 $local_id = (int)($_SESSION["local_id"] ?? 0);
 $camaras = DB::select("SELECT * FROM camaras WHERE local_id = ? AND sistema = 0 AND encendida = 1 ORDER BY orden ASC, descripcion ASC", [$local_id]);
 
-/**
- * Token HMAC de corta validez para el stream MJPEG de una cámara
- * (valida el servicio rf-live). Misma fórmula, secreto y ventana de
- * 5 minutos que el token original; la única diferencia es que ahora se
- * firma por cámara, para que el modal de cada tarjeta pueda autenticar
- * su propio stream aunque la página se cargue sin ?id=.
- */
-function token_live_camara(int $camara_id): string
-{
-    $secret = getenv("RF_LIVE_TOKEN");
-    if ($secret === false || $secret === "") {
-        return "";
-    }
-    $ventana = (int)floor(time() / 300);
-    return hash_hmac("sha256", "live:" . $camara_id . ":" . $ventana, $secret);
-}
+/* token_live_camara() vive en libs/live_camara.php (compartido con el plano 3D). */
+require_once __DIR__ . "/../../../libs/live_camara.php";
 
 /* Token para el auto-apertura del modal por enlaces antiguos (?id=X). */
 $live_token = token_live_camara((int)($_GET["id"] ?? 0));
