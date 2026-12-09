@@ -341,11 +341,18 @@ function pintarCam(pos) {
    compartido (rfCamModal de ui-common.js: MJPEG con respaldo a snapshot, líneas
    y corte del stream al cerrar). El endpoint a=28 valida que la cámara sea del
    local de la sesión y firma un token fresco (el stream caduca a los 5 min).
-   Si el modal no está o la petición falla, cae al snapshot del panel lateral. */
+   Si el modal no está o la petición falla, avisa con un toast y cae al snapshot
+   del panel lateral (que solo se oculta cuando el directo se abre de verdad). */
+function avisarCamaraNoDisponible(motivo) {
+  if (typeof window.rfToast === 'function') {
+    window.rfToast('Cámara en directo no disponible: ' + motivo + ' Se muestra la última imagen.', 'err');
+  }
+}
+
 async function abrirCamaraVivo(id) {
   const lateral = document.getElementById('plano3dCam');
-  if (lateral) lateral.classList.add('hidden');
   if (typeof window.rfCamModal !== 'function') {
+    avisarCamaraNoDisponible('el visor de cámaras no está cargado.');
     pintarCam({ camara: id, maqueta });
     return;
   }
@@ -353,9 +360,11 @@ async function abrirCamaraVivo(id) {
     const r = await fetch(AJAX + '?a=28&camara=' + encodeURIComponent(id), { cache: 'no-store', credentials: 'same-origin' });
     const j = await r.json();
     if (!j || !j.ok) throw new Error((j && j.error) || 'Sin acceso a la cámara.');
+    if (lateral) lateral.classList.add('hidden');
     window.rfCamModal(j.id, j.stream, j.snapshot, j.titulo);
   } catch (e) {
     console.warn('Cámara en directo no disponible:', e);
+    avisarCamaraNoDisponible((e && e.message) || 'error de red.');
     pintarCam({ camara: id, maqueta });
   }
 }
