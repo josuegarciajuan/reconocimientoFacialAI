@@ -157,6 +157,10 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                     <div class="p3d-barra__acciones">
                         <button type="button" id="plano3dLineasBtn" class="button button--sm text-white bg-theme-2 shadow-md"
                                 aria-pressed="false" onclick="Plano3DUI.toggleLineas()">📏 Ver líneas</button>
+                        <button type="button" class="button button--sm text-white bg-theme-2 shadow-md"
+                                onclick="Plano3DUI.recalcularLineas()">♻ Recalcular</button>
+                        <button type="button" class="button button--sm text-white bg-theme-2 shadow-md"
+                                onclick="Plano3DUI.abrirCalibracion()">🎯 Calibrar cámara</button>
                         <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.verTodas()">Todas</button>
                         <?php if ($plano_activo_rel !== ""): ?>
                         <a class="button button--sm text-white bg-theme-2 shadow-md"
@@ -284,6 +288,41 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
             </button>
             <span id="plano3dJsonMsg" class="text-xs text-gray-500 dark:text-gray-600 ml-2"></span>
         </details>
+    </div>
+</div>
+
+<!-- ============ Modal: calibración asistida cámara ↔ plano ============ -->
+<div id="plano3dCalibModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="calibTitulo">
+    <div class="modal__content box p-5" style="max-width:1000px">
+        <div class="flex items-center mb-3">
+            <h3 id="calibTitulo" class="media-modal__title mr-auto">🎯 Calibrar cámara con el plano</h3>
+            <a href="javascript:;" class="button button--sm text-white bg-theme-6 ml-3" onclick="Plano3DUI.cerrarCalibracion()">Cerrar</a>
+        </div>
+        <p class="text-xs text-gray-500 dark:text-gray-600 mb-2">
+            Marca el MISMO punto primero en la imagen de la cámara y después en el plano (o al revés).
+            Con 4 o más pares la línea se coloca con precisión real. Pulsa «Calibrar» al terminar.
+        </p>
+        <div class="flex flex-wrap items-center gap-2 mb-3">
+            <label class="text-xs">Cámara:</label>
+            <select id="calibCamSel" class="input border"></select>
+            <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.calibLimpiar()">Limpiar puntos</button>
+            <span id="calibMsg" class="text-xs text-gray-500 dark:text-gray-600 ml-auto"></span>
+        </div>
+        <div class="flex flex-wrap gap-3">
+            <div class="flex-1 min-w-0" style="min-width:280px">
+                <div class="field-label">Imagen de la cámara (clic para marcar)</div>
+                <div class="plan-wrap"><canvas id="calibCamCanvas" style="width:100%;cursor:crosshair"></canvas></div>
+            </div>
+            <div class="flex-1 min-w-0" style="min-width:280px">
+                <div class="field-label">Plano del local (mismo punto)</div>
+                <div class="plan-wrap"><canvas id="calibPlanCanvas" style="width:100%;cursor:crosshair"></canvas></div>
+            </div>
+        </div>
+        <div id="calibPares" class="text-xs text-gray-500 dark:text-gray-600 my-2"></div>
+        <div class="flex flex-wrap gap-2 items-center">
+            <button type="button" class="button text-white bg-theme-1 shadow-md" id="calibGuardarBtn" onclick="Plano3DUI.guardarCalibracion()">Calibrar cámara</button>
+            <a href="javascript:;" class="button text-white bg-theme-6 shadow-md" onclick="Plano3DUI.cerrarCalibracion()">Cancelar</a>
+        </div>
     </div>
 </div>
 
@@ -475,7 +514,7 @@ UI.verTodas = function () { if (visor) visor.verTodas(); };
 
 /* ================= Líneas de vigilancia en el 3D ================= */
 const LINEAS_AJAX = 'pages/config/plano3d/lineas_ajax.php';
-const Lineas3D = { activo: false, datos: null, verificando: false };
+const Lineas3D = { activo: false, datos: null, verificando: false, cargado: false };
 
 function l3dNum(v) { return typeof v === 'number' ? v : parseFloat(v); }
 
@@ -483,16 +522,26 @@ function lineasParaVisor(datos) {
   const out = [];
   (datos.lineas || []).forEach((l) => {
     const ax = l3dNum(l.ax), az = l3dNum(l.az), bx = l3dNum(l.bx), bz = l3dNum(l.bz);
-    if (![ax, az, bx, bz].every(Number.isFinite)) return;
+    let puntos = null;
+    if (l.puntos) {
+      try {
+        const p = typeof l.puntos === 'string' ? JSON.parse(l.puntos) : l.puntos;
+        if (Array.isArray(p) && p.length >= 2) puntos = p;
+      } catch (e) { /* ignore */ }
+    }
+    const hayPuntos = puntos && puntos.length >= 2;
+    if (!hayPuntos && ![ax, az, bx, bz].every(Number.isFinite)) return;
     out.push({
       linea_id: l.linea_id,
       linea_nombre: l.linea_nombre || '',
       camara_id: l.camara_id,
       estado: l.pl3_estado || 'pendiente',
-      ax, az, bx, bz,
+      ax, az, bx, bz, puntos,
       planta_id: l3dNum(l.planta_id),
       cota: l3dNum(l.cota) || 0,
       alto: l3dNum(l.pl3_alto) || 2,
+      origen: l.pl3_origen || '',
+      algoritmo_version: l3dNum(l.pl3_algoritmo_version) || 0,
     });
   });
   return out;
@@ -553,18 +602,41 @@ UI.toggleLineas = async function () {
   }
   Lineas3D.activo = true;
   if (btn) { btn.textContent = '📏 Ocultar líneas'; btn.setAttribute('aria-pressed', 'true'); }
+  // Mostrar = reutilizar lo que ya hay. Solo la PRIMERA vez carga y calcula.
+  if (Lineas3D.cargado && Lineas3D.datos) {
+    visor.fijarLineas(lineasParaVisor(Lineas3D.datos));
+    visor.mostrarLineas(true);
+    return;
+  }
   try {
-    // 1) Posiciones ya guardadas (se pintan al instante).
     aplicarDatosLineas(await cargarLineas3D('listar'));
-    // 2) Propuestas para líneas sin posición + referencias visuales.
     const prep = await cargarLineas3D('preparar');
     if (prep && prep.ok) aplicarDatosLineas(prep);
-    // 3) Verificación en directo, cámara a cámara.
+    Lineas3D.cargado = true;
     verificarCamarasLineas();
   } catch (e) {
     console.error('Líneas 3D:', e);
     const el = document.getElementById('plano3dLineasResumen');
     if (el) el.textContent = 'No se pudieron cargar las líneas: ' + e.message;
+  }
+};
+
+/** Recalcula explícitamente la geometría (botón «Recalcular»). */
+UI.recalcularLineas = async function () {
+  if (!visor) montarVisor();
+  try {
+    const prep = await cargarLineas3D('preparar');
+    if (prep && prep.ok) {
+      aplicarDatosLineas(prep);
+      Lineas3D.cargado = true;
+      Lineas3D.activo = true;
+      const btn = document.getElementById('plano3dLineasBtn');
+      if (btn) { btn.textContent = '📏 Ocultar líneas'; btn.setAttribute('aria-pressed', 'true'); }
+      visor.mostrarLineas(true);
+      verificarCamarasLineas();
+    }
+  } catch (e) {
+    console.error('Recalcular líneas:', e);
   }
 };
 
@@ -639,6 +711,154 @@ UI.cancelarEdicion = function () {
   const acc = document.getElementById('plano3dLineasAcciones');
   if (acc) acc.classList.add('hidden');
 };
+
+/* ================= Calibración asistida cámara ↔ plano ================= */
+const Calib = { camara: 0, pares: [], pendImg: null, cargada: false };
+
+function calibCanvasCoords(canvas, ev) {
+  const r = canvas.getBoundingClientRect();
+  const x = (ev.clientX - r.left) * (canvas.width / r.width);
+  const y = (ev.clientY - r.top) * (canvas.height / r.height);
+  return [Math.round(x), Math.round(y)];
+}
+
+function calibDibujar() {
+  const cam = document.getElementById('calibCamCanvas');
+  const pl = document.getElementById('calibPlanCanvas');
+  if (!cam || !pl) return;
+  const cc = cam.getContext('2d');
+  const pc = pl.getContext('2d');
+  cc.clearRect(0, 0, cam.width, cam.height);
+  pc.clearRect(0, 0, pl.width, pl.height);
+  if (Calib.camImg) cc.drawImage(Calib.camImg, 0, 0, cam.width, cam.height);
+  if (Calib.planImg) pc.drawImage(Calib.planImg, 0, 0, pl.width, pl.height);
+  const marca = (ctx, x, y, num, color) => {
+    ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2);
+    ctx.fillStyle = color; ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(String(num), x, y);
+  };
+  Calib.pares.forEach((p, i) => {
+    marca(cc, p.img[0], p.img[1], i + 1, '#c0392b');
+    marca(pc, p.plano[0], p.plano[1], i + 1, '#2e9e44');
+  });
+  if (Calib.pendImg) marca(cc, Calib.pendImg[0], Calib.pendImg[1], '?', '#f39c12');
+  const info = document.getElementById('calibPares');
+  if (info) info.textContent = Calib.pares.length + ' pares marcados (mínimo 4).';
+}
+
+async function calibCargarCamara(cid) {
+  Calib.camara = cid;
+  Calib.pares = [];
+  Calib.pendImg = null;
+  const datos = Lineas3D.datos;
+  if (!datos) return;
+  const cam = document.getElementById('calibCamCanvas');
+  const pl = document.getElementById('calibPlanCanvas');
+  if (!cam || !pl) return;
+  cam.width = 750; cam.height = 562;
+  const p2 = (maqueta && maqueta.plano2d) || {};
+  pl.width = Math.max(200, parseInt(p2.ancho, 10) || 750);
+  pl.height = Math.max(150, parseInt(p2.alto, 10) || 562);
+
+  Calib.camImg = await new Promise((res) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => res(null);
+    im.src = 'fotos_camara/' + cid + '.jpg?t=' + Date.now();
+  });
+  Calib.planImg = await new Promise((res) => {
+    if (!PLANO_URL) { res(null); return; }
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => res(null);
+    im.src = PLANO_URL + '?v=' + Date.now();
+  });
+  calibDibujar();
+}
+
+UI.abrirCalibracion = async function () {
+  const m = document.getElementById('plano3dCalibModal');
+  if (!m) return;
+  if (!Lineas3D.datos) {
+    try { aplicarDatosLineas(await cargarLineas3D('listar')); } catch (e) { /* noop */ }
+  }
+  const sel = document.getElementById('calibCamSel');
+  sel.innerHTML = '';
+  const cams = Object.values((Lineas3D.datos && Lineas3D.datos.camaras) || {});
+  if (!cams.length) { alert('Este local no tiene cámaras con líneas.'); return; }
+  cams.forEach((c) => {
+    const o = document.createElement('option');
+    o.value = c.id;
+    o.textContent = c.nombre || ('Cámara ' + c.id);
+    sel.appendChild(o);
+  });
+  m.classList.add('show');
+  m.style.marginTop = '0'; m.style.marginLeft = '0'; m.style.zIndex = '99999';
+  if (m.parentNode !== document.body) document.body.appendChild(m);
+  await calibCargarCamara(parseInt(sel.value, 10));
+};
+
+UI.cerrarCalibracion = function () {
+  const m = document.getElementById('plano3dCalibModal');
+  if (m) m.classList.remove('show');
+};
+
+UI.calibLimpiar = function () {
+  Calib.pares = [];
+  Calib.pendImg = null;
+  calibDibujar();
+};
+
+UI.guardarCalibracion = async function () {
+  const msg = document.getElementById('calibMsg');
+  if (Calib.pares.length < 4) {
+    if (msg) msg.textContent = 'Marca al menos 4 pares de puntos.';
+    return;
+  }
+  if (msg) msg.textContent = 'Calculando…';
+  try {
+    const r = await fetch(LINEAS_AJAX + '?a=calibrar_camara', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ camara: Calib.camara, puntos: Calib.pares }),
+    });
+    const d = await r.json();
+    if (d && d.ok) {
+      if (msg) msg.textContent = 'Calibrada (error ' + (d.error_px ?? '?') + ' px).';
+      aplicarDatosLineas(d);
+      if (visor) { visor.fijarLineas(lineasParaVisor(d)); visor.mostrarLineas(true); }
+      Lineas3D.cargado = true;
+      Lineas3D.activo = true;
+      UI.cerrarCalibracion();
+    } else {
+      if (msg) msg.textContent = (d && d.error) || 'No se pudo calibrar.';
+    }
+  } catch (e) {
+    if (msg) msg.textContent = 'Error de red: ' + e.message;
+  }
+};
+
+// Listeners de los lienzos de calibración (una sola vez).
+document.addEventListener('DOMContentLoaded', () => {
+  const cam = document.getElementById('calibCamCanvas');
+  const pl = document.getElementById('calibPlanCanvas');
+  const sel = document.getElementById('calibCamSel');
+  if (sel) sel.addEventListener('change', () => calibCargarCamara(parseInt(sel.value, 10)));
+  if (cam) cam.addEventListener('click', (ev) => {
+    Calib.pendImg = calibCanvasCoords(cam, ev);
+    calibDibujar();
+  });
+  if (pl) pl.addEventListener('click', (ev) => {
+    if (!Calib.pendImg) return;
+    const p = calibCanvasCoords(pl, ev);
+    Calib.pares.push({ img: Calib.pendImg, plano: p });
+    Calib.pendImg = null;
+    calibDibujar();
+  });
+});
 
 
 UI.abrirPanel = function () {

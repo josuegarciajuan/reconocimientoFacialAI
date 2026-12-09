@@ -101,74 +101,78 @@ function rumboAVector(rumbo) {
   return new THREE.Vector3(Math.cos(r), 0, Math.sin(r));
 }
 
-/* --- Capa de líneas de vigilancia (Fase 2026-12-09) --- */
+/* --- Capa de líneas de vigilancia (v2 2026-12-09) --- */
 
-const COLOR_LINEA = {
-  verificada: 0x2e9e44,
-  sin_verificar: 0xf0a500,
-  pendiente: 0xe0563c,
-  deriva: 0xff6d3a,
-};
+const COLOR_LINEA = 0x000000;
 
-function colorEstado(estado) {
-  return COLOR_LINEA[estado] || COLOR_LINEA.pendiente;
+function puntosDeLinea(linea) {
+  if (Array.isArray(linea.puntos) && linea.puntos.length >= 2) {
+    return linea.puntos
+      .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(+p[0]) && Number.isFinite(+p[1]))
+      .map((p) => [+p[0], +p[1]]);
+  }
+  if ([linea.ax, linea.az, linea.bx, linea.bz].every((v) => Number.isFinite(+v))) {
+    return [[+linea.ax, +linea.az], [+linea.bx, +linea.bz]];
+  }
+  return [];
 }
 
 /**
- * Construye el objeto visual de una línea: trazo sólido en el suelo +
- * cortina vertical translúcida + etiqueta. Devuelve un Group con los dos
- * extremos en `userData`.
+ * Construye el objeto visual de una línea: polilínea NEGRA sobre la
+ * superficie transitable + etiqueta negra con texto blanco.
  */
 function montarLineaVisual(linea) {
   const g = new THREE.Group();
-  const cota = linea.cota || 0;
-  const alto = Math.max(0.4, Math.min(6, linea.alto || 2));
-  const ax = linea.ax, az = linea.az, bx = linea.bx, bz = linea.bz;
-  const mid = new THREE.Vector3((ax + bx) / 2, cota, (az + bz) / 2);
-  const dx = bx - ax;
-  const dz = bz - az;
-  const largo = Math.hypot(dx, dz);
-  const ang = Math.atan2(dz, dx);
+  const cota = +linea.cota || 0;
+  const pts = puntosDeLinea(linea);
+  if (pts.length < 2) return g;
 
-  // Trazo en el suelo.
-  const suelo = new THREE.Mesh(
-    new THREE.BoxGeometry(Math.max(0.05, largo), 0.05, 0.12),
-    new THREE.MeshBasicMaterial({ color: colorEstado(linea.estado) })
-  );
-  suelo.position.copy(mid);
-  suelo.position.y = cota + 0.04;
-  suelo.rotation.y = -ang;
-  g.add(suelo);
+  // Trazo negro segmento a segmento (cajas finas, no Line: grosor fiable).
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [ax, az] = pts[i];
+    const [bx, bz] = pts[i + 1];
+    const dx = bx - ax;
+    const dz = bz - az;
+    const largo = Math.hypot(dx, dz);
+    if (largo < 1e-4) continue;
+    const seg = new THREE.Mesh(
+      new THREE.BoxGeometry(largo, 0.04, 0.10),
+      new THREE.MeshBasicMaterial({ color: COLOR_LINEA })
+    );
+    seg.position.set((ax + bx) / 2, cota + 0.05, (az + bz) / 2);
+    seg.rotation.y = -Math.atan2(dz, dx);
+    g.add(seg);
+  }
 
-  // Cortina vertical translúcida.
-  const cortina = new THREE.Mesh(
-    new THREE.PlaneGeometry(Math.max(0.05, largo), alto),
-    new THREE.MeshBasicMaterial({
-      color: colorEstado(linea.estado),
-      transparent: true,
-      opacity: 0.22,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    })
-  );
-  cortina.position.set(mid.x, cota + alto / 2, mid.z);
-  cortina.rotation.y = -ang;
-  g.add(cortina);
-
-  // Etiqueta con el nombre de la línea.
+  // Etiqueta negra, texto blanco, en el punto medio del primer segmento.
+  const mid = [(pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2];
   const el = document.createElement('div');
   el.className = 'p3d-linea-label';
   el.textContent = linea.linea_nombre || ('Línea ' + linea.linea_id);
   const et = new CSS2DObject(el);
-  et.position.set(mid.x, cota + alto + 0.2, mid.z);
+  et.position.set(mid[0], cota + 0.9, mid[1]);
   g.add(et);
 
   g.userData.lineaId = linea.linea_id;
   g.userData.estado = linea.estado;
-  g.userData.suelo = suelo;
-  g.userData.cortina = cortina;
-  g.userData.label = et;
+  g.userData.etiqueta = et;
   return g;
+}
+
+/** Retira un grupo de línea y sus etiquetas DOM de forma completa. */
+function eliminarLineaGroup(g) {
+  if (!g) return;
+  g.traverse((o) => {
+    if (o.isCSS2DObject && o.element && o.element.parentNode) {
+      o.element.parentNode.removeChild(o.element);
+    }
+    o.geometry?.dispose?.();
+    if (o.material) {
+      if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose?.());
+      else o.material.dispose?.();
+    }
+  });
+  if (g.parent) g.parent.remove(g);
 }
 
 /** Mesa con sus sillas. */
@@ -688,9 +692,9 @@ export function crearVisor(contenedor, maqueta, opciones) {
 
   function quitarEdicion() {
     if (!edicion) return;
-    capaLineas.remove(edicion.g);
-    capaLineas.remove(edicion.a);
-    capaLineas.remove(edicion.b);
+    eliminarLineaGroup(edicion.g);
+    eliminarLineaGroup(edicion.a);
+    eliminarLineaGroup(edicion.b);
     edicion = null;
     arrastre = null;
     controles.enabled = true;
@@ -700,15 +704,14 @@ export function crearVisor(contenedor, maqueta, opciones) {
     if (!edicion) return;
     const ax = edicion.a.position.x, az = edicion.a.position.z;
     const bx = edicion.b.position.x, bz = edicion.b.position.z;
-    capaLineas.remove(edicion.g);
-    const nuevo = montarLineaVisual({
+    eliminarLineaGroup(edicion.g);
+    edicion.g = montarLineaVisual({
       linea_id: edicion.lineaId,
       linea_nombre: edicion.nombre,
       estado: 'verificada',
       ax, az, bx, bz, cota: edicion.cota, alto: edicion.alto,
     });
-    edicion.g = nuevo;
-    capaLineas.add(nuevo);
+    capaLineas.add(edicion.g);
   }
 
   pintar();
@@ -740,16 +743,13 @@ export function crearVisor(contenedor, maqueta, opciones) {
     /** Redibuja la capa de líneas con los datos recibidos del endpoint. */
     fijarLineas(datos) {
       quitarEdicion();
+      // Limpieza completa y correcta: retira meshes Y etiquetas DOM.
+      [...capaLineas.children].forEach((c) => eliminarLineaGroup(c));
       lineasPorId.clear();
       datosLineas.clear();
-      while (capaLineas.children.length) {
-        const c = capaLineas.children.pop();
-        c.traverse?.((o) => { o.geometry?.dispose?.(); o.material?.dispose?.(); });
-        if (c.element) c.element.remove();
-      }
       (datos || []).forEach((l) => {
-        if (!Number.isFinite(l.ax) || !Number.isFinite(l.az)
-            || !Number.isFinite(l.bx) || !Number.isFinite(l.bz)) return;
+        const pts = puntosDeLinea(l);
+        if (pts.length < 2) return;
         const g = montarLineaVisual(l);
         capaLineas.add(g);
         lineasPorId.set(String(l.linea_id), g);
@@ -757,7 +757,7 @@ export function crearVisor(contenedor, maqueta, opciones) {
       });
       pintar();
     },
-    /** Muestra u oculta toda la capa de líneas. */
+    /** Muestra u oculta toda la capa (incluidas etiquetas). */
     mostrarLineas(visible) {
       capaLineas.visible = !!visible;
       if (!visible) quitarEdicion();
@@ -765,34 +765,36 @@ export function crearVisor(contenedor, maqueta, opciones) {
     },
     /** ¿Está visible la capa? */
     lineasVisibles() { return capaLineas.visible; },
-    /** Actualiza color/estado de una línea ya dibujada. */
+    /** Actualiza el estado de una línea (el color de la geometría no cambia). */
     actualizarEstadoLinea(id, estado, confianza) {
       const g = lineasPorId.get(String(id));
       const dato = datosLineas.get(String(id));
       if (!g) return;
-      const col = colorEstado(estado);
-      if (g.userData.suelo) g.userData.suelo.material.color.setHex(col);
-      if (g.userData.cortina) g.userData.cortina.material.color.setHex(col);
       g.userData.estado = estado;
       if (dato) { dato.estado = estado; if (confianza !== undefined) dato.confianza = confianza; }
       pintar();
     },
-    /** Entra en modo edición cenital de una línea (dos tiradores en el suelo). */
+    /** Entra en modo edición cenital: dos tiradores en los extremos. */
     editarLinea(id) {
       const l = datosLineas.get(String(id));
       if (!l) return false;
       quitarEdicion();
+      const pts = puntosDeLinea(l);
+      if (pts.length < 2) return false;
       const cota = Number(l.cota) || 0;
       const alto = Number(l.alto) || 2;
       const plantaId = Number(l.planta_id) || 0;
-      // Vista cenital sobre la planta de la línea.
+      const a0 = pts[0];
+      const b0 = pts[pts.length - 1];
       const grupoPlanta = grupos[plantaId];
       if (grupoPlanta) {
         Object.keys(grupos).forEach((k) => { grupos[k].visible = String(k) === String(plantaId); });
       }
       const yBase = grupoPlanta ? (grupoPlanta.position.y || 0) : cota;
-      controles.target.set((l.ax + l.bx) / 2 - cx, yBase, (l.az + l.bz) / 2 - cz);
-      cam.position.set((l.ax + l.bx) / 2 - cx, yBase + Math.max(10, tam * 0.9), (l.az + l.bz) / 2 - cz + 0.01);
+      const mx = (a0[0] + b0[0]) / 2;
+      const mz = (a0[1] + b0[1]) / 2;
+      controles.target.set(mx - cx, yBase, mz - cz);
+      cam.position.set(mx - cx, yBase + Math.max(10, tam * 0.9), mz - cz + 0.01);
       controles.update();
 
       const mkHandle = (x, z, handle) => {
@@ -802,12 +804,16 @@ export function crearVisor(contenedor, maqueta, opciones) {
         );
         m.position.set(x, cota + 0.12, z);
         m.userData.handle = handle;
-        capaLineas.add(m);
         return m;
       };
-      const a = mkHandle(l.ax, l.az, 'a');
-      const b = mkHandle(l.bx, l.bz, 'b');
-      const g = montarLineaVisual({ ...l, estado: 'verificada' });
+      const a = mkHandle(a0[0], a0[1], 'a');
+      const b = mkHandle(b0[0], b0[1], 'b');
+      capaLineas.add(a);
+      capaLineas.add(b);
+      const g = montarLineaVisual({
+        linea_id: l.linea_id, linea_nombre: l.linea_nombre, estado: 'verificada',
+        ax: a0[0], az: a0[1], bx: b0[0], bz: b0[1], cota, alto,
+      });
       capaLineas.add(g);
       edicion = { lineaId: l.linea_id, nombre: l.linea_nombre, cota, alto, plantaId, a, b, g };
       pintar();

@@ -22,6 +22,11 @@
 require_once __DIR__ . "/db.php";
 require_once __DIR__ . "/plano3d.php";
 
+/** Versión del algoritmo de geometría; cambia al rehacer los cálculos. */
+if (!defined("LINEAS3D_ALGORITMO_VERSION")) {
+    define("LINEAS3D_ALGORITMO_VERSION", 2);
+}
+
 /** ¿Están creadas las tablas del plano 3D de líneas? (cacheada por petición). */
 function lineas3d_tablas_ok(?bool $recalcular = null): bool
 {
@@ -36,6 +41,13 @@ function lineas3d_tablas_ok(?bool $recalcular = null): bool
         $fila = DB::selectOne("SHOW TABLES LIKE 'plano3d_lineas'");
         $fk = DB::selectOne("SHOW TABLES LIKE 'plano3d_camara_calib'");
         $ok = $fila !== null && $fk !== null;
+        if ($ok) {
+            // Requiere las columnas de la v2 (puntos/version, homografia/version).
+            $c1 = DB::selectOne("SHOW COLUMNS FROM plano3d_lineas LIKE 'algoritmo_version'");
+            $c2 = DB::selectOne("SHOW COLUMNS FROM plano3d_camara_calib LIKE 'homografia'");
+            $c3 = DB::selectOne("SHOW COLUMNS FROM plano3d_camara_calib LIKE 'algoritmo_version'");
+            $ok = $c1 !== null && $c2 !== null && $c3 !== null;
+        }
     } catch (Throwable $e) {
         $ok = false;
     }
@@ -150,6 +162,7 @@ function lineas3d_datos_local(int $local_id): array
                 pl3.id AS pl3_id, pl3.planta_id, pl3.ax, pl3.az, pl3.bx, pl3.bz,
                 pl3.cota, pl3.alto AS pl3_alto, pl3.confianza AS pl3_confianza,
                 pl3.estado AS pl3_estado, pl3.origen AS pl3_origen,
+                pl3.puntos, pl3.algoritmo_version AS pl3_algoritmo_version,
                 pl3.verificada_en
            FROM lineas l
            JOIN camaras c ON c.id = l.camara_id AND c.local_id = ?
@@ -171,6 +184,12 @@ function lineas3d_calib_local(int $local_id): array
     $filas = DB::select("SELECT * FROM plano3d_camara_calib WHERE local_id = ?", [$local_id]);
     $out = [];
     foreach ($filas as $f) {
+        if (!empty($f["homografia"])) {
+            $h = json_decode((string)$f["homografia"], true);
+            $f["homografia"] = is_array($h) ? $h : null;
+        } else {
+            $f["homografia"] = null;
+        }
         $out[(int)$f["camara_id"]] = $f;
     }
     return $out;
@@ -211,7 +230,7 @@ function lineas3d_guardar_linea(int $local_id, int $linea_id, array $d): array
         $estado = "pendiente";
     }
     $origen = (string)($d["origen"] ?? "auto");
-    if (!in_array($origen, ["auto", "plano2d", "manual"], true)) {
+    if (!in_array($origen, ["auto", "plano2d", "manual", "calibrada"], true)) {
         $origen = "auto";
     }
     $planta = (int)($d["planta_id"] ?? 0);
@@ -219,6 +238,19 @@ function lineas3d_guardar_linea(int $local_id, int $linea_id, array $d): array
     $alto = max(0.2, min(12.0, $num($d["alto"] ?? 2.0, 2.0)));
     $conf = max(0.0, min(1.0, $num($d["confianza"] ?? 0)));
     $verificada = !empty($d["verificada_en"]) ? (string)$d["verificada_en"] : null;
+    $puntos = null;
+    if (isset($d["puntos"]) && is_array($d["puntos"])) {
+        $limpio = [];
+        foreach ($d["puntos"] as $p) {
+            if (is_array($p) && count($p) >= 2 && is_numeric($p[0]) && is_numeric($p[1])) {
+                $limpio[] = [round((float)$p[0], 3), round((float)$p[1], 3)];
+            }
+        }
+        $puntos = count($limpio) >= 2 ? json_encode($limpio, JSON_UNESCAPED_SLASHES) : null;
+    } elseif (is_string($d["puntos"] ?? null) && $d["puntos"] !== "") {
+        $puntos = $d["puntos"];
+    }
+    $algoritmo = (int)($d["algoritmo_version"] ?? LINEAS3D_ALGORITMO_VERSION);
 
     DB::beginTransaction();
     try {
@@ -229,22 +261,22 @@ function lineas3d_guardar_linea(int $local_id, int $linea_id, array $d): array
                 "UPDATE plano3d_lineas
                     SET camara_id=?, local_id=?, planta_id=?, ax=?, az=?, bx=?, bz=?,
                         cota=?, alto=?, confianza=?, estado=?, origen=?, verificada_en=?,
-                        updated=NOW()
+                        puntos=?, algoritmo_version=?, updated=NOW()
                   WHERE linea_id=?",
                 [$cam, $local_id, $planta, $num($d["ax"]), $num($d["az"]),
                  $num($d["bx"]), $num($d["bz"]), $cota, $alto, $conf, $estado, $origen,
-                 $verificada, $linea_id]
+                 $verificada, $puntos, $algoritmo, $linea_id]
             );
             $id = (int)$existe["id"];
         } else {
             $id = DB::insert(
                 "INSERT INTO plano3d_lineas
                     (linea_id, camara_id, local_id, planta_id, ax, az, bx, bz,
-                     cota, alto, confianza, estado, origen, verificada_en)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     cota, alto, confianza, estado, origen, verificada_en, puntos, algoritmo_version)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [$linea_id, $cam, $local_id, $planta, $num($d["ax"]), $num($d["az"]),
                  $num($d["bx"]), $num($d["bz"]), $cota, $alto, $conf, $estado, $origen,
-                 $verificada]
+                 $verificada, $puntos, $algoritmo]
             );
         }
         DB::commit();
@@ -282,6 +314,15 @@ function lineas3d_calib_guardar(int $local_id, int $camara_id, array $d): bool
     $num = static function ($v, float $def = 0.0): float {
         return is_numeric($v) ? (float)$v : $def;
     };
+    $homografia = null;
+    if (isset($d["homografia"]) && is_array($d["homografia"]) && count($d["homografia"]) >= 9) {
+        $vals = array_slice(array_values($d["homografia"]), 0, 9);
+        $homografia = json_encode(array_map(static function ($v) {
+            return round((float)$v, 8);
+        }, $vals), JSON_UNESCAPED_SLASHES);
+    } elseif (isset($d["homografia"]) && is_string($d["homografia"]) && $d["homografia"] !== "") {
+        $homografia = $d["homografia"];
+    }
     $args = [
         $local_id, (int)($d["planta_id"] ?? 0),
         max(-89.0, min(89.0, $num($d["pitch"] ?? 0))),
@@ -292,19 +333,23 @@ function lineas3d_calib_guardar(int $local_id, int $camara_id, array $d): bool
         $num($d["cam_alto"] ?? 2.4, 2.4), $num($d["cam_rumbo"] ?? 0),
         substr((string)($d["maqueta_hash"] ?? ""), 0, 64),
         max(0.0, min(1.0, $num($d["confianza"] ?? 0))),
+        $homografia,
+        (int)($d["algoritmo_version"] ?? LINEAS3D_ALGORITMO_VERSION),
     ];
     try {
         DB::execute(
             "INSERT INTO plano3d_camara_calib
                 (camara_id, local_id, planta_id, pitch, fov_h, fov_v, roll,
-                 cam_x, cam_z, cam_alto, cam_rumbo, maqueta_hash, confianza)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 cam_x, cam_z, cam_alto, cam_rumbo, maqueta_hash, confianza,
+                 homografia, algoritmo_version)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON DUPLICATE KEY UPDATE
                 local_id=VALUES(local_id), planta_id=VALUES(planta_id),
                 pitch=VALUES(pitch), fov_h=VALUES(fov_h), fov_v=VALUES(fov_v),
                 roll=VALUES(roll), cam_x=VALUES(cam_x), cam_z=VALUES(cam_z),
                 cam_alto=VALUES(cam_alto), cam_rumbo=VALUES(cam_rumbo),
                 maqueta_hash=VALUES(maqueta_hash), confianza=VALUES(confianza),
+                homografia=VALUES(homografia), algoritmo_version=VALUES(algoritmo_version),
                 updated=NOW()",
             array_merge([$camara_id], $args)
         );

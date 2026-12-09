@@ -1,6 +1,6 @@
-"""Tests de la geometría del plano 3D (motor/core/plano3d_geometry.py).
+"""Tests de la geometría del plano 3D v2 (motor/core/plano3d_geometry.py).
 
-Puros: solo `math`, sin OpenCV ni BD. Ejecutar:
+Puros: solo `math`. Ejecutar:
     python3 -m pytest motor/tests/test_plano3d_geometry.py -q
 """
 
@@ -13,93 +13,127 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from motor.core import plano3d_geometry as geo  # noqa: E402
 
 
-def test_fit_plan_affine_escala():
-    pairs = [
-        {"px": [0, 0], "world": [0, 0]},
-        {"px": [100, 0], "world": [2.0, 0]},
-        {"px": [0, 100], "world": [0, 3.0]},
-        {"px": [100, 100], "world": [2.0, 3.0]},
-    ]
+def test_solve_linear():
+    sol = geo.solve_linear([[2, 1], [1, 3]], [3, 5])
+    assert sol is not None
+    assert abs(sol[0] - 0.8) < 1e-9 and abs(sol[1] - 1.4) < 1e-9
+
+
+def test_fit_plan_affine_completa():
+    # Afro con rotación + escala + traslación.
+    ang = math.radians(20)
+    s = 0.02
+    a, b = s * math.cos(ang), -s * math.sin(ang)
+    d, e = s * math.sin(ang), s * math.cos(ang)
+    c, f = 1.0, -2.0
+    pairs = []
+    for px, py in [(0, 0), (200, 0), (0, 150), (200, 150), (100, 75)]:
+        pairs.append({"px": [px, py], "world": [a * px + b * py + c, d * px + e * py + f]})
     af = geo.fit_plan_affine(pairs)
-    assert abs(af["sx"] - 0.02) < 1e-6
-    assert abs(af["sz"] - 0.03) < 1e-6
-    assert abs(af["tx"]) < 1e-6 and abs(af["tz"]) < 1e-6
-    x, z = geo.apply_plan_affine(af, 50, 50)
-    assert abs(x - 1.0) < 1e-6 and abs(z - 1.5) < 1e-6
+    x, z = geo.apply_plan_affine(af, 100, 75)
+    assert abs(x - (a * 100 + b * 75 + c)) < 1e-4
+    assert abs(z - (d * 100 + e * 75 + f)) < 1e-4
 
 
-def test_fit_plan_affine_traslacion():
-    pairs = [{"px": [10, 10], "world": [5, 7]}]
-    af = geo.fit_plan_affine(pairs)
-    assert abs(af["tx"] - (5 - 10)) < 1e-9
-    assert abs(af["tz"] - (7 - 10)) < 1e-9
+def test_canvas_to_plan_scale():
+    sx, sy = geo.canvas_to_plan_scale({"ancho": 1500, "alto": 1124})
+    assert abs(sx - 2.0) < 1e-9
+    assert abs(sy - 2.0) < 1e-9
 
 
-def test_fit_plan_affine_vacio():
-    assert geo.fit_plan_affine([]) == {"sx": 1.0, "tx": 0.0, "sz": 1.0, "tz": 0.0}
+def test_cam_mount_height_cota_mas_alto():
+    cam = {"alto": 2.45}
+    assert abs(geo.cam_mount_height(cam, 3.0) - 5.45) < 1e-9
+    assert abs(geo.cam_mount_height(cam, 0.0) - 2.45) < 1e-9
 
 
-def test_estimate_pitch_mira_al_suelo():
+def test_estimate_pitch():
     cam = {"alto": 2.5, "alcance": 5.0}
     p = geo.estimate_pitch(cam, 0.0)
-    # altura/alcance = 0.5 => atan ~ 26.6 grados.
     assert abs(p - math.degrees(math.atan2(2.5, 5.0))) < 1e-6
-    assert 20 < p < 35
 
 
-def test_pixel_to_floor_centro_mira_al_frente():
-    cam = {"x": 1.0, "z": 2.0, "alto": 2.5, "rumbo": 0, "alcance": 6}
-    # Centro de la imagen, cámara inclinada al suelo: cae delante en +x.
+def test_pixel_to_floor_centro_bajo_camara_techo():
+    # Cámara en planta 1 (cota 3, alto 2.45 => 5.45) apuntando al suelo.
+    cam = {"x": 1.0, "z": 2.0, "alto": 2.45, "rumbo": 0, "alcance": 6}
     x, z, conf = geo.pixel_to_floor(cam, geo.CANVAS_W / 2, geo.CANVAS_H / 2,
-                                    pitch_deg=26.6, fov_h=70, fov_v=45, cota=0)
+                                    pitch_deg=30, fov_h=70, fov_v=45, cota=3.0)
     assert x > 1.5
-    assert abs(z - 2.0) < 0.6
-    assert conf > 0.5
+    assert abs(z - 2.0) < 1.0
+    assert conf >= 0.6
 
 
-def test_pixel_to_floor_sin_corte_recorta_alcance():
-    cam = {"x": 0, "z": 0, "alto": 2.5, "rumbo": 0, "alcance": 4}
-    # Mirando hacia arriba (pitch muy negativo) no corta el suelo.
-    x, z, conf = geo.pixel_to_floor(cam, geo.CANVAS_W / 2, geo.CANVAS_H / 2,
-                                    pitch_deg=-70, fov_h=70, fov_v=45, cota=0)
-    assert conf <= 0.35
-    assert math.hypot(x, z) <= 4.0 + 1.0
+def test_calibrar_homografia_reproduce():
+    H = [70.0, 5.0, 40.0, 10.0, -55.0, 20.0, 0.02, 0.01, 1.0]
+    worlds = [(0, 0), (10, 0), (0, 8), (10, 8), (5, 4)]
+    puntos = []
+    for x, z in worlds:
+        u, v = geo.apply_homography(H, x, z)
+        puntos.append({"world": [x, z], "img": [u, v]})
+    res = geo.calibrar_homografia(puntos)
+    assert res is not None
+    assert res["error"] < 1e-3
+    # Inversa: imagen -> suelo.
+    u, v = geo.apply_homography(H, 5, 4)
+    back = geo.imagen_a_suelo(res["hi"], u, v)
+    assert back is not None
+    assert abs(back[0] - 5) < 1e-3 and abs(back[1] - 4) < 1e-3
 
 
-def test_proponer_linea_con_plano2d_es_fiable():
-    linea = {"linea_id": 7, "camara_id": 3, "plano_id": 11,
-             "plano_x1": 0, "plano_y1": 0, "plano_x2": 100, "plano_y2": 0,
-             "img_x1": 10, "img_y1": 10, "img_x2": 200, "img_y2": 10}
-    cam = {"planta_id": 2, "x": 0, "z": 0, "alto": 2.4, "rumbo": 0, "fov": 68, "alcance": 8}
-    af = {"sx": 0.02, "tx": 0.0, "sz": 0.02, "tz": 0.0}
-    p = geo.proponer_linea(linea, cam, {}, 0.0, af)
-    assert p["origen"] == "plano2d"
-    assert p["estado"] == "sin_verificar"
-    assert p["confianza"] >= 0.8
-    assert abs(p["ax"] - 0.0) < 1e-6 and abs(p["bx"] - 2.0) < 1e-6
+def test_calibrar_homografia_pocos_puntos():
+    assert geo.calibrar_homografia([{"world": [0, 0], "img": [0, 0]}]) is None
+
+
+def test_punto_en_poligono_y_recorte():
+    poly = [[0, 0], [10, 0], [10, 10], [0, 10]]
+    assert geo.punto_en_poligono(5, 5, poly) is True
+    assert geo.punto_en_poligono(15, 5, poly) is False
+    out = geo.recortar_a_planta([[5, 5], [15, 5], [2, 2]], poly, [])
+    assert out == [[5, 5], [2, 2]]
+
+
+def test_proponer_linea_plano2d_escala_croquis():
+    linea = {"linea_id": 1, "camara_id": 3, "plano_id": 9,
+             "plano_x1": 100, "plano_y1": 100, "plano_x2": 200, "plano_y2": 100,
+             "img_x1": 1, "img_y1": 1, "img_x2": 2, "img_y2": 2}
+    cam = {"planta_id": 1, "x": 0, "z": 0, "alto": 2.4, "rumbo": 0, "fov": 70, "alcance": 6}
+    planta = {"id": 1, "cota": 0, "contorno": [[0, 0], [50, 0], [50, 50], [0, 50]]}
+    plano2d = {"ancho": 1500, "alto": 1124}  # escala 2x
+    # Afinidad identidad (los px ya en metros para el test).
+    af = {"a": 0.01, "b": 0, "c": 0, "d": 0, "e": 0.01, "f": 0}
+    r = geo.proponer_linea(linea, cam, {}, 0.0, af, planta, plano2d)
+    assert r.get("omitida") is not True
+    assert r["origen"] == "plano2d"
+    # 100*2*0.01 = 2.0 ; 200*2*0.01 = 4.0
+    assert abs(r["ax"] - 2.0) < 1e-6 and abs(r["bx"] - 4.0) < 1e-6
+
+
+def test_proponer_linea_homografia_calibrada():
+    H = [70.0, 5.0, 40.0, 10.0, -55.0, 20.0, 0.02, 0.01, 1.0]
+    u1, v1 = geo.apply_homography(H, 2, 3)
+    u2, v2 = geo.apply_homography(H, 6, 3)
+    linea = {"linea_id": 2, "camara_id": 5,
+             "img_x1": u1, "img_y1": v1, "img_x2": u2, "img_y2": v2,
+             "plano_id": None}
+    cam = {"planta_id": 1, "x": 0, "z": 0, "alto": 2.4, "rumbo": 0, "fov": 70, "alcance": 6}
+    planta = {"id": 1, "cota": 0, "contorno": [[0, 0], [50, 0], [50, 50], [0, 50]]}
+    calib = {"homografia": H}
+    r = geo.proponer_linea(linea, cam, calib, 0.0, None, planta, None)
+    assert r.get("omitida") is not True
+    assert r["origen"] == "calibrada"
+    assert abs(r["ax"] - 2) < 0.05 and abs(r["bx"] - 6) < 0.05
 
 
 def test_proponer_linea_sin_camara_omite():
-    linea = {"linea_id": 9, "camara_id": 5, "img_x1": 1, "img_y1": 1,
-             "img_x2": 2, "img_y2": 2}
-    p = geo.proponer_linea(linea, None, {}, 0.0, None)
-    assert p.get("omitida") is True
-
-
-def test_proponer_linea_proyeccion_camara():
-    linea = {"linea_id": 8, "camara_id": 1, "img_x1": 100, "img_y1": 400,
-             "img_x2": 600, "img_y2": 400}
-    cam = {"planta_id": 1, "x": 0, "z": 0, "alto": 2.5, "rumbo": 0,
-           "fov": 70, "alcance": 8}
-    p = geo.proponer_linea(linea, cam, {"pitch": 25, "fov_h": 70, "fov_v": 45}, 0.0, None)
-    assert p.get("omitida") is None
-    assert p["origen"] == "auto"
-    assert p["estado"] in ("pendiente", "sin_verificar")
+    linea = {"linea_id": 9, "camara_id": 5, "img_x1": 1, "img_y1": 1, "img_x2": 2, "img_y2": 2}
+    r = geo.proponer_linea(linea, None, {}, 0.0, None, {}, None)
+    assert r.get("omitida") is True
 
 
 def test_procesar_estructura():
     payload = {
-        "maqueta": {"escala_px_m": 0.02},
+        "maqueta": {"escala_px_m": 0.02, "plano2d": {"ancho": 1500, "alto": 1124},
+                    "plantas": [{"id": 1, "cota": 0, "contorno": [[0, 0], [50, 0], [50, 50], [0, 50]]}]},
         "camaras": {"1": {"planta_id": 1, "cota": 0, "x": 1, "z": 1, "alto": 2.4,
                           "rumbo": 0, "fov": 68, "alcance": 6, "plano_px": [50, 50]}},
         "calib": {},
@@ -107,6 +141,5 @@ def test_procesar_estructura():
                     "img_x2": 400, "img_y2": 300}],
     }
     res = geo.procesar(payload)
-    assert res.get("ok") is not True  # procesar no añade la clave ok; lo hace main()
     assert "lineas" in res and len(res["lineas"]) == 1
-    assert "plan_affine" in res
+    assert res["algoritmo_version"] == geo.ALGORITMO_VERSION
