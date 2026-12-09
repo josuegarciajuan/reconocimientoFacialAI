@@ -23,7 +23,7 @@ $local_id_cfg = (int)($_SESSION["local_id"] ?? 0);
 $plano_act_cfg = plano_activo($local_id_cfg);
 $plano_subida_cfg = plano_subida_existe($local_id_cfg);
 $plano_dibujo_cfg = plano_dibujo_existe($local_id_cfg);
-$camaras = DB::select("SELECT * FROM camaras WHERE local_id = ?", [(int)($_SESSION["local_id"] ?? 0)]);
+$camaras = DB::select("SELECT * FROM camaras WHERE local_id = ? ORDER BY orden ASC, descripcion ASC", [(int)($_SESSION["local_id"] ?? 0)]);
 $lineas_edit = DB::select(
     "SELECT l.*, c.descripcion FROM lineas l JOIN camaras c ON c.id = l.camara_id WHERE c.local_id = ? AND l.eliminada = 0",
     [(int)($_SESSION["local_id"] ?? 0)]

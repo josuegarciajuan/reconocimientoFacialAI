@@ -703,196 +703,601 @@ function YunqueOnMouseUp() {
 }
 
 /* =========================================================================
- * Trazador de líneas (modal con snapshot de cámara)
+ * Trazador de líneas — listado de cámaras + editor unificado
+ *
+ * El listado vertical de cámaras pinta las líneas existentes con un <svg>
+ * superpuesto sobre el snapshot. Al clicar la imagen se abre este editor:
+ *   - dos clics en zona vacía → nueva línea;
+ *   - arrastrar un extremo → moverlo;
+ *   - arrastrar el cuerpo de la línea → moverla entera;
+ *   - clic sobre una línea → seleccionarla (nombre, eliminar, Supr);
+ *   - Guardar envía todo por AJAX (a=20) y actualiza la tarjeta sin recargar.
  * ========================================================================= */
-var Trazador = {
-    camId: 0, lineaEditId: null,
-    canvas: null, ctx: null,
-    punto: 1,
-    x_lineas: [], y_lineas: [], nombres_lineas: [], id_lineas: [],
-    lineas_nuevas: 0,
-    voypocolores: 0,
-};
-var listado_colores = [
+var LISTADO_COLORES = [
     "#e69c8c","#c58f21","#7987ff","#000b6d","#ffed00","#5c7a04","#59ff00","#215306","#8bd7ff","#617c8a","#0060ff",
     "#beffb7","#4e5c4d","#00ffb9","#006d75","#00eeff","#af381e","#004163","#7a7104",
     "#6800ff","#1f004c","#beff00","#d800ff","#710385","#ff0074","#ff0000","#a54747","#ffbebe"
 ];
 
-function TrazadorLimpiar() {
-    Trazador.punto = 1; Trazador.lineas_nuevas = 0; Trazador.voypocolores = 0;
-    Trazador.x_lineas = []; Trazador.y_lineas = []; Trazador.nombres_lineas = []; Trazador.id_lineas = [];
-    var capa = document.getElementById("nombres_lineas_capa");
-    if (capa) capa.innerHTML = "";
+var Trazador = {
+    camId: 0,
+    canvas: null,
+    ctx: null,
+    img: null,
+    lineas: [],
+    original: [],
+    eliminadas: [],
+    seleccion: null,
+    pendiente: null,
+    hover: null,
+    drag: null,
+    dirty: false,
+    guardando: false
+};
+
+function TrazadorColor(i) { return LISTADO_COLORES[((i % LISTADO_COLORES.length) + LISTADO_COLORES.length) % LISTADO_COLORES.length]; }
+function TrazadorEsc(s) {
+    return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function TrazadorClamp(v, max) { return Math.max(0, Math.min(max, v)); }
+function TrazadorLineasDeCamara(camId) {
+    var out = [];
+    for (var i = 0; i < FORGE_LINEAS.length; i++) {
+        if (FORGE_LINEAS[i].camara_id === camId) out.push(FORGE_LINEAS[i]);
+    }
+    return out;
 }
 
+/* -------------------- Overlay de líneas en las tarjetas -------------------- */
+function TrazadorPintarOverlay(camId, lineas) {
+    var card = document.querySelector('.lineas-cam[data-cam-id="' + camId + '"]');
+    if (!card) return;
+    var svg = card.querySelector("[data-lineas-overlay]");
+    var partes = [];
+    if (svg) {
+        for (var i = 0; i < lineas.length; i++) {
+            var L = lineas[i], col = TrazadorColor(i);
+            partes.push('<line x1="' + L.x1 + '" y1="' + L.y1 + '" x2="' + L.x2 + '" y2="' + L.y2
+                + '" stroke="' + col + '" stroke-width="4" stroke-linecap="round" vector-effect="non-scaling-stroke"/>');
+            partes.push('<circle cx="' + L.x1 + '" cy="' + L.y1 + '" r="6" fill="' + col + '" vector-effect="non-scaling-stroke"/>');
+            partes.push('<circle cx="' + L.x2 + '" cy="' + L.y2 + '" r="6" fill="' + col + '" vector-effect="non-scaling-stroke"/>');
+            if (L.nombre) {
+                partes.push('<text x="' + ((L.x1 + L.x2) / 2) + '" y="' + (((L.y1 + L.y2) / 2) - 8)
+                    + '" fill="' + col + '" font-size="16" text-anchor="middle" font-family="sans-serif">'
+                    + TrazadorEsc(L.nombre) + '</text>');
+            }
+        }
+        svg.innerHTML = partes.join("");
+    }
+    var empty = card.querySelector("[data-lineas-empty]");
+    if (empty) { empty.hidden = lineas.length > 0; }
+    var cnt = card.querySelector("[data-lineas-count]");
+    if (cnt) { cnt.textContent = String(lineas.length); }
+    var lbl = card.querySelector("[data-lineas-count-label]");
+    if (lbl) { lbl.textContent = lineas.length === 1 ? "línea" : "líneas"; }
+}
+
+function TrazadorPintarTodosLosOverlays() {
+    for (var i = 0; i < FORGE_CAMS.length; i++) {
+        TrazadorPintarOverlay(FORGE_CAMS[i].id, TrazadorLineasDeCamara(FORGE_CAMS[i].id));
+    }
+}
+
+/* -------------------- Captura fresca al cargar (una vez) -------------------- */
+function TrazadorCapturasIniciales() {
+    var cards = Array.prototype.slice.call(document.querySelectorAll(".lineas-cam"));
+    var MAX = 3, i = 0, activos = 0;
+    function lanzar() {
+        while (activos < MAX && i < cards.length) {
+            var card = cards[i++];
+            var camId = parseInt(card.getAttribute("data-cam-id"), 10) || 0;
+            if (camId <= 0) { continue; }
+            activos++;
+            TrazadorRefrescarCamara(camId, card, function () {
+                activos--;
+                lanzar();
+            });
+        }
+    }
+    lanzar();
+}
+
+function TrazadorRefrescarCamara(camId, card, done) {
+    var estado = card.querySelector("[data-lineas-status]");
+    if (estado) { estado.textContent = "capturando…"; }
+    var img = card.querySelector(".lineas-cam__img");
+    var mtimeBase = img ? (parseInt(img.getAttribute("data-mtime") || "0", 10) || 0) : 0;
+    var xhr = nuevoAjax();
+    xhr.open("GET", "pages/config/acciones_ajax.php?a=3&fresh=1&camara=" + camId, true);
+    xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) { return; }
+        TrazadorEsperarSnapshot(camId, card, estado, 0, mtimeBase, done);
+    };
+    xhr.send(null);
+}
+
+function TrazadorEsperarSnapshot(camId, card, estado, intento, ultimoMtime, done) {
+    var terminar = function () { if (typeof done === "function") { done(); } };
+    if (intento > 15) {
+        if (estado) { estado.textContent = ultimoMtime > 0 ? "última imagen" : "sin imagen"; }
+        terminar();
+        return;
+    }
+    var xhr = nuevoAjax();
+    xhr.open("GET", "pages/camaras/estado_ajax.php?ids=" + camId, true);
+    xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) { return; }
+        var data = null;
+        try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+        var mtime = 0;
+        if (data && data.ok && data.estado && data.estado[String(camId)]) {
+            mtime = parseInt(data.estado[String(camId)].mtime || 0, 10) || 0;
+        }
+        if (mtime > 0 && mtime !== ultimoMtime) {
+            var img = card.querySelector(".lineas-cam__img");
+            if (img) {
+                img.setAttribute("data-mtime", String(mtime));
+                img.src = "fotos_camara/" + camId + ".jpg?v=" + mtime;
+            }
+            if (estado) { estado.textContent = "en vivo"; }
+            terminar();
+            return;
+        }
+        setTimeout(function () {
+            TrazadorEsperarSnapshot(camId, card, estado, intento + 1, mtime || ultimoMtime, done);
+        }, 1200);
+    };
+    xhr.send(null);
+}
+
+/* -------------------- Modal editor -------------------- */
 function TrazadorAbrirModal() {
     var m = document.getElementById("lineaModal");
+    if (!m) { return; }
     m.classList.add("show");
     m.style.marginTop = "0"; m.style.marginLeft = "0"; m.style.zIndex = "99999";
-    if (m.parentNode !== document.body) document.body.appendChild(m);
+    if (m.parentNode !== document.body) { document.body.appendChild(m); }
     document.body.classList.add("overflow-y-hidden");
 }
 
 function TrazadorCerrar() {
     var m = document.getElementById("lineaModal");
-    if (!m) return;
+    if (!m) { return; }
     m.classList.remove("show");
     m.style.marginTop = ""; m.style.marginLeft = ""; m.style.zIndex = "";
     document.body.classList.remove("overflow-y-hidden");
+    Trazador.drag = null; Trazador.pendiente = null; Trazador.img = null;
 }
 
 function TrazadorAbrir(camId) {
-    Trazador.camId = camId; Trazador.lineaEditId = null;
+    Trazador.camId = camId;
     TrazadorAbrirModal();
-    TrazadorCargarFoto(camId, null);
+    TrazadorCargar(camId);
 }
 
+/* Compatibilidad con enlaces profundos antiguos (?sub=editar&editar_linea=<id>-<cam>). */
 function TrazadorAbrirCorregir(val) {
     var p = String(val).split("-");
-    if (p.length < 2 || !p[0] || !p[1]) return;
-    Trazador.camId = parseInt(p[1], 10);
-    Trazador.lineaEditId = p[0];
-    TrazadorAbrirModal();
-    TrazadorCargarFoto(Trazador.camId, p[0]);
+    if (p.length < 2 || !p[1]) { return; }
+    TrazadorAbrir(parseInt(p[1], 10) || 0);
 }
 
-function TrazadorCargarFoto(camId, lineaEditId) {
+function TrazadorCargar(camId) {
     Trazador.camId = camId;
-    Trazador.lineaEditId = lineaEditId || null;
-    TrazadorLimpiar();
+    Trazador.lineas = []; Trazador.original = []; Trazador.eliminadas = [];
+    Trazador.seleccion = null; Trazador.pendiente = null; Trazador.hover = null;
+    Trazador.drag = null; Trazador.dirty = false; Trazador.guardando = false; Trazador.img = null;
+
+    var cam = ForgeCamById(camId);
     var titulo = document.getElementById("lineaTitulo");
     var sub = document.getElementById("lineaSub");
-    var cam = ForgeCamById(camId);
-    if (titulo) titulo.textContent = lineaEditId ? "Corregir línea" : "Trazar líneas";
-    if (sub) sub.textContent = cam ? cam.desc : "";
-
-    var ajax = nuevoAjax();
-    ajax.open("GET", "pages/config/acciones_ajax.php?a=3&camara=" + camId, true);
-    ajax.send(null);
-
-    var ctx = Trazador.ctx, W = Trazador.canvas.width, H = Trazador.canvas.height;
+    var est = document.getElementById("lineaEstado");
+    if (titulo) { titulo.textContent = "Editar líneas"; }
+    if (sub) { sub.textContent = cam ? cam.desc : ""; }
+    if (est) { est.textContent = ""; }
     var hint = document.getElementById("lineaHint");
-    if (hint) hint.textContent = "Cargando imagen de la cámara… (dos clics por línea: inicio y fin)";
-    var tries = 0;
-    var img = new Image();
-    (function intenta() {
-        img.onload = function () {
-            ctx.clearRect(0, 0, W, H);
-            ctx.drawImage(img, 0, 0, W, H);
-            if (hint) hint.textContent = "Dos clics por línea: primer clic = inicio, segundo clic = fin. Escribe el nombre de cada línea en su recuadro.";
-            TrazadorCargarLineas(camId, lineaEditId);
-        };
-        img.onerror = function () {
-            if (++tries < 12) { setTimeout(intenta, 1500); return; }
-            ctx.fillStyle = "#16121a"; ctx.fillRect(0, 0, W, H);
-            ctx.fillStyle = "#c9a227"; ctx.font = "16px sans-serif";
-            ctx.fillText("Sin imagen de la cámara.", 20, 40);
-            ctx.fillText("Enciéndela en Configuración y reintenta.", 20, 66);
-            if (hint) hint.textContent = "No se pudo cargar la imagen de la cámara. Revisa que esté encendida.";
-        };
-        img.src = "fotos_camara/" + camId + ".jpg?t=" + Math.floor(Date.now() / 1000);
-    })();
-}
-
-function TrazadorCargarLineas(camId, lineaEditId) {
-    var ajax = nuevoAjax();
-    ajax.open("GET", "pages/config/acciones_ajax.php?a=4&camara=" + camId, true);
-    ajax.onreadystatechange = function () {
-        if (ajax.readyState != 4) return;
-        var lineas = [];
-        try { lineas = JSON.parse(ajax.responseText) || []; } catch (e) { lineas = []; }
-        var ctx = Trazador.ctx;
-        var capa = document.getElementById("nombres_lineas_capa");
-        Trazador.voypocolores = 0;
-        for (var i = 0; i < lineas.length; i++) {
-            var l = lineas[i];
-            var col = listado_colores[Trazador.voypocolores % listado_colores.length];
-            ctx.strokeStyle = col; ctx.fillStyle = col;
-            ctx.fillRect(l.x1, l.y1, 10, 10);
-            ctx.fillRect(l.x2, l.y2, 10, 10);
-            ctx.fillText(l.nombre, l.x1, l.y1);
-            ctx.beginPath(); ctx.moveTo(l.x1, l.y1); ctx.lineTo(l.x2, l.y2); ctx.stroke();
-            Trazador.x_lineas.push(l.x1); Trazador.x_lineas.push(l.x2);
-            Trazador.y_lineas.push(l.y1); Trazador.y_lineas.push(l.y2);
-            Trazador.nombres_lineas.push(l.nombre);
-            Trazador.id_lineas.push(String(l.id));
-            if (capa) {
-                capa.innerHTML += '<div class="flex items-center gap-2">'
-                    + '<span style="display:inline-block;width:10px;height:10px;background:' + col + '"></span>'
-                    + '<input type="text" name="nombre_linea_' + l.id + '" id="nombre_linea_' + l.id + '" value="'
-                    + String(l.nombre).replace(/"/g, "&quot;") + '" class="input border" style="border-color:' + col + '">'
-                    + '<a href="?page=config&tab=lineas&sub=editar&accion=eliminar_linea&id_linea=' + l.id + '" class="text-red-400">(X)</a></div>';
-            }
-            Trazador.voypocolores++;
-        }
-        if (lineaEditId) {
-            // en corregir solo se edita la línea seleccionada: marcar sus extremos
-        }
-    };
-    ajax.send(null);
-}
-
-function TrazadorDibujaLinea(p) {
-    var ctx = Trazador.ctx;
-    var col = listado_colores[Trazador.voypocolores % listado_colores.length];
-    var x = Math.round(p.x), y = Math.round(p.y);
-    ctx.strokeStyle = col; ctx.fillStyle = col;
-    ctx.fillRect(x - 5, y - 5, 10, 10);
-    if (Trazador.punto === 2) {
-        ctx.beginPath();
-        ctx.moveTo(x, y);
-        ctx.lineTo(Trazador.x_lineas[Trazador.x_lineas.length - 1], Trazador.y_lineas[Trazador.y_lineas.length - 1]);
-        ctx.stroke();
-        var capa = document.getElementById("nombres_lineas_capa");
-        if (capa) {
-            capa.innerHTML += '<div class="flex items-center gap-2"><span style="display:inline-block;width:10px;height:10px;background:' + col + '"></span>'
-                + '<input type="text" name="nombre_linea_nueva_' + Trazador.lineas_nuevas + '" id="nombre_linea_nueva_' + Trazador.lineas_nuevas + '" value="" class="input border" placeholder="nombre de la línea"></div>';
-        }
-        Trazador.voypocolores++;
-        Trazador.lineas_nuevas++;
+    if (hint) {
+        hint.innerHTML = "Cargando imagen de la cámara… Dos clics en zona vacía crean una línea; arrastra extremos o la línea; <kbd>Supr</kbd> borra la seleccionada.";
     }
-    Trazador.x_lineas.push(x);
-    Trazador.y_lineas.push(y);
-    Trazador.punto = (Trazador.punto === 1) ? 2 : 1;
+    TrazadorListaRender();
+    TrazadorActualizarSel();
+    TrazadorRedibujar();
+
+    TrazadorPedirSnapshot(camId);
+    TrazadorCargarLineas(camId);
 }
 
-function TrazadorGuardar() {
-    if (Trazador.lineaEditId) {
-        // corregir una línea existente
-        var idx = Trazador.id_lineas.indexOf(String(Trazador.lineaEditId));
-        if (idx === -1) { alert("Línea no encontrada. Vuelve a cargarla."); return; }
-        var lasx = Trazador.x_lineas[idx * 2] + ",,," + Trazador.x_lineas[(idx * 2) + 1];
-        var lasy = Trazador.y_lineas[idx * 2] + ",,," + Trazador.y_lineas[(idx * 2) + 1];
-        var url = "?page=config&tab=lineas&sub=editar&accion=editar_lineas&linea_id=" + Trazador.lineaEditId
-            + "&lasx=" + encodeURIComponent(lasx) + "&lasy=" + encodeURIComponent(lasy)
-            + "&losnombres=0&losids=0&camara_id=" + Trazador.camId + "&mostrar_foto=" + Trazador.camId + "&editar_linea=" + Trazador.lineaEditId + "-" + Trazador.camId;
-        location.href = url;
+function TrazadorPedirSnapshot(camId) {
+    var xhr = nuevoAjax();
+    xhr.open("GET", "pages/config/acciones_ajax.php?a=3&camara=" + camId, true);
+    xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4 || Trazador.camId !== camId) { return; }
+        TrazadorCargarImagen(camId);
+    };
+    xhr.send(null);
+}
+
+function TrazadorCargarImagen(camId) {
+    var img = new Image();
+    var tries = 0;
+    var base = "fotos_camara/" + camId + ".jpg?t=" + Date.now();
+    img.onload = function () {
+        if (Trazador.camId !== camId) { return; }
+        Trazador.img = img;
+        var hint = document.getElementById("lineaHint");
+        if (hint) {
+            hint.innerHTML = "Dos clics en zona vacía crean una línea. Arrastra un extremo para ajustarla o el cuerpo para moverla. Pulsa una línea para seleccionarla; <kbd>Supr</kbd> la borra.";
+        }
+        TrazadorRedibujar();
+    };
+    img.onerror = function () {
+        if (Trazador.camId !== camId) { return; }
+        Trazador.img = null;
+        if (++tries < 15) {
+            setTimeout(function () { img.src = base + "&r=" + tries; }, 1200);
+            return;
+        }
+        var hint = document.getElementById("lineaHint");
+        if (hint) { hint.textContent = "No se pudo cargar la imagen de la cámara. Revisa que esté encendida."; }
+        TrazadorRedibujar();
+    };
+    img.src = base;
+}
+
+function TrazadorCargarLineas(camId) {
+    var xhr = nuevoAjax();
+    xhr.open("GET", "pages/config/acciones_ajax.php?a=4&camara=" + camId, true);
+    xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4 || Trazador.camId !== camId) { return; }
+        var lineas = [];
+        try { lineas = JSON.parse(xhr.responseText) || []; } catch (e) { lineas = []; }
+        Trazador.lineas = lineas.map(function (l) {
+            return {
+                id: parseInt(l.id, 10) || 0,
+                nombre: String(l.nombre == null ? "" : l.nombre),
+                x1: Math.round(parseFloat(l.x1) || 0), y1: Math.round(parseFloat(l.y1) || 0),
+                x2: Math.round(parseFloat(l.x2) || 0), y2: Math.round(parseFloat(l.y2) || 0)
+            };
+        });
+        Trazador.original = JSON.parse(JSON.stringify(Trazador.lineas));
+        Trazador.eliminadas = []; Trazador.seleccion = null; Trazador.dirty = false;
+        TrazadorListaRender(); TrazadorActualizarSel(); TrazadorRedibujar();
+    };
+    xhr.send(null);
+}
+
+/* -------------------- Dibujo del canvas -------------------- */
+function TrazadorRedibujar() {
+    if (!Trazador.ctx || !Trazador.canvas) { return; }
+    var ctx = Trazador.ctx, W = Trazador.canvas.width, H = Trazador.canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    if (Trazador.img) {
+        ctx.drawImage(Trazador.img, 0, 0, W, H);
+    } else {
+        ctx.fillStyle = "#16121a"; ctx.fillRect(0, 0, W, H);
+    }
+
+    for (var i = 0; i < Trazador.lineas.length; i++) {
+        var L = Trazador.lineas[i], col = TrazadorColor(i), sel = (i === Trazador.seleccion);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = sel ? 5 : 3;
+        ctx.beginPath(); ctx.moveTo(L.x1, L.y1); ctx.lineTo(L.x2, L.y2); ctx.stroke();
+        ctx.fillStyle = col;
+        var r = sel ? 8 : 6;
+        ctx.beginPath(); ctx.arc(L.x1, L.y1, r, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(L.x2, L.y2, r, 0, Math.PI * 2); ctx.fill();
+        if (L.nombre) {
+            ctx.font = "16px sans-serif";
+            ctx.fillText(L.nombre, Math.min(L.x1, L.x2) + 6, Math.min(L.y1, L.y2) - 8);
+        }
+    }
+
+    if (Trazador.pendiente) {
+        ctx.fillStyle = "#ffed00";
+        ctx.beginPath(); ctx.arc(Trazador.pendiente.x, Trazador.pendiente.y, 8, 0, Math.PI * 2); ctx.fill();
+        if (Trazador.hover) {
+            ctx.strokeStyle = "#ffed00"; ctx.lineWidth = 2;
+            ctx.setLineDash([8, 6]);
+            ctx.beginPath(); ctx.moveTo(Trazador.pendiente.x, Trazador.pendiente.y);
+            ctx.lineTo(Trazador.hover.x, Trazador.hover.y); ctx.stroke();
+            ctx.setLineDash([]);
+        }
+    }
+}
+
+/* -------------------- Interacción con el canvas -------------------- */
+function TrazadorDistSeg(p, L) {
+    var vx = L.x2 - L.x1, vy = L.y2 - L.y1;
+    var wx = p.x - L.x1, wy = p.y - L.y1;
+    var len2 = vx * vx + vy * vy;
+    var t = len2 > 0 ? (wx * vx + wy * vy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    var dx = p.x - (L.x1 + t * vx), dy = p.y - (L.y1 + t * vy);
+    return Math.sqrt(dx * dx + dy * dy);
+}
+
+function TrazadorHit(p) {
+    var tol = 14, i;
+    var orden = [];
+    if (Trazador.seleccion != null) { orden.push(Trazador.seleccion); }
+    for (i = Trazador.lineas.length - 1; i >= 0; i--) {
+        if (i !== Trazador.seleccion) { orden.push(i); }
+    }
+    for (var k = 0; k < orden.length; k++) {
+        i = orden[k];
+        var L = Trazador.lineas[i];
+        if (!L) { continue; }
+        if (Math.sqrt(Math.pow(p.x - L.x1, 2) + Math.pow(p.y - L.y1, 2)) <= tol) { return { tipo: "extremo", idx: i, extremo: 1 }; }
+        if (Math.sqrt(Math.pow(p.x - L.x2, 2) + Math.pow(p.y - L.y2, 2)) <= tol) { return { tipo: "extremo", idx: i, extremo: 2 }; }
+    }
+    for (var k2 = 0; k2 < orden.length; k2++) {
+        i = orden[k2];
+        var L2 = Trazador.lineas[i];
+        if (L2 && TrazadorDistSeg(p, L2) <= 10) { return { tipo: "linea", idx: i }; }
+    }
+    return null;
+}
+
+function TrazadorOnDown(e) {
+    if (!Trazador.canvas || !Trazador.ctx) { return; }
+    if (e && typeof e.preventDefault === "function") { e.preventDefault(); }
+    var p = ForgeCoord(Trazador.canvas, e);
+    var hit = TrazadorHit(p);
+
+    if (hit) {
+        Trazador.seleccion = hit.idx;
+        if (hit.tipo === "extremo") {
+            Trazador.drag = { tipo: "extremo", idx: hit.idx, extremo: hit.extremo };
+        } else {
+            var L = Trazador.lineas[hit.idx];
+            Trazador.drag = {
+                tipo: "linea", idx: hit.idx,
+                start: { x: p.x, y: p.y },
+                orig: { x1: L.x1, y1: L.y1, x2: L.x2, y2: L.y2 }
+            };
+        }
+        Trazador.pendiente = null; Trazador.hover = null;
+        TrazadorActualizarSel(); TrazadorResaltarLista(); TrazadorRedibujar();
         return;
     }
 
-    // guardar líneas nuevas
-    var lasx = "", lasy = "", losnombres = "", losids = "";
-    for (var i = 0; i < Trazador.id_lineas.length; i++) {
-        if (lasx !== "") { lasx += ",,,"; lasy += ",,,"; losids += ",,,"; losnombres += ",,,"; }
-        lasx += Trazador.x_lineas[i * 2] + ",,," + Trazador.x_lineas[(i * 2) + 1];
-        lasy += Trazador.y_lineas[i * 2] + ",,," + Trazador.y_lineas[(i * 2) + 1];
-        losids += Trazador.id_lineas[i];
-        var nel = document.getElementById("nombre_linea_" + Trazador.id_lineas[i]);
-        losnombres += nel ? nel.value : "";
+    /* Zona vacía: primer clic marca el inicio; el segundo crea la línea. */
+    if (!Trazador.pendiente) {
+        Trazador.pendiente = { x: Math.round(p.x), y: Math.round(p.y) };
+        Trazador.hover = { x: Math.round(p.x), y: Math.round(p.y) };
+        Trazador.seleccion = null;
+        TrazadorActualizarSel(); TrazadorResaltarLista(); TrazadorRedibujar();
+        return;
     }
-    for (var j = 0; j < Trazador.lineas_nuevas; j++) {
-        if (lasx !== "") { lasx += ",,,"; lasy += ",,,"; losids += ",,,"; losnombres += ",,,"; }
-        lasx += Trazador.x_lineas[(Trazador.id_lineas.length + j) * 2] + ",,," + Trazador.x_lineas[(Trazador.id_lineas.length + j) * 2 + 1];
-        lasy += Trazador.y_lineas[(Trazador.id_lineas.length + j) * 2] + ",,," + Trazador.y_lineas[(Trazador.id_lineas.length + j) * 2 + 1];
-        losids += "0";
-        var nnel = document.getElementById("nombre_linea_nueva_" + j);
-        losnombres += nnel ? nnel.value : "";
+
+    var a = Trazador.pendiente;
+    if (Math.abs(a.x - p.x) >= 3 || Math.abs(a.y - p.y) >= 3) {
+        Trazador.lineas.push({
+            id: 0, nombre: "",
+            x1: a.x, y1: a.y,
+            x2: Math.round(p.x), y2: Math.round(p.y)
+        });
+        Trazador.seleccion = Trazador.lineas.length - 1;
+        Trazador.dirty = true;
+        TrazadorListaRender(); TrazadorActualizarSel(); TrazadorResaltarLista();
     }
-    var url = "?page=config&tab=lineas&sub=trazar&accion=guardar_lineas&lasx=" + encodeURIComponent(lasx)
-        + "&lasy=" + encodeURIComponent(lasy) + "&losnombres=" + encodeURIComponent(losnombres)
-        + "&losids=" + encodeURIComponent(losids) + "&camara_id=" + Trazador.camId + "&mostrar_foto=" + Trazador.camId;
-    location.href = url;
+    Trazador.pendiente = null; Trazador.hover = null;
+    TrazadorRedibujar();
+}
+
+function TrazadorOnMove(e) {
+    if (!Trazador.canvas || !Trazador.ctx) { return; }
+    var p = ForgeCoord(Trazador.canvas, e);
+
+    if (Trazador.drag) {
+        if (e && typeof e.preventDefault === "function") { e.preventDefault(); }
+        var L = Trazador.lineas[Trazador.drag.idx];
+        if (L) {
+            var W = Trazador.canvas.width, H = Trazador.canvas.height;
+            if (Trazador.drag.tipo === "extremo") {
+                if (Trazador.drag.extremo === 1) {
+                    L.x1 = TrazadorClamp(Math.round(p.x), W); L.y1 = TrazadorClamp(Math.round(p.y), H);
+                } else {
+                    L.x2 = TrazadorClamp(Math.round(p.x), W); L.y2 = TrazadorClamp(Math.round(p.y), H);
+                }
+            } else {
+                var dx = p.x - Trazador.drag.start.x, dy = p.y - Trazador.drag.start.y;
+                var o = Trazador.drag.orig;
+                L.x1 = TrazadorClamp(Math.round(o.x1 + dx), W); L.y1 = TrazadorClamp(Math.round(o.y1 + dy), H);
+                L.x2 = TrazadorClamp(Math.round(o.x2 + dx), W); L.y2 = TrazadorClamp(Math.round(o.y2 + dy), H);
+            }
+            Trazador.dirty = true;
+            TrazadorRedibujar();
+        }
+        return;
+    }
+
+    if (Trazador.pendiente) {
+        Trazador.hover = { x: Math.round(p.x), y: Math.round(p.y) };
+        TrazadorRedibujar();
+    }
+}
+
+function TrazadorOnUp() {
+    if (Trazador.drag) {
+        var L = Trazador.lineas[Trazador.drag.idx];
+        if (L) {
+            L.x1 = Math.round(L.x1); L.y1 = Math.round(L.y1);
+            L.x2 = Math.round(L.x2); L.y2 = Math.round(L.y2);
+        }
+        Trazador.drag = null;
+        Trazador.dirty = true;
+        TrazadorRedibujar();
+    }
+}
+
+/* -------------------- Panel lateral de líneas -------------------- */
+function TrazadorListaRender() {
+    var cont = document.getElementById("lineas_lista");
+    if (!cont) { return; }
+    if (!Trazador.lineas.length) {
+        cont.innerHTML = '<p class="text-xs text-gray-500 dark:text-gray-600">Sin líneas. Haz dos clics sobre la imagen para crear una.</p>';
+        return;
+    }
+    var html = "";
+    for (var i = 0; i < Trazador.lineas.length; i++) {
+        var L = Trazador.lineas[i], col = TrazadorColor(i), sel = (i === Trazador.seleccion);
+        html += '<div class="trazador-linea' + (sel ? " is-sel" : "") + '" data-idx="' + i + '">'
+            + '<span class="trazador-linea__dot" style="background:' + col + '"></span>'
+            + '<input type="text" class="input border trazador-linea__nombre" data-idx="' + i
+            + '" value="' + TrazadorEsc(L.nombre) + '" placeholder="nombre de la línea">'
+            + '<button type="button" class="trazador-linea__del" title="Eliminar línea" aria-label="Eliminar línea">✕</button>'
+            + '</div>';
+    }
+    cont.innerHTML = html;
+    cont.querySelectorAll(".trazador-linea").forEach(function (row) {
+        var idx = parseInt(row.getAttribute("data-idx"), 10);
+        var inp = row.querySelector("input");
+        var del = row.querySelector(".trazador-linea__del");
+        row.addEventListener("click", function (ev) {
+            if (ev.target === inp || ev.target === del) { return; }
+            TrazadorSeleccionar(idx);
+        });
+        if (inp) {
+            inp.addEventListener("focus", function () { TrazadorSeleccionar(idx); });
+            inp.addEventListener("input", function () {
+                if (Trazador.lineas[idx]) {
+                    Trazador.lineas[idx].nombre = inp.value;
+                    Trazador.dirty = true;
+                    TrazadorRedibujar();
+                }
+            });
+        }
+        if (del) {
+            del.addEventListener("click", function (ev) { ev.stopPropagation(); TrazadorEliminar(idx); });
+        }
+    });
+}
+
+function TrazadorResaltarLista() {
+    document.querySelectorAll("#lineas_lista .trazador-linea").forEach(function (row) {
+        var idx = parseInt(row.getAttribute("data-idx"), 10);
+        row.classList.toggle("is-sel", idx === Trazador.seleccion);
+    });
+}
+
+function TrazadorSeleccionar(i) {
+    if (!Trazador.lineas[i]) { return; }
+    Trazador.seleccion = i;
+    Trazador.pendiente = null; Trazador.hover = null;
+    TrazadorActualizarSel(); TrazadorResaltarLista(); TrazadorRedibujar();
+}
+
+function TrazadorActualizarSel() {
+    var info = document.getElementById("lineaSelInfo");
+    var btn = document.getElementById("lineaEliminarBtn");
+    if (Trazador.seleccion != null && Trazador.lineas[Trazador.seleccion]) {
+        var L = Trazador.lineas[Trazador.seleccion];
+        if (info) {
+            info.innerHTML = '<span class="trazador-linea__dot" style="background:' + TrazadorColor(Trazador.seleccion) + '"></span>\n'
+                + (L.nombre ? TrazadorEsc(L.nombre) : "<em>(sin nombre)</em>");
+        }
+        if (btn) { btn.disabled = false; }
+    } else {
+        if (info) { info.textContent = "Ninguna"; }
+        if (btn) { btn.disabled = true; }
+    }
+}
+
+function TrazadorEliminar(i) {
+    var L = Trazador.lineas[i];
+    if (!L) { return; }
+    if (L.id > 0) { Trazador.eliminadas.push(L.id); }
+    Trazador.lineas.splice(i, 1);
+    Trazador.seleccion = null; Trazador.pendiente = null; Trazador.hover = null;
+    Trazador.dirty = true;
+    TrazadorListaRender(); TrazadorActualizarSel(); TrazadorRedibujar();
+}
+
+function TrazadorEliminarSeleccionada() {
+    if (Trazador.seleccion != null) { TrazadorEliminar(Trazador.seleccion); }
+}
+
+function TrazadorDescartar() {
+    Trazador.lineas = JSON.parse(JSON.stringify(Trazador.original));
+    Trazador.eliminadas = []; Trazador.seleccion = null;
+    Trazador.pendiente = null; Trazador.hover = null; Trazador.dirty = false;
+    TrazadorListaRender(); TrazadorActualizarSel(); TrazadorRedibujar();
+    var est = document.getElementById("lineaEstado");
+    if (est) { est.textContent = "Cambios descartados"; }
+}
+
+/* -------------------- Guardar (AJAX) -------------------- */
+function TrazadorGuardar() {
+    if (Trazador.guardando) { return; }
+    var camId = Trazador.camId;
+    if (!camId) { alert("No hay cámara seleccionada."); return; }
+
+    var payload = {
+        camara: camId,
+        lineas: Trazador.lineas.map(function (L) {
+            return {
+                id: L.id, nombre: L.nombre,
+                x1: Math.round(L.x1), y1: Math.round(L.y1),
+                x2: Math.round(L.x2), y2: Math.round(L.y2)
+            };
+        }),
+        eliminar: Trazador.eliminadas.slice()
+    };
+
+    Trazador.guardando = true;
+    var btn = document.getElementById("lineaGuardarBtn");
+    var est = document.getElementById("lineaEstado");
+    if (btn) { btn.disabled = true; }
+    if (est) { est.textContent = "Guardando…"; }
+
+    fetch("pages/config/acciones_ajax.php?a=20", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(payload)
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (res) {
+        if (!res || !res.ok) { throw new Error((res && res.error) ? res.error : "Error al guardar."); }
+        var nuevas = (res.lineas || []).map(function (l) {
+            return {
+                id: parseInt(l.id, 10) || 0,
+                nombre: String(l.nombre == null ? "" : l.nombre),
+                x1: Math.round(parseFloat(l.x1) || 0), y1: Math.round(parseFloat(l.y1) || 0),
+                x2: Math.round(parseFloat(l.x2) || 0), y2: Math.round(parseFloat(l.y2) || 0)
+            };
+        });
+        /* Actualizar FORGE_LINEAS (fuente del overlay de las tarjetas). */
+        var otras = [];
+        for (var i = 0; i < FORGE_LINEAS.length; i++) {
+            if (FORGE_LINEAS[i].camara_id !== camId) { otras.push(FORGE_LINEAS[i]); }
+        }
+        for (var j = 0; j < nuevas.length; j++) {
+            otras.push({
+                id: nuevas[j].id, camara_id: camId, nombre: nuevas[j].nombre,
+                x1: nuevas[j].x1, y1: nuevas[j].y1, x2: nuevas[j].x2, y2: nuevas[j].y2
+            });
+        }
+        FORGE_LINEAS = otras;
+
+        Trazador.lineas = nuevas;
+        Trazador.original = JSON.parse(JSON.stringify(nuevas));
+        Trazador.eliminadas = []; Trazador.dirty = false; Trazador.guardando = false;
+        if (btn) { btn.disabled = false; }
+        TrazadorListaRender(); TrazadorActualizarSel(); TrazadorRedibujar();
+        TrazadorPintarOverlay(camId, TrazadorLineasDeCamara(camId));
+        if (est) { est.textContent = "Guardado"; }
+        setTimeout(TrazadorCerrar, 350);
+    })
+    .catch(function (err) {
+        Trazador.guardando = false;
+        if (btn) { btn.disabled = false; }
+        if (est) { est.textContent = "Error al guardar"; }
+        alert(err && err.message ? err.message : "No se pudieron guardar las líneas.");
+    });
 }
 
 /* =========================================================================
@@ -1403,11 +1808,42 @@ document.addEventListener("DOMContentLoaded", function () {
         Trazador.canvas = document.getElementById("canvasLineas");
         if (Trazador.canvas) {
             Trazador.ctx = Trazador.canvas.getContext("2d");
-            Trazador.canvas.addEventListener("mousedown", function (e) {
-                TrazadorDibujaLinea(ForgeCoord(Trazador.canvas, e));
-            });
+            Trazador.canvas.addEventListener("mousedown", TrazadorOnDown);
+            Trazador.canvas.addEventListener("mousemove", TrazadorOnMove);
+            Trazador.canvas.addEventListener("mouseup", TrazadorOnUp);
+            Trazador.canvas.addEventListener("mouseleave", TrazadorOnUp);
+            Trazador.canvas.addEventListener("touchstart", function (e) {
+                var t = e.touches[0];
+                if (!t) { return; }
+                TrazadorOnDown({ clientX: t.clientX, clientY: t.clientY, preventDefault: function () { e.preventDefault(); } });
+            }, { passive: false });
+            Trazador.canvas.addEventListener("touchmove", function (e) {
+                var t = e.touches[0];
+                if (!t) { return; }
+                TrazadorOnMove({ clientX: t.clientX, clientY: t.clientY, preventDefault: function () { e.preventDefault(); } });
+            }, { passive: false });
+            Trazador.canvas.addEventListener("touchend", TrazadorOnUp);
         }
-        // deep-link de corregir
+
+        /* Overlay de líneas ya dibujadas sobre cada tarjeta. */
+        TrazadorPintarTodosLosOverlays();
+
+        /* Foto capturada al cargar la página (una sola vez, sin sondeo continuo). */
+        TrazadorCapturasIniciales();
+
+        /* Borrar la línea seleccionada con Supr (salvo al escribir en un input). */
+        document.addEventListener("keydown", function (e) {
+            var modal = document.getElementById("lineaModal");
+            if (!modal || !modal.classList.contains("show")) { return; }
+            var tag = (e.target && e.target.tagName) || "";
+            if (tag === "INPUT" || tag === "TEXTAREA") { return; }
+            if ((e.key === "Delete" || e.key === "Backspace") && Trazador.seleccion != null) {
+                e.preventDefault();
+                TrazadorEliminarSeleccionada();
+            }
+        });
+
+        // deep-link de corregir (compatibilidad con enlaces antiguos)
         if (FORGE_SUB === "editar" && <?= json_encode($_GET["editar_linea"] ?? ""); ?>) {
             TrazadorAbrirCorregir(<?= json_encode($_GET["editar_linea"] ?? ""); ?>);
         }
