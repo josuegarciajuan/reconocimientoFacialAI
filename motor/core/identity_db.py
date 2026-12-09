@@ -120,6 +120,43 @@ class IdentityDB:
                          [persona_id])
         return filas[0][0] if filas else None
 
+    def persona_fusionada_en(self, persona_id: int) -> int | None:
+        """Id del destino si la persona está fusionada, o None si está viva."""
+        filas = self.run(
+            "SELECT estado, fusionada_en FROM personas WHERE id = ? LIMIT 1",
+            [persona_id])
+        if not filas:
+            return None
+        fila = filas[0]
+        estado = fila[0] if len(fila) > 0 else None
+        destino = fila[1] if len(fila) > 1 else None
+        if estado != "fusionada" or destino in (None, "", "NULL"):
+            return None
+        try:
+            return int(destino)
+        except (TypeError, ValueError):
+            return None
+
+    def canonical(self, persona_id: int) -> int | None:
+        """Sigue la cadena `fusionada_en` hasta la persona viva.
+
+        Devuelve el id de la identidad viva que representa a `persona_id`, o
+        `None` si el id no existe o si la cadena forma un ciclo (estado ya
+        corrupto que no debe seguirse fusionando).
+        """
+        vistos: set[int] = set()
+        actual = int(persona_id)
+        while True:
+            if actual in vistos:
+                return None          # ciclo: no hay canónico fiable
+            vistos.add(actual)
+            if self.persona_id_ok(actual) is None:
+                return None
+            destino = self.persona_fusionada_en(actual)
+            if destino is None:
+                return actual        # persona viva
+            actual = destino
+
     def vivas(self) -> list[int]:
         """Ids de personas no fusionadas (las únicas que se listan/cuentan)."""
         return [int(r[0]) for r in self.run(
@@ -156,8 +193,22 @@ class IdentityDB:
         if int(src) == int(dst):
             raise IdentityDBError("no se puede fusionar una persona consigo misma")
         src, dst = int(src), int(dst)
-        if self.persona_id_ok(dst) is None:
-            raise IdentityDBError(f"destino {dst} no existe")
+        if self.persona_id_ok(src) is None:
+            raise IdentityDBError(f"origen {src} no existe")
+        if self.persona_estado(src) == "fusionada":
+            # El origen ya fue absorbido por otra identidad: fusionarlo otra vez
+            # reabre la cadena y es el germen de los ciclos (A->B->A).
+            raise IdentityDBError(f"origen {src} ya está fusionada")
+        # Resolver el destino a su persona VIVA. Si `dst` ya fue fusionada, se
+        # redirige al canónico final; si la cadena vuelve al origen, es un ciclo.
+        canon = self.canonical(dst)
+        if canon is None:
+            raise IdentityDBError(
+                f"destino {dst} forma un ciclo de fusiones; no se fusiona")
+        if canon == src:
+            raise IdentityDBError(
+                f"fusionar {src}->{dst} crearía un ciclo (canónico {canon})")
+        dst = canon
         movidos = self.avistamientos_de(src)
         hist = []
         for av in movidos:

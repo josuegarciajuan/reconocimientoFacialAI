@@ -190,3 +190,31 @@ def test_without_confirm_time_stays_pending(tmp_path):
     enqueue(str(tmp_path), "1", "NUEVA")
     run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None)
     assert pending_count(str(tmp_path), "1") == 1
+
+
+# ---------------------------------------------------------------------------
+# Anti-ciclos (2026-12-09): una identidad ya absorbida (`fusionada`) no vuelve
+# a ser destino ni origen de otra fusión en la misma pasada.
+# ---------------------------------------------------------------------------
+
+def test_solo_vivas_filtra_absorbidas_y_fusionadas():
+    from motor.consolidar_nacidos import _solo_vivas
+    assert _solo_vivas(["A", "B", "C"],
+                       {"A": "confirmada", "B": "fusionada"}, {"C"}) == ["A"]
+
+
+def test_run_once_no_fusiona_en_destino_ya_fusionado(tmp_path, monkeypatch):
+    """Aunque la galería haga match, no se fusiona HACIA una absorbida."""
+    import motor.consolidar_nacidos as cn
+    from motor.consolidar_nacidos import pending_count, run_once
+
+    monkeypatch.setattr(cn, "_person_estados",
+                        lambda ruta: {"NUEVA": "tentativa", "RICA": "fusionada"})
+    cfg = _cfg(pending_min_poses=0, pending_max_wait_s=0.0,
+               pending_max_attempts=99, pending_hard_deadline_s=1e9)
+    store = _store(tmp_path, {"NUEVA": [_e(0)], "RICA": [_e(0)]})
+    enqueue(str(tmp_path), "1", "NUEVA")
+    run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None)
+    # No se fusionó: ambas siguen en la galería y la ficha sigue pendiente.
+    assert store.person("NUEVA") is not None and store.person("RICA") is not None
+    assert pending_count(str(tmp_path), "1") == 1

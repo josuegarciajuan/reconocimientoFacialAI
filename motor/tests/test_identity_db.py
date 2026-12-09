@@ -112,3 +112,70 @@ def test_deshacer_devuelve_la_persona_y_revive_la_fusionada():
     st = r.statements()
     assert any("UPDATE avistamientos SET persona_id = 2" in s for s in st)
     assert any("fusionada_en = NULL" in s for s in st)
+
+
+# ---------------------------------------------------------------------------
+# Anti-ciclos de fusión (2026-12-09): A->B->A dejaba dos fichas fusionadas
+# la una en la otra. `fusionar` debe rechazar orígenes ya absorbidos, redirigir
+# destinos fusionados a su canónico vivo y abortar ciclos.
+# ---------------------------------------------------------------------------
+
+class FusionRunner:
+    """Runner con estado real de `personas` = {id: (estado, fusionada_en)}."""
+
+    def __init__(self, personas):
+        self.personas = dict(personas)
+        self.calls: list[tuple[str, list]] = []
+        self._last = 100
+
+    def __call__(self, sql, params=None):
+        params = list(params or [])
+        self.calls.append((_sql_literal(sql, params), params))
+        up = sql.strip().upper()
+        if up.startswith("SELECT ID FROM PERSONAS WHERE ID"):
+            pid = int(params[0])
+            return [[str(pid)]] if pid in self.personas else []
+        if up.startswith("SELECT ESTADO, FUSIONADA_EN FROM PERSONAS"):
+            pid = int(params[0])
+            if pid not in self.personas:
+                return []
+            est, dst = self.personas[pid]
+            return [[est, "NULL" if dst is None else str(dst)]]
+        if up.startswith("SELECT ESTADO FROM PERSONAS"):
+            pid = int(params[0])
+            return [[self.personas[pid][0]]] if pid in self.personas else []
+        if up.startswith("SELECT ID FROM AVISTAMIENTOS"):
+            return []
+        if up.startswith("SELECT COUNT(*) FROM ESTANCIAS"):
+            return [["0"]]
+        if up.startswith("UPDATE PERSONAS SET ESTADO = 'FUSIONADA'"):
+            # params = [dst, src]
+            dst, src = int(params[0]), int(params[1])
+            self.personas[src] = ("fusionada", dst)
+            return []
+        return []
+
+
+def test_fusionar_rechaza_origen_ya_fusionado():
+    r = FusionRunner({1: ("confirmada", None), 2: ("fusionada", 1)})
+    db = IdentityDB(r, clock=lambda: 1.0)
+    with pytest.raises(IdentityDBError):
+        db.fusionar(2, 1)
+
+
+def test_fusionar_redirige_destino_fusionado_al_canonico():
+    """Fusionar hacia una identidad ya absorbida va a su canónico vivo."""
+    r = FusionRunner({1: ("confirmada", None), 2: ("fusionada", 1),
+                      3: ("tentativa", None)})
+    db = IdentityDB(r, clock=lambda: 1.0)
+    db.fusionar(3, 2)          # 2 ya vive en 1 -> debe quedar 3 en 1
+    assert r.personas[3] == ("fusionada", 1)
+
+
+def test_fusionar_rechaza_ciclo_reciproco():
+    """Estado corrupto 1<->2: canonical no es fiable y se rechaza la fusión."""
+    r = FusionRunner({1: ("fusionada", 2), 2: ("fusionada", 1),
+                      3: ("confirmada", None)})
+    db = IdentityDB(r, clock=lambda: 1.0)
+    with pytest.raises(IdentityDBError):
+        db.fusionar(3, 1)
