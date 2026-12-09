@@ -517,6 +517,15 @@ class Config:
     # hasta este plazo (30 min). Antes, 4 intentos a 60 s la daban por definitiva
     # con poses=1 y el corte de pista ya no se podía fusionar (spec 36).
     pending_tentative_s: float = 1800.0       # RF_PENDING_TENTATIVE_S
+    # Evidencia mínima (pases en el ledger de identidad) para confirmar una
+    # provisional como persona nueva. Evita que el mero paso del tiempo
+    # convierta una ficha de UNA foto en identidad definitiva.
+    pending_confirm_min_obs: int = 2          # RF_PENDING_CONFIRM_MIN_OBS
+    # Usar el ledger de identidad para consolidar fichas sin galería (o con
+    # una sola plantilla). Sin esto, una provisional nacida de un perfil
+    # extremo queda invisible para la comparación aunque su score actual sea
+    # alto (caso José 7/8: 0,31 al nacer -> 0,52-0,54 después).
+    consolidation_use_evidence: bool = True   # RF_CONSOLIDATION_USE_EVIDENCE
     # Fase 3 (recall/reconciliación): dos personas vistas en la MISMA cámara
     # dentro de esta ventana son personas DISTINTAS -> nunca se fusionan (guarda
     # de co-ocurrencia temporal). NOTA spec 36: esta guarda por TIEMPO solo la
@@ -1062,6 +1071,11 @@ class Config:
             ruta, "RF_DUP_RUNNERUP_MIN_COS", cfg.dup_runnerup_min_cos)
         cfg.pending_tentative_s = get_float(
             ruta, "RF_PENDING_TENTATIVE_S", cfg.pending_tentative_s)
+        cfg.pending_confirm_min_obs = get_int(
+            ruta, "RF_PENDING_CONFIRM_MIN_OBS", cfg.pending_confirm_min_obs)
+        cfg.consolidation_use_evidence = get_bool(
+            ruta, "RF_CONSOLIDATION_USE_EVIDENCE",
+            cfg.consolidation_use_evidence)
         cfg.cooccur_window_s = get_float(ruta, "RF_COOCCUR_WINDOW_S", cfg.cooccur_window_s)
         cfg.provisional_backs = get_bool(ruta, "RF_PROVISIONAL_BACKS", cfg.provisional_backs)
         cfg.provisional_min_cos = get_float(ruta, "RF_PROVISIONAL_MIN_COS", cfg.provisional_min_cos)

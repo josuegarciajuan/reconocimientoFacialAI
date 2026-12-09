@@ -174,7 +174,8 @@ def _safe_float(value, default: float = 0.0) -> float:
     return out if np.isfinite(out) else float(default)
 
 
-def _gallery_scorer(store: FaceStore):
+def _gallery_scorer(store: FaceStore, cfg: Config | None = None,
+                    ruta: str | None = None, local_id: str | None = None):
     """Coseno de CENTROIDES entre dos personas, cacheado por par (spec 36).
 
     Es el coseno que usa `continuity.continuity_links` cuando corre dentro del
@@ -182,17 +183,31 @@ def _gallery_scorer(store: FaceStore):
     sola foto de nacimiento (0,20-0,25) no distingue de un impostor. El centroide
     sí: medido en producción, el duplicado 3↔5 da 0,33 y un impostor limpio
     (1↔6) 0,16.
+
+    Si se pasa `cfg`/`ruta`, las personas sin galería se puntúan con su
+    evidencia (`identity_evidence`), igual que en `choose_merge_candidate`.
     """
     from motor.core.matching import person_centroid  # noqa: E402
 
     cache: dict[frozenset, float] = {}
 
+    def _centroid(cod: str):
+        c = person_centroid(store, cod)
+        if c is not None or cfg is None:
+            return c
+        enc = _evidence_encodings(ruta, local_id, cod)
+        if enc is None or not len(enc):
+            return None
+        z = enc.mean(axis=0)
+        n = float(np.linalg.norm(z))
+        return z / n if n > 1e-12 else None
+
     def _score(a: str, b: str) -> float:
         key = frozenset((a, b))
         if key in cache:
             return cache[key]
-        ca = person_centroid(store, a)
-        cb = person_centroid(store, b)
+        ca = _centroid(a)
+        cb = _centroid(b)
         val = float(np.dot(ca, cb)) if ca is not None and cb is not None else 0.0
         cache[key] = val
         return val
@@ -206,6 +221,85 @@ def _gallery_count(store: FaceStore) -> int:
         return int(sum(store.count(p) for p in store.persons()))
     except Exception:  # noqa: BLE001
         return 0
+
+
+# Ledger de evidencia (spec 36): embeddings de CADA pase, aunque la ficha no
+# tenga galería (p. ej. nació con una pose extrema que no se admitió). Sin esto,
+# una provisional sin `face_enc_v2` era invisible para la consolidación: José
+# 7/8 quedó fuera con un coseno actual 0,52-0,54 porque la ficha 8 solo existía
+# en la evidencia.
+def _evidence_path(ruta: str, local_id: str) -> str:
+    return os.path.join(ruta, "motor", "identity_evidence", f"{local_id}.json")
+
+
+def _evidence_encodings(ruta: str | None, local_id: str | None, cod: str,
+                        max_n: int = 8) -> np.ndarray | None:
+    """Embeddings normalizados de la ficha desde el ledger de identidad."""
+    if not ruta or not local_id:
+        return None
+    try:
+        import base64
+        with open(_evidence_path(str(ruta), str(local_id)),
+                  encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    rows = [r for r in (data.get("persons") or {}).get(cod, [])
+            if isinstance(r, dict) and r.get("emb")]
+    embs: list[np.ndarray] = []
+    for r in rows:
+        try:
+            a = np.frombuffer(base64.b64decode(r["emb"]),
+                              dtype=np.float16).astype(np.float32)
+        except Exception:  # noqa: BLE001 — entrada corrupta se ignora
+            continue
+        n = float(np.linalg.norm(a))
+        if a.size and n > 1e-9:
+            embs.append(a / n)
+    if not embs:
+        return None
+    return np.stack(embs[-max(1, int(max_n)):])
+
+
+def _encodings_for(store: FaceStore, cfg: Config,
+                   ruta: str | None, local_id: str | None,
+                   cod: str) -> np.ndarray | None:
+    """Galería de `cod`; si está vacía, sus embeddings del ledger de evidencia."""
+    enc = store.person_encodings(cod)
+    if enc is not None and len(enc):
+        a = np.asarray(enc, dtype=np.float32)
+        n = np.linalg.norm(a, axis=-1, keepdims=True)
+        n[n == 0] = 1.0
+        return a / n
+    if not bool(getattr(cfg, "consolidation_use_evidence", True)):
+        return None
+    return _evidence_encodings(ruta, local_id, cod)
+
+
+def _evidence_passes(ruta: str | None, local_id: str | None, cod: str) -> int:
+    """Nº de pases registrados para la ficha en el ledger de identidad."""
+    if not ruta or not local_id:
+        return 0
+    try:
+        with open(_evidence_path(str(ruta), str(local_id)),
+                  encoding="utf-8") as fh:
+            rows = (json.load(fh).get("persons") or {}).get(cod, [])
+    except (OSError, json.JSONDecodeError):
+        return 0
+    return len([r for r in rows if isinstance(r, dict)])
+
+
+def _evidence_total(ruta: str | None, local_id: str | None) -> int:
+    """Nº total de pases del ledger de identidad (firma de "hay evidencia nueva")."""
+    if not ruta or not local_id:
+        return 0
+    try:
+        with open(_evidence_path(str(ruta), str(local_id)),
+                  encoding="utf-8") as fh:
+            persons = (json.load(fh).get("persons") or {})
+    except (OSError, json.JSONDecodeError):
+        return 0
+    return sum(len(v) for v in persons.values() if isinstance(v, list))
 
 
 def _groups_from_pairs(pairs, store: FaceStore) -> list[list[str]]:
@@ -279,7 +373,9 @@ def _runnerup_pairs(rows: list[dict], cfg: Config) -> set[frozenset]:
 def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
                            exclude: set[str] | None = None,
                            k: int = 5,
-                           blocked: set | None = None) -> str | None:
+                           blocked: set | None = None,
+                           ruta: str | None = None,
+                           local_id: str | None = None) -> str | None:
     """Mejor persona con la que fusionar `cod` (o None).
 
     Criterio (galerías ricas, Fase 5):
@@ -292,7 +388,7 @@ def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
     `blocked` (Fase 3): pares de personas co-ocurrentes (misma cámara a la vez)
     que son DISTINTAS y NUNCA deben fusionarse.
     """
-    enc = store.person_encodings(cod)
+    enc = _encodings_for(store, cfg, ruta, local_id, cod)
     blocked = blocked or set()
     if enc is None or len(enc) == 0:
         # F7: persona PROVISIONAL (solo cuerpo/apariencia, sin cara todavía):
@@ -305,7 +401,7 @@ def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
             continue
         if frozenset((cod, other)) in blocked:
             continue
-        g = store.person_encodings(other)
+        g = _encodings_for(store, cfg, ruta, local_id, other)
         if g is None or len(g) == 0:
             continue
         mx = float(np.max(enc @ g.T))
@@ -384,11 +480,24 @@ def _choose_by_appearance(store: FaceStore, cfg: Config, cod: str,
     return None
 
 
-def _distinct_poses(store: FaceStore, cod: str) -> int:
+def _distinct_poses(store: FaceStore, cod: str,
+                    ruta: str | None = None,
+                    local_id: str | None = None) -> int:
+    """Poses distintas de la ficha (galería + ledger de evidencia)."""
+    poses: set = set()
     p = store.person(cod)
-    if not p:
-        return 0
-    return len({po for po in p.get("poses", []) if po})
+    if p:
+        poses.update(po for po in (p.get("poses") or []) if po)
+    if ruta and local_id:
+        try:
+            with open(_evidence_path(str(ruta), str(local_id)),
+                      encoding="utf-8") as fh:
+                rows = (json.load(fh).get("persons") or {}).get(cod, [])
+            poses.update(r.get("pose") for r in rows
+                         if isinstance(r, dict) and r.get("pose"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return len(poses)
 
 
 # ---------------------------------------------------------------------------
@@ -474,7 +583,7 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     if do_cont and rows:
         try:
             links = continuity.continuity_links(
-                rows, cfg, score_fn=_gallery_scorer(store))
+                rows, cfg, score_fn=_gallery_scorer(store, cfg, ruta, local_id))
             cont_pairs = {frozenset((l["a"], l["b"])) for l in links}
             for group in _groups_from_pairs(cont_pairs, store):
                 jobs.append((group, "merge_continuity"))
@@ -573,17 +682,17 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         try:
             blocked -= {frozenset((l["a"], l["b"]))
                         for l in continuity.continuity_links(
-                            rows, cfg, score_fn=_gallery_scorer(store))}
+                            rows, cfg, score_fn=_gallery_scorer(store, cfg, ruta, local_id))}
         except Exception:  # noqa: BLE001
             pass
     gallery_n = _gallery_count(store)
-    evidence_n = len(rows)
+    evidence_n = len(rows) + _evidence_total(ruta, local_id)
     done = 0
     for e in entries:
         cod = e["cod"]
         age = now - float(e.get("ts", now))
         attempts = int(e.get("attempts", 0))
-        poses = _distinct_poses(store, cod)
+        poses = _distinct_poses(store, cod, ruta, local_id)
         try:
             last_gallery = int(e.get("last_gallery_n", -1))
         except (TypeError, ValueError):
@@ -611,11 +720,13 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         # nacidas del mismo individuo DEBEN poder fusionarse).
         other_pending = {c for c in pending_cods if c != cod}
         cand = choose_merge_candidate(store, cfg, cod, exclude=other_pending,
-                                      blocked=blocked)
+                                      blocked=blocked, ruta=ruta,
+                                      local_id=local_id)
         cand_pending = False
         if cand is None and other_pending:
             cand = choose_merge_candidate(store, cfg, cod, exclude=set(),
-                                          blocked=blocked)
+                                          blocked=blocked, ruta=ruta,
+                                          local_id=local_id)
             cand_pending = cand is not None
         if cand is None:
             # El intento solo se cuenta si hay evidencia nueva (spec 36): una
@@ -634,7 +745,9 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             # de una sola pose antes de `pending_tentative_s`; si no, el corte
             # de pista se consolida antes de que la continuidad pueda medirlo.
             tentative_ok = (poses >= cfg.pending_min_poses
-                            or age >= cfg.pending_tentative_s)
+                            or _evidence_passes(ruta, local_id, cod)
+                            >= int(getattr(cfg, "pending_confirm_min_obs", 2))
+                            or age >= cfg.pending_hard_deadline_s)
             if (por_intentos or por_plazo or por_tiempo) and tentative_ok:
                 e["confirmed"] = True
                 log(f"[consolidar] {cod} confirmada como persona NUEVA definitiva "
@@ -676,9 +789,11 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         p = store.person(cod)
         age = now - float(e.get("ts", now))
         attempts = int(e.get("attempts", 0))
-        poses = _distinct_poses(store, cod)
+        poses = _distinct_poses(store, cod, ruta, local_id)
         tentative_ok = (poses >= cfg.pending_min_poses
-                        or age >= cfg.pending_tentative_s)
+                        or _evidence_passes(ruta, local_id, cod)
+                        >= int(getattr(cfg, "pending_confirm_min_obs", 2))
+                        or age >= cfg.pending_hard_deadline_s)
         if (p is None or e.get("confirmed")
                 or (attempts > cfg.pending_max_attempts and tentative_ok)):
             continue
