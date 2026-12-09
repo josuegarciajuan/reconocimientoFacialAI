@@ -20,6 +20,7 @@ Reglas:
 """
 from __future__ import annotations
 
+import collections
 import os
 import queue
 import random
@@ -98,6 +99,9 @@ class StreamCrossing:
     x: float
     y: float
     ts: float          # epoch del fotograma del cruce
+    # Fotograma elegido como evidencia (el más cercano a la línea). Puede ser el
+    # anterior a la lectura que confirmó el cruce (`frame_is_prev`).
+    frame: object | None = None
 
 
 def _line_signature(lineas: Sequence[Line]) -> tuple:
@@ -135,6 +139,10 @@ class CameraCrossingTracker:
         self._sx = 1.0
         self._sy = 1.0
         self._engine: CrossingEngine | None = None
+        # Correspondencia ts -> fotograma ORIGINAL de los últimos fotogramas:
+        # el motor puede elegir como evidencia un fotograma de varios atrás
+        # (cuando el cruce se confirma tarde), no solo el inmediatamente previo.
+        self._recent_originals: collections.deque = collections.deque(maxlen=32)
 
     # -- líneas ---------------------------------------------------------
 
@@ -180,13 +188,35 @@ class CameraCrossingTracker:
 
     # -- procesamiento --------------------------------------------------
 
-    def process(self, frame, ts: float, *, original_size: tuple[int, int] | None = None
-                ) -> list[StreamCrossing]:
+    def _record_original(self, ts: float, motion_frame, original_frame) -> None:
+        """Recuerda el fotograma original de cada ts/objeto reducido."""
+        original = original_frame if original_frame is not None else motion_frame
+        self._recent_originals.append(
+            (float(ts), id(motion_frame), original))
+
+    def _original_for(self, ev):
+        """Fotograma ORIGINAL correspondiente al fotograma elegido por el motor.
+
+        Usa el timestamp del evento y, si no hay coincidencia, la identidad del
+        fotograma reducido. Así la evidencia es de resolución completa aunque el
+        motor haya elegido un fotograma de varios atrás.
+        """
+        for ts, mid, original in reversed(self._recent_originals):
+            if ts == float(ev.timestamp) or mid == id(ev.frame):
+                return original
+        return ev.frame
+
+
+    def process(self, frame, ts: float, *, original_size: tuple[int, int] | None = None,
+                original_frame=None) -> list[StreamCrossing]:
         """Procesa un fotograma (reducido) y devuelve los cruces del instante.
 
         `original_size` es `(ancho, alto)` del fotograma completo de la cámara;
-        si falta se asume que `frame` ya está a resolución original.
+        si falta se asume que `frame` ya está a resolución original. Si se pasa
+        `original_frame` (resolución completa), la evidencia del cruce se toma
+        del fotograma original más cercano a la línea.
         """
+        self._record_original(ts, frame, original_frame)
         if self.lines_provider is not None:
             # Se refresca aunque no haya líneas: una línea dibujada en el panel
             # con el stream ya arrancado debe empezar a detectar sin reiniciar.
@@ -207,6 +237,7 @@ class CameraCrossingTracker:
         eventos: list[StreamCrossing] = []
         for ev in engine.process(frame, ts):
             # El motor ya devuelve el punto en el espacio del lienzo.
+            evidencia = self._original_for(ev)
             eventos.append(StreamCrossing(
                 camera_id=self.camera_id,
                 line=lineas_por_id.get(str(ev.line_id), Line(0, 0, 0, 0,
@@ -214,7 +245,8 @@ class CameraCrossingTracker:
                 direction=int(ev.direction),
                 x=float(ev.x),
                 y=float(ev.y),
-                ts=float(ts),
+                ts=float(ev.timestamp),
+                frame=evidencia,
             ))
         self.total += len(eventos)
         return eventos
@@ -240,6 +272,9 @@ def persist_crossing(ruta: str, crossing: StreamCrossing, frame) -> bool:
     """
     if frame is None:
         return False
+    # La evidencia elegida (la más cercana a la línea) manda sobre el fotograma
+    # actual que llega desde el hilo de captura.
+    frame = getattr(crossing, "frame", None) if getattr(crossing, "frame", None) is not None else frame
     line_id = str(getattr(crossing.line, "line_id", "") or "")
     if not line_id:
         return False
@@ -305,6 +340,8 @@ class CrossingWriter:
         if frame is None:
             return False
         self.start()
+        if getattr(crossing, "frame", None) is not None:
+            frame = crossing.frame
         try:
             copia = frame.copy() if hasattr(frame, "copy") else frame
         except Exception:  # noqa: BLE001

@@ -105,6 +105,32 @@ def test_refresh_picks_up_new_lines_without_restart():
     assert len(tracker._engine.lines) == 2
 
 
+def test_stream_evidence_uses_previous_original_frame():
+    # El motor elige el fotograma más cercano a la línea; el tracker lo traduce
+    # al ORIGINAL (resolución completa), no al reducido de movimiento.
+    line = Line(_canvas_x(320), 0, _canvas_x(320), CANVAS_HEIGHT, "L1")
+    tracker = CameraCrossingTracker("17", [line])
+    ts = _warm(tracker)
+
+    originales = {}
+
+    def paso(x, ts):
+        f = _frame(x)
+        originales[x] = f
+        return tracker.process(f, ts, original_frame=f)
+
+    paso(240, 10.0)                    # crea el track a la izquierda
+    paso(250, 10.2)                    # lado izquierdo estable
+    paso(300, 10.4)                    # dentro de la franja (centro sobre línea)
+    paso(360, 10.6)                    # primer aviso: el anterior gana
+    events = paso(420, 10.9)           # confirma
+
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.frame is originales[300]
+    assert ev.ts == 10.4
+
+
 def test_persist_saves_photo_and_registers_crossing(tmp_path, monkeypatch):
     llamadas = []
 
