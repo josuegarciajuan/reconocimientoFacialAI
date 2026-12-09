@@ -228,17 +228,33 @@ function montarCamara(cam, plantaAlto, onClic) {
   et.element.title = cam.nombre || '';
   g.add(et);
 
+  // Zona de acierto: esfera INVISIBLE alrededor del anclaje. Raycaster no mira
+  // material.visible, así que sigue siendo clicable; el cono por sí solo es muy
+  // estrecho para apuntar con el ratón.
   const zona = new THREE.Mesh(
-    new THREE.SphereGeometry(0.45, 10, 8),
+    new THREE.SphereGeometry(0.7, 12, 10),
     new THREE.MeshBasicMaterial({ visible: false })
   );
   zona.position.y = y;
   g.add(zona);
 
+  // Anillo de selección en el suelo bajo la cámara; oculto hasta que se elige.
+  const halo = new THREE.Mesh(
+    new THREE.RingGeometry(0.55, 0.7, 32),
+    new THREE.MeshBasicMaterial({ color: COLORES.camaraCono, transparent: true, opacity: 0.9, depthWrite: false })
+  );
+  halo.rotation.x = -Math.PI / 2;
+  halo.position.y = 0.08;
+  halo.visible = false;
+  g.add(halo);
+
   [cono, zona].forEach((m) => {
     m.userData.camaraId = cam.id;
     m.userData.onClic = onClic;
   });
+  g.userData.camaraId = cam.id;
+  g.userData.halo = halo;
+  g.userData.ancla = new THREE.Vector3(0, y, 0); // punto de referencia en coords locales
   return g;
 }
 
@@ -456,16 +472,27 @@ export function crearVisor(contenedor, maqueta, opciones) {
   if (ro) ro.observe(contenedor);
   window.addEventListener('resize', redimensionar);
 
-  // Clic en cámara.
+  // Clic y hover sobre cámaras.
   const raycaster = new THREE.Raycaster();
   const raton = new THREE.Vector2();
   let down = null;
-  renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
-  renderer.domElement.addEventListener('pointerup', (e) => {
-    if (!down) return;
-    const movido = Math.hypot(e.clientX - down.x, e.clientY - down.y);
-    down = null;
-    if (movido > 6) return;
+
+  /** Radio de acierto en píxeles alrededor del anclaje de cada cámara. */
+  const RADIO_ACIERTO_PX = 40;
+
+  /** ¿El objeto y todos sus ancestros hasta la raíz están visibles? */
+  function visibleEnEscena(o) {
+    for (let p = o; p && p !== raiz; p = p.parent) {
+      if (!p.visible) return false;
+    }
+    return true;
+  }
+
+  /** Id de la cámara bajo el puntero (o null).
+   *  1º raycast exacto (cono, esfera de acierto); 2º cámara cuyo anclaje
+   *  proyectado queda a menos de RADIO_ACIERTO_PX del puntero, para que el área
+   *  de clic no dependa de la distancia de la cámara al visor. */
+  function camaraEnPunto(e) {
     const r = renderer.domElement.getBoundingClientRect();
     raton.x = ((e.clientX - r.left) / r.width) * 2 - 1;
     raton.y = -((e.clientY - r.top) / r.height) * 2 + 1;
@@ -473,8 +500,51 @@ export function crearVisor(contenedor, maqueta, opciones) {
     const hits = raycaster.intersectObjects(raiz.children, true);
     for (const h of hits) {
       const id = h.object.userData && h.object.userData.camaraId;
-      if (id && onClic) { onClic(id); return; }
+      if (id) return id;
     }
+    raiz.updateMatrixWorld();
+    let mejor = null;
+    let mejorD = RADIO_ACIERTO_PX;
+    const punto = new THREE.Vector3();
+    raiz.traverse((o) => {
+      if (!o.userData || !o.userData.ancla || !visibleEnEscena(o)) return;
+      punto.copy(o.userData.ancla).applyMatrix4(o.matrixWorld).project(cam);
+      if (punto.z > 1) return; // detrás de la cámara
+      const px = r.left + (punto.x + 1) / 2 * r.width;
+      const py = r.top + (1 - punto.y) / 2 * r.height;
+      const d = Math.hypot(e.clientX - px, e.clientY - py);
+      if (d < mejorD) { mejorD = d; mejor = o.userData.camaraId; }
+    });
+    return mejor;
+  }
+
+  /** Muestra el anillo solo en la cámara indicada (null = ninguna). */
+  function marcarCamara(id) {
+    raiz.traverse((o) => {
+      if (o.userData && o.userData.halo) {
+        o.userData.halo.visible = id !== null && String(o.userData.camaraId) === String(id);
+      }
+    });
+    pintar();
+  }
+
+  renderer.domElement.addEventListener('pointermove', (e) => {
+    const id = camaraEnPunto(e);
+    renderer.domElement.style.cursor = id ? 'pointer' : '';
+  });
+  renderer.domElement.addEventListener('pointerleave', () => {
+    renderer.domElement.style.cursor = '';
+  });
+  renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
+  renderer.domElement.addEventListener('pointerup', (e) => {
+    if (!down) return;
+    const movido = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+    down = null;
+    if (movido > 6) return;
+    const id = camaraEnPunto(e);
+    if (!id) return;
+    marcarCamara(id);
+    if (onClic) onClic(id);
   });
 
   pintar();
