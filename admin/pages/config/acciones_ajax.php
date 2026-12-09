@@ -12,6 +12,8 @@ require_once __DIR__ . "/../../../libs/camara_perfil.php";
 require_once __DIR__ . "/../../../libs/snapshots.php";
 require_once __DIR__ . "/../../../libs/planos.php";
 require_once __DIR__ . "/../../../libs/plano3d.php";
+require_once __DIR__ . "/../../../libs/etiquetas.php";
+require_once __DIR__ . "/../../../libs/live_camara.php";
 
 /* La sesión debe estar iniciada para leer $_SESSION["local_id"] (caso 8: mover cámara).
  * Este fichero se llama por fetch directo (no pasa por index.php), así que hay que
@@ -635,6 +637,42 @@ switch ($_GET["a"]) {
         $st["fin"] = time();
         plano3d_estado_escribir($local3d, $st);
         echo json_encode(["ok" => true, "estado" => $st], JSON_UNESCAPED_UNICODE);
+        break;
+    }
+
+    case "28": {
+        if (empty($_SESSION["user"])) { http_response_code(403); echo json_encode(["ok" => false, "error" => "Sesión no válida."]); break; }
+ // URL del stream en directo de una cámara del plano 3D (token fresco, 5 min)
+        header("Content-Type: application/json; charset=utf-8");
+        header("Cache-Control: no-store");
+        $local3d = (int)($_SESSION["local_id"] ?? 0);
+        $cam3d = (int)($_GET["camara"] ?? 0);
+        /* La cámara debe pertenecer al local de la sesión: no se firma ni se
+           sirve el stream de cámaras ajenas. */
+        $row = DB::selectOne("SELECT id, descripcion FROM camaras WHERE id = ? AND local_id = ?", [$cam3d, $local3d]);
+        if (!$row) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Cámara no encontrada en este local."], JSON_UNESCAPED_UNICODE);
+            break;
+        }
+        $stream = "../live?id=" . $cam3d;
+        $firma3d = token_live_camara($cam3d);
+        if ($firma3d !== "") {
+            $stream .= "&token=" . urlencode($firma3d);
+        }
+        /* La conexión PDO es latin1: normalizamos a UTF-8 o json_encode falla. */
+        $desc3d = (string)$row["descripcion"];
+        if (!mb_check_encoding($desc3d, "UTF-8")) {
+            $desc3d = mb_convert_encoding($desc3d, "UTF-8", "ISO-8859-1");
+        }
+        $snap = snapshot_info($cam3d);
+        echo json_encode([
+            "ok"       => true,
+            "id"       => $cam3d,
+            "titulo"   => camara_label($desc3d),
+            "stream"   => $stream,
+            "snapshot" => $snap["url"] . ($snap["existe"] ? "?v=" . (int)$snap["mtime"] : ""),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
     }
 

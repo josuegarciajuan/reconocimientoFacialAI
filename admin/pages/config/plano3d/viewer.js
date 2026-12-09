@@ -4,7 +4,8 @@
  * Lee `plano3d_<local>.json` (vía acciones_ajax.php?a=23) y dibuja:
  *   - plantas apiladas según su cota,
  *   - forjado, salas, muros, puertas, escaleras y mobiliario,
- *   - cámaras como conos rosas con su nombre, clicables (snapshot en vivo).
+ *   - cámaras como conos rosas con su nombre, clicables (stream en directo
+ *     vía onCamara; la pestaña Plano abre el modal de cámara).
  *
  * Se monta con `crearVisor(contenedor, maqueta, opciones)` y devuelve un
  * objeto de control para que la pestaña Plano cambie de planta o enfoque una
