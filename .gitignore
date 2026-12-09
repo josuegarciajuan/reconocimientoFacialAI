@@ -57,6 +57,8 @@ admin/pages/config/planos/plano_*.jpg
 admin/pages/config/planos/plano_*.jpeg
 # Maqueta 3D del local y estado del generador (runtime, nunca versionar)
 admin/pages/config/planos/plano3d_*
+# Fotogramas de referencia de las líneas 3D (runtime)
+admin/pages/config/planos/lineas3d/
 admin/caras_procesadas/
 admin/fotos_originales/
 admin/fotos_camara/

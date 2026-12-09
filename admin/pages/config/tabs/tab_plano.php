@@ -155,6 +155,8 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                 <div class="p3d-barra">
                     <div class="p3d-barra__pisos" id="plano3dPisos"></div>
                     <div class="p3d-barra__acciones">
+                        <button type="button" id="plano3dLineasBtn" class="button button--sm text-white bg-theme-2 shadow-md"
+                                aria-pressed="false" onclick="Plano3DUI.toggleLineas()">📏 Ver líneas</button>
                         <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.verTodas()">Todas</button>
                         <?php if ($plano_activo_rel !== ""): ?>
                         <a class="button button--sm text-white bg-theme-2 shadow-md"
@@ -163,6 +165,12 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                         <?php endif; ?>
                     </div>
                 </div>
+                <p id="plano3dLineasResumen" class="text-xs text-gray-500 dark:text-gray-600 mb-1"></p>
+                <div id="plano3dLineasAcciones" class="hidden mb-1 flex gap-2">
+                    <button type="button" class="button button--sm text-white bg-theme-1 shadow-md" onclick="Plano3DUI.guardarEdicion()">Guardar posición</button>
+                    <button type="button" class="button button--sm text-white bg-theme-6 shadow-md" onclick="Plano3DUI.cancelarEdicion()">Cancelar</button>
+                </div>
+                <div id="plano3dLineasLista" class="text-xs text-gray-500 dark:text-gray-600 mb-1 flex flex-wrap gap-2"></div>
                 <div id="plano3dLienzo" class="p3d-lienzo" role="img" aria-label="Maqueta 3D del local">
                     <p class="p3d-cargando" id="plano3dCargando">Cargando la maqueta 3D…</p>
                 </div>
@@ -464,6 +472,174 @@ function mostrarVista(cual) {
 }
 
 UI.verTodas = function () { if (visor) visor.verTodas(); };
+
+/* ================= Líneas de vigilancia en el 3D ================= */
+const LINEAS_AJAX = 'pages/config/plano3d/lineas_ajax.php';
+const Lineas3D = { activo: false, datos: null, verificando: false };
+
+function l3dNum(v) { return typeof v === 'number' ? v : parseFloat(v); }
+
+function lineasParaVisor(datos) {
+  const out = [];
+  (datos.lineas || []).forEach((l) => {
+    const ax = l3dNum(l.ax), az = l3dNum(l.az), bx = l3dNum(l.bx), bz = l3dNum(l.bz);
+    if (![ax, az, bx, bz].every(Number.isFinite)) return;
+    out.push({
+      linea_id: l.linea_id,
+      linea_nombre: l.linea_nombre || '',
+      camara_id: l.camara_id,
+      estado: l.pl3_estado || 'pendiente',
+      ax, az, bx, bz,
+      planta_id: l3dNum(l.planta_id),
+      cota: l3dNum(l.cota) || 0,
+      alto: l3dNum(l.pl3_alto) || 2,
+    });
+  });
+  return out;
+}
+
+function pintarResumenLineas(datos) {
+  const el = document.getElementById('plano3dLineasResumen');
+  if (!el) return;
+  const r = datos.resumen || {};
+  if (!r.total) { el.textContent = 'Este local no tiene líneas de cámara.'; return; }
+  el.textContent = r.total + ' líneas · ' + (r.verificadas || 0) + ' verificadas · '
+    + (r.sin_verificar || 0) + ' sin verificar · ' + (r.pendientes || 0) + ' pendientes'
+    + (r.deriva ? ' · ' + r.deriva + ' con deriva' : '');
+}
+
+function aplicarDatosLineas(datos) {
+  Lineas3D.datos = datos;
+  if (!visor) return;
+  visor.fijarLineas(lineasParaVisor(datos));
+  visor.mostrarLineas(Lineas3D.activo);
+  pintarResumenLineas(datos);
+  pintarListaCorregibles(datos);
+}
+
+/** Lista de líneas que necesitan revisión, con acceso directo a la corrección. */
+function pintarListaCorregibles(datos) {
+  const cont = document.getElementById('plano3dLineasLista');
+  if (!cont) return;
+  cont.innerHTML = '';
+  const revisar = (datos.lineas || []).filter((l) => {
+    const e = l.pl3_estado || '';
+    return e === 'pendiente' || e === 'deriva' || e === '';
+  });
+  revisar.forEach((l) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'button button--sm text-white bg-theme-2 shadow-md';
+    const est = l.pl3_estado === 'deriva' ? 'deriva' : 'revisar';
+    b.textContent = '✎ ' + (l.linea_nombre || ('Línea ' + l.linea_id)) + ' (' + est + ')';
+    b.onclick = () => UI.corregirLinea(l.linea_id);
+    cont.appendChild(b);
+  });
+}
+
+async function cargarLineas3D(accion) {
+  const r = await fetch(LINEAS_AJAX + '?a=' + encodeURIComponent(accion), { cache: 'no-store', credentials: 'same-origin' });
+  return r.json();
+}
+
+UI.toggleLineas = async function () {
+  if (!visor) { montarVisor(); if (!visor) return; }
+  const btn = document.getElementById('plano3dLineasBtn');
+  if (Lineas3D.activo) {
+    Lineas3D.activo = false;
+    visor.mostrarLineas(false);
+    if (btn) { btn.textContent = '📏 Ver líneas'; btn.setAttribute('aria-pressed', 'false'); }
+    return;
+  }
+  Lineas3D.activo = true;
+  if (btn) { btn.textContent = '📏 Ocultar líneas'; btn.setAttribute('aria-pressed', 'true'); }
+  try {
+    // 1) Posiciones ya guardadas (se pintan al instante).
+    aplicarDatosLineas(await cargarLineas3D('listar'));
+    // 2) Propuestas para líneas sin posición + referencias visuales.
+    const prep = await cargarLineas3D('preparar');
+    if (prep && prep.ok) aplicarDatosLineas(prep);
+    // 3) Verificación en directo, cámara a cámara.
+    verificarCamarasLineas();
+  } catch (e) {
+    console.error('Líneas 3D:', e);
+    const el = document.getElementById('plano3dLineasResumen');
+    if (el) el.textContent = 'No se pudieron cargar las líneas: ' + e.message;
+  }
+};
+
+async function verificarCamarasLineas() {
+  if (Lineas3D.verificando) return;
+  const datos = Lineas3D.datos;
+  if (!datos) return;
+  Lineas3D.verificando = true;
+  const cams = Object.keys(datos.camaras || {});
+  for (const cid of cams) {
+    try {
+      const r = await fetch(LINEAS_AJAX + '?a=verificar&camara=' + encodeURIComponent(cid),
+        { cache: 'no-store', credentials: 'same-origin' });
+      const res = await r.json();
+      if (res && res.ok && Array.isArray(res.lineas)) {
+        res.lineas.forEach((l) => {
+          if (visor) visor.actualizarEstadoLinea(l.linea_id, l.estado, l.confianza);
+          const dato = (datos.lineas || []).find((x) => String(x.linea_id) === String(l.linea_id));
+          if (dato) { dato.pl3_estado = l.estado; dato.pl3_confianza = l.confianza; }
+        });
+        pintarResumenLineas({ lineas: datos.lineas, resumen: resumenDesde(datos.lineas) });
+      }
+    } catch (e) {
+      console.warn('No se pudo verificar la cámara ' + cid, e);
+    }
+  }
+  Lineas3D.verificando = false;
+}
+
+function resumenDesde(lineas) {
+  const r = { total: 0, verificadas: 0, sin_verificar: 0, pendientes: 0, deriva: 0 };
+  (lineas || []).forEach((l) => {
+    r.total++;
+    const e = l.pl3_estado;
+    if (e === 'verificada') r.verificadas++;
+    else if (e === 'sin_verificar') r.sin_verificar++;
+    else if (e === 'deriva') r.deriva++;
+    else r.pendientes++;
+  });
+  return r;
+}
+
+/** Al hacer clic en una etiqueta de línea, entra en edición cenital. */
+UI.corregirLinea = function (id) {
+  if (!visor || !visor.editarLinea(id)) return;
+  const acc = document.getElementById('plano3dLineasAcciones');
+  if (acc) acc.classList.remove('hidden');
+};
+
+UI.guardarEdicion = async function () {
+  if (!visor) return;
+  const coords = visor.lineaEnEdicion();
+  if (!coords) return;
+  const r = await fetch(LINEAS_AJAX + '?a=guardar', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(coords),
+  });
+  const d = await r.json();
+  if (d && d.ok) {
+    visor.finalizarEdicion();
+    const acc = document.getElementById('plano3dLineasAcciones');
+    if (acc) acc.classList.add('hidden');
+    aplicarDatosLineas(await cargarLineas3D('listar'));
+  } else {
+    alert('No se pudo guardar: ' + ((d && d.error) || 'error'));
+  }
+};
+
+UI.cancelarEdicion = function () {
+  if (visor) visor.finalizarEdicion();
+  const acc = document.getElementById('plano3dLineasAcciones');
+  if (acc) acc.classList.add('hidden');
+};
+
 
 UI.abrirPanel = function () {
   if (VISTA_INICIAL === '3d' || maqueta) mostrarVista('3d');

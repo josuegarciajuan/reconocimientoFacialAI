@@ -122,3 +122,55 @@ Cámaras (número del croquis → id de BD): 1 Archivo→20, 2 Escaleras→22, 3
 
 La numeración se resuelve por nombre en `plano3d_nums_por_nombre()`; se puede cambiar
 por cámara en el JSON (`num`) sin tocar código.
+
+## Líneas de vigilancia en el 3D (2026-12-09)
+
+Botón **📏 Ver líneas** en la barra del visor: al pulsarlo se dibujan las líneas
+de vigilancia de las cámaras sobre la maqueta (trazo en el suelo + cortina
+vertical translúcida) y comienza una verificación en directo. Volver a pulsarlo
+solo oculta la capa; no borra nada.
+
+### Cómo se coloca cada línea (híbrido y explicable)
+
+1. **Ancla del plano 2D** (máxima fiabilidad): si la línea está vinculada a
+   `lineas_plano`, su dibujo en el croquis se transforma a metros. La afinidad
+   px→metros se ajusta con las posiciones conocidas de las cámaras
+   (`plano_px` ↔ `x/z` de la maqueta), así que no depende de un origen perfecto.
+   Estado `sin_verificar`, confianza ~0,85, origen `plano2d`.
+2. **Proyección por cámara** (sin vínculo): cada extremo se proyecta como rayo
+   (posición, altura, rumbo, FOV horizontal/vertical e inclinación estimada) y se
+   corta con el suelo de su planta. Confianza menor → estado `pendiente`.
+
+El cálculo vive en `motor/core/plano3d_geometry.py` (puro, testeable).
+
+### Verificación en directo
+
+Una línea virtual no existe en la imagen: es un trazo dibujado. Por eso la
+verificación **no busca la línea**, comprueba que el encuadre de la cámara no se
+ha movido respecto al fotograma de referencia (ORB + homografía, con degradado a
+miniatura si no hay OpenCV). Vive en `motor/core/plano3d_frame_verify.py`.
+
+- Encuadre estable → `verificada` (verde).
+- Sin referencia o sin señal → `sin_verificar` (ámbar), se conserva la posición.
+- Deriva del encuadre → `deriva` (naranja), se ofrece recalibrar.
+
+### Corrección cenital
+
+Las líneas en `pendiente`/`deriva` aparecen como botones «✎ …» bajo el visor.
+Al pulsarlos, el visor pasa a vista cenital y muestra dos tiradores en el suelo;
+arrástralos y pulsa **Guardar posición**. Se guarda como `verificada` (origen
+`manual`, confianza 1).
+
+### Datos (migración `sql/2026-12-09-plano3d-lineas.sql`)
+
+- `plano3d_camara_calib`: inclinación, FOV h/v, roll y pose de la cámara.
+  Independiente de `camaras.calib` (esa es de reconocimiento facial).
+- `plano3d_lineas`: extremos 3D, cota, altura de cortina, confianza, estado y
+  origen por `linea_id` (UNIQUE).
+- `admin/pages/config/planos/lineas3d/cam<id>.ref.jpg`: fotograma de referencia
+  para la verificación (runtime, gitignored).
+
+Endpoint: `admin/pages/config/plano3d/lineas_ajax.php` (`listar`, `preparar`,
+`verificar`, `guardar`, `recalibrar`), siempre acotado al `local_id` de sesión.
+Tests: `tests/plano3d_lineas_contrato_test.php`,
+`motor/tests/test_plano3d_geometry.py`, `motor/tests/test_plano3d_frame_verify.py`.
