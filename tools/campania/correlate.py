@@ -345,6 +345,7 @@ def evaluate(cfg: CampaniaConfig) -> dict:
                          if agg["pases_exigibles"] else None)
         informe["cameras"][cam] = {
             "recall": agg,
+            "segmentos": dict(cam_data.get("segmentos") or {}),
             "pases": pases,
             "cruces": cross,
         }
@@ -362,7 +363,11 @@ def evaluate(cfg: CampaniaConfig) -> dict:
                                  for c in informe["cameras"].values())
     informe["total"] = tot
     informe["gates"] = {
+        # Un recall del 100 % solo es válido si TODO el alcance comprometido es
+        # evaluable: con NO_EVALUABLE o PENDIENTE no se puede afirmar que no se
+        # haya perdido ningún pase (nunca se convierte falta de evidencia en éxito).
         "recall_100": (tot["fail"] == 0 and tot["pendiente"] == 0
+                       and tot["no_evaluable"] == 0
                        and tot["pases_exigibles"] > 0),
         "sin_cruces_perdidos": tot["cruces_perdidos"] == 0,
         "sin_cruces_espurios": tot["cruces_espurios"] == 0,

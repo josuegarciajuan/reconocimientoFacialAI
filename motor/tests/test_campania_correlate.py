@@ -131,3 +131,44 @@ def test_pase_reciente_es_pendiente_no_fail():
     assert res["pases"][0]["status"] == "PENDIENTE"
     res2 = correlate_pases(cam, [], cfg, estancias=[], eval_cutoff=2000.0)
     assert res2["pases"][0]["status"] == "FAIL"
+
+
+def _write_report_inputs(root, pases_doc, db):
+    import json
+    import os
+    data = os.path.join(root, "motor", "campania")
+    os.makedirs(data, exist_ok=True)
+    with open(os.path.join(data, "pases.json"), "w", encoding="utf-8") as fh:
+        json.dump(pases_doc, fh)
+    with open(os.path.join(data, "db_snapshot.json"), "w", encoding="utf-8") as fh:
+        json.dump(db, fh)
+
+
+def test_gate_recall_no_pasa_con_no_evaluable(tmp_path):
+    """El gate del 100 % NO puede pasar si queda cualquier pase NO_EVALUABLE:
+    falta de cobertura es falta de evidencia, nunca éxito."""
+    from tools.campania.correlate import evaluate
+    root = str(tmp_path)
+    pases_doc = {"cameras": {"15": {
+        "camera_id": "15",
+        "coverage": [[0.0, 100.0]],   # solo cubre el primer pase
+        "segmentos": {"grabados": 2, "analizados": 1, "pendientes": 1, "error": 0},
+        "pases": [
+            {"ts_ini": 10.0, "ts_fin": 12.0, "usable": True, "n_frames": 4},
+            {"ts_ini": 500.0, "ts_fin": 502.0, "usable": True, "n_frames": 4},
+        ],
+    }}}
+    db = {"generated_at": 1000.0,
+          "estancias": [{"camara_id": "15", "persona_id": 1,
+                         "fecha_ini": 10.5, "fecha_fin": 11.5}],
+          "avistamientos": [], "cruces": [], "lineas": []}
+    _write_report_inputs(root, pases_doc, db)
+    cfg = CampaniaConfig(root=root, crossing_canvas=(750, 562),
+                         crossing_margin_px=10.0, match_window_s=2.5,
+                         crossing_window_s=3.0, eval_delay_s=0.0)
+    informe = evaluate(cfg)
+    cam = informe["cameras"]["15"]
+    assert cam["recall"]["pass"] == 1
+    assert cam["recall"]["no_evaluable"] == 1
+    assert informe["gates"]["recall_100"] is False
+    assert cam["segmentos"]["pendientes"] == 1

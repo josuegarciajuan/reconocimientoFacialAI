@@ -70,3 +70,32 @@ def test_dos_personas_simultaneas_no_se_unen():
             _det(1.33, 110, side=40), _det(1.33, 610, side=40)]
     pases = group_pases(dets, iou_min=0.3, max_gap_s=1.5, dist_factor=2.5)
     assert len(pases) == 2
+
+
+def test_pases_publica_cobertura_analizada_y_contadores(tmp_path):
+    """Regresión: la cobertura debe calcularse con la ruta de la caché del
+    segmento, no con el dict (si no, salía VACÍA y todo quedaba NO_EVALUABLE)."""
+    import json
+    import os
+    from tools.campania.config import CampaniaConfig
+    from tools.campania.oracle import dets_cache_path, pases
+    from tools.campania.segments import build_manifest, segment_paths
+
+    root = str(tmp_path)
+    cfg = CampaniaConfig(root=root)
+    ring = os.path.join(cfg.data_dir, "ring")
+    avi, js = segment_paths(ring, "17", 1000.0)
+    os.makedirs(os.path.dirname(avi), exist_ok=True)
+    with open(avi, "wb") as fh:
+        fh.write(b"\x00" * 10)
+    with open(js, "w", encoding="utf-8") as fh:
+        json.dump(build_manifest(camera_id="17", start_ts=1000.0, end_ts=1060.0,
+                                 fps_target=3.0, width=704, height=576,
+                                 source="substream", frames=[1000.0, 1060.0]), fh)
+    with open(dets_cache_path(avi), "w", encoding="utf-8") as fh:
+        json.dump({"v": 1, "frames": 2, "analizados": 2, "detecciones": []}, fh)
+    doc = pases(cfg)
+    cam = doc["cameras"]["17"]
+    assert cam["coverage"] == [[1000.0, 1060.0]]
+    assert cam["segmentos"] == {"grabados": 1, "analizados": 1,
+                                "pendientes": 0, "error": 0}

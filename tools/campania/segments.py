@@ -133,7 +133,12 @@ def list_segments(root: str, camera_id: str | None = None) -> list[dict]:
 
 
 def segment_coverage(segments: list[dict]) -> dict[str, list[tuple[float, float]]]:
-    """Intervalos [inicio, fin] cubiertos por cámara (según manifiesto)."""
+    """Intervalos [inicio, fin] cubiertos por cámara (según manifiesto).
+
+    OJO: es cobertura de lo que EXISTE en el anillo. Para el informe de la
+    campaña se debe usar `analyzed_coverage()`: un segmento grabado pero no
+    analizado no demuestra que se hayan observado sus caras.
+    """
     cov: dict[str, list[tuple[float, float]]] = {}
     for s in segments:
         meta = read_manifest(s["json"]) or {}
@@ -145,6 +150,31 @@ def segment_coverage(segments: list[dict]) -> dict[str, list[tuple[float, float]
     for cam in cov:
         cov[cam].sort()
     return cov
+
+
+def analyzed_coverage(segments: list[dict], cache_for) -> dict[str, list[tuple[float, float]]]:
+    """Cobertura efectivamente ANALIZADA por cámara.
+
+    Solo cuenta el segmento si `cache_for(segmento)` devuelve una ruta de caché
+    existente y no vacía. Un segmento grabado pero pendiente de análisis no
+    puede declararse como cobertura: la correlación marcaría sus caras como
+    "no registradas" sin haberlas mirado. Este es el dato que debe usar el
+    informe (no `segment_coverage`).
+
+    `cache_for` es un callable para no acoplar `segments` al oráculo.
+    """
+    listos: list[dict] = []
+    for s in segments:
+        try:
+            path = cache_for(s)
+        except Exception:  # noqa: BLE001 — una caché rara degrada a no analizada
+            continue
+        try:
+            if path and os.path.isfile(path) and os.path.getsize(path) > 0:
+                listos.append(s)
+        except OSError:
+            continue
+    return segment_coverage(listos)
 
 
 def gaps_in(intervals: list[tuple[float, float]], start: float,

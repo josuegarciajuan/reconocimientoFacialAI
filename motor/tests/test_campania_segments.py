@@ -76,3 +76,29 @@ def test_dir_size(tmp_path):
     root = str(tmp_path)
     _segment(root, "15", 1000.0)
     assert dir_size_bytes(root) >= 10
+
+
+def test_analyzed_coverage_ignora_segmentos_pendientes(tmp_path):
+    """Un segmento grabado sin caché de detecciones NO es cobertura analizada.
+
+    Si se contara, el informe marcaría como "no registradas" caras que nunca
+    se miraron; el gate no puede declarar éxito por falta de evidencia.
+    """
+    from tools.campania.segments import analyzed_coverage
+    root = str(tmp_path)
+    avi1, _ = _segment(root, "15", 1000.0, frames=(1000.0, 1060.0))
+    _segment(root, "15", 2000.0, frames=(2000.0, 2060.0))
+
+    def cache_for(seg):
+        return seg["avi"][:-4] + ".dets.json"
+
+    # Solo el primero tiene caché válida.
+    with open(avi1[:-4] + ".dets.json", "w", encoding="utf-8") as fh:
+        fh.write('{"v":1,"frames":2,"detecciones":[]}')
+    cov = analyzed_coverage(list_segments(root), cache_for)
+    assert cov["15"] == [(1000.0, 1060.0)]
+
+    # Caché vacía (0 bytes) tampoco cuenta.
+    with open(avi1[:-4] + ".dets.json", "w", encoding="utf-8") as fh:
+        fh.write("")
+    assert analyzed_coverage(list_segments(root), cache_for) == {}
