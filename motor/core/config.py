@@ -482,6 +482,11 @@ class Config:
     consolidate_min_cos: float = 0.35   # parecido mutuo mínimo (spec 34; impostor p99 0,15)
     consolidate_min_margin: float = 0.05
     consolidate_interval_s: float = 60.0
+    # Spec 41: topes de la vista de comparación (galería + evidencia). Sin tope
+    # de evidencia, 80 pases de una toma fija dominan la media; sin tope de
+    # galería, una ficha histórica con 500 encodings domina el coseno.
+    consolidation_evidence_max: int = 8       # RF_CONSOLIDATION_EVIDENCE_MAX
+    consolidation_gallery_max: int = 0        # RF_CONSOLIDATION_GALLERY_MAX (0=todos)
 
     # --- continuidad espaciotemporal y evidencia de pases (spec 36, 2026-12-07) ---
     # Estudio de producción `mail` (8-9 identidades): el duplicado dominante era
@@ -507,6 +512,10 @@ class Config:
     # galerías: duplicado 3↔5 = 0,33; impostor limpio 1↔6 = 0,16. Con 0,20 el
     # enlace exige evidencia física Y parecido, nunca solo posición.
     continuity_min_cos: float = 0.20          # RF_CONTINUITY_MIN_COS
+    # Ventana de "casi simultáneo" para bloquear una fusión. Spec 41: solo se
+    # declara que dos pases son dos CUERPOS si están casi a la vez en sitios
+    # distintos (o en el mismo fotograma); un desplazamiento de 16 s NO lo es.
+    continuity_block_max_dt_s: float = 2.0    # RF_CONTINUITY_BLOCK_MAX_DT_S
     # Fusión automática por corte de pista en el barrido (sombra -> activo).
     consolidate_continuity: bool = True       # RF_CONSOLIDATE_CONTINUITY
     # Fusión por "segundo persistente": apagada hasta medirla en producción.
@@ -1056,6 +1065,12 @@ class Config:
         cfg.pending_hard_deadline_s = get_float(ruta, "RF_PENDING_HARD_DEADLINE_S", cfg.pending_hard_deadline_s)
         cfg.consolidate_min_cos = get_float(ruta, "RF_CONSOLIDATE_MIN_COS", cfg.consolidate_min_cos)
         cfg.consolidate_min_margin = get_float(ruta, "RF_CONSOLIDATE_MIN_MARGIN", cfg.consolidate_min_margin)
+        cfg.consolidation_evidence_max = get_int(
+            ruta, "RF_CONSOLIDATION_EVIDENCE_MAX",
+            cfg.consolidation_evidence_max)
+        cfg.consolidation_gallery_max = get_int(
+            ruta, "RF_CONSOLIDATION_GALLERY_MAX",
+            cfg.consolidation_gallery_max)
         cfg.consolidate_interval_s = get_float(ruta, "RF_CONSOLIDATE_INTERVAL_S", cfg.consolidate_interval_s)
         # Spec 36: continuidad espaciotemporal, evidencia de pases y fusión por
         # corte de pista / segundo persistente (todo reversible por `.env`).
@@ -1071,6 +1086,9 @@ class Config:
             ruta, "RF_CONTINUITY_MIN_IOU", cfg.continuity_min_iou)
         cfg.continuity_min_cos = get_float(
             ruta, "RF_CONTINUITY_MIN_COS", cfg.continuity_min_cos)
+        cfg.continuity_block_max_dt_s = get_float(
+            ruta, "RF_CONTINUITY_BLOCK_MAX_DT_S",
+            cfg.continuity_block_max_dt_s)
         cfg.consolidate_continuity = get_bool(
             ruta, "RF_CONSOLIDATE_CONTINUITY", cfg.consolidate_continuity)
         cfg.consolidate_runnerup = get_bool(
