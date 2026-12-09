@@ -332,8 +332,14 @@ class CameraWorker:
         shape = getattr(frame, "shape", None)
         original_size = (int(shape[1]), int(shape[0])) if shape else None
         try:
-            return self.crossing_tracker.process(
-                motion_frame, ts, original_size=original_size) or []
+            try:
+                return self.crossing_tracker.process(
+                    motion_frame, ts, original_size=original_size,
+                    original_frame=frame) or []
+            except TypeError:
+                # Trackers antiguos (tests/fakes) sin `original_frame`.
+                return self.crossing_tracker.process(
+                    motion_frame, ts, original_size=original_size) or []
         except Exception as exc:  # noqa: BLE001
             self.last_crossing_error = str(exc)[:200]
             return []

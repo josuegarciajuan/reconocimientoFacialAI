@@ -276,6 +276,60 @@ def test_canvas_frame_roundtrip():
         assert abs(cx2 - line.x2) < 1 and abs(cy2 - line.y2) < 1
 
 
+def test_evidence_uses_frame_closest_to_line_and_its_timestamp():
+    # La confirmación exige dos lecturas: a 2 fps la persona ya puede estar
+    # lejos. La evidencia debe ser el fotograma ANTERIOR, el más cercano a la
+    # línea, con su timestamp (no el de la confirmación).
+    line = Line(320, 0, 320, 480, "L1")
+    engine = CrossingEngine([line], CrossingConfig())
+    for _ in range(20):
+        engine.process(_frame(None), 0.0)
+
+    frames = {}
+
+    def paso(x, ts):
+        f = _frame(x)
+        frames[x] = f
+        return engine.process(f, ts)
+
+    paso(240, 1.0)                      # crea el track a la izquierda
+    paso(250, 1.2)                      # lado izquierdo estable (centro 270)
+    paso(300, 1.4)                      # dentro de la franja: centro 320 (0 px)
+    paso(360, 1.6)                      # primer aviso: centro 380 (60 px)
+    events = paso(420, 1.9)             # confirma (centro 440)
+
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.frame_is_prev is True
+    assert ev.frame is frames[300]
+    assert ev.timestamp == 1.4
+
+
+def test_evidence_uses_current_frame_when_it_is_closer():
+    line = Line(320, 0, 320, 480, "L1")
+    engine = CrossingEngine([line], CrossingConfig())
+    for _ in range(20):
+        engine.process(_frame(None), 0.0)
+
+    frames = {}
+
+    def paso(x, ts):
+        f = _frame(x)
+        frames[x] = f
+        return engine.process(f, ts)
+
+    paso(240, 1.0)                      # izquierda lejos (centro 260)
+    paso(250, 1.2)                      # lado izquierdo estable
+    paso(330, 1.4)                      # primer aviso: centro 350 (30 px)
+    events = paso(420, 1.9)             # confirma
+
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.frame_is_prev is False
+    assert ev.frame is frames[330]
+    assert ev.timestamp == 1.4
+
+
 def test_full_frame_flash_does_not_cross():
     # un cambio global (flash) no debe generar cruce: área > area_max se descarta
     line = Line(320, 0, 320, 480, "L1")

@@ -21,7 +21,7 @@ pasos cercanos.
 |---|---|---|
 | P1 | Falsos positivos por cambios de luz (contornos grandes sin objeto) | Filtrar por área mínima + ratio de aspecto + persistencia temporal mínima del contorno. |
 | P2 | Cruces duplicados (un mismo paso genera varios registros) | Debounce robusto por objeto: seguimiento del contorno (tracking simple IoU) en vez de solo tiempo global. |
-| P3 | Fotos del cruce guardadas con retardo (se captura segundos después) | Capturar el frame en el instante del gatillo (frame congelado del buffer). |
+| P3 | Fotos del cruce guardadas con retardo (se captura segundos después) | Guardar el fotograma más cercano a la línea entre los dos que enmarcan el cambio de lado (se elige al primer aviso y se conserva hasta confirmar el cruce). |
 | P4 | Parámetros mágicos dispersos | Config centralizada (dataclass) por cámara, calibrada con vídeos reales grabados. |
 
 ## 4. Diseño propuesto

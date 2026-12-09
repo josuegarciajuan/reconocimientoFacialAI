@@ -53,7 +53,10 @@ class CrossingEvent:
     x: float
     y: float
     timestamp: float
-    frame: np.ndarray       # frame en el instante del cruce (para la foto)
+    frame: np.ndarray       # frame más cercano al instante del cruce (para la foto)
+    # True si `frame` es el fotograma ANTERIOR a la lectura que confirmó el
+    # cambio de lado (el cruce geométrico quedó entre ambos fotogramas).
+    frame_is_prev: bool = False
 
 
 @dataclass
@@ -192,15 +195,16 @@ def iou(b1, b2) -> float:
 
 
 class _Track:
-    __slots__ = ("tid", "bbox", "centroid", "prev_canvas", "origin_canvas",
-                 "frames", "stale", "last_ts", "stable", "last_cross",
-                 "pending_side", "pending_n")
+    __slots__ = ("tid", "bbox", "centroid", "prev_canvas", "prev_ts",
+                 "origin_canvas", "frames", "stale", "last_ts", "stable",
+                 "last_cross", "pending_side", "pending_n", "pending_frame")
 
     def __init__(self, tid, bbox, centroid, ts: float, prev_canvas=None):
         self.tid = tid
         self.bbox = bbox
         self.centroid = centroid
         self.prev_canvas = prev_canvas
+        self.prev_ts = ts
         self.origin_canvas = prev_canvas
         self.frames = 1
         self.stale = 0
@@ -209,6 +213,10 @@ class _Track:
         self.last_cross: dict[str, float] = {}
         self.pending_side: dict[str, int] = {}   # lado candidato por línea
         self.pending_n: dict[str, int] = {}      # lecturas seguidas del candidato
+        # Mejor fotograma visto al iniciar el cambio de lado, por línea:
+        # (imagen, es_anterior). Es el que se guarda como evidencia si el
+        # cruce se confirma, para que la persona salga sobre la línea.
+        self.pending_frame: dict[str, tuple] = {}
 
 
 class PersonDetector:
@@ -298,6 +306,9 @@ class CrossingEngine:
         # Cruces recientes por línea para el dedup espacial+temporal.
         self._recent: dict[str, list[tuple[float, float, float]]] = {}
         self.rejected_static = 0
+        # Fotograma anterior (referencia, sin copia): permite elegir la imagen
+        # más cercana a la línea cuando el cambio de lado se confirma después.
+        self._prev_frame = None
 
     # -- detección de objetos ------------------------------------------
 
@@ -366,7 +377,8 @@ class CrossingEngine:
 
     def _eval_line(self, track: _Track, line: Line, frame, ts: float,
                    punto: tuple[float, float],
-                   events: list[CrossingEvent]) -> None:
+                   events: list[CrossingEvent],
+                   prev_frame=None) -> None:
         lid = line.line_id
         dist = signed_distance(line, punto)
         if dist >= self.cfg.hysteresis:
@@ -377,6 +389,7 @@ class CrossingEngine:
             # Dentro de la franja: el candidato pendiente se descarta.
             track.pending_side.pop(lid, None)
             track.pending_n.pop(lid, None)
+            track.pending_frame.pop(lid, None)
             return
 
         prev = track.stable.get(lid, 0)
@@ -386,6 +399,7 @@ class CrossingEngine:
         if side == prev:
             track.pending_side.pop(lid, None)
             track.pending_n.pop(lid, None)
+            track.pending_frame.pop(lid, None)
             return
 
         # Cambio de lado: exigir `stable_confirm` lecturas seguidas para que un
@@ -393,6 +407,18 @@ class CrossingEngine:
         n = track.pending_n.get(lid, 0) + 1
         track.pending_side[lid] = side
         track.pending_n[lid] = n
+        if n == 1:
+            # Primer aviso del paso: el cruce geométrico ocurrió entre el
+            # fotograma anterior y este. Se guarda como evidencia el de los dos
+            # en que el centroide está MÁS CERCA de la línea: con pocos fps el
+            # de confirmación ya puede tener a la persona lejos o fuera de plano.
+            d_cur = abs(dist)
+            d_prev = abs(signed_distance(line, track.prev_canvas)) \
+                if track.prev_canvas is not None else float("inf")
+            if prev_frame is not None and d_prev <= d_cur:
+                track.pending_frame[lid] = (prev_frame, True, track.prev_ts)
+            else:
+                track.pending_frame[lid] = (frame, False, ts)
         if n < max(1, self.cfg.stable_confirm):
             return
 
@@ -410,6 +436,7 @@ class CrossingEngine:
             track.stable[lid] = side
             track.pending_side.pop(lid, None)
             track.pending_n.pop(lid, None)
+            track.pending_frame.pop(lid, None)
 
         t = project_param(line, punto_cruce)
         length = math.hypot(line.x2 - line.x1, line.y2 - line.y1) or 1.0
@@ -451,11 +478,13 @@ class CrossingEngine:
         # Compatibilidad con el panel/legacy: dirección 1 = de distancia
         # positiva a negativa (A -> B en el sentido del trazado).
         direction = 1 if (prev > 0 > side) else 2
+        ev_frame, is_prev, ev_ts = track.pending_frame.get(lid, (frame, False, ts))
         events.append(CrossingEvent(
             line_id=lid,
             direction=direction,
             x=punto_cruce[0], y=punto_cruce[1],
-            timestamp=ts, frame=frame.copy(),
+            timestamp=ev_ts, frame=ev_frame,
+            frame_is_prev=bool(is_prev),
         ))
         self.crossings += 1
         self.by_line[lid] = self.by_line.get(lid, 0) + 1
@@ -467,6 +496,8 @@ class CrossingEngine:
     def process(self, frame: np.ndarray, ts: float) -> list[CrossingEvent]:
         """Procesa un frame y devuelve los cruces de TODAS las líneas."""
         self.frames += 1
+        prev_frame = self._prev_frame
+        self._prev_frame = frame
         cands = self._candidates(frame)
 
         for t in self.tracks:
@@ -485,8 +516,10 @@ class CrossingEngine:
             t.last_ts = ts
             punto = (centroid[0] / sx, centroid[1] / sy)
             for line in self.lines:
-                self._eval_line(t, line, frame, ts, punto, events)
+                self._eval_line(t, line, frame, ts, punto, events,
+                                prev_frame=prev_frame)
             t.prev_canvas = punto
+            t.prev_ts = ts
 
         for i, (bb, centroid) in enumerate(cands):
             if i not in matched:
