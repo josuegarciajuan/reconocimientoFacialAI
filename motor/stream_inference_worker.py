@@ -270,6 +270,31 @@ def _default_encode(img, quality: int = 95) -> bytes:
     return buf.tobytes() if ok else b""
 
 
+def evidence_jpeg(img, cfg) -> bytes:
+    """Frame nativo de evidencia ("Foto completa", ADR-0003).
+
+    Lado mayor acotado a `evidence_max_side` y JPEG `evidence_jpeg_quality`, igual
+    que el frame de `procesa_video`. Devuelve b"" si `save_original_frame` está
+    desactivado o si no se puede codificar (la publicación de la cara sigue).
+    """
+    if not getattr(cfg, "save_original_frame", True):
+        return b""
+    try:
+        import cv2
+
+        h, w = img.shape[:2]
+        max_side = int(getattr(cfg, "evidence_max_side", 1280) or 0)
+        if max_side > 0 and max(h, w) > max_side:
+            s = max_side / float(max(h, w))
+            img = cv2.resize(img, (max(1, int(round(w * s))), max(1, int(round(h * s)))),
+                             interpolation=cv2.INTER_AREA)
+        quality = int(getattr(cfg, "evidence_jpeg_quality", 80) or 80)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        return buf.tobytes() if ok else b""
+    except Exception:  # noqa: BLE001 — la evidencia nunca rompe la publicación
+        return b""
+
+
 def _default_analyze(img, det_size, min_score):
     from motor.core.model import analyze
 
@@ -295,6 +320,25 @@ def album_filename(camera_id: str, ts: float, foto_id: str) -> str:
     return f"{camera_id}_{date}_{hora}_0_{foto_id}.jpg"
 
 
+def _write_evidence(root: str, local: str, cam: str, foto_id: str, frame: bytes) -> bool:
+    """Escribe el frame nativo en el staging que consume la ingesta PHP.
+
+    Ruta: motor/photo_evidence/<local>/<cam>/<foto_id>.jpg (contrato de
+    libs/photo_images.php). Nunca lanza: si falla, la foto se publica igual y
+    la ingesta lo traza como "frame original no publicado".
+    """
+    try:
+        ev_dir = os.path.join(root, "motor", "photo_evidence", local, cam)
+        os.makedirs(ev_dir, exist_ok=True)
+        tmp = os.path.join(ev_dir, "." + foto_id + ".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(frame)
+        os.replace(tmp, os.path.join(ev_dir, foto_id + ".jpg"))
+        return True
+    except OSError:
+        return False
+
+
 def file_publisher(root: str):
     """Publicador que escribe la foto en el contrato de álbum del clasificador.
 
@@ -313,6 +357,11 @@ def file_publisher(root: str):
         os.makedirs(out_dir, exist_ok=True)
         foto_id = str(d.get("foto_id") or uuid.uuid4().hex[:10])
         name = album_filename(cam, float(d.get("ts") or time.time()), foto_id)
+        # Evidencia nativa ANTES que el álbum: clasificadorV2.php la mueve a
+        # admin/fotos_originales/<fotos.id>.jpg al ingerir la foto (nombre = foto_id).
+        frame = d.get("frame") or b""
+        if frame:
+            _write_evidence(root, local, cam, foto_id, frame)
         tmp = os.path.join(out_dir, "." + name + ".tmp")
         with open(tmp, "wb") as fh:
             fh.write(crop)
@@ -1460,9 +1509,10 @@ class InferenceWorker:
             # Publicar la evidencia (un único camino para match y provisional).
             t_encode = self._prof_t0()
             crop = self.encode(self._display_crop(img, face, bbox))
+            frame_ev = evidence_jpeg(img, self.cfg)
             self._prof_t1("encode", t_encode)
             self._apply_decision(decision, {
-                "crop": crop, "event_id": candidate.event_id,
+                "crop": crop, "frame": frame_ev, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
                 "ts": ts, "bbox": bbox, "frame_idx": frame_idx,
                 "side": side, "pose": pose_label, "yaw": yaw, "pitch": pitch,
@@ -1603,6 +1653,7 @@ class InferenceWorker:
                 "yaw": float(ctx.get("yaw") or 0.0),
                 "pitch": float(ctx.get("pitch") or 0.0),
                 "crop": crop,
+                "frame": ctx.get("frame") or b"",
                 "bbox": [float(v) for v in (ctx.get("bbox") or [])],
                 "ts": ctx.get("ts"),
                 "foto_id": foto_id,
