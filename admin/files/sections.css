@@ -1512,6 +1512,31 @@ img.rf-local-logo {
   color: #f3d38a;
 }
 
+/* Asociación cruce ↔ persona */
+.rf-badge--auto {
+  background: rgba(59, 130, 246, 0.16);
+  border: 1px solid rgba(59, 130, 246, 0.5);
+  color: #93c5fd;
+}
+
+.rf-badge--manual {
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.5);
+  color: #6ee7b7;
+}
+
+.rf-badge--warn {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+}
+
+.rf-badge--muted {
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.4);
+  color: #cbd5e1;
+}
+
 @media (max-width: 720px) {
   table.rf-cards-mobile thead {
     display: none;

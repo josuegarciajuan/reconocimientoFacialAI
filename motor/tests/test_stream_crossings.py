@@ -151,10 +151,33 @@ def test_persist_saves_photo_and_registers_crossing(tmp_path, monkeypatch):
     fotos = list((tmp_path / "motor/fotos_lineas/L7").glob("*.jpg"))
     assert len(fotos) == 1
     cmd = llamadas[0]
-    assert "guarda_cruce" in cmd
+    # Contrato enriquecido con la pista/caja corporal (asociación cruce↔persona).
+    assert "guarda_cruce_v2" in cmd
     assert "L7" in cmd and "1" in cmd
     assert "42" in cmd and "55" in cmd
     assert fotos[0].stem in cmd          # el uid de la foto es el identificador
+
+
+def test_persist_usa_uid_del_evento_y_metadatos_corporales(tmp_path, monkeypatch):
+    llamadas = []
+
+    class Proc:
+        returncode = 0
+        stdout = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: llamadas.append(cmd) or Proc())
+    line = Line(10, 0, 10, 100, "L7")
+    sc = StreamCrossing(
+        "17", line, 1, 42.0, 55.0, 1700000000.0,
+        uid="UIDX", body_track_key="17:abc:3",
+        body_bbox_norm=(0.1, 0.2, 0.4, 0.9), frame_idx=7,
+    )
+    frame = np.full((20, 20, 3), 255, dtype=np.uint8)
+    assert persist_crossing(str(tmp_path), sc, frame) is True
+    cmd = llamadas[0]
+    assert "UIDX" in cmd
+    assert "17:abc:3" in cmd
+    assert "7" in cmd
 
 
 def test_writer_persists_asynchronously_and_drains(tmp_path):

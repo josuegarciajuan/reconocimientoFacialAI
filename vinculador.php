@@ -5,7 +5,10 @@
  * Consume libs/vinculos.php y escribe en:
  *   - estancias.video_id
  *   - cruces_lineas.video_id
- *   - cruces_lineas.persona_id
+ *
+ * La PERSONA del cruce ya NO se atribuye por proximidad temporal: la decide el
+ * motor conservador `libs/cruces_personas.php` (pista corporal + espacio-tiempo)
+ * y se reconcilia aquí cada pasada.
  *
  * Ciclo (cada CONFIG_VINCULADOR_LOOP segundos, def. 60):
  *   - 1ª vez por local => backfill completo (videos, estancias y cruces históricos).
@@ -20,6 +23,7 @@
 require_once("config/rutas.php");
 require_once("libs/db.php");
 require_once("libs/vinculos.php");
+require_once("libs/cruces_personas.php");
 require_once("libs/alarmas.php");
 
 $loop = max(1, (int)CONFIG_VINCULADOR_LOOP);
@@ -46,6 +50,14 @@ while (true) {
         }
 
         vincular_incremental_local($local_id, $margen);
+
+        // Asociación cruce ↔ persona (pista corporal + espacio-tiempo). Revisa
+        // pendientes, no identificados, ambiguos y vínculos heredados sin
+        // verificar. Las decisiones manuales quedan bloqueadas y no se tocan.
+        $n_asoc = cruces_reconciliar_pendientes($local_id);
+        if ($n_asoc > 0) {
+            printf("[cruces] local %d: %d cruce(s) actualizado(s) de asociación\n", $local_id, $n_asoc);
+        }
 
         // Alarmas (La Almenara): asociar el vídeo de movimiento a cada alarma
         // (misma cámara + solape temporal con margen). Idempotente.

@@ -76,7 +76,91 @@ if ($table === 'fichajes') {
 }
 
 if ($table === 'lineas') {
-    $where=['c.local_id=?','cl.fecha>=?','cl.fecha<=?'];$params=[$local,rango_a_sql(trim((string)($_GET['desde']??'')),date('Y-m-d 00:00:00')),rango_a_sql(trim((string)($_GET['hasta']??'')),date('Y-m-d 23:59:59'))];foreach([['camara','c.id'],['linea','cl.linea_id'],['trayectoria','cl.direccion'],['persona_id','cl.persona_id']] as $f){if(!empty($_GET[$f[0]])&&$_GET[$f[0]]!=='-'){$where[]=$f[1].'=?';$params[]=(int)$_GET[$f[0]];}}$w=implode(' AND ',$where);$base='cruces_lineas cl LEFT JOIN lineas l ON l.id=cl.linea_id LEFT JOIN camaras c ON c.id=l.camara_id LEFT JOIN personas p ON p.id=cl.persona_id';$total=(int)(DB::selectOne('SELECT COUNT(*) n FROM '.$base.' WHERE c.local_id=?',[$local])['n']??0);$filtered=(int)(DB::selectOne('SELECT COUNT(*) n FROM '.$base.' WHERE '.$w,$params)['n']??0);$rows=DB::select('SELECT cl.*,l.nombre linea_nombre,c.id camara_id,c.descripcion camara,p.nombre persona_nombre,p.cod_interno FROM '.$base.' WHERE '.$w.' ORDER BY cl.created DESC LIMIT '.$limit.' OFFSET '.$offset,$params);$data=[];foreach($rows as $r){$fu='../motor/fotos_lineas/'.(int)$r['linea_id'].'/'.(string)$r['identificador'].'.jpg';$fu_js=htmlspecialchars((string)json_encode($fu,JSON_UNESCAPED_SLASHES),ENT_QUOTES,'UTF-8');$foto=$fu!==''?'<img alt="Foto del cruce" onclick="verFoto('.$fu_js.',\'Cruce\')" onerror="this.style.display=\'none\'" class="img-thumb cursor-pointer" src="'.$esc($fu).'">':'—';$data[]=[ $esc($r['fecha']),camara_link((int)$r['camara_id'],$r['camara']),$esc($r['linea_nombre']),((int)$r['direccion']===1?'← ':'→ ').((int)$r['direccion']===1?'Derecha a Izquierda':'Izquierda a Derecha'),$r['persona_id']?persona_link((int)$r['persona_id'],persona_label($r['persona_nombre'],$r['cod_interno'])):'—',$r['video_id']?'<a class="text-theme-1 font-medium hover:underline" href="../video.php?id='.(int)$r['video_id'].'" target="_blank">▶ Ver</a>':'—',$foto];}dt_json($request,$total,$filtered,$data);
+    // Persona efectiva: manual bloqueada manda; si no, la identidad actual del
+    // avistamiento (si está asociado) y, si no, la caché de `persona_id`.
+    $pexpr = 'CASE WHEN cl.asociacion_bloqueada = 1 THEN cl.persona_id ELSE COALESCE(av.persona_id, cl.persona_id) END';
+    $where = ['c.local_id=?', 'cl.fecha>=?', 'cl.fecha<=?'];
+    $params = [$local,
+        rango_a_sql(trim((string)($_GET['desde'] ?? '')), date('Y-m-d 00:00:00')),
+        rango_a_sql(trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 23:59:59'))];
+    foreach ([['camara', 'c.id'], ['linea', 'cl.linea_id'], ['trayectoria', 'cl.direccion']] as $f) {
+        if (!empty($_GET[$f[0]]) && $_GET[$f[0]] !== '-') { $where[] = $f[1] . '=?'; $params[] = (int)$_GET[$f[0]]; }
+    }
+    if (!empty($_GET['persona_id']) && $_GET['persona_id'] !== '-') {
+        $where[] = '(' . $pexpr . ') = ?'; $params[] = (int)$_GET['persona_id'];
+    }
+    if (!empty($_GET['estado']) && $_GET['estado'] !== '-') {
+        $estado_f = (string)$_GET['estado'];
+        if ($estado_f === 'identificadas') {
+            $where[] = "cl.estado_asociacion IN ('identificado_auto','identificado_manual')";
+        } elseif ($estado_f === 'sin_identificar') {
+            $where[] = "cl.estado_asociacion IN ('no_identificado','no_identificado_manual','ambiguo','pendiente','legacy_sin_verificar')";
+        } elseif (in_array($estado_f, ['pendiente','identificado_auto','no_identificado','ambiguo','identificado_manual','no_identificado_manual','legacy_sin_verificar'], true)) {
+            $where[] = 'cl.estado_asociacion = ?'; $params[] = $estado_f;
+        }
+    }
+    $w = implode(' AND ', $where);
+    // Personas del local para la corrección manual inline de cada cruce.
+    $personas_local = DB::select(
+        "SELECT id, cod_interno, nombre FROM personas
+          WHERE local_id = ? AND (estado IS NULL OR estado <> 'fusionada')
+          ORDER BY nombre ASC, cod_interno ASC",
+        [$local]
+    );
+    $opts_personas = '<option value="">Automático</option><option value="0">No identificada</option>';
+    foreach ($personas_local as $p) {
+        $pl = (string)$p["nombre"] !== "" ? (string)$p["nombre"] : (string)$p["cod_interno"];
+        $opts_personas .= '<option value="' . (int)$p["id"] . '">' . $esc($pl) . '</option>';
+    }
+    $base = 'cruces_lineas cl'
+        . ' LEFT JOIN lineas l ON l.id=cl.linea_id'
+        . ' LEFT JOIN camaras c ON c.id=l.camara_id'
+        . ' LEFT JOIN avistamientos av ON av.id=cl.avistamiento_id'
+        . ' LEFT JOIN personas p ON p.id=' . $pexpr;
+    $total = (int)(DB::selectOne('SELECT COUNT(*) n FROM ' . $base . ' WHERE c.local_id=?', [$local])['n'] ?? 0);
+    $filtered = (int)(DB::selectOne('SELECT COUNT(*) n FROM ' . $base . ' WHERE ' . $w, $params)['n'] ?? 0);
+    $rows = DB::select('SELECT cl.*,l.nombre linea_nombre,c.id camara_id,c.descripcion camara,'
+        . 'p.nombre persona_nombre,p.cod_interno,p.estado AS persona_estado,'
+        . $pexpr . ' AS persona_efectiva FROM ' . $base . ' WHERE ' . $w
+        . ' ORDER BY cl.created DESC LIMIT ' . $limit . ' OFFSET ' . $offset, $params);
+    $data = [];
+    foreach ($rows as $r) {
+        $fu = '../motor/fotos_lineas/' . (int)$r['linea_id'] . '/' . (string)$r['identificador'] . '.jpg';
+        $fu_js = htmlspecialchars((string)json_encode($fu, JSON_UNESCAPED_SLASHES), ENT_QUOTES, 'UTF-8');
+        $foto = $fu !== '' ? '<img alt="Foto del cruce" onclick="verFoto(' . $fu_js . ',\'Cruce\')" onerror="this.style.display=\'none\'" class="img-thumb cursor-pointer" src="' . $esc($fu) . '">' : '—';
+        $estado = (string)($r['estado_asociacion'] ?? 'pendiente');
+        $pid = (int)($r['persona_efectiva'] ?? 0);
+        $nombre = (string)($r['persona_nombre'] ?? '') !== '' ? (string)$r['persona_nombre'] : (string)($r['cod_interno'] ?? '');
+        $badge = static function (string $texto, string $clase): string {
+            return '<span class="rf-badge ' . $clase . ' text-xs">' . htmlspecialchars($texto, ENT_QUOTES) . '</span>';
+        };
+        if ($pid > 0 && in_array($estado, ['identificado_auto', 'legacy_sin_verificar', 'identificado_manual'], true)) {
+            $celda = persona_link($pid, persona_label($nombre, $r['cod_interno']));
+            $celda .= ' ' . ($estado === 'identificado_manual'
+                ? $badge('Manual', 'rf-badge--manual')
+                : ($estado === 'legacy_sin_verificar' ? $badge('Sin verificar', 'rf-badge--warn') : $badge('Auto', 'rf-badge--auto')));
+        } elseif ($estado === 'ambiguo') {
+            $celda = $badge('Asociación ambigua', 'rf-badge--warn');
+        } elseif ($estado === 'pendiente') {
+            $celda = $badge('Pendiente', 'rf-badge--muted');
+        } elseif ($estado === 'no_identificado_manual') {
+            $celda = $badge('No identificada (manual)', 'rf-badge--muted');
+        } else {
+            $celda = $badge('No identificada', 'rf-badge--muted');
+        }
+        $data[] = [
+            $esc($r['fecha']),
+            camara_link((int)$r['camara_id'], $r['camara']),
+            $esc($r['linea_nombre']),
+            ((int)$r['direccion'] === 1 ? '← ' : '→ ') . ((int)$r['direccion'] === 1 ? 'Derecha a Izquierda' : 'Izquierda a Derecha'),
+            $celda,
+            $r['video_id'] ? '<a class="text-theme-1 font-medium hover:underline" href="../video.php?id=' . (int)$r['video_id'] . '" target="_blank">▶ Ver</a>' : '—',
+            $foto,
+            '<select class="input border text-xs" title="Corregir la persona de este cruce" onchange="rfCruceManual(' . (int)$r['id'] . ',this.value,this)">'
+                . $opts_personas . '</select>'
+        ];
+    }
+    dt_json($request, $total, $filtered, $data);
 }
 
 if ($table === 'locales') {

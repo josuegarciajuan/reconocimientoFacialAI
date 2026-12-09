@@ -23,6 +23,7 @@ declare(strict_types=1);
  */
 
 require_once __DIR__ . "/db.php";
+require_once __DIR__ . "/cruces_personas.php";
 
 /** Límites de longitud de las columnas que reciben strings del sidecar. */
 const AVIST_MAX_CLAVE = 191;
@@ -82,6 +83,28 @@ function avist_int(mixed $valor): int
         return 0;
     }
     return max(0, (int)$valor);
+}
+
+/**
+ * Caja normalizada [x1,y1,x2,y2] (0..1) a partir de un array del sidecar.
+ * Devuelve null si no hay 4 números válidos con área positiva.
+ */
+function avist_bbox_norm(mixed $valor): ?array
+{
+    if (!is_array($valor) || count($valor) !== 4) {
+        return null;
+    }
+    $out = [];
+    foreach ($valor as $v) {
+        if (!is_numeric($v)) {
+            return null;
+        }
+        $out[] = (float)$v;
+    }
+    if (!($out[2] > $out[0] && $out[3] > $out[1])) {
+        return null;
+    }
+    return $out;
 }
 
 /**
@@ -145,6 +168,13 @@ function avist_normalizar_sidecar(array $raw): ?array
         "embedding_ref" => avist_str_null($raw["embedding_ref"] ?? null, AVIST_MAX_EMBEDDING),
         "foto_id" => avist_str_null($raw["foto_id"] ?? null, AVIST_MAX_FOTO),
         "ts" => avist_float_null($raw["ts"] ?? null),
+        // Evidencia espacial para asociar el cruce al cuerpo correcto.
+        "capture_ts" => avist_float_null($raw["capture_ts"] ?? null),
+        "frame_idx" => isset($raw["frame_idx"]) && is_numeric($raw["frame_idx"])
+            ? (int)$raw["frame_idx"] : null,
+        "body_track_key" => avist_str_null($raw["body_track_key"] ?? null, AVIST_MAX_TRACK),
+        "face_bbox" => avist_bbox_norm($raw["face_bbox"] ?? null),
+        "body_bbox" => avist_bbox_norm($raw["body_bbox"] ?? null),
     ];
 }
 
@@ -609,8 +639,32 @@ function avist_ingestar(
             avist_recalcular_portada($estancia_id);
         }
 
+        // Evidencia espacial del pase (para asociar cruces al cuerpo correcto).
+        // Best-effort: si la migración aún no está aplicada, la ingesta sigue.
+        try {
+            cruces_guardar_observacion($avist_id, $camara, $s);
+        } catch (Throwable $e) {
+            // sin observación espacial: el cruce quedará sin identificar
+        }
+
         if ($propiaTx) {
             DB::commit();
+        }
+
+        // Reconciliación puntual: esta observación puede resolver cruces
+        // recientes pendientes de la misma cámara. Nunca rompe la ingesta.
+        $epoch = null;
+        if (isset($s["capture_ts"]) && is_numeric($s["capture_ts"])) {
+            $epoch = (float)$s["capture_ts"];
+        } elseif (isset($s["ts"]) && is_numeric($s["ts"])) {
+            $epoch = (float)$s["ts"];
+        }
+        if ($epoch !== null) {
+            try {
+                cruces_reconciliar_cercanos((int)$local, $camara, $epoch);
+            } catch (Throwable $e) {
+                // la reconciliación periódica (vinculador) lo reintentará
+            }
         }
         return $avist_id;
     } catch (Throwable $e) {

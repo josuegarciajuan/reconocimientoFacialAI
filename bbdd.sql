@@ -138,14 +138,81 @@ drop table if exists cruces_lineas;
 CREATE TABLE IF NOT EXISTS cruces_lineas(
   id int(11) NOT NULL AUTO_INCREMENT,
   linea_id int(11) default 0,
+  video_id int unsigned default NULL,
+  avistamiento_id int(11) default NULL,
+  persona_id int unsigned default NULL,
+  capture_ts datetime(3) default NULL,
+  event_id varchar(191) default NULL,
+  frame_idx int(11) default NULL,
+  body_track_key varchar(191) default NULL,
+  body_x1_norm float default NULL,
+  body_y1_norm float default NULL,
+  body_x2_norm float default NULL,
+  body_y2_norm float default NULL,
+  estado_asociacion enum('pendiente','identificado_auto','no_identificado','ambiguo','identificado_manual','no_identificado_manual','legacy_sin_verificar') NOT NULL DEFAULT 'pendiente',
+  metodo_asociacion enum('body_track','espacio_temporal','manual','legacy_temporal') default NULL,
+  confianza_asociacion float default NULL,
+  motivo_asociacion varchar(255) default NULL,
+  asociacion_bloqueada tinyint(1) NOT NULL DEFAULT 0,
+  asociado_en datetime(3) default NULL,
   fecha timestamp default CURRENT_TIMESTAMP,
   direccion int(11) default 0, /*1: #de derexa de la panatalla hacia la izquierda;;;;2:#de izquierda de la panatalla hacia la derexa*/
   x_cruce int(11) default 0,
   y_cruce int(11) default 0,
   identificador varchar(255),
   created timestamp DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (id)
+  PRIMARY KEY (id),
+  KEY idx_cruces_video (video_id),
+  KEY idx_cruces_avist (avistamiento_id),
+  KEY idx_cruces_persona (persona_id),
+  KEY idx_cruces_estado_asoc (estado_asociacion),
+  KEY idx_cruces_track (body_track_key)
 );
+
+drop table if exists avistamiento_observaciones;
+CREATE TABLE IF NOT EXISTS avistamiento_observaciones(
+  id bigint NOT NULL AUTO_INCREMENT,
+  avistamiento_id int(11) NOT NULL,
+  camara_id varchar(64) NOT NULL DEFAULT '',
+  clave_obs varchar(191) DEFAULT NULL,
+  capture_ts datetime(3) DEFAULT NULL,
+  event_id varchar(191) DEFAULT NULL,
+  frame_idx int(11) DEFAULT NULL,
+  body_track_key varchar(191) DEFAULT NULL,
+  face_x1_norm float DEFAULT NULL,
+  face_y1_norm float DEFAULT NULL,
+  face_x2_norm float DEFAULT NULL,
+  face_y2_norm float DEFAULT NULL,
+  body_x1_norm float DEFAULT NULL,
+  body_y1_norm float DEFAULT NULL,
+  body_x2_norm float DEFAULT NULL,
+  body_y2_norm float DEFAULT NULL,
+  created timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_avistobs_clave (clave_obs),
+  KEY idx_avistobs_avist (avistamiento_id),
+  KEY idx_avistobs_track_ts (body_track_key, capture_ts),
+  KEY idx_avistobs_cam_ts (camara_id, capture_ts)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+drop table if exists cruce_asignaciones_historial;
+CREATE TABLE IF NOT EXISTS cruce_asignaciones_historial(
+  id bigint NOT NULL AUTO_INCREMENT,
+  cruce_id int(11) NOT NULL,
+  avistamiento_antes int(11) DEFAULT NULL,
+  avistamiento_despues int(11) DEFAULT NULL,
+  persona_antes int(11) DEFAULT NULL,
+  persona_despues int(11) DEFAULT NULL,
+  estado_antes varchar(32) DEFAULT NULL,
+  estado_despues varchar(32) DEFAULT NULL,
+  origen enum('auto','reconciliacion','manual','migracion') NOT NULL DEFAULT 'auto',
+  actor varchar(64) DEFAULT NULL,
+  motivo varchar(255) DEFAULT NULL,
+  ts timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_crucehist_cruce (cruce_id),
+  KEY idx_crucehist_personas (persona_antes, persona_despues)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---------------------------------------------------------------------------
 -- Avistamientos (spec 34, F4): un pase de una persona por una cámara.

@@ -538,6 +538,10 @@ class FrameCandidate:
     # El detector de caras lo usa para recortar a resolución nativa solo la
     # zona donde hay movimiento (spec 34, F2). Compatible con dicts antiguos.
     roi: tuple[float, float, float, float] | None = None
+    # Pistas corporales activas en este fotograma (cruce ↔ persona):
+    # tuple de dicts {track_key, bbox:[x1,y1,x2,y2], ts}. La cara que cae dentro
+    # de una única caja hereda esa pista. Fase opcional: dicts antiguos -> ().
+    body_tracks: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -554,6 +558,7 @@ class FrameCandidate:
             "keep_evidence": self.keep_evidence,
             "reasons": list(self.reasons),
             "roi": list(self.roi) if self.roi is not None else None,
+            "body_tracks": [dict(t) for t in self.body_tracks],
         }
 
     @classmethod
@@ -580,6 +585,10 @@ class FrameCandidate:
             keep_evidence=bool(d.get("keep_evidence", False)),
             reasons=tuple(str(r) for r in (d.get("reasons") or ())),
             roi=roi,
+            body_tracks=tuple(
+                dict(t) for t in (d.get("body_tracks") or ())
+                if isinstance(t, dict)
+            ),
         )
 
 
