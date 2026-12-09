@@ -44,10 +44,18 @@ switch ($_GET["a"]) {
         break;
 
     case "3": // refrescar snapshot de cámara (dofoto.py en segundo plano si está viejo)
+        /* Solo cámaras del local de la sesión: no se lanzan capturas sobre
+           cámaras ajenas. `fresh=1` fuerza una captura nueva (se usa al cargar
+           la pestaña de líneas); por defecto se respeta la ventana de frescura. */
         $cam_id = (int)($_GET["camara"] ?? 0);
-        $cam = DB::selectOne("SELECT id, url_conexion FROM camaras WHERE id = ?", [$cam_id]);
+        $local_id_snap = (int)($_SESSION["local_id"] ?? 0);
+        $fresh = (int)($_GET["fresh"] ?? 0) === 1;
+        $cam = DB::selectOne(
+            "SELECT id, url_conexion FROM camaras WHERE id = ? AND local_id = ?",
+            [$cam_id, $local_id_snap]
+        );
         if ($cam) {
-            snapshot_refrescar((int)$cam["id"], (string)$cam["url_conexion"]);
+            snapshot_refrescar((int)$cam["id"], (string)$cam["url_conexion"], $fresh ? 0 : 120);
         }
         echo "ok";
         break;
@@ -65,9 +73,14 @@ switch ($_GET["a"]) {
 
     case "4": // líneas de una cámara (para el lienzo en modo foto, sin recargar)
         $cam_id = (int)($_GET["camara"] ?? 0);
+        $local_id_lin = (int)($_SESSION["local_id"] ?? 0);
         $lineas = DB::select(
-            "SELECT id, nombre, x1, y1, x2, y2 FROM lineas WHERE camara_id = ? AND eliminada = 0 ORDER BY id ASC",
-            [$cam_id]
+            "SELECT l.id, l.nombre, l.x1, l.y1, l.x2, l.y2
+               FROM lineas l
+               JOIN camaras c ON c.id = l.camara_id
+              WHERE l.camara_id = ? AND c.local_id = ? AND l.eliminada = 0
+              ORDER BY l.id ASC",
+            [$cam_id, $local_id_lin]
         );
         echo json_encode($lineas, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
@@ -675,6 +688,95 @@ switch ($_GET["a"]) {
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
     }
+
+    case "20": // guardar todas las líneas de una cámara (JSON POST) — editor unificado
+        header("Content-Type: application/json; charset=utf-8");
+        header("Cache-Control: no-store");
+        $local_lin = (int)($_SESSION["local_id"] ?? 0);
+        $body_lin = json_decode((string)file_get_contents("php://input"), true);
+        if (!is_array($body_lin)) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "Datos inválidos."]);
+            break;
+        }
+        $cam_lin = (int)($body_lin["camara"] ?? 0);
+        $cam_ok = DB::selectOne(
+            "SELECT id FROM camaras WHERE id = ? AND local_id = ?",
+            [$cam_lin, $local_lin]
+        );
+        if (!$cam_ok) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Cámara no encontrada en este local."]);
+            break;
+        }
+        $entrantes = is_array($body_lin["lineas"] ?? null) ? $body_lin["lineas"] : [];
+        $eliminar  = is_array($body_lin["eliminar"] ?? null) ? $body_lin["eliminar"] : [];
+
+        DB::beginTransaction();
+        try {
+            foreach ($entrantes as $l) {
+                if (!is_array($l)) { continue; }
+                $id_l     = (int)($l["id"] ?? 0);
+                $nombre_l = trim((string)($l["nombre"] ?? ""));
+                if ($nombre_l === "") { $nombre_l = "Línea"; }
+                $x1_l = (int)round((float)($l["x1"] ?? 0));
+                $y1_l = (int)round((float)($l["y1"] ?? 0));
+                $x2_l = (int)round((float)($l["x2"] ?? 0));
+                $y2_l = (int)round((float)($l["y2"] ?? 0));
+
+                if ($id_l > 0) {
+                    /* Solo se actualizan líneas que ya pertenecen a esta cámara. */
+                    DB::execute(
+                        "UPDATE lineas SET nombre=?, x1=?, y1=?, x2=?, y2=? WHERE id=? AND camara_id=? AND eliminada=0",
+                        [$nombre_l, $x1_l, $y1_l, $x2_l, $y2_l, $id_l, $cam_lin]
+                    );
+                } else {
+                    $nuevo_id = DB::insert(
+                        "INSERT INTO lineas (camara_id, nombre, x1, y1, x2, y2) VALUES (?, ?, ?, ?, ?, ?)",
+                        [$cam_lin, $nombre_l, $x1_l, $y1_l, $x2_l, $y2_l]
+                    );
+                    /* Directorios que espera el motor para las evidencias de cruce. */
+                    @mkdir(RUTA_PROYECTO . "motor/fotos_lineas/" . $nuevo_id, 0777, true);
+                    @mkdir(RUTA_PROYECTO . "motor/videos_lineas/" . $local_lin . "/" . $cam_lin . "/" . $nuevo_id, 0777, true);
+                }
+            }
+            foreach ($eliminar as $id_del) {
+                $id_del = (int)$id_del;
+                if ($id_del > 0) {
+                    DB::execute(
+                        "UPDATE lineas SET eliminada=1 WHERE id=? AND camara_id=?",
+                        [$id_del, $cam_lin]
+                    );
+                }
+            }
+            DB::commit();
+        } catch (Throwable $e) {
+            DB::rollBack();
+            http_response_code(500);
+            echo json_encode(["ok" => false, "error" => "No se pudieron guardar las líneas."]);
+            break;
+        }
+
+        $filas_lin = DB::select(
+            "SELECT id, nombre, x1, y1, x2, y2 FROM lineas WHERE camara_id=? AND eliminada=0 ORDER BY id ASC",
+            [$cam_lin]
+        );
+        /* Conexión latin1 → normalizar nombres para que json_encode no falle. */
+        foreach ($filas_lin as &$fila_lin) {
+            $nom = (string)$fila_lin["nombre"];
+            if ($nom !== "" && function_exists("mb_check_encoding") && !mb_check_encoding($nom, "UTF-8")) {
+                $nom = mb_convert_encoding($nom, "UTF-8", "latin1");
+            }
+            $fila_lin["nombre"] = $nom;
+            $fila_lin["id"]   = (int)$fila_lin["id"];
+            $fila_lin["x1"]   = (int)round((float)$fila_lin["x1"]);
+            $fila_lin["y1"]   = (int)round((float)$fila_lin["y1"]);
+            $fila_lin["x2"]   = (int)round((float)$fila_lin["x2"]);
+            $fila_lin["y2"]   = (int)round((float)$fila_lin["y2"]);
+        }
+        unset($fila_lin);
+        echo json_encode(["ok" => true, "lineas" => $filas_lin], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
 
     default:
         break;
