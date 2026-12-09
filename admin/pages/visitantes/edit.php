@@ -17,6 +17,27 @@ if (!$persona) {
     echo "Persona no encontrada";
     return;
 }
+/* Una ficha absorbida por una fusión no se muestra: redirige a su canónico
+   vivo (siguiendo la cadena `fusionada_en`, con tope para no colgarse en un
+   ciclo de datos corrupto). */
+if ((string)($persona["estado"] ?? "") === "fusionada") {
+    $destino = $persona["fusionada_en"] ?? null;
+    $vistos = [$persona_id => true];
+    $guard = 0;
+    while ($destino !== null && (int)$destino > 0 && !isset($vistos[(int)$destino]) && $guard++ < 10) {
+        $vistos[(int)$destino] = true;
+        $siguiente = DB::selectOne('SELECT estado, fusionada_en FROM personas WHERE id = ?', [(int)$destino]);
+        if (!$siguiente) { break; }
+        if ((string)($siguiente["estado"] ?? "") !== "fusionada") {
+            header("Location: ?page=visitantes&mode=editar&id=" . (int)$destino);
+            exit;
+        }
+        $destino = $siguiente["fusionada_en"] ?? null;
+    }
+    // Canónico no resoluble (cadena rota o ciclo): no se pinta una ficha muerta.
+    echo "Persona fusionada; su ficha canónica no está disponible.";
+    return;
+}
 /* Aislamiento por local: una persona solo es visible en su local. Las
    personas antiguas sin local_id se dejan pasar, pero todas sus consultas
    quedan además acotadas a las cámaras de la sesión. */

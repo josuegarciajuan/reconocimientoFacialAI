@@ -392,6 +392,40 @@ def _identity_codes(store: FaceStore, ruta: str | None = None,
     return codes
 
 
+def _person_estados(ruta: str | None) -> dict[str, str]:
+    """Estado de BD por `cod_interno` (`tentativa`/`confirmada`/`fusionada`).
+
+    Best-effort: si la BD no responde devuelve un dict vacío y el llamador no
+    filtra nada (comportamiento previo). Se usa para NO volver a fusionar una
+    identidad ya absorbida en la misma pasada: ese reingreso es lo que produce
+    los ciclos A->B->A que dejan dos fichas marcadas como `fusionada` entre sí.
+    """
+    try:
+        from motor.core.backup import _mysql  # noqa: E402
+        filas = _mysql(ruta or ".", "SELECT cod_interno, estado FROM personas")
+    except Exception:  # noqa: BLE001 — sin estado no se rompe la pasada
+        return {}
+    estado: dict[str, str] = {}
+    for fila in filas:
+        partes = fila.split("\t")
+        if len(partes) >= 2 and partes[0]:
+            estado[partes[0]] = partes[1]
+    return estado
+
+
+def _solo_vivas(members, estados: dict[str, str], absorbed: set[str]
+                ) -> list[str]:
+    """Miembros fusionables: ni absorbidos en esta pasada ni `fusionada` en BD."""
+    out: list[str] = []
+    for cod in members:
+        if cod in absorbed:
+            continue
+        if estados and estados.get(cod) == "fusionada":
+            continue
+        out.append(cod)
+    return out
+
+
 def _evidence_passes(ruta: str | None, local_id: str | None, cod: str) -> int:
     """Nº de pases registrados para la ficha en el ledger de identidad."""
     return len(_evidence_rows(ruta, local_id, cod))
@@ -811,11 +845,13 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     # Prioridad: continuidad/runner-up por delante del grupo genérico.
     priority = {"merge_continuity": 0, "merge_runnerup": 1, "merge_group": 2}
     jobs.sort(key=lambda j: priority.get(j[1], 9))
+    estados = _person_estados(ruta)
+    absorbed: set[str] = set()
     seen: set[frozenset] = set()
     ops = 0
     for group, op in jobs:
-        members = [c for c in group
-                   if c in known_codes]
+        members = _solo_vivas([c for c in group if c in known_codes],
+                              estados, absorbed)
         if len(members) < 2:
             continue
         key = frozenset(members)
@@ -828,6 +864,8 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         for other in members:
             if other == canon:
                 continue
+            if other in absorbed:
+                continue
             if frozenset((canon, other)) in blocked:
                 log(f"[consolidar] {op}: {other} co-ocurre con {canon} "
                     f"(personas distintas), no se fusiona")
@@ -839,6 +877,9 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             if _merge_pair(ruta, local_id, store, other, canon, log=log,
                            op=op):
                 ops += 1
+                absorbed.add(other)
+                if estados:
+                    estados[other] = "fusionada"
     return ops
 
 
@@ -901,8 +942,15 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     # el total no cambia y la ficha no se reevaluaba (spec 41).
     evidence_n = f"{len(rows)}+{_evidence_signature(ruta, local_id)}"
     done = 0
+    estados = _person_estados(ruta)
+    absorbed: set[str] = set()
     for e in entries:
         cod = e["cod"]
+        # Una identidad ya absorbida (en esta pasada o antes, según BD) no debe
+        # volver a fusionarse: es la fuente del ciclo A->B->A que deja dos
+        # fichas marcadas como `fusionada` la una en la otra.
+        if cod in absorbed or (estados and estados.get(cod) == "fusionada"):
+            continue
         age = now - float(e.get("ts", now))
         attempts = int(e.get("attempts", 0))
         poses = _distinct_poses(store, cod, ruta, local_id)
@@ -985,12 +1033,18 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             canon = canonical_member(store, [cod, cand]) or cand
             if canon != cod:
                 dst = canon
+        # Nunca fusionar HACIA una identidad ya absorbida en esta pasada.
+        if dst == cod or dst in absorbed or (estados and estados.get(dst) == "fusionada"):
+            continue
         from motor.core.backup import new_backup_dir  # noqa: E402
         out_dir = new_backup_dir(ruta, "consolidar")
         store.save_snapshot_bytes(os.path.join(out_dir, "face_enc_v2.bak"))
         merged = store.merge_undoable(dst, cod)
         _merge_folders(ruta, local_id, cod, dst)
         _merge_bd(ruta, cod, dst)
+        absorbed.add(cod)
+        if estados:
+            estados[cod] = "fusionada"
         with open(os.path.join(out_dir, "journal.jsonl"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps({
                 "ts": time.time(), "op": "merge_nacido",
