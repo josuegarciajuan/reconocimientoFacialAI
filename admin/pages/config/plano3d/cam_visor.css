@@ -1,0 +1,364 @@
+/*
+ * cam_visor.css — visor de cámara en directo del plano 3D (2026-12-09).
+ * Acompaña a cam_visor.js. Producto oscuro del panel (La Forja): usa los
+ * tokens --mordor-* con valores de respaldo para que funcione aunque el
+ * visor se monte en un contexto sin custom.css.
+ */
+
+.p3d-visor {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(0.5rem, 2.4vw, 1.5rem);
+}
+
+.p3d-visor.is-open {
+  display: flex;
+}
+
+.p3d-visor__fondo {
+  position: absolute;
+  inset: 0;
+  background: rgba(7, 6, 9, 0.84);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+}
+
+.p3d-visor__caja {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(1180px, 100%);
+  max-height: min(92dvh, 900px);
+  overflow: hidden;
+  background: var(--mordor-carbon, #16121a);
+  color: var(--mordor-ceniza, #d8d0c4);
+  border: 1px solid rgba(201, 162, 39, 0.3);
+  border-radius: 14px;
+  box-shadow:
+    0 30px 90px -30px rgba(0, 0, 0, 0.92),
+    0 0 0 1px rgba(0, 0, 0, 0.5) inset;
+  animation: p3dVisorEntra 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* ---------------- Cabecera ---------------- */
+
+.p3d-visor__cab {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.7rem 0.9rem;
+  border-bottom: 1px solid rgba(201, 162, 39, 0.18);
+  background: linear-gradient(180deg, rgba(255, 90, 31, 0.06), transparent);
+}
+
+.p3d-visor__live {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: none;
+  padding: 0.3rem 0.55rem;
+  font-size: 0.66rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--mordor-brasa, #ff5a1f);
+  background: rgba(255, 90, 31, 0.12);
+  border: 1px solid rgba(255, 90, 31, 0.32);
+  border-radius: 999px;
+}
+
+.p3d-visor__dot {
+  width: 0.48rem;
+  height: 0.48rem;
+  border-radius: 50%;
+  background: var(--mordor-brasa, #ff5a1f);
+  animation: p3dVisorPulso 1.9s ease-out infinite;
+}
+
+.p3d-visor__live.is-apagado {
+  color: var(--mordor-humo, #8a8078);
+  background: rgba(138, 128, 120, 0.1);
+  border-color: rgba(138, 128, 120, 0.35);
+}
+
+.p3d-visor__live.is-apagado .p3d-visor__dot {
+  background: var(--mordor-humo, #8a8078);
+  animation: none;
+}
+
+.p3d-visor__titulo {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--mordor-ceniza, #d8d0c4);
+}
+
+.p3d-visor__cerrar {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 44px;
+  margin-left: auto;
+  padding: 0.5rem 0.95rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #f5ecda;
+  background: rgba(201, 162, 39, 0.1);
+  border: 1px solid rgba(201, 162, 39, 0.45);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+}
+
+.p3d-visor__cerrar:hover {
+  background: rgba(201, 162, 39, 0.22);
+  border-color: rgba(201, 162, 39, 0.8);
+}
+
+.p3d-visor__cerrar:active {
+  transform: scale(0.97);
+}
+
+.p3d-visor__cerrar:focus-visible {
+  outline: 2px solid #e0b53d;
+  outline-offset: 2px;
+}
+
+.p3d-visor__cerrar-x {
+  font-size: 0.8rem;
+  opacity: 0.75;
+}
+
+/* ---------------- Cuerpo ---------------- */
+
+.p3d-visor__cuerpo {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 16 / 9;
+  max-height: calc(92dvh - 104px);
+  overflow: hidden;
+  background: #060508;
+}
+
+.p3d-visor__img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.p3d-visor__img.is-visible {
+  opacity: 1;
+}
+
+.p3d-visor__cargando {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.9rem;
+  font-size: 0.9rem;
+  letter-spacing: 0.02em;
+  color: var(--mordor-humo, #8a8078);
+}
+
+.p3d-visor__cargando[hidden] {
+  display: none;
+}
+
+.p3d-visor__barra {
+  width: min(220px, 60%);
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(216, 208, 196, 0.14);
+}
+
+.p3d-visor__barra::after {
+  content: "";
+  display: block;
+  width: 40%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--mordor-oro, #c9a227), transparent);
+  animation: p3dVisorCarga 1.15s linear infinite;
+}
+
+.p3d-visor__error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.9rem;
+  padding: 2rem 1.25rem;
+  text-align: center;
+}
+
+.p3d-visor__error[hidden] {
+  display: none;
+}
+
+.p3d-visor__error-txt {
+  max-width: 52ch;
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--mordor-ceniza, #d8d0c4);
+}
+
+.p3d-visor__accion {
+  min-height: 40px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #f5ecda;
+  background: rgba(201, 162, 39, 0.12);
+  border: 1px solid rgba(201, 162, 39, 0.5);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.p3d-visor__accion:hover {
+  background: rgba(201, 162, 39, 0.24);
+  border-color: rgba(201, 162, 39, 0.85);
+}
+
+.p3d-visor__accion:focus-visible {
+  outline: 2px solid #e0b53d;
+  outline-offset: 2px;
+}
+
+/* ---------------- Pie ---------------- */
+
+.p3d-visor__pie {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.72rem;
+  color: var(--mordor-humo, #8a8078);
+  border-top: 1px solid rgba(201, 162, 39, 0.14);
+}
+
+.p3d-visor__nota {
+  margin-left: auto;
+  color: #e8c96a;
+}
+
+/* ---------------- Responsive ---------------- */
+
+@media (max-width: 640px) {
+  .p3d-visor {
+    padding: 0;
+  }
+
+  .p3d-visor__caja {
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .p3d-visor__cuerpo {
+    aspect-ratio: auto;
+    max-height: none;
+  }
+
+  .p3d-visor__cab {
+    padding: 0.6rem 0.7rem;
+  }
+
+  .p3d-visor__live {
+    letter-spacing: 0.08em;
+  }
+
+  .p3d-visor__titulo {
+    font-size: 0.92rem;
+  }
+}
+
+/* ---------------- Movimiento reducido ---------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .p3d-visor__caja {
+    animation: none;
+  }
+
+  .p3d-visor__dot {
+    animation: none;
+    box-shadow: 0 0 0 3px rgba(255, 90, 31, 0.22);
+  }
+
+  .p3d-visor__barra::after {
+    animation-duration: 2.4s;
+  }
+
+  .p3d-visor__img,
+  .p3d-visor__cerrar,
+  .p3d-visor__accion {
+    transition: none;
+  }
+}
+
+/* ---------------- Bloqueo de scroll de la página ---------------- */
+
+html.p3d-visor-abierto,
+html.p3d-visor-abierto body {
+  overflow: hidden;
+}
+
+/* ---------------- Animaciones ---------------- */
+
+@keyframes p3dVisorEntra {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes p3dVisorPulso {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 90, 31, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(255, 90, 31, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 90, 31, 0);
+  }
+}
+
+@keyframes p3dVisorCarga {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(260%);
+  }
+}

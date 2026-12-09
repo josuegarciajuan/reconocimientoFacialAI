@@ -279,6 +279,8 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
     </div>
 </div>
 
+<link rel="stylesheet" href="./pages/config/plano3d/cam_visor.css">
+
 <script type="importmap">
 {
   "imports": {
@@ -289,6 +291,7 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
 </script>
 <script type="module">
 import { crearVisor, aplicarTexturaPlano } from './pages/config/plano3d/viewer.js';
+import { montarVisorCamara } from './pages/config/plano3d/cam_visor.js';
 
 const AJAX = 'pages/config/acciones_ajax.php';
 const PLANO_URL = <?= json_encode($plano_activo_rel ?: ""); ?>;
@@ -337,36 +340,37 @@ function pintarCam(pos) {
   cont.classList.remove('hidden');
 }
 
-/* Clic en una cámara del plano 3D: stream EN DIRECTO en el modal de cámara
-   compartido (rfCamModal de ui-common.js: MJPEG con respaldo a snapshot, líneas
-   y corte del stream al cerrar). El endpoint a=28 valida que la cámara sea del
-   local de la sesión y firma un token fresco (el stream caduca a los 5 min).
-   Si el modal no está o la petición falla, avisa con un toast y cae al snapshot
-   del panel lateral (que solo se oculta cuando el directo se abre de verdad). */
-function avisarCamaraNoDisponible(motivo) {
-  if (typeof window.rfToast === 'function') {
-    window.rfToast('Cámara en directo no disponible: ' + motivo + ' Se muestra la última imagen.', 'err');
+/* Clic en una cámara del plano 3D: stream EN DIRECTO en el visor propio de la
+   pestaña (plano3d/cam_visor.js), sin depender del modal compartido de Midone
+   (rfCamModal), que podía no abrirse en este contexto y fallar en silencio.
+   El visor se abre al instante con «Cargando cámara…»; a=28 valida que la
+   cámara sea del local de la sesión y firma un token fresco (5 min). Cualquier
+   fallo (endpoint, red o MJPEG) se pinta en el propio visor con la última
+   imagen como respaldo. */
+const visorCamara = montarVisorCamara({
+  /* Al cerrar el directo, el panel lateral `plano3dCam` se queda con la última
+     imagen de esa cámara: sigue siendo el modo «sin click» para ver el estado. */
+  alCerrar: (id) => pintarCam({ camara: id, maqueta }),
+});
+
+async function cargarCamaraVivo(id) {
+  const r = await fetch(AJAX + '?a=28&camara=' + encodeURIComponent(id), { cache: 'no-store', credentials: 'same-origin' });
+  let j = null;
+  try {
+    j = await r.json();
+  } catch (e) {
+    throw new Error('respuesta no válida del servidor (' + r.status + ').');
   }
+  if (!j || !j.ok) {
+    throw new Error((j && j.error) || 'sin acceso a la cámara (' + r.status + ').');
+  }
+  return j;
 }
 
-async function abrirCamaraVivo(id) {
+function abrirCamaraVivo(id) {
   const lateral = document.getElementById('plano3dCam');
-  if (typeof window.rfCamModal !== 'function') {
-    avisarCamaraNoDisponible('el visor de cámaras no está cargado.');
-    pintarCam({ camara: id, maqueta });
-    return;
-  }
-  try {
-    const r = await fetch(AJAX + '?a=28&camara=' + encodeURIComponent(id), { cache: 'no-store', credentials: 'same-origin' });
-    const j = await r.json();
-    if (!j || !j.ok) throw new Error((j && j.error) || 'Sin acceso a la cámara.');
-    if (lateral) lateral.classList.add('hidden');
-    window.rfCamModal(j.id, j.stream, j.snapshot, j.titulo);
-  } catch (e) {
-    console.warn('Cámara en directo no disponible:', e);
-    avisarCamaraNoDisponible((e && e.message) || 'error de red.');
-    pintarCam({ camara: id, maqueta });
-  }
+  if (lateral) lateral.classList.add('hidden');
+  visorCamara.abrir(id, cargarCamaraVivo);
 }
 
 function montarPisos() {
