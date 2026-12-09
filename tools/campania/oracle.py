@@ -331,7 +331,8 @@ def pases(cfg: CampaniaConfig, camera: str | None = None) -> dict:
         out[cam].extend(res.get("detecciones") or [])
     resumen: dict[str, dict] = {}
     from .segments import analyzed_coverage
-    cobertura = analyzed_coverage(list_segments(ring, camera), dets_cache_path)
+    cobertura = analyzed_coverage(
+        list_segments(ring, camera), lambda s: dets_cache_path(s["avi"]))
     for cam, dets in out.items():
         p = group_pases(dets, iou_min=cfg.pase_iou_min,
                         max_gap_s=cfg.pase_max_gap_s,
