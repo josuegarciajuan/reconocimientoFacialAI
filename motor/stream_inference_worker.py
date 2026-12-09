@@ -1437,6 +1437,7 @@ class InferenceWorker:
             camera_id=str(candidate.camera_id),
             sharpness_norm=sharpness_norm,
             emb_norm=_emb_norm(face),
+            bbox=list(bbox or []),
         )
         camera_id = str(candidate.camera_id)
         frame_idx = int(candidate.frame_idx)
@@ -1814,7 +1815,8 @@ class InferenceWorker:
             self._apply_decision(d, {
                 "crop": rep.crop, "event_id": event_id,
                 "camera_id": rep.camera_id, "local_id": self.local_id,
-                "ts": rep.ts, "bbox": [], "frame_idx": frame_idx,
+                "ts": rep.ts, "bbox": list(getattr(rep, "bbox", None) or []),
+                "frame_idx": frame_idx,
                 "side": rep.face_side, "pose": rep.pose,
                 "yaw": rep.yaw, "pitch": rep.pitch,
                 # `det_score` se propagaba como 0.0 (el ledger lo guardaba así y
@@ -1855,7 +1857,7 @@ class InferenceWorker:
                 recent_passes=self.recent_passes(),
                 current={"ts": float(getattr(rep, "ts", 0.0) or 0.0),
                          "camera_id": str(getattr(rep, "camera_id", "") or ""),
-                         "bbox": [],
+                         "bbox": list(getattr(rep, "bbox", None) or []),
                          "face_side": float(getattr(rep, "face_side", 0.0) or 0.0)})
         except Exception:  # noqa: BLE001 — nunca bloquea la publicación tardía
             return decision

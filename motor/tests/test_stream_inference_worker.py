@@ -549,12 +549,16 @@ def test_drain_pending_pasa_nacimiento_tardio_por_la_escalera(tmp_path):
     w.cascade = _Cascade()
     rep = Observation(embedding=_unit([1, 0, 0, 0]), sharpness=120.0,
                       det_score=0.88, face_side=52.0, pose="f", ts=123.0,
-                      key="evt:c0:0", camera_id="17", crop=b"crop")
+                      key="evt:c0:0", camera_id="17", crop=b"crop",
+                      bbox=[10.0, 20.0, 30.0, 40.0])
     w.identity.pending.append(_late_provisional(rep))
     w._drain_pending()
 
     assert len(calls) == 1
     assert calls[0]["scores"]                      # el embedding se reevaluó
+    # El contexto físico llega a la escalera: sin bbox la continuidad no puede
+    # distinguir un corte de pista de dos cuerpos distintos.
+    assert calls[0]["current"]["bbox"] == [10.0, 20.0, 30.0, 40.0]
     assert w.birth_checked == 1
     # En shadow NO cambia la decisión, pero se publica la tentativa.
     assert len(sink.calls) == 1

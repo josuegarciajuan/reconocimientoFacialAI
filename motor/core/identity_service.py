@@ -170,6 +170,12 @@ class Observation:
     # Norma del embedding sin normalizar (docs/specs/33). None = desconocida
     # (llamadores antiguos): la puerta de faceness no se aplica.
     emb_norm: float | None = None
+    # Caja de la cara en coordenadas del frame (bbox 2026-12-09). Antes las
+    # observaciones no la llevaban y la publicación TARDÍA la perdía: la
+    # continuidad espaciotemporal no podía comprobar que dos pases eran el
+    # mismo cuerpo en el mismo sitio (p. ej. dos nacimientos a 5 s). Se conserva
+    # para la sesión, la evidencia y la escalera previa al nacimiento.
+    bbox: object = None
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))

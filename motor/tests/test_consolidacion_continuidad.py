@@ -64,6 +64,54 @@ def _write_ledger(tmp_path, rows, local="1"):
             fh.write(json.dumps(row) + "\n")
 
 
+def _write_evidence(tmp_path, cod, n, local="1"):
+    path = tmp_path / "motor" / "identity_evidence" / f"{local}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{"ts": float(i), "camera_id": "19", "pose": "f", "emb": ""}
+            for i in range(n)]
+    path.write_text(json.dumps({"schema": 1, "local_id": 1,
+                                "persons": {cod: rows}}), encoding="utf-8")
+
+
+def _write_evidence_emb(tmp_path, cod, vectors, local="1"):
+    import base64
+    path = tmp_path / "motor" / "identity_evidence" / f"{local}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{"ts": float(i), "camera_id": "19", "pose": "f",
+             "emb": base64.b64encode(
+                 np.asarray(v, dtype=np.float16).tobytes()).decode("ascii")}
+            for i, v in enumerate(vectors)]
+    path.write_text(json.dumps({"schema": 1, "local_id": 1,
+                                "persons": {cod: rows}}), encoding="utf-8")
+
+
+def test_consolida_ficha_sin_galeria_usando_evidencia(tmp_path):
+    """Una provisional SIN `face_enc_v2` debe poder fusionarse por su evidencia.
+
+    Es el caso José 7/8: al nacer daba 0,31 (bajo el umbral) y, con la galería
+    actual, su embedding de evidencia da 0,52-0,54. Antes era invisible.
+    """
+    store = _store(tmp_path, {"BASE": [_basis(0)]})
+    _write_evidence_emb(tmp_path, "NUEVA",
+                        [_mix(_basis(0), _basis(1), 0.60)])
+    cfg = _cfg(consolidate_min_cos=0.35, consolidate_min_margin=0.05,
+               consolidation_use_evidence=True)
+    cand = cons.choose_merge_candidate(store, cfg, "NUEVA", ruta=str(tmp_path),
+                                       local_id="1")
+    assert cand == "BASE"
+
+
+def test_sin_flag_de_evidencia_la_ficha_sin_galeria_no_se_compara(tmp_path):
+    store = _store(tmp_path, {"BASE": [_basis(0)]})
+    _write_evidence_emb(tmp_path, "NUEVA",
+                        [_mix(_basis(0), _basis(1), 0.60)])
+    cfg = _cfg(consolidate_min_cos=0.35, consolidate_min_margin=0.05,
+               consolidation_use_evidence=False)
+    assert cons.choose_merge_candidate(store, cfg, "NUEVA",
+                                       ruta=str(tmp_path),
+                                       local_id="1") is None
+
+
 def _pass(person, ts, bbox, *, second_person=None, second=0.0,
           camera="19", side=60.0):
     return {"ts": ts, "camera_id": camera, "person": person, "bbox": bbox,
@@ -250,18 +298,35 @@ def test_intento_no_cuenta_sin_evidencia_nueva(tmp_path):
     assert first == 1 and second == 1
 
 
-def test_provisional_se_confirma_tras_tentative_por_tiempo(tmp_path):
+def test_provisional_de_una_foto_no_se_confirma_solo_por_tiempo(tmp_path):
+    """Una ficha de UNA observación no se vuelve definitiva por el reloj.
+
+    Es el patrón que dejaba como `confirmada` perfiles duplicados de una foto:
+    la consolidación ya no podía fusionarlos porque habían dejado la cola.
+    """
     store = _provisional_store(tmp_path)
     _queue(tmp_path, time.time() - 100.0)
     cfg = _cfg(pending_min_poses=3, pending_max_wait_s=0.0,
                pending_max_attempts=9, pending_hard_deadline_s=7200.0,
-               pending_tentative_s=1800.0)
+               pending_tentative_s=1800.0, pending_confirm_min_obs=2)
     run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None,
              confirm_after_s=None)
-    # Envejece la entrada conservando la firma de evidencia (sin datos nuevos).
     entries = _read_queue(str(tmp_path), "1")
     entries[0]["ts"] = time.time() - 2000.0
     _write_queue(str(tmp_path), "1", entries)
+    run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None,
+             confirm_after_s=1.0)
+    # Sigue en la cola: sin segunda observación en el ledger no hay certeza.
+    assert len(_read_queue(str(tmp_path), "1")) == 1
+
+
+def test_provisional_con_evidencia_suficiente_se_confirma(tmp_path):
+    store = _provisional_store(tmp_path)
+    _queue(tmp_path, time.time() - 100.0)
+    _write_evidence(tmp_path, "NUEVA", 2)
+    cfg = _cfg(pending_min_poses=3, pending_max_wait_s=0.0,
+               pending_max_attempts=9, pending_hard_deadline_s=7200.0,
+               pending_tentative_s=1800.0, pending_confirm_min_obs=2)
     run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None,
              confirm_after_s=1.0)
     assert _read_queue(str(tmp_path), "1") == []
