@@ -262,6 +262,120 @@ def test_publicador_escribe_sidecar_antes_del_jpeg(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# el filtro de objetos también cubre la publicación TARDÍA
+# ---------------------------------------------------------------------------
+
+class _Sink:
+    def __init__(self):
+        self.calls = []
+
+    def apply(self, d):
+        self.calls.append(d)
+        return "applied"
+
+
+class _Store:
+    def persons(self):
+        return []
+
+    def person(self, cod):
+        return None
+
+    def person_encodings(self, cod):
+        return None
+
+    def count(self, cod):
+        return 0
+
+
+def _late_worker(tmp_path, region=True):
+    from motor.core.config import Config
+    from motor.stream_inference_worker import InferenceWorker
+
+    cfg = Config()
+    cfg.object_registry_suppress = True
+    cfg.object_registry_margin = 0.02
+    if region:
+        add(str(tmp_path), 1, camera_id="24",
+            bbox_norm=[0.30, 0.10, 0.50, 0.40], label="foto_enmarcada")
+    sink = _Sink()
+    w = InferenceWorker.__new__(InferenceWorker)
+    w.store, w.cfg, w.sink = _Store(), cfg, sink
+    w.generation, w.local_id, w.review_root = "g", 1, str(tmp_path)
+    w.admission_reasons, w._pose_cache, w._sil_cache = {}, {}, {}
+    w.admission_skipped = w.admitted = w.torso_admitted = 0
+    w.matches = w.provisional = w.reinforced = w.late_published = 0
+    w.evidence = None
+    reverted = []
+    w.identity = type("I", (), {
+        "revert_provisional": staticmethod(
+            lambda sk, p: reverted.append((sk, p))),
+        "secure_threshold": staticmethod(lambda: 0.52),
+    })()
+    w._enqueue_consolidation = lambda p: None
+    return w, sink, reverted
+
+
+def _decision(action, person="NUEVA"):
+    import dataclasses
+    from motor.core.identity_service import IdentityDecision
+    return IdentityDecision(action=action, person=person, reason="late_new",
+                            score=0.1)
+
+
+def test_publicacion_tardia_de_objeto_no_crea_identidad(tmp_path):
+    """El caso real: la foto inmóvil se resuelve al caducar la sesión.
+
+    Comprobar el objeto solo en el camino inmediato dejaba pasar justo esta vía.
+    """
+    w, sink, reverted = _late_worker(tmp_path)
+    from motor.core.identity_service import PROVISIONAL
+    out = w._apply_decision(_decision(PROVISIONAL), {
+        "crop": b"jpeg", "event_id": "24-1", "camera_id": "24", "local_id": 1,
+        "ts": 1000.0, "bbox": [700.0, 200.0, 780.0, 300.0], "frame_idx": 5,
+        "side": 80.0, "pose": "m45d", "yaw": 0.0, "pitch": 0.0,
+        "profile_only": False, "session_key": "1:24:9",
+        "frame_shape": (1080, 1920, 3), "late": True, "rep_key": "24-1:5:0",
+    })
+    assert out == "object"
+    assert sink.calls == []
+    assert reverted == [("1:24:9", "NUEVA")]
+    assert w.objects_suppressed == 1
+    filas = (tmp_path / "motor" / "object_evidence" / "1.jsonl").read_text(
+        encoding="utf-8").strip().splitlines()
+    assert len(filas) == 1 and json.loads(filas[0])["label"] == "foto_enmarcada"
+
+
+def test_match_dentro_de_region_se_publica_igual(tmp_path):
+    """Una persona real delante del marco NO se pierde: un match se publica."""
+    w, sink, reverted = _late_worker(tmp_path)
+    from motor.core.identity_service import MATCH
+    out = w._apply_decision(_decision(MATCH, person="PERSONA"), {
+        "crop": b"jpeg", "event_id": "24-1", "camera_id": "24", "local_id": 1,
+        "ts": 1000.0, "bbox": [700.0, 200.0, 780.0, 300.0], "frame_idx": 5,
+        "side": 80.0, "pose": "m45d", "yaw": 0.0, "pitch": 0.0,
+        "profile_only": False, "session_key": "1:24:9",
+        "frame_shape": (1080, 1920, 3), "late": True, "rep_key": "24-1:5:0",
+    })
+    assert out == "applied"
+    assert sink.calls and sink.calls[0]["person"] == "PERSONA"
+    assert reverted == [] and w.objects_suppressed == 0
+
+
+def test_sin_region_registrada_la_tardia_se_publica(tmp_path):
+    w, sink, _ = _late_worker(tmp_path, region=False)
+    from motor.core.identity_service import PROVISIONAL
+    out = w._apply_decision(_decision(PROVISIONAL), {
+        "crop": b"jpeg", "event_id": "24-1", "camera_id": "24", "local_id": 1,
+        "ts": 1000.0, "bbox": [700.0, 200.0, 780.0, 300.0], "frame_idx": 5,
+        "side": 80.0, "pose": "m45d", "yaw": 0.0, "pitch": 0.0,
+        "profile_only": False, "session_key": "1:24:9",
+        "frame_shape": (1080, 1920, 3), "late": True, "rep_key": "24-1:5:0",
+    })
+    assert out == "applied" and len(sink.calls) == 1
+
+
+# ---------------------------------------------------------------------------
 # renombrar código sin borrar la persona
 # ---------------------------------------------------------------------------
 
