@@ -348,10 +348,30 @@ function pintarCam(pos) {
    fallo (endpoint, red o MJPEG) se pinta en el propio visor con la última
    imagen como respaldo. */
 const visorCamara = montarVisorCamara({
-  /* Al cerrar el directo, el panel lateral `plano3dCam` se queda con la última
-     imagen de esa cámara: sigue siendo el modo «sin click» para ver el estado. */
-  alCerrar: (id) => pintarCam({ camara: id, maqueta }),
+  /* Al cerrar el directo se restaura la vista 3D previa a la primera apertura y
+     el panel lateral `plano3dCam` se queda con la última imagen de esa cámara:
+     sigue siendo el modo «sin click» para ver el estado. */
+  alCerrar: (id) => {
+    restaurarVistaPlano();
+    pintarCam({ camara: id, maqueta });
+  },
 });
+
+/* Vista del visor 3D antes de abrir el primer directo: se conserva mientras el
+   usuario salta de cámara en cámara y se repone al cerrar el visor, para que el
+   plano 3D no se quede encuadrado en la última cámara pulsada. */
+let vistaPlanoPrevia = null;
+
+function restaurarVistaPlano() {
+  if (visor && vistaPlanoPrevia) {
+    try {
+      visor.fijarVista(vistaPlanoPrevia);
+    } catch (e) {
+      console.warn('No se pudo restaurar la vista del plano 3D:', e);
+    }
+  }
+  vistaPlanoPrevia = null;
+}
 
 async function cargarCamaraVivo(id) {
   const r = await fetch(AJAX + '?a=28&camara=' + encodeURIComponent(id), { cache: 'no-store', credentials: 'same-origin' });
@@ -370,6 +390,15 @@ async function cargarCamaraVivo(id) {
 function abrirCamaraVivo(id) {
   const lateral = document.getElementById('plano3dCam');
   if (lateral) lateral.classList.add('hidden');
+  /* Guarda la vista 3D solo en la PRIMERA apertura: al cerrar se vuelve a la
+     vista que había antes de pulsar la primera cámara, no a la de la última. */
+  if (visor && vistaPlanoPrevia === null) {
+    try {
+      vistaPlanoPrevia = visor.vistaActual();
+    } catch (e) {
+      vistaPlanoPrevia = null;
+    }
+  }
   visorCamara.abrir(id, cargarCamaraVivo);
 }
 
@@ -391,6 +420,8 @@ function montarPisos() {
 function montarVisor() {
   const cont = document.getElementById('plano3dLienzo');
   if (!cont) return;
+  /* Un visor nuevo invalida cualquier vista guardada del anterior. */
+  vistaPlanoPrevia = null;
   cont.innerHTML = '';
   if (!maqueta) {
     cont.innerHTML = '<p class="p3d-cargando">Todavía no hay maqueta 3D. Usa «Generar plano 3D».</p>';
