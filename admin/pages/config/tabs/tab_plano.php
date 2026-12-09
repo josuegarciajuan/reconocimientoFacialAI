@@ -337,6 +337,29 @@ function pintarCam(pos) {
   cont.classList.remove('hidden');
 }
 
+/* Clic en una cámara del plano 3D: stream EN DIRECTO en el modal de cámara
+   compartido (rfCamModal de ui-common.js: MJPEG con respaldo a snapshot, líneas
+   y corte del stream al cerrar). El endpoint a=28 valida que la cámara sea del
+   local de la sesión y firma un token fresco (el stream caduca a los 5 min).
+   Si el modal no está o la petición falla, cae al snapshot del panel lateral. */
+async function abrirCamaraVivo(id) {
+  const lateral = document.getElementById('plano3dCam');
+  if (lateral) lateral.classList.add('hidden');
+  if (typeof window.rfCamModal !== 'function') {
+    pintarCam({ camara: id, maqueta });
+    return;
+  }
+  try {
+    const r = await fetch(AJAX + '?a=28&camara=' + encodeURIComponent(id), { cache: 'no-store', credentials: 'same-origin' });
+    const j = await r.json();
+    if (!j || !j.ok) throw new Error((j && j.error) || 'Sin acceso a la cámara.');
+    window.rfCamModal(j.id, j.stream, j.snapshot, j.titulo);
+  } catch (e) {
+    console.warn('Cámara en directo no disponible:', e);
+    pintarCam({ camara: id, maqueta });
+  }
+}
+
 function montarPisos() {
   const cont = document.getElementById('plano3dPisos');
   if (!cont) return;
@@ -363,7 +386,7 @@ function montarVisor() {
   try {
     visor = crearVisor(cont, maqueta, {
       onCamara: (id) => {
-        pintarCam({ camara: id, maqueta });
+        abrirCamaraVivo(id);
         if (visor) visor.enfocarCamara(id);
       },
     });
