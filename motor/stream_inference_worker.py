@@ -355,6 +355,44 @@ def _write_evidence(root: str, local: str, cam: str, foto_id: str, frame: bytes)
         return False
 
 
+def _associate_body_track(face_bbox, img_shape, body_tracks):
+    """Asocia una cara con UNA pista corporal, si es inequívoca.
+
+    Criterio conservador: el centro de la cara dentro de la caja del cuerpo
+    (con 10 % de holgura). Si cae en 0 o en >1 cajas, no se asocia.
+    Devuelve (track_key|None, bbox|[x1,y1,x2,y2]|None).
+    """
+    if not body_tracks or img_shape is None or face_bbox is None:
+        return (None, None)
+    try:
+        h, w = img_shape[0], img_shape[1]
+    except (IndexError, TypeError):
+        return (None, None)
+    if not w or not h:
+        return (None, None)
+    try:
+        x1, y1, x2, y2 = (float(v) for v in face_bbox)
+    except (TypeError, ValueError):
+        return (None, None)
+    cx = (x1 + x2) / 2.0 / w
+    cy = (y1 + y2) / 2.0 / h
+    matches = []
+    for t in body_tracks:
+        bb = t.get("bbox") if isinstance(t, dict) else None
+        if not bb or len(bb) != 4:
+            continue
+        bx1, by1, bx2, by2 = (float(v) for v in bb)
+        if bx2 <= bx1 or by2 <= by1:
+            continue
+        mx = (bx2 - bx1) * 0.10
+        my = (by2 - by1) * 0.10
+        if bx1 - mx <= cx <= bx2 + mx and by1 - my <= cy <= by2 + my:
+            matches.append(t)
+    if len(matches) == 1:
+        return (str(matches[0].get("track_key") or ""), list(matches[0].get("bbox") or []))
+    return (None, None)
+
+
 def build_sidecar(d: dict) -> dict:
     """Sidecar de avistamiento (spec 37) a partir de la decisión publicada.
 
@@ -400,6 +438,12 @@ def build_sidecar(d: dict) -> dict:
         "embedding_ref": session_key or None,
         "foto_id": d.get("foto_id"),
         "ts": ts,
+        # Evidencia espacial (asociación cruce ↔ persona).
+        "capture_ts": d.get("capture_ts", ts),
+        "frame_idx": d.get("frame_idx"),
+        "body_track_key": d.get("body_track_key"),
+        "body_bbox": d.get("body_bbox"),
+        "face_bbox": d.get("face_bbox"),
     }
 
 
@@ -1605,6 +1649,22 @@ class InferenceWorker:
             if not person:
                 return
 
+            # Pista corporal que contiene esta cara (asociación conservadora).
+            face_bbox = None
+            body_track_key = None
+            body_bbox = None
+            shape = getattr(img, "shape", None)
+            if shape is not None and bbox is not None:
+                try:
+                    sh, sw = shape[0], shape[1]
+                    if sw and sh:
+                        face_bbox = [float(bbox[0]) / sw, float(bbox[1]) / sh,
+                                     float(bbox[2]) / sw, float(bbox[3]) / sh]
+                        body_track_key, body_bbox = _associate_body_track(
+                            bbox, shape, getattr(candidate, "body_tracks", ()))
+                except (IndexError, TypeError, ValueError):
+                    face_bbox = None
+
             # Publicar la evidencia (un único camino para match y provisional).
             t_encode = self._prof_t0()
             crop = self.encode(self._display_crop(img, face, bbox))
@@ -1619,6 +1679,10 @@ class InferenceWorker:
                 "embedding": embedding, "sharpness": sharpness, "face": face,
                 "torso": torso_desc,
                 "frame_shape": getattr(img, "shape", None),
+                "face_bbox": face_bbox,
+                "body_track_key": body_track_key,
+                "body_bbox": body_bbox,
+                "capture_ts": ts,
             })
         finally:
             self._decision_lock.release()
@@ -1779,6 +1843,11 @@ class InferenceWorker:
                 "frame_idx": ctx.get("frame_idx"),
                 "session_key": ctx.get("session_key"),
                 "track_key": ctx.get("session_key"),
+                # Evidencia espacial (asociación cruce ↔ persona).
+                "capture_ts": ctx.get("capture_ts", ctx.get("ts")),
+                "body_track_key": ctx.get("body_track_key"),
+                "body_bbox": ctx.get("body_bbox"),
+                "face_bbox": ctx.get("face_bbox"),
                 # Métricas para el sidecar de avistamiento (spec 41).
                 "sharpness": ctx.get("sharpness"),
                 "faceness": ctx.get("faceness"),

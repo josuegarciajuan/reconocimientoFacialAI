@@ -91,7 +91,12 @@ def load_lineas_from_ws(camara_id: str | int, ruta: str | None = None) -> list[L
 
 @dataclass(frozen=True)
 class StreamCrossing:
-    """Un cruce detectado, en coordenadas del lienzo del panel."""
+    """Un cruce detectado, en coordenadas del lienzo del panel.
+
+    `body_track_key` identifica la pista corporal que cruzó (cámara:gen:track)
+    y `body_bbox_norm` es su caja normalizada [x1,y1,x2,y2] en [0,1]; ambos
+    permiten asociar el cruce con la cara del mismo cuerpo.
+    """
 
     camera_id: str
     line: Line
@@ -99,6 +104,10 @@ class StreamCrossing:
     x: float
     y: float
     ts: float          # epoch del fotograma del cruce
+    uid: str = ""
+    body_track_key: str = ""
+    body_bbox_norm: tuple[float, float, float, float] | None = None
+    frame_idx: int = 0
     # Fotograma elegido como evidencia (el más cercano a la línea). Puede ser el
     # anterior a la lectura que confirmó el cruce (`frame_is_prev`).
     frame: object | None = None
@@ -139,6 +148,11 @@ class CameraCrossingTracker:
         self._sx = 1.0
         self._sy = 1.0
         self._engine: CrossingEngine | None = None
+        # Generación de pistas: cambia al reconstruir el motor (los track_id se
+        # reinician). La clave corporal (cámara:gen:track) sigue siendo estable
+        # mientras la pista vive.
+        self._track_gen = random_code(6)
+        self._frame_idx = 0
         # Correspondencia ts -> fotograma ORIGINAL de los últimos fotogramas:
         # el motor puede elegir como evidencia un fotograma de varios atrás
         # (cuando el cruce se confirma tarde), no solo el inmediatamente previo.
@@ -185,6 +199,8 @@ class CameraCrossingTracker:
         self._engine = CrossingEngine(self.lineas, cfg, coord_scale=(sx, sy))
         self._sx, self._sy = sx, sy
         self._dims = (proc_w, proc_h, orig_w, orig_h)
+        # Los track_id empiezan de cero en el motor nuevo.
+        self._track_gen = random_code(6)
 
     # -- procesamiento --------------------------------------------------
 
@@ -238,6 +254,20 @@ class CameraCrossingTracker:
         for ev in engine.process(frame, ts):
             # El motor ya devuelve el punto en el espacio del lienzo.
             evidencia = self._original_for(ev)
+            # Caja corporal normalizada [0,1] respecto al fotograma procesado
+            # (escalado uniforme: equivale a la del fotograma real).
+            bbox_norm = None
+            if getattr(ev, "bbox", None) is not None:
+                x, y, w, h = (float(v) for v in ev.bbox)
+                if w > 0 and h > 0:
+                    bbox_norm = (
+                        max(0.0, min(1.0, x / proc_w)),
+                        max(0.0, min(1.0, y / proc_h)),
+                        max(0.0, min(1.0, (x + w) / proc_w)),
+                        max(0.0, min(1.0, (y + h) / proc_h)),
+                    )
+            tid = int(getattr(ev, "track_id", 0))
+            track_key = f"{self.camera_id}:{self._track_gen}:{tid}" if tid else ""
             eventos.append(StreamCrossing(
                 camera_id=self.camera_id,
                 line=lineas_por_id.get(str(ev.line_id), Line(0, 0, 0, 0,
@@ -246,10 +276,46 @@ class CameraCrossingTracker:
                 x=float(ev.x),
                 y=float(ev.y),
                 ts=float(ev.timestamp),
+                uid=random_code(25),
+                body_track_key=track_key,
+                body_bbox_norm=bbox_norm,
+                frame_idx=self._frame_idx,
                 frame=evidencia,
             ))
+        self._frame_idx += 1
         self.total += len(eventos)
         return eventos
+
+    def active_tracks(self) -> list[dict]:
+        """Pistas activas normalizadas: [{track_key, bbox:[x1,y1,x2,y2], ts}]."""
+        with self._lock:
+            engine = self._engine
+            dims = self._dims
+            gen = self._track_gen
+        if engine is None or dims is None:
+            return []
+        proc_w, proc_h = dims[0], dims[1]
+        if proc_w <= 0 or proc_h <= 0:
+            return []
+        out = []
+        for t in engine.snapshot_tracks():
+            bbox = t.get("bbox")
+            if not bbox:
+                continue
+            x, y, w, h = (float(v) for v in bbox)
+            if w <= 0 or h <= 0:
+                continue
+            out.append({
+                "track_key": f"{self.camera_id}:{gen}:{int(t['track_id'])}",
+                "bbox": [
+                    max(0.0, min(1.0, x / proc_w)),
+                    max(0.0, min(1.0, y / proc_h)),
+                    max(0.0, min(1.0, (x + w) / proc_w)),
+                    max(0.0, min(1.0, (y + h) / proc_h)),
+                ],
+                "ts": float(t.get("last_ts") or 0.0),
+            })
+        return out
 
     def stats(self) -> dict:
         stats = self._engine.stats() if self._engine is not None else {}
@@ -282,7 +348,7 @@ def persist_crossing(ruta: str, crossing: StreamCrossing, frame) -> bool:
     out_dir = os.path.join(raiz, "motor", "fotos_lineas", line_id)
     try:
         os.makedirs(out_dir, exist_ok=True)
-        uid = random_code()
+        uid = str(getattr(crossing, "uid", "") or "") or random_code()
         jpg = os.path.join(out_dir, uid + ".jpg")
         if not cv2.imwrite(jpg, frame):
             return False
@@ -290,10 +356,25 @@ def persist_crossing(ruta: str, crossing: StreamCrossing, frame) -> bool:
         return False
 
     fecha = datetime.fromtimestamp(float(crossing.ts)).strftime("%Y-%m-%d %H:%M:%S")
+    bbox = getattr(crossing, "body_bbox_norm", None) or (None, None, None, None)
     ok, _ = _php_ws(
-        raiz, "guarda_cruce", line_id, fecha, str(int(crossing.direction)),
+        raiz, "guarda_cruce_v2", line_id, fecha, str(int(crossing.direction)),
         str(int(round(crossing.x))), str(int(round(crossing.y))), uid,
+        repr(float(crossing.ts)),
+        "",
+        "" if getattr(crossing, "frame_idx", None) is None else str(int(crossing.frame_idx)),
+        str(getattr(crossing, "body_track_key", "") or ""),
+        "" if bbox[0] is None else repr(float(bbox[0])),
+        "" if bbox[1] is None else repr(float(bbox[1])),
+        "" if bbox[2] is None else repr(float(bbox[2])),
+        "" if bbox[3] is None else repr(float(bbox[3])),
     )
+    if not ok:
+        # Compatibilidad con ws.php antiguo (sin guarda_cruce_v2).
+        ok, _ = _php_ws(
+            raiz, "guarda_cruce", line_id, fecha, str(int(crossing.direction)),
+            str(int(round(crossing.x))), str(int(round(crossing.y))), uid,
+        )
     if not ok:
         try:
             os.remove(jpg)

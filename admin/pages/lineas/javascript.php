@@ -18,8 +18,10 @@
        hasta=document.getElementById("hasta").value;
        trayectoria=document.getElementById("trayectoria").value;
        persona_id=document.getElementById("persona_id").value;
+       estado_el=document.getElementById("estado");
+       estado=estado_el?estado_el.value:"-";
        
-       url='?page=lineas&buscar=1&camara='+encodeURIComponent(camara)+'&linea='+encodeURIComponent(linea)+'&desde='+encodeURIComponent(desde)+'&hasta='+encodeURIComponent(hasta)+'&trayectoria='+encodeURIComponent(trayectoria)+'&persona_id='+encodeURIComponent(persona_id);
+       url='?page=lineas&buscar=1&camara='+encodeURIComponent(camara)+'&linea='+encodeURIComponent(linea)+'&desde='+encodeURIComponent(desde)+'&hasta='+encodeURIComponent(hasta)+'&trayectoria='+encodeURIComponent(trayectoria)+'&persona_id='+encodeURIComponent(persona_id)+'&estado='+encodeURIComponent(estado);
        if(descargar>0){
            url+="&descargar="+descargar;
        }
@@ -30,4 +32,42 @@
    function sleep(ms) {
      return new Promise(resolve => setTimeout(resolve, ms));
    }
+
+   // Corrección manual de la persona de un cruce.
+   // value: '' = volver a automático (quitar bloqueo); '0' = no identificada;
+   //        '>0' = id de persona.
+   function rfCruceManual(cruceId, value, selectEl){
+     var esLiberar = (value === '');
+     var motivo = window.prompt(
+       esLiberar ? 'Motivo para devolver el cruce al modo automático:'
+                 : 'Motivo de la corrección (obligatorio):', '');
+     if (motivo === null) { if (selectEl) { selectEl.selectedIndex = 0; } return; }
+     motivo = (motivo || '').trim();
+     if (!esLiberar && motivo === '') {
+       window.alert('Indica un motivo para dejar traza de la corrección.');
+       if (selectEl) { selectEl.selectedIndex = 0; }
+       return;
+     }
+     var datos = new FormData();
+     datos.append('csrf', window.RF_CSRF || '');
+     datos.append('cruce_id', cruceId);
+     datos.append('motivo', motivo || 'Devuelto a automático');
+     if (esLiberar) {
+       datos.append('a', 'liberar');
+     } else {
+       datos.append('a', 'asignar');
+       datos.append('persona_id', value);
+     }
+     selectEl.disabled = true;
+     fetch('pages/lineas/acciones_ajax.php', { method: 'POST', body: datos, credentials: 'same-origin' })
+       .then(function(r){ return r.json(); })
+       .then(function(j){
+         selectEl.disabled = false;
+         if (!j || !j.ok) { window.alert((j && j.error) || 'No se pudo guardar'); return; }
+         if (window.rfDataTableReload) { window.rfDataTableReload(); }
+         else { window.location.reload(); }
+       })
+       .catch(function(){ selectEl.disabled = false; window.alert('Error de red'); });
+   }
+   window.RF_CSRF = "<?= function_exists('rf_csrf_token') ? htmlspecialchars(rf_csrf_token(), ENT_QUOTES) : ''; ?>";
 </script>

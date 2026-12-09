@@ -135,22 +135,29 @@ $videos_persona = DB::select(
     [$persona_id, $local_id]
 );
 
-// cruces de línea atribuidos a la persona (FK nullable)
+// cruces de línea atribuidos a la persona (persona efectiva: manual manda; si
+// no, la identidad actual del avistamiento asociado y, si no, la caché).
+$persona_expr = "CASE WHEN cl.asociacion_bloqueada = 1 THEN cl.persona_id ELSE COALESCE(av.persona_id, cl.persona_id) END";
 $cruces_cnt = DB::selectOne(
     "SELECT COUNT(*) AS n FROM cruces_lineas cl
      JOIN lineas l ON l.id = cl.linea_id
      JOIN camaras c ON c.id = l.camara_id
-     WHERE cl.persona_id = ? AND c.local_id = ?",
+     LEFT JOIN avistamientos av ON av.id = cl.avistamiento_id
+     WHERE ($persona_expr) = ? AND c.local_id = ?
+       AND cl.estado_asociacion IN ('identificado_auto','identificado_manual')",
     [$persona_id, $local_id]
 );
 $num_cruces = $cruces_cnt ? (int)$cruces_cnt["n"] : 0;
 
 $cruces_recientes = DB::select(
-    "SELECT cl.fecha, cl.direccion, l.nombre AS linea_nombre, c.descripcion AS camara
+    "SELECT COALESCE(cl.capture_ts, cl.fecha) AS fecha, cl.direccion, cl.estado_asociacion,
+            l.nombre AS linea_nombre, c.descripcion AS camara
      FROM cruces_lineas cl
      JOIN lineas l ON l.id = cl.linea_id
      JOIN camaras c ON c.id = l.camara_id
-     WHERE cl.persona_id = ? AND c.local_id = ?
+     LEFT JOIN avistamientos av ON av.id = cl.avistamiento_id
+     WHERE ($persona_expr) = ? AND c.local_id = ?
+       AND cl.estado_asociacion IN ('identificado_auto','identificado_manual')
      ORDER BY cl.created DESC LIMIT 10",
     [$persona_id, $local_id]
 );
@@ -357,7 +364,7 @@ if ($estancias) {
                 <?php if ($num_cruces === 0): ?>
                 <div class="empty-state">
                     <div class="empty-state__title">Sin cruces atribuidos</div>
-                    <div class="empty-state__hint">Los cruces de línea de esta persona aparecerán aquí cuando <?= rf_term_html("vinculador"); ?> los atribuya (estancia del mismo vídeo que cubre el cruce).</div>
+                    <div class="empty-state__hint">Los cruces de línea de esta persona aparecerán aquí cuando conozcan su pista corporal o una coincidencia espacial inequívoca. Si no se puede identificar con certeza, el cruce aparece como «No identificada».</div>
                 </div>
                 <?php else: ?>
                 <p class="text-sm text-gray-600 dark:text-gray-300 mb-2">

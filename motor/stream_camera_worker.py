@@ -278,6 +278,16 @@ class CameraWorker:
                 roi = getattr(self.motion, "last_bbox_norm", None)
                 if roi is not None:
                     candidate = dataclasses.replace(candidate, roi=tuple(roi))
+                # Pistas corporales del detector de cruces: permiten asociar la
+                # cara que se detecte en este fotograma al cuerpo que cruzó.
+                if self.crossing_tracker is not None:
+                    try:
+                        tracks = self.crossing_tracker.active_tracks()
+                    except Exception:  # noqa: BLE001 — nunca romper la captura
+                        tracks = []
+                    if tracks:
+                        candidate = dataclasses.replace(
+                            candidate, body_tracks=tuple(tracks))
                 if not jpeg:
                     # El candidato necesita su fotograma a plena calidad: se
                     # codifica ahora y se SUSTITUYE el del búfer (mismo índice).

@@ -57,6 +57,12 @@ class CrossingEvent:
     # True si `frame` es el fotograma ANTERIOR a la lectura que confirmó el
     # cambio de lado (el cruce geométrico quedó entre ambos fotogramas).
     frame_is_prev: bool = False
+    # Pista corporal que produjo el cruce (para asociarlo a una cara/persona).
+    # `bbox` va en coordenadas del fotograma PROCESADO (x, y, w, h); el llamador
+    # la normaliza a [0,1] usando las dimensiones reales del fotograma.
+    track_id: int = 0
+    bbox: tuple[float, float, float, float] | None = None
+    frames: int = 0
 
 
 @dataclass
@@ -485,6 +491,9 @@ class CrossingEngine:
             x=punto_cruce[0], y=punto_cruce[1],
             timestamp=ev_ts, frame=ev_frame,
             frame_is_prev=bool(is_prev),
+            track_id=int(getattr(track, "tid", 0)),
+            bbox=tuple(float(v) for v in track.bbox) if track.bbox is not None else None,
+            frames=int(getattr(track, "frames", 0)),
         ))
         self.crossings += 1
         self.by_line[lid] = self.by_line.get(lid, 0) + 1
@@ -534,6 +543,21 @@ class CrossingEngine:
             and (ts - t.last_ts) <= max(0.0, self.cfg.track_ttl_s)
         ]
         return events
+
+    def snapshot_tracks(self) -> list[dict]:
+        """Instantánea de las pistas activas (para asociar caras a cuerpos).
+
+        `bbox` va en coordenadas del fotograma procesado (x, y, w, h).
+        """
+        return [
+            {
+                "track_id": int(t.tid),
+                "bbox": tuple(float(v) for v in t.bbox) if t.bbox is not None else None,
+                "frames": int(t.frames),
+                "last_ts": float(t.last_ts),
+            }
+            for t in self.tracks
+        ]
 
     def stats(self) -> dict:
         return {

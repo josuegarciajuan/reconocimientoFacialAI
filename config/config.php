@@ -242,6 +242,17 @@ define("CONFIG_VINCULADOR_BACKFILL_DIAS", env_or("RF_VINCULADOR_BACKFILL_DIAS", 
 define("CONFIG_VINCULO_MARGEN_SEGS", env_or("RF_VINCULO_MARGEN_SEGS", "30"));          // segundos de margen en el solape vídeo↔estancia/cruce
 
 /*
+ * Asociación de cruces con personas -> libs/cruces_personas.php
+ * Evidencia conservadora: pista corporal + espacio-tiempo. Nunca por tiempo solo.
+ */
+define("CONFIG_CRUCE_IDENTIDAD_ENABLED", env_or("RF_CROSSING_IDENTITY_ENABLED", "1"));                   // 1 = reconciliar cruces; 0 = desactivado (los cruces siguen)
+define("CONFIG_CRUCE_IDENTIDAD_TRACK_WINDOW_S", env_or("RF_CROSSING_IDENTITY_TRACK_WINDOW_S", "15"));   // ventana de coincidencia por pista corporal (s)
+define("CONFIG_CRUCE_IDENTIDAD_SPATIAL_WINDOW_S", env_or("RF_CROSSING_IDENTITY_SPATIAL_WINDOW_S", "1.5")); // ventana de coincidencia espacial (s)
+define("CONFIG_CRUCE_IDENTIDAD_BODY_MARGIN", env_or("RF_CROSSING_IDENTITY_BODY_MARGIN", "0.10"));       // holgura de la caja corporal (fracción del lado)
+define("CONFIG_CRUCE_IDENTIDAD_MIN_CONFIDENCE", env_or("RF_CROSSING_IDENTITY_MIN_CONFIDENCE", "0.80")); // confianza mínima para identificar
+define("CONFIG_CRUCE_IDENTIDAD_RECONCILE_DAYS", env_or("RF_CROSSING_IDENTITY_RECONCILE_DAYS", "30"));   // días que se revisan en cada pasada
+
+/*
  * alarmas ("La Almenara") -> libs/alarmas.php y guarda_movimientosV3.py
  * Cooldown: no se crean dos alarmas del mismo local en menos de X segundos (el
  * movimiento continuado refresca la ventana de asedio y puede escalar a "asedio").

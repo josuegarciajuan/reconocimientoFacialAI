@@ -176,6 +176,54 @@ switch ($accion) {
                    [$linea_id, $fecha, $direccion, $x_cruce, $y_cruce, $identificador]);
         break;
 
+    case "guarda_cruce_v2":
+        // Contrato enriquecido (asociación conservadora cruce↔persona).
+        // argv: linea_id, fecha, direccion, x, y, identificador, capture_ts(epoch),
+        //       event_id, frame_idx, body_track_key, x1n, y1n, x2n, y2n
+        $linea_id = (int) arg(2);
+        $fecha = (string) arg(3);
+        $direccion = (int) arg(4);
+        $x_cruce = (int) arg(5);
+        $y_cruce = (int) arg(6);
+        $identificador = (string) arg(7);
+        $capture = arg(8);
+        $event_id = arg(9);
+        $frame_idx = arg(10);
+        $body_track = arg(11);
+        $bx1 = arg(12); $by1 = arg(13); $bx2 = arg(14); $by2 = arg(15);
+
+        $capture_ts = null;
+        if (is_numeric($capture) && (float)$capture > 0) {
+            $seg = (int)floor((float)$capture);
+            $ms = (int)round(((float)$capture - $seg) * 1000);
+            if ($ms >= 1000) { $seg++; $ms -= 1000; }
+            $capture_ts = date("Y-m-d H:i:s", $seg) . sprintf(".%03d", $ms);
+        }
+        $bbox = null;
+        if (is_numeric($bx1) && is_numeric($by1) && is_numeric($bx2) && is_numeric($by2)) {
+            $fx1 = (float)$bx1; $fy1 = (float)$by1; $fx2 = (float)$bx2; $fy2 = (float)$by2;
+            if ($fx2 > $fx1 && $fy2 > $fy1) {
+                $bbox = [$fx1, $fy1, $fx2, $fy2];
+            }
+        }
+        $track = is_string($body_track) ? trim($body_track) : "";
+        $evt = is_string($event_id) ? trim($event_id) : "";
+        $fidx = is_numeric($frame_idx) ? (int)$frame_idx : null;
+
+        DB::insert(
+            "INSERT INTO cruces_lineas
+                (linea_id, fecha, direccion, x_cruce, y_cruce, identificador,
+                 capture_ts, event_id, frame_idx, body_track_key,
+                 body_x1_norm, body_y1_norm, body_x2_norm, body_y2_norm,
+                 estado_asociacion)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendiente')",
+            [$linea_id, $fecha, $direccion, $x_cruce, $y_cruce, $identificador,
+             $capture_ts, $evt !== "" ? $evt : null, $fidx,
+             $track !== "" ? substr($track, 0, 191) : null,
+             $bbox[0] ?? null, $bbox[1] ?? null, $bbox[2] ?? null, $bbox[3] ?? null]
+        );
+        break;
+
     case "guardar_video":
         // argv: local_id, camara_id, nombre, ruta, fecha_ini, fecha_fin, duracion, peso, fps, ancho, alto [, poster]
         // Idempotente: si el MP4 ya está registrado (misma cámara + nombre) se devuelve su id

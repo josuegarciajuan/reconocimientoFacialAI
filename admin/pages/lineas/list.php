@@ -14,6 +14,7 @@ $camara_filtro = (isset($_GET["camara"]) && $_GET["camara"] !== "" && $_GET["cam
 $linea_filtro = (isset($_GET["linea"]) && $_GET["linea"] !== "" && $_GET["linea"] !== "-") ? (int)$_GET["linea"] : 0;
 $trayectoria = (isset($_GET["trayectoria"]) && $_GET["trayectoria"] !== "" && $_GET["trayectoria"] !== "-") ? (int)$_GET["trayectoria"] : 0;
 $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $_GET["persona_id"] !== "-") ? (int)$_GET["persona_id"] : 0;
+$estado_filtro = (isset($_GET["estado"]) && $_GET["estado"] !== "" && $_GET["estado"] !== "-") ? (string)$_GET["estado"] : "";
 
 $desde_sql = rango_a_sql($_GET["desde"] ?? "", date("Y-m-d 00:00:00"));
 $hasta_sql = rango_a_sql($_GET["hasta"] ?? "", date("Y-m-d 23:59:59"));
@@ -79,6 +80,19 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
             </select>
         </div>
         <div class="filter-item">
+            <label for="estado">Identificación</label>
+            <select class="input border" id="estado" data-advance="1">
+                <option value="-" <?php if (($estado_filtro ?? '') === '') { echo "selected='selected'"; } ?>>Todas</option>
+                <option value="identificadas" <?php if (($estado_filtro ?? '') === 'identificadas') { echo "selected='selected'"; } ?>>Identificadas</option>
+                <option value="sin_identificar" <?php if (($estado_filtro ?? '') === 'sin_identificar') { echo "selected='selected'"; } ?>>Sin identificar</option>
+                <option value="identificado_auto" <?php if (($estado_filtro ?? '') === 'identificado_auto') { echo "selected='selected'"; } ?>>Automáticas</option>
+                <option value="identificado_manual" <?php if (($estado_filtro ?? '') === 'identificado_manual') { echo "selected='selected'"; } ?>>Manuales</option>
+                <option value="ambiguo" <?php if (($estado_filtro ?? '') === 'ambiguo') { echo "selected='selected'"; } ?>>Ambiguas</option>
+                <option value="pendiente" <?php if (($estado_filtro ?? '') === 'pendiente') { echo "selected='selected'"; } ?>>Pendientes</option>
+                <option value="legacy_sin_verificar" <?php if (($estado_filtro ?? '') === 'legacy_sin_verificar') { echo "selected='selected'"; } ?>>Antiguas sin verificar</option>
+            </select>
+        </div>
+        <div class="filter-item">
             <label for="desde">Desde</label>
             <input data-timepicker="true" class="datepicker input border w-32" id="desde" data-advance="1" value="<?= $desde; ?>">
         </div>
@@ -91,7 +105,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
 </div>
 
 <div class="intro-y datatable-wrapper box p-5 mt-5 table-wrap">
-        <table class="table table-report table-report--bordered display datatable w-full" data-datatable-source="lineas" data-filters="camara,linea,trayectoria,persona_id,desde,hasta">
+        <table class="table table-report table-report--bordered display datatable w-full" data-datatable-source="lineas" data-filters="camara,linea,trayectoria,persona_id,estado,desde,hasta">
         <thead>
             <tr>
                 <th class="border-b-2 text-center">HORA</th>
@@ -101,6 +115,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
                 <th class="border-b-2 text-center">PERSONA</th>
                 <th class="border-b-2 text-center">VÍDEO</th>
                 <th class="border-b-2 text-center">FOTOS</th>
+                <th class="border-b-2 text-center">CORREGIR</th>
             </tr>
         </thead>
         <tbody></tbody>

@@ -20,6 +20,7 @@
  */
 
 require_once __DIR__ . "/db.php";
+require_once __DIR__ . "/cruces_personas.php";
 
 /**
  * Solape de dos intervalos con margen (función pura, testeable sin BD).
@@ -129,44 +130,29 @@ function vinculos_video_a_cruces(array $video, int $margen): int {
 }
 
 /**
- * Atribuye persona a un cruce (si es posible): la estancia del mismo vídeo (o de la
- * misma cámara) cuya ventana cubre la fecha del cruce; si hay varias, la más cercana.
- * @return int|null persona_id asignado (o null si no hay candidato)
+ * Atribuye persona a un cruce mediante el motor conservador de
+ * `libs/cruces_personas.php` (pista corporal + espacio-tiempo).
+ *
+ * IMPORTANTE: ya NO se atribuye por mera proximidad temporal. Los parámetros
+ * `$camara_id`, `$video_id`, `$fecha` y `$margen` se aceptan por compatibilidad
+ * con los llamadores existentes pero el vínculo real lo decide la evidencia
+ * corporal guardada en `avistamiento_observaciones`.
+ *
+ * @return int|null persona_id efectivo asignado (o null si no hay evidencia)
  */
 function vinculos_cruce_a_persona(int $cruce_id, ?int $camara_id, ?int $video_id, string $fecha, int $margen): ?int {
-    $ints = [];
-    if ($video_id) {
-        $rows = DB::select(
-            "SELECT persona_id, fecha_ini, fecha_fin FROM estancias WHERE video_id = ?",
-            [$video_id]
-        );
-    } elseif ($camara_id) {
-        $rows = DB::select(
-            "SELECT persona_id, fecha_ini, fecha_fin FROM estancias WHERE camara_id = ?",
-            [$camara_id]
-        );
-    } else {
+    try {
+        $res = cruces_reconciliar_cruce($cruce_id);
+    } catch (Throwable $e) {
         return null;
     }
-    foreach ($rows as $r) {
-        $ini = strtotime($r["fecha_ini"]);
-        if ($ini === false) {
-            continue;
-        }
-        $fin = strtotime((string)($r["fecha_fin"] ?? "")) ?: $ini;
-        $ints[] = ["ini" => $ini, "fin" => $fin, "persona_id" => (int)$r["persona_id"]];
-    }
-    $t = strtotime($fecha);
-    if ($t === false || !$ints) {
+    if (empty($res["cambio"]) && ($res["estado"] ?? "") === "") {
         return null;
     }
-    $idx = vinculos_mas_cercano($t, $ints, $margen);
-    if ($idx === null) {
-        return null;
+    if (($res["estado"] ?? "") === "identificado_auto" && !empty($res["persona_id"])) {
+        return (int)$res["persona_id"];
     }
-    $persona_id = $ints[$idx]["persona_id"];
-    DB::execute("UPDATE cruces_lineas SET persona_id = ? WHERE id = ?", [$persona_id, $cruce_id]);
-    return $persona_id;
+    return null;
 }
 
 /**
