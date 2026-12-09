@@ -518,3 +518,51 @@ def test_evidence_jpeg_acota_lado_y_respeta_desactivado():
 
     cfg.save_original_frame = False
     assert evidence_jpeg(img, cfg) == b""
+
+
+def _late_provisional(rep):
+    from motor.core.identity_service import IdentityDecision, PROVISIONAL
+    return IdentityDecision(
+        action=PROVISIONAL, reason="late_new_tentative", person="NUEVA1",
+        session_key="1:17:0", observations=2, score=0.30, second=0.28,
+        second_person="P1", representative=rep)
+
+
+def test_drain_pending_pasa_nacimiento_tardio_por_la_escalera(tmp_path):
+    """Un nacimiento tardío debe reevaluarse con la escalera (spec 34/36).
+
+    Antes creaba la identidad tentativa sin comprobación: origen del patrón
+    `late_new_tentative` con fichas duplicadas de la misma persona.
+    """
+    from motor.core.identity_service import Observation
+    sink = FakeSink()
+    w, _broker, _sup = _worker(tmp_path, faces=[],
+                               sink=sink, cfg=_cfg(stream_cascade_birth="shadow"))
+    calls = []
+
+    class _Cascade:
+        def birth_check(self, **kw):
+            calls.append(kw)
+            return {"person": None, "score": 0.0, "ambiguous": False,
+                    "assigned_by": None, "detail": None, "candidates": []}
+
+    w.cascade = _Cascade()
+    rep = Observation(embedding=_unit([1, 0, 0, 0]), sharpness=120.0,
+                      det_score=0.88, face_side=52.0, pose="f", ts=123.0,
+                      key="evt:c0:0", camera_id="17", crop=b"crop")
+    w.identity.pending.append(_late_provisional(rep))
+    w._drain_pending()
+
+    assert len(calls) == 1
+    assert calls[0]["scores"]                      # el embedding se reevaluó
+    assert w.birth_checked == 1
+    # En shadow NO cambia la decisión, pero se publica la tentativa.
+    assert len(sink.calls) == 1
+    assert sink.calls[0]["verdict"] == "provisional"
+    # El det_score de la representante ya no se pierde como 0.0.
+    assert sink.calls[0]["det_score"] == 0.88
+    # Queda registrada la comprobación como tardía.
+    import json
+    log = tmp_path / "motor" / "stream_published" / "cascade_birth_1.jsonl"
+    row = json.loads(log.read_text().strip().splitlines()[-1])
+    assert row["late"] is True and row["born"] == "NUEVA1"

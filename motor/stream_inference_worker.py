@@ -1581,7 +1581,7 @@ class InferenceWorker:
             score=float(res.get("score") or 0.0), candidates=[],
             admission_score=0.0, admission_source="", admission_verified=False)
 
-    def _log_birth(self, camera_id, decision, res, mode) -> None:
+    def _log_birth(self, camera_id, decision, res, mode, late=False) -> None:
         """Una línea JSON por comprobación (para medir las capas en sombra)."""
         path = os.path.join(self.review_root, "motor", "stream_published",
                             f"cascade_birth_{self.local_id}.jsonl")
@@ -1590,6 +1590,7 @@ class InferenceWorker:
             row = {"ts": round(self.clock(), 1), "cam": str(camera_id),
                    "mode": mode, "born": decision.person,
                    "obs": int(decision.observations or 0),
+                   "late": bool(late),
                    "assign": res.get("person"), "score": res.get("score"),
                    "ambiguous": bool(res.get("ambiguous")),
                    # Spec 36: por qué se asignó (continuidad física vs escalera)
@@ -1647,7 +1648,11 @@ class InferenceWorker:
                 # Spec 36: el 2º mejor CON identidad, para poder medir y
                 # fusionar un parecido persistente (no solo el número).
                 "second_person": getattr(decision, "second_person", None),
-                "det_score": float(getattr(ctx.get("face"), "det_score", 0.0) or 0.0),
+                # `det_score`: el de la cara si hay frame; si no (publicación
+                # tardía) el que trae el contexto. Antes un tardío lo escribía 0.
+                "det_score": float(ctx.get("det_score")
+                                   if ctx.get("det_score") is not None
+                                   else getattr(ctx.get("face"), "det_score", 0.0) or 0.0),
                 "face_side": float(ctx.get("side") or 0.0),
                 "pose": ctx.get("pose"),
                 "yaw": float(ctx.get("yaw") or 0.0),
@@ -1794,6 +1799,12 @@ class InferenceWorker:
             rep = d.representative
             if rep is None or not d.person:
                 continue
+            # Nacimiento tardío: pasa por la misma escalera previa al nacimiento
+            # que el nacimiento normal (spec 34/36). Antes esta vía creaba una
+            # identidad tentativa sin comprobación: es el origen del patrón
+            # `late_new_tentative` con fichas duplicadas de la misma persona.
+            if d.action == PROVISIONAL and self.cascade is not None:
+                d = self._birth_cascade_late(d, rep)
             parts = (rep.key or "").split(":")
             event_id = parts[0] if parts else ""
             try:
@@ -1806,12 +1817,67 @@ class InferenceWorker:
                 "ts": rep.ts, "bbox": [], "frame_idx": frame_idx,
                 "side": rep.face_side, "pose": rep.pose,
                 "yaw": rep.yaw, "pitch": rep.pitch,
+                # `det_score` se propagaba como 0.0 (el ledger lo guardaba así y
+                # parecía "sin detección"); la representante SÍ lo trae.
+                "det_score": float(getattr(rep, "det_score", 0.0) or 0.0),
                 "profile_only": bool(d.profile_only),
                 "session_key": d.session_key,
-                "embedding": None, "sharpness": rep.sharpness,
+                # El embedding de la representante permite admitir la cara con
+                # sus metadatos y reevaluar candidatos en la publicación tardía.
+                "embedding": getattr(rep, "embedding", None),
+                "sharpness": rep.sharpness,
                 "rep_key": rep.key, "late": True,
             })
             self.late_published += 1
+
+    def _birth_cascade_late(self, decision, rep):
+        """Escalera previa al nacimiento para una sesión resuelta tarde.
+
+        Reproduce `_birth_cascade` sin frame (no hay imagen en este punto):
+        reevalúa candidatos con la galería ACTUAL usando el embedding de la
+        observación representante. En `shadow` solo registra qué habría hecho;
+        en `active` asigna si exactamente un candidato es `match`.
+        """
+        mode = str(getattr(self.cfg, "stream_cascade_birth", "shadow"))
+        if mode not in ("shadow", "active"):
+            return decision
+        try:
+            scores = {}
+            try:
+                with self.identity.usar_camara(rep.camera_id):
+                    scores = dict(self.identity._score(rep).scores or {})
+            except Exception:  # noqa: BLE001
+                scores = {}
+            res = self.cascade.birth_check(
+                scores=scores, pose_label=rep.pose,
+                sharpness=float(rep.sharpness or 0.0), torso_desc=None,
+                silueta=None, session_size=int(decision.observations or 1),
+                recent_passes=self.recent_passes(),
+                current={"ts": float(getattr(rep, "ts", 0.0) or 0.0),
+                         "camera_id": str(getattr(rep, "camera_id", "") or ""),
+                         "bbox": [],
+                         "face_side": float(getattr(rep, "face_side", 0.0) or 0.0)})
+        except Exception:  # noqa: BLE001 — nunca bloquea la publicación tardía
+            return decision
+        self.birth_checked += 1
+        if res.get("ambiguous"):
+            self.birth_ambiguous += 1
+        target = res.get("person")
+        if target:
+            self.birth_would_assign += 1
+        self._log_birth(rep.camera_id, decision, res, mode, late=True)
+        if mode != "active" or not target:
+            return decision
+        try:
+            self.identity.revert_provisional(decision.session_key, decision.person)
+            self.identity.confirm_profile_session(decision.session_key, target)
+        except Exception:  # noqa: BLE001
+            return decision
+        self.birth_assigned += 1
+        return dataclasses.replace(
+            decision, action=MATCH, reason="match_cascade_birth",
+            person=target, score=float(res.get("score") or 0.0), candidates=[],
+            admission_score=0.0, admission_source="", admission_verified=False)
 
     def _stash_crop(self, session_key, obs_key, img, face, bbox) -> None:
         """Guarda el JPEG del recorte en la sesión (para publicar al caducar)."""

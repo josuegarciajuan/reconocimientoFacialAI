@@ -281,17 +281,29 @@ def build(cfg: CampaniaConfig, *, analyzer=None, force: bool = False,
 
 
 def pases(cfg: CampaniaConfig, camera: str | None = None) -> dict:
-    """Construye los pases por cámara a partir de las cachés de detecciones."""
+    """Construye los pases por cámara a partir de las cachés de detecciones.
+
+    La cobertura que se publica es la **analizada**: solo se declaran cubiertos
+    los intervalos cuyos segmentos tienen caché de detecciones válida. Así un
+    segmento todavía pendiente no se contabiliza como "sin caras" ni oculta
+    pases perdidos (ver `segments.analyzed_coverage`).
+    """
     ring = os.path.join(cfg.data_dir, "ring")
     out: dict[str, list[dict]] = {}
     stats: dict[str, dict] = {}
     dims: dict[str, tuple[int, int]] = {}
+    analizados: dict[str, list[dict]] = {}
+    conteo: dict[str, dict] = {}
     for s in list_segments(ring, camera):
+        cam = str(s["camera_id"])
+        cnt = conteo.setdefault(cam, {"grabados": 0, "analizados": 0,
+                                      "pendientes": 0, "error": 0})
+        cnt["grabados"] += 1
         cache = dets_cache_path(s["avi"])
         if not os.path.isfile(cache):
+            cnt["pendientes"] += 1
             continue
         meta = read_manifest(s["json"]) or {}
-        cam = str(s["camera_id"])
         try:
             w = int(meta.get("width") or 0)
             h = int(meta.get("height") or 0)
@@ -304,7 +316,13 @@ def pases(cfg: CampaniaConfig, camera: str | None = None) -> dict:
             with open(cache, encoding="utf-8") as fh:
                 res = json.load(fh)
         except (OSError, json.JSONDecodeError):
+            cnt["error"] += 1
             continue
+        if res.get("error"):
+            cnt["error"] += 1
+            continue
+        cnt["analizados"] += 1
+        analizados.setdefault(cam, []).append(s)
         out.setdefault(cam, [])
         st = stats.setdefault(cam, {"segmentos": 0, "frames": 0, "analizados": 0})
         st["segmentos"] += 1
@@ -312,8 +330,8 @@ def pases(cfg: CampaniaConfig, camera: str | None = None) -> dict:
         st["analizados"] += int(res.get("analizados") or 0)
         out[cam].extend(res.get("detecciones") or [])
     resumen: dict[str, dict] = {}
-    from .segments import segment_coverage
-    cobertura = segment_coverage(list_segments(ring, camera))
+    from .segments import analyzed_coverage
+    cobertura = analyzed_coverage(list_segments(ring, camera), dets_cache_path)
     for cam, dets in out.items():
         p = group_pases(dets, iou_min=cfg.pase_iou_min,
                         max_gap_s=cfg.pase_max_gap_s,
@@ -324,11 +342,28 @@ def pases(cfg: CampaniaConfig, camera: str | None = None) -> dict:
             "frame_size": [w, h],
             "coverage": [[round(a, 3), round(b, 3)]
                          for a, b in cobertura.get(cam, [])],
+            "segmentos": dict(conteo.get(cam, {})),
             "n_detecciones": len(dets),
             "pases": p,
             "pases_total": len(p),
             "pases_usables": sum(1 for x in p if x["usable"]),
         }
+    # Cámaras con segmentos pero ninguna detección analizada también deben
+    # aparecer (con 0 pases) para que el informe no las omita.
+    for cam, cnt in conteo.items():
+        if cam not in resumen:
+            resumen[cam] = {
+                "stats": stats.get(cam, {"segmentos": 0, "frames": 0,
+                                         "analizados": 0}),
+                "frame_size": list(dims.get(cam, (0, 0))),
+                "coverage": [[round(a, 3), round(b, 3)]
+                             for a, b in cobertura.get(cam, [])],
+                "segmentos": dict(cnt),
+                "n_detecciones": 0,
+                "pases": [],
+                "pases_total": 0,
+                "pases_usables": 0,
+            }
     data = {
         "v": 1,
         "generated_at": time.time(),
