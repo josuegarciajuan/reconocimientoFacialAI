@@ -86,9 +86,18 @@ class PublicationSink:
     def _record(self, key: str, decision: dict) -> None:
         rec = {
             "key": key,
+            # `ts` = momento de PUBLICACIÓN (latencia). `capture_ts` = momento
+            # de captura del fotograma: es el único válido para continuidad y
+            # simultaneidad (spec 41). Con publicaciones tardías, usar `ts`
+            # como si fuera el instante del pase desplazaba la evidencia decenas
+            # de segundos y hacía que dos capturas próximas pareciesen
+            # simultáneas (o al revés).
             "ts": self.clock(),
-            "generation": decision.get("generation", ""),
+            "capture_ts": decision.get("ts"),
             "event_id": decision.get("event_id", ""),
+            "frame_idx": decision.get("frame_idx"),
+            "session_key": decision.get("session_key"),
+            "track_key": decision.get("track_key"),
             "camera_id": decision.get("camera_id", ""),
             "verdict": decision.get("verdict", ""),
             "person": decision.get("person"),
