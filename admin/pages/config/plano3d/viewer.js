@@ -572,6 +572,34 @@ export function crearVisor(contenedor, maqueta, opciones) {
       controles.update();
       pintar();
     },
+    /** Vista actual del visor, serializable (posición, objetivo y zoom). */
+    vistaActual() {
+      return {
+        posicion: { x: cam.position.x, y: cam.position.y, z: cam.position.z },
+        target: { x: controles.target.x, y: controles.target.y, z: controles.target.z },
+        zoom: cam.zoom,
+      };
+    },
+    /** Restaura una vista guardada con vistaActual(). Tolera null y valores inválidos. */
+    fijarVista(v) {
+      if (!v || typeof v !== 'object') return false;
+      const esNum = (n) => typeof n === 'number' && isFinite(n);
+      const p = v.posicion;
+      if (p && esNum(p.x) && esNum(p.y) && esNum(p.z)) {
+        cam.position.set(p.x, p.y, p.z);
+      }
+      const t = v.target;
+      if (t && esNum(t.x) && esNum(t.y) && esNum(t.z)) {
+        controles.target.set(t.x, t.y, t.z);
+      }
+      if (esNum(v.zoom) && v.zoom > 0) {
+        cam.zoom = v.zoom;
+        cam.updateProjectionMatrix();
+      }
+      controles.update();
+      pintar();
+      return true;
+    },
     /** Encuadra una cámara concreta. */
     enfocarCamara(camId) {
       (maqueta.plantas || []).forEach((pl) => {
