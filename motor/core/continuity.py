@@ -359,31 +359,72 @@ def _link_strength(link: dict) -> tuple:
             float(link.get("iou") or 0.0))
 
 
+def _same_frame(a: dict, b: dict) -> bool:
+    """¿Los dos pases salen del MISMO fotograma (mismo event_id y frame_idx)?
+
+    Es la prueba más fuerte de simultaneidad: dos caras distintas en una sola
+    imagen son, sin ambigüedad, dos cuerpos. No depende de la distancia ni del
+    tiempo de publicación.
+    """
+    ea = str(a.get("event_id") or "")
+    eb = str(b.get("event_id") or "")
+    if not ea or ea != eb:
+        return False
+    fa, fb = a.get("frame_idx"), b.get("frame_idx")
+    if fa is None or fb is None:
+        return False
+    try:
+        return int(fa) == int(fb)
+    except (TypeError, ValueError):
+        return False
+
+
 def blocking_pairs(rows: Sequence[dict], cfg: Any) -> set[frozenset]:
     """Pares de personas que COEXISTEN de verdad (nunca fusionar).
 
-    Sustituye a `feedback.cooccurring_pairs` SOLO en el stream. Un par se
-    bloquea cuando, en la misma cámara y dentro de la ventana, NUNCA apareció en
-    el mismo punto de la imagen: todos sus pases cercanos están en posiciones
-    distintas (dos cuerpos a la vez).
+    Spec 41 (2026-12-09): la versión anterior bloqueaba cualquier par de la
+    misma cámara visto en posiciones distintas dentro de 60 s. Eso convertía un
+    simple desplazamiento en "dos personas" (Davi 12↔13: 16 s y ~1,5 lados de
+    separación) y bloqueaba duplicados reales.
 
-    Consecuencia buscada: un corte de pista (mismo sitio en algún pase) NUNCA se
-    bloquea (la persona andando tiene pases próximos y separados en la imagen;
-    bloquear por "algún pase lejos" era el fallo de la primera versión de esta
-    guarda), mientras que dos personas a la vez en zonas distintas sí. Los pares
-    medidos de personas distintas tienen su distancia MÍNIMA a 2,97-9,62 lados
-    (nunca coinciden en un punto); el duplicado 3↔5, a 0,02-0,30 lados.
+    Ahora solo se bloquea cuando la simultaneidad es DEMOSTRABLE:
+
+      1. Mismo fotograma (`event_id` + `frame_idx`) con cajas distintas: dos
+         caras en la misma imagen -> dos cuerpos (bloqueo duro).
+      2. Casi simultáneo: misma cámara, |Δt| <= `continuity_block_max_dt_s`
+         (default 2 s) y posiciones claramente distintas (lejos y sin IoU).
+
+    Caminar, publicar con retraso o aparecer en otro punto segundos después ya
+    no bloquea: es información desconocida, no una contradicción.
     """
+    hard, soft = _blocking_sets(rows, cfg)
+    return hard | soft
+
+
+def hard_blocking_pairs(rows: Sequence[dict], cfg: Any) -> set[frozenset]:
+    """Bloqueos que NINGUNA evidencia posterior puede levantar (mismo fotograma)."""
+    return _blocking_sets(rows, cfg)[0]
+
+
+def _blocking_sets(rows: Sequence[dict],
+                   cfg: Any) -> tuple[set[frozenset], set[frozenset]]:
+    """(duros, blandos). Los blandos los puede levantar una continuidad."""
+    hard: set[frozenset] = set()
     best: dict[frozenset, bool] = {}
+    max_dt = _cfg_float(cfg, "continuity_block_max_dt_s", 2.0)
     for a, b in _window_pairs(rows, cfg):
         pa, pb = _person(a), _person(b)
         if not pa or not pb or pa == pb:
             continue
         key = frozenset((pa, pb))
-        # Si en algún pase están en el mismo sitio, el par NO se puede declarar
-        # "dos cuerpos a la vez" (aunque otros pases estén lejos).
-        if not _positions_distinct(a, b, cfg):
-            best[key] = False
+        if _same_frame(a, b) and _positions_distinct(a, b, cfg):
+            hard.add(key)
             continue
-        best.setdefault(key, True)
-    return {k for k, blocked in best.items() if blocked}
+        dt = abs(_as_float(a.get("ts")) - _as_float(b.get("ts")))
+        if dt <= max_dt and _positions_distinct(a, b, cfg):
+            best[key] = True
+            continue
+        # Cualquier otro caso (mismo sitio, o lejos pero tardío) NO bloquea.
+        best.setdefault(key, False)
+    soft = {k for k, blocked in best.items() if blocked} - hard
+    return hard, soft

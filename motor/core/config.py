@@ -551,6 +551,16 @@ class Config:
     # código. Ver motor/clasificador.py::debe_crear_identidad.
     autoenroll_new: bool = False   # RF_AUTOENROLL_NEW
 
+    # --- objetos confirmados (spec 41, 2026-12-09) ---
+    # Regiones de una cámara donde se sabe que hay un objeto (foto enmarcada,
+    # cartel, pantalla). Una detección cuyo centro cae dentro NO crea identidad
+    # nueva: se guarda como evidencia `object` para auditar. Sin regiones
+    # registradas (`motor/object_registry/<local>.json`) esto no hace nada.
+    # NO es una lista negra facial: un match seguro a una identidad existente
+    # se publica igual (una persona real delante del marco no se pierde).
+    object_registry_suppress: bool = True     # RF_OBJECT_REGISTRY_SUPPRESS
+    object_registry_margin: float = 0.02      # RF_OBJECT_REGISTRY_MARGIN
+
     # --- identidad autónoma (2026-12-02) ---
     # El pipeline de stream clasifica solo: ninguna cara debe acabar en una
     # bandeja manual. Una cara válida se asigna a una identidad existente o
@@ -1130,6 +1140,10 @@ class Config:
             ruta, "RF_IDENTITY_TRACK_MAX_AGE_S", cfg.identity_track_max_age_s)
         cfg.identity_secure_admission = get_bool(
             ruta, "RF_IDENTITY_SECURE_ADMISSION", cfg.identity_secure_admission)
+        cfg.object_registry_suppress = get_bool(
+            ruta, "RF_OBJECT_REGISTRY_SUPPRESS", cfg.object_registry_suppress)
+        cfg.object_registry_margin = get_float(
+            ruta, "RF_OBJECT_REGISTRY_MARGIN", cfg.object_registry_margin)
         cfg.consolidation_enqueue = get_bool(
             ruta, "RF_CONSOLIDATION_ENQUEUE", cfg.consolidation_enqueue)
         # Grupos de duplicados y barrido periódico (2026-12-04).

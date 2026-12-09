@@ -149,6 +149,26 @@ function avist_normalizar_sidecar(array $raw): ?array
 }
 
 /**
+ * Archiva `<ruta_foto>.json` cuando la ingesta ya lo ha persistido en
+ * `avistamientos` (spec 41). Evita dejar huérfanos en `motor/caras/` sin
+ * perder la trazabilidad: se guarda en `motor/avist_sidecar/<local>/`.
+ *
+ * Best-effort: cualquier fallo se ignora (nunca debe romper la ingesta).
+ */
+function avist_archivar_sidecar(string $ruta_foto, string $local_id, string $foto_id): void
+{
+    $origen = $ruta_foto . ".json";
+    if (!is_file($origen) || $foto_id === "") {
+        return;
+    }
+    $dir = rtrim(RUTA_PROYECTO, "/") . "/motor/avist_sidecar/" . preg_replace('/[^0-9A-Za-z_-]/', '', $local_id);
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        return;
+    }
+    @rename($origen, $dir . "/" . preg_replace('/[^0-9A-Za-z_-]/', '', $foto_id) . ".json");
+}
+
+/**
  * Lee `<ruta_foto>.json`. Devuelve null si no existe, no se puede leer o es
  * inválido. NUNCA lanza (ni siquiera con JSON corrupto o permisos raros).
  */

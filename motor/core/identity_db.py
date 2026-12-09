@@ -177,6 +177,28 @@ class IdentityDB:
         return {"avistamientos": len(movidos), "estancias": n_est,
                 "historial_ids": hist}
 
+    def renombrar_cod(self, pid: int, cod_nuevo: str) -> bool:
+        """Cambia `cod_interno` de una persona sin tocar sus referencias.
+
+        Se usa al fusionar cuando la persona superviviente (por galería) aún no
+        tenía fila en BD pero la absorbida sí: en lugar de borrar y recrear (que
+        perdería estancias, fotos y avistamientos), se conserva la fila y se le
+        pone el código que sobrevive. No borra nada.
+        """
+        pid = int(pid)
+        cod_nuevo = str(cod_nuevo or "").strip()
+        if not cod_nuevo:
+            return False
+        if self.persona_id_ok(pid) is None:
+            return False
+        existente = self.persona_id(cod_nuevo)
+        if existente is not None and int(existente) != pid:
+            # Ya hay otra fila con ese código: no se renombra (evita duplicar).
+            return False
+        self.run("UPDATE personas SET cod_interno = ? WHERE id = ?",
+                 [cod_nuevo, pid])
+        return True
+
     def persona_id_ok(self, pid: int) -> int | None:
         filas = self.run("SELECT id FROM personas WHERE id = ? LIMIT 1", [pid])
         return int(filas[0][0]) if filas else None

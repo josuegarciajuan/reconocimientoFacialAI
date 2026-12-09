@@ -339,11 +339,75 @@ def _write_evidence(root: str, local: str, cam: str, foto_id: str, frame: bytes)
         return False
 
 
+def build_sidecar(d: dict) -> dict:
+    """Sidecar de avistamiento (spec 37) a partir de la decisión publicada.
+
+    Spec 41: el sink del stream escribía el JPEG pero NO el sidecar, así que
+    `clasificadorV2.php` caía siempre al camino clásico (`INSERT` sin
+    avistamiento, estado sin tentativa). Aquí se genera el contrato completo:
+    clave idempotente, tiempos de captura, calidad y estado tentativo/asignado.
+    """
+    person = str(d.get("person") or "")
+    verdict = str(d.get("verdict") or "")
+    tentativa = bool(d.get("tentativa")) or verdict in (
+        "provisional", "late_new_tentative")
+    generation = str(d.get("generation") or "")
+    session_key = str(d.get("session_key") or "") or str(d.get("key") or "")
+    clave = f"{generation}:{session_key}" if generation and session_key else ""
+    ts = d.get("ts")
+    side = d.get("face_side")
+    return {
+        "clave": clave,
+        "generation": generation,
+        "session_key": session_key,
+        "track_key": d.get("track_key"),
+        "event_id": d.get("event_id"),
+        "local_id": int(d.get("local_id") or 1),
+        "camera_id": str(d.get("camera_id") or ""),
+        "ts_ini": ts,
+        "ts_fin": ts,
+        "n_frames": 1,
+        "n_caras": 1,
+        "mejor_lado_px": side,
+        "mejor_nitidez": d.get("sharpness"),
+        "mejor_faceness": d.get("faceness"),
+        "pose_mejor": d.get("pose"),
+        "calidad": d.get("calidad"),
+        "estado": "tentativo" if tentativa else "asignado",
+        "person": person or None,
+        "verdict": verdict or None,
+        "reason": d.get("reason"),
+        "score": d.get("score"),
+        "second": d.get("second"),
+        "second_person": d.get("second_person"),
+        "tentativa": tentativa,
+        "embedding_ref": session_key or None,
+        "foto_id": d.get("foto_id"),
+        "ts": ts,
+    }
+
+
+def _write_sidecar(path: str, payload: dict) -> bool:
+    """Escribe `<jpg>.json` de forma atómica. Nunca lanza por OSError."""
+    try:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
 def file_publisher(root: str):
     """Publicador que escribe la foto en el contrato de álbum del clasificador.
 
     `clasificadorV2.php` ingiere `motor/caras/<local>/<cam>/<persona>/` y crea
     persona/estancia/foto. No escribimos BD directamente.
+
+    Orden (spec 41): sidecar PRIMERO, JPEG después. La ingesta lee el sidecar al
+    ver el JPEG; si el JPEG apareciera antes, se ingeriría por el camino clásico
+    y se perdería el avistamiento (y el estado tentativo).
     """
 
     def publish(d: dict) -> None:
@@ -357,15 +421,19 @@ def file_publisher(root: str):
         os.makedirs(out_dir, exist_ok=True)
         foto_id = str(d.get("foto_id") or uuid.uuid4().hex[:10])
         name = album_filename(cam, float(d.get("ts") or time.time()), foto_id)
-        # Evidencia nativa ANTES que el álbum: clasificadorV2.php la mueve a
-        # admin/fotos_originales/<fotos.id>.jpg al ingerir la foto (nombre = foto_id).
+        target = os.path.join(out_dir, name)
+        # 1) Sidecar con la clave de idempotencia y el estado del avistamiento.
+        _write_sidecar(target + ".json", build_sidecar({**d, "foto_id": foto_id}))
+        # 2) Evidencia nativa ANTES que el álbum: clasificadorV2.php la mueve a
+        #    admin/fotos_originales/<fotos.id>.jpg al ingerir la foto.
         frame = d.get("frame") or b""
         if frame:
             _write_evidence(root, local, cam, foto_id, frame)
+        # 3) JPEG final (lo único que dispara la ingesta).
         tmp = os.path.join(out_dir, "." + name + ".tmp")
         with open(tmp, "wb") as fh:
             fh.write(crop)
-        os.replace(tmp, os.path.join(out_dir, name))
+        os.replace(tmp, target)
 
     return publish
 
@@ -509,6 +577,10 @@ class InferenceWorker:
         self.deferred = 0
         self.discarded = 0
         self.errors = 0
+        # Spec 41: detecciones dentro de una región de objeto confirmada que
+        # NO crearon identidad (foto enmarcada, cartel, pantalla).
+        self.objects_suppressed = 0
+        self._object_cache: dict[str, tuple[float, list]] = {}
         self.low_calls = 0
         self.high_calls = 0
         self.escalated = 0
@@ -1503,6 +1575,20 @@ class InferenceWorker:
                 self._stash_crop(session_key, obs.key, img, face, bbox)
                 return
 
+            # Spec 41: antes de crear una identidad nueva, comprobar si la
+            # detección cae en una región de OBJETO confirmada (foto enmarcada).
+            # Solo afecta a nacimientos: un match a una identidad existente se
+            # publica igual (evita perder a una persona real delante del marco).
+            if (decision.action == PROVISIONAL
+                    and not person
+                    and bool(getattr(self.cfg, "object_registry_suppress", True))):
+                obj = self._match_object(
+                    camera_id, bbox, getattr(img, "shape", None))
+                if obj is not None:
+                    self._suppress_object(decision, obs, session_key, camera_id,
+                                          bbox, sharpness, obj)
+                    return
+
             person = person or decision.person
             if not person:
                 return
@@ -1662,6 +1748,13 @@ class InferenceWorker:
                 "frame": ctx.get("frame") or b"",
                 "bbox": [float(v) for v in (ctx.get("bbox") or [])],
                 "ts": ctx.get("ts"),
+                "frame_idx": ctx.get("frame_idx"),
+                "session_key": ctx.get("session_key"),
+                "track_key": ctx.get("session_key"),
+                # Métricas para el sidecar de avistamiento (spec 41).
+                "sharpness": ctx.get("sharpness"),
+                "faceness": ctx.get("faceness"),
+                "calidad": ctx.get("calidad"),
                 "foto_id": foto_id,
                 "profile_only": bool(ctx.get("profile_only")),
             })
@@ -1783,6 +1876,77 @@ class InferenceWorker:
                 embedding=emb,
                 kind=("birth" if decision.action == PROVISIONAL else "pass"))
         except Exception:  # noqa: BLE001 — instrumentar nunca rompe el stream
+            pass
+
+    def _match_object(self, camera_id: str, bbox, frame_shape) -> dict | None:
+        """Región de objeto confirmada que contiene esta detección (o None).
+
+        El registro se relee como mucho cada 30 s: el camino caliente no puede
+        abrir un JSON por cada cara, pero una revocación debe notarse pronto.
+        """
+        try:
+            now = float(self.clock())
+        except Exception:  # noqa: BLE001
+            now = time.time()
+        ttl = 30.0
+        entries = self._object_cache.get(str(camera_id))
+        if entries is None or (now - entries[0]) > ttl:
+            try:
+                from motor.core.object_registry import load
+                loaded = load(self.review_root or PROYECTO, int(self.local_id))
+            except Exception:  # noqa: BLE001
+                loaded = []
+            entries = (now, loaded)
+            self._object_cache[str(camera_id)] = entries
+        regions = [e for e in entries[1]
+                   if str(e.get("camera_id") or "") == str(camera_id)]
+        if not regions or frame_shape is None:
+            # Sin tamaño de fotograma no se puede normalizar la caja: no se
+            # suprime nada (mejor un duplicado visible que una pérdida silenciosa).
+            return None
+        try:
+            from motor.core.object_registry import match_object
+            return match_object(
+                self.review_root or PROYECTO, int(self.local_id),
+                camera_id=camera_id, bbox=bbox, frame_shape=frame_shape,
+                margin=float(getattr(self.cfg, "object_registry_margin", 0.02)))
+        except Exception:  # noqa: BLE001 — nunca rompe el stream
+            return None
+
+    def _suppress_object(self, decision, obs, session_key: str, camera_id: str,
+                         bbox, sharpness: float, obj: dict) -> None:
+        """Un objeto confirmado no crea identidad: evidencia y contador.
+
+        La observación NO se pierde: se escribe en `motor/object_evidence/` para
+        poder auditar qué se descartó y demostrar que el objeto no se movió.
+        """
+        person = getattr(decision, "person", None)
+        if person and session_key:
+            try:
+                self.identity.revert_provisional(session_key, person)
+            except Exception:  # noqa: BLE001
+                pass
+        self.objects_suppressed += 1
+        try:
+            row = {
+                "ts": float(getattr(obs, "ts", 0.0) or time.time()),
+                "camera_id": str(camera_id),
+                "bbox": [float(v) for v in (bbox or [])],
+                "side": float(getattr(obs, "face_side", 0.0) or 0.0),
+                "pose": getattr(obs, "pose", None),
+                "sharpness": float(sharpness or 0.0),
+                "object_id": str(obj.get("id") or ""),
+                "label": str(obj.get("label") or ""),
+                "score": float(getattr(decision, "score", 0.0) or 0.0),
+                "session_key": str(session_key or ""),
+            }
+            path = os.path.join(self.review_root or PROYECTO, "motor",
+                                "object_evidence",
+                                f"{int(self.local_id)}.jsonl")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
             pass
 
     def _drain_pending(self) -> None:
@@ -2088,6 +2252,10 @@ class InferenceWorker:
             "admission_reasons": dict(self.admission_reasons),
             "torso_admitted": self.torso_admitted,
             "profile_resolved": self.profile_resolved,
+            # Spec 41: detecciones de un objeto confirmado que no crearon
+            # identidad (foto enmarcada). Debe ser > 0 en esa cámara y 0 en el
+            # resto salvo que el objeto se mueva.
+            "objects_suppressed": int(getattr(self, "objects_suppressed", 0)),
             "birth_cascade": {
                 "mode": str(getattr(self.cfg, "stream_cascade_birth", "shadow")),
                 "checked": self.birth_checked,

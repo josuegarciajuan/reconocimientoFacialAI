@@ -148,12 +148,24 @@ def _read_passes(ruta: str, local_id: str, max_rows: int = 5000) -> list[dict]:
         person = rec.get("person")
         if not person:
             continue
+        # Spec 41: la evidencia física necesita el instante de CAPTURA. Las
+        # filas antiguas no lo traen; se usa `ts` (publicación) como último
+        # recurso, pero queda marcado para no tratarlo como certeza temporal.
+        raw_ts = rec.get("capture_ts")
+        has_capture = raw_ts is not None
+        if not has_capture:
+            raw_ts = rec.get("ts")
         try:
-            ts = float(rec.get("ts") or 0.0)
+            ts = float(raw_ts or 0.0)
         except (TypeError, ValueError):
             continue
         out.append({
             "ts": ts,
+            "ts_is_capture": has_capture,
+            "event_id": str(rec.get("event_id") or ""),
+            "frame_idx": rec.get("frame_idx"),
+            "session_key": rec.get("session_key"),
+            "track_key": rec.get("track_key"),
             "camera_id": str(rec.get("camera_id") or ""),
             "person": str(person),
             "bbox": rec.get("bbox") or [],
@@ -224,86 +236,200 @@ def _gallery_count(store: FaceStore) -> int:
 
 
 # Ledger de evidencia (spec 36): embeddings de CADA pase, aunque la ficha no
-# tenga galería (p. ej. nació con una pose extrema que no se admitió). Sin esto,
-# una provisional sin `face_enc_v2` era invisible para la consolidación: José
-# 7/8 quedó fuera con un coseno actual 0,52-0,54 porque la ficha 8 solo existía
-# en la evidencia.
+# tenga galería (p. ej. nació con una pose extrema que no se admitió).
+#
+# Spec 41 (2026-12-09): la evidencia ya NO es solo un plan B para fichas sin
+# galería. Medido en la muestra nueva: Jack 6↔25 da 0,646 por evidencia y 0,142
+# con la galería actual, y varios fragmentos (18, 25, 27) existían SOLO en el
+# ledger. Por eso:
+#   - la enumeración de identidades une galería y evidencia;
+#   - la comparación usa ambas fuentes con topes por fuente;
+#   - una ficha solo desaparece de la cola si no existe en NINGUNA de las dos.
 def _evidence_path(ruta: str, local_id: str) -> str:
     return os.path.join(ruta, "motor", "identity_evidence", f"{local_id}.json")
 
 
-def _evidence_encodings(ruta: str | None, local_id: str | None, cod: str,
-                        max_n: int = 8) -> np.ndarray | None:
-    """Embeddings normalizados de la ficha desde el ledger de identidad."""
+# Caché de una entrada: el barrido compara N identidades y leer el JSON por par
+# era O(N) aperturas de un fichero de cientos de KB. Se invalida por
+# (mtime, tamaño); si no cambia, se reutiliza el diccionario ya parseado.
+_EVIDENCE_CACHE: dict[tuple[str, float, int], dict] = {}
+
+
+def _evidence_persons(ruta: str | None, local_id: str | None) -> dict:
+    """Diccionario `{cod: [filas]}` del ledger de identidad (cacheado)."""
     if not ruta or not local_id:
-        return None
+        return {}
+    path = _evidence_path(str(ruta), str(local_id))
     try:
-        import base64
-        with open(_evidence_path(str(ruta), str(local_id)),
-                  encoding="utf-8") as fh:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    key = (path, round(float(st.st_mtime), 6), int(st.st_size))
+    cached = _EVIDENCE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError):
-        return None
-    rows = [r for r in (data.get("persons") or {}).get(cod, [])
-            if isinstance(r, dict) and r.get("emb")]
-    embs: list[np.ndarray] = []
+        return {}
+    persons = data.get("persons") if isinstance(data, dict) else None
+    if not isinstance(persons, dict):
+        return {}
+    _EVIDENCE_CACHE.clear()          # solo interesa la versión vigente
+    _EVIDENCE_CACHE[key] = persons
+    return persons
+
+
+def _evidence_rows(ruta: str | None, local_id: str | None,
+                   cod: str) -> list[dict]:
+    rows = _evidence_persons(ruta, local_id).get(str(cod)) or []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _decode_evidence_rows(rows: list[dict]) -> list[np.ndarray]:
+    """Embeddings normalizados de filas del ledger (ignora corruptas/objetos)."""
+    import base64
+
+    out: list[np.ndarray] = []
     for r in rows:
+        if str(r.get("kind") or "") == "object":
+            continue
+        text = r.get("emb")
+        if not text:
+            continue
         try:
-            a = np.frombuffer(base64.b64decode(r["emb"]),
+            a = np.frombuffer(base64.b64decode(text),
                               dtype=np.float16).astype(np.float32)
         except Exception:  # noqa: BLE001 — entrada corrupta se ignora
             continue
         n = float(np.linalg.norm(a))
         if a.size and n > 1e-9:
-            embs.append(a / n)
+            out.append(a / n)
+    return out
+
+
+def _evidence_encodings(ruta: str | None, local_id: str | None, cod: str,
+                        max_n: int = 8) -> np.ndarray | None:
+    """Embeddings normalizados de la ficha desde el ledger de identidad."""
+    embs = _decode_evidence_rows(_evidence_rows(ruta, local_id, cod))
     if not embs:
         return None
     return np.stack(embs[-max(1, int(max_n)):])
 
 
+def _dedupe_encodings(mat: np.ndarray, cos: float = 0.995) -> np.ndarray:
+    """Quita copias casi idénticas (muchos fotogramas de la misma toma).
+
+    Sin esto, 80 pases de una foto fija dominan la media y la comparación deja
+    de representar a la persona. Se conserva el primero de cada grupo.
+    """
+    a = np.asarray(mat, dtype=np.float32)
+    if len(a) <= 1:
+        return a
+    keep: list[np.ndarray] = []
+    for row in a:
+        if not keep:
+            keep.append(row)
+            continue
+        if float(np.max(np.stack(keep) @ row)) < cos:
+            keep.append(row)
+    return np.stack(keep)
+
+
 def _encodings_for(store: FaceStore, cfg: Config,
                    ruta: str | None, local_id: str | None,
                    cod: str) -> np.ndarray | None:
-    """Galería de `cod`; si está vacía, sus embeddings del ledger de evidencia."""
+    """Vectores de `cod`: galería + evidencia, con topes y sin duplicados.
+
+    Spec 41: la galería ya no oculta la evidencia. Antes se usaba la evidencia
+    solo si `person_encodings` estaba vacío; una plantilla antigua bastaba para
+    ignorar pases recientes mucho más representativos (Jack 6/25).
+    """
+    parts: list[np.ndarray] = []
     enc = store.person_encodings(cod)
     if enc is not None and len(enc):
         a = np.asarray(enc, dtype=np.float32)
         n = np.linalg.norm(a, axis=-1, keepdims=True)
         n[n == 0] = 1.0
-        return a / n
-    if not bool(getattr(cfg, "consolidation_use_evidence", True)):
+        gallery = a / n
+        limit = int(getattr(cfg, "consolidation_gallery_max", 0) or 0)
+        parts.append(gallery[-limit:] if limit > 0 else gallery)
+    if bool(getattr(cfg, "consolidation_use_evidence", True)):
+        ev = _evidence_encodings(
+            ruta, local_id, cod,
+            max_n=int(getattr(cfg, "consolidation_evidence_max", 8) or 8))
+        if ev is not None and len(ev):
+            parts.append(ev)
+    if not parts:
         return None
-    return _evidence_encodings(ruta, local_id, cod)
+    merged = parts[0] if len(parts) == 1 else np.vstack(parts)
+    return _dedupe_encodings(merged)
+
+
+def _identity_codes(store: FaceStore, ruta: str | None = None,
+                    local_id: str | None = None) -> list[str]:
+    """Identidades conocidas: galería ∪ ledger de evidencia (orden estable).
+
+    Spec 41: una ficha con foto y evidencia pero sin `face_enc_v2` existe para
+    la consolidación; antes era invisible y además se descartaba de la cola.
+    """
+    codes: list[str] = []
+    seen: set[str] = set()
+    try:
+        for cod in store.persons():
+            cod = str(cod)
+            if cod and cod not in seen:
+                seen.add(cod)
+                codes.append(cod)
+    except Exception:  # noqa: BLE001
+        pass
+    for cod in _evidence_persons(ruta, local_id):
+        cod = str(cod)
+        if cod and cod not in seen:
+            seen.add(cod)
+            codes.append(cod)
+    return codes
 
 
 def _evidence_passes(ruta: str | None, local_id: str | None, cod: str) -> int:
     """Nº de pases registrados para la ficha en el ledger de identidad."""
-    if not ruta or not local_id:
-        return 0
-    try:
-        with open(_evidence_path(str(ruta), str(local_id)),
-                  encoding="utf-8") as fh:
-            rows = (json.load(fh).get("persons") or {}).get(cod, [])
-    except (OSError, json.JSONDecodeError):
-        return 0
-    return len([r for r in rows if isinstance(r, dict)])
+    return len(_evidence_rows(ruta, local_id, cod))
 
 
 def _evidence_total(ruta: str | None, local_id: str | None) -> int:
     """Nº total de pases del ledger de identidad (firma de "hay evidencia nueva")."""
-    if not ruta or not local_id:
-        return 0
-    try:
-        with open(_evidence_path(str(ruta), str(local_id)),
-                  encoding="utf-8") as fh:
-            persons = (json.load(fh).get("persons") or {})
-    except (OSError, json.JSONDecodeError):
-        return 0
+    persons = _evidence_persons(ruta, local_id)
     return sum(len(v) for v in persons.values() if isinstance(v, list))
 
 
-def _groups_from_pairs(pairs, store: FaceStore) -> list[list[str]]:
-    """Une pares (frozenset) en grupos conexos de personas EXISTENTES."""
+def _evidence_signature(ruta: str | None, local_id: str | None) -> str:
+    """Firma de contenido del ledger (mtime+tamaño), no solo nº de filas.
+
+    Spec 41: `evidence_n` contaba filas; al alcanzar el tope de retención el
+    total se queda quieto aunque el contenido cambie y la ficha no se
+    reevaluaba. Ahora un cambio real de contenido cambia la firma.
+    """
+    if not ruta or not local_id:
+        return ""
+    path = _evidence_path(str(ruta), str(local_id))
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    return f"{int(st.st_size)}:{int(st.st_mtime_ns)}"
+
+
+def _groups_from_pairs(pairs, store: FaceStore,
+                       ruta: str | None = None,
+                       local_id: str | None = None) -> list[list[str]]:
+    """Une pares (frozenset) en grupos conexos de personas EXISTENTES.
+
+    Spec 41: "existente" = aparece en la galería **o** en el ledger de
+    evidencia. Antes solo se miraba la galería y una ficha con foto pero sin
+    `face_enc_v2` se descartaba del grupo aunque tuviera evidencia.
+    """
+    known = set(_identity_codes(store, ruta, local_id))
     parent: dict[str, str] = {}
 
     def find(x: str) -> str:
@@ -319,7 +445,7 @@ def _groups_from_pairs(pairs, store: FaceStore) -> list[list[str]]:
         members = [str(m) for m in pair]
         if len(members) < 2:
             continue
-        if any(store.person(m) is None for m in members):
+        if any(m not in known for m in members):
             continue
         base = find(members[0])
         for m in members[1:]:
@@ -330,6 +456,55 @@ def _groups_from_pairs(pairs, store: FaceStore) -> list[list[str]]:
     for node in parent:
         buckets.setdefault(find(node), []).append(node)
     return [sorted(v) for v in buckets.values() if len(v) >= 2]
+
+
+def _dup_groups_all(store: FaceStore, cfg: Config,
+                    ruta: str | None, local_id: str | None,
+                    cos: float) -> list[list[str]]:
+    """Grupos de duplicados por centroide sobre galería ∪ evidencia.
+
+    Spec 41: `matching.dup_groups` solo recorre `store.persons()`, así que las
+    fichas sin galería nunca entraban a un grupo aunque su evidencia fuera
+    concluyente (Jack 18/25/27). Enlace COMPLETO (todos los pares del grupo
+    cumplen `cos`) para no arrastrar personas distintas por transitividad.
+    """
+    cents: dict[str, np.ndarray] = {}
+    for cod in _identity_codes(store, ruta, local_id):
+        enc = _encodings_for(store, cfg, ruta, local_id, cod)
+        if enc is None or not len(enc):
+            continue
+        c = enc.mean(axis=0)
+        n = float(np.linalg.norm(c))
+        if n > 1e-12:
+            cents[cod] = c / n
+    keys = list(cents)
+    n = len(keys)
+    if n < 2:
+        return []
+    mat = np.stack([cents[k] for k in keys]) @ np.stack(
+        [cents[k] for k in keys]).T
+    seen: set[int] = set()
+    groups: list[list[str]] = []
+    for i in range(n):
+        if i in seen:
+            continue
+        cand = [j for j in range(n)
+                if j != i and mat[i, j] >= cos and j not in seen]
+        if not cand:
+            seen.add(i)
+            continue
+        g = [i]
+        for j in cand:
+            if all(mat[j, k] >= cos for k in g):
+                g.append(j)
+        if len(g) >= 2:
+            for j in g:
+                seen.add(j)
+            groups.append([keys[j] for j in g])
+        else:
+            seen.add(i)
+    groups.sort(key=len, reverse=True)
+    return groups
 
 
 def _runnerup_pairs(rows: list[dict], cfg: Config) -> set[frozenset]:
@@ -396,7 +571,7 @@ def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
         return _choose_by_appearance(store, cfg, cod, exclude, blocked)
     exclude = exclude or set()
     ranked: list[tuple[float, str]] = []
-    for other in store.persons():
+    for other in _identity_codes(store, ruta, local_id):
         if other == cod or other in exclude:
             continue
         if frozenset((cod, other)) in blocked:
@@ -404,8 +579,15 @@ def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
         g = _encodings_for(store, cfg, ruta, local_id, other)
         if g is None or len(g) == 0:
             continue
-        mx = float(np.max(enc @ g.T))
-        r = best_cosine_robust(enc[0], g, k=k)
+        sims = enc @ g.T
+        mx = float(np.max(sims))
+        # Media robusta top-k de la MEJOR fila del par. Usar solo `enc[0]`
+        # (spec 41) dejaba fuera la evidencia cuando la primera plantilla de la
+        # galería era antigua o de otra pose: Jack 6 tenía 0,646 por evidencia
+        # y la comprobación de robustez miraba una fila de 0,14 -> None.
+        kk = max(1, min(int(k), sims.shape[1]))
+        top = np.sort(sims, axis=1)[:, -kk:]
+        r = float(top.mean(axis=1).max())
         # 2026-12-04: con fragmentos en poses distintas el `max` par puede ser
         # bajo (0,13-0,30) aunque sea la misma persona. Se combina con el
         # centroide y la media top-k, que son más estables con galerías ricas.
@@ -489,14 +671,9 @@ def _distinct_poses(store: FaceStore, cod: str,
     if p:
         poses.update(po for po in (p.get("poses") or []) if po)
     if ruta and local_id:
-        try:
-            with open(_evidence_path(str(ruta), str(local_id)),
-                      encoding="utf-8") as fh:
-                rows = (json.load(fh).get("persons") or {}).get(cod, [])
-            poses.update(r.get("pose") for r in rows
-                         if isinstance(r, dict) and r.get("pose"))
-        except (OSError, json.JSONDecodeError):
-            pass
+        poses.update(r.get("pose")
+                     for r in _evidence_rows(ruta, local_id, cod)
+                     if r.get("pose"))
     return len(poses)
 
 
@@ -506,21 +683,42 @@ def _distinct_poses(store: FaceStore, cod: str,
 
 def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
                 log=print, op: str = "merge") -> bool:
-    """Fusiona `src` en `dst` con snapshot reversible + journal (una unidad)."""
+    """Fusiona `src` en `dst` con snapshot reversible + journal (una unidad).
+
+    Orden (spec 41): snapshot -> BD -> galería -> evidencia -> carpetas.
+    La BD va ANTES de tocar la galería para que un `fusionar` imposible (destino
+    inexistente, error de permisos) no deje el store cambiado y la BD sin
+    actualizar. Si algo falla después del snapshot, `restore_person` devuelve la
+    fuente a la galería y el journal conserva la copia exacta.
+    """
     try:
         from motor.core.backup import new_backup_dir  # noqa: E402
         out_dir = new_backup_dir(ruta, "consolidar")
         store.save_snapshot_bytes(os.path.join(out_dir, "face_enc_v2.bak"))
+        # 1) BD primero con semántica de identidad (`fusionar` NO borra; el
+        #    origen queda 'fusionada'). Si la BD no responde se sigue con la
+        #    galería y se anota el estado en el journal: no se pierde nada y el
+        #    siguiente barrido puede reconciliar.
+        bd_status = _merge_bd(ruta, src, dst)
+        if bd_status == "error":
+            log(f"[consolidar] BD no disponible al fusionar {src}->{dst}; "
+                f"se fusiona la galería y se anota para revisión")
+        # 2) Galería, 3) evidencia, 4) carpetas. Un fallo posterior deja una
+        #    duplicación recuperable (nunca una pérdida): el journal conserva la
+        #    copia de la persona fuente y el snapshot del store.
         merged = store.merge_undoable(dst, src)
+        moved_ev = _merge_evidence(ruta, local_id, src, dst)
         _merge_folders(ruta, local_id, src, dst)
-        _merge_bd(ruta, src, dst)
         with open(os.path.join(out_dir, "journal.jsonl"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps({
                 "ts": time.time(), "op": op, "src": src, "dst": dst,
                 "encodings_moved": merged.get("encodings_moved", 0),
+                "evidence_moved": moved_ev,
+                "bd": bd_status,
                 "snapshot": "face_enc_v2.bak"}) + "\n")
         log(f"[consolidar] {src} FUSIONADA en {dst} "
-            f"({merged.get('encodings_moved', 0)} encodings)")
+            f"({merged.get('encodings_moved', 0)} encodings, "
+            f"{moved_ev} pases de evidencia)")
         return True
     except Exception as exc:  # noqa: BLE001 — una fusión fallida no rompe el barrido
         log(f"[consolidar] fallo fusionando {src}->{dst}: {exc}")
@@ -558,6 +756,9 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     if not (do_groups or do_cont or do_runner):
         return 0
 
+    # Identidades válidas para fusionar: galería ∪ evidencia (spec 41).
+    known_codes = set(_identity_codes(store, ruta, local_id))
+
     rows: list[dict] = []
     if do_cont or do_runner:
         try:
@@ -575,31 +776,37 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     cont_pairs: set[frozenset] = set()
     if do_groups:
         try:
-            for group in dup_groups(store, cos=float(getattr(
-                    cfg, "identity_dup_group_cos", 0.50))):
+            for group in _dup_groups_all(
+                    store, cfg, ruta, local_id,
+                    cos=float(getattr(cfg, "identity_dup_group_cos", 0.50))):
                 jobs.append((list(group), "merge_group"))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log(f"[consolidar] grupos no evaluados: {exc}")
     if do_cont and rows:
         try:
             links = continuity.continuity_links(
                 rows, cfg, score_fn=_gallery_scorer(store, cfg, ruta, local_id))
             cont_pairs = {frozenset((l["a"], l["b"])) for l in links}
-            for group in _groups_from_pairs(cont_pairs, store):
+            for group in _groups_from_pairs(cont_pairs, store, ruta, local_id):
                 jobs.append((group, "merge_continuity"))
         except Exception as exc:  # noqa: BLE001
             log(f"[consolidar] continuidad no evaluada: {exc}")
     if do_runner and rows:
         try:
-            for group in _groups_from_pairs(_runnerup_pairs(rows, cfg), store):
+            for group in _groups_from_pairs(_runnerup_pairs(rows, cfg), store,
+                                            ruta, local_id):
                 jobs.append((group, "merge_runnerup"))
         except Exception as exc:  # noqa: BLE001
             log(f"[consolidar] runner-up no evaluado: {exc}")
 
-    # Invariante spec 36: un par con evidencia de continuidad NUNCA se bloquea,
-    # aunque otro par de pases de las mismas personas esté lejos (p. ej. dos
-    # cuerpos que se cruzan y luego uno vuelve al mismo punto).
-    blocked -= cont_pairs
+    # Spec 41: la continuidad levanta bloqueos BLANDOS, nunca el duro de
+    # "dos caras en el mismo fotograma".
+    try:
+        hard_blocked = continuity.hard_blocking_pairs(rows, cfg)
+    except Exception:  # noqa: BLE001
+        hard_blocked = set()
+    blocked = (blocked - hard_blocked) - cont_pairs
+    blocked |= hard_blocked
 
     # Prioridad: continuidad/runner-up por delante del grupo genérico.
     priority = {"merge_continuity": 0, "merge_runnerup": 1, "merge_group": 2}
@@ -607,7 +814,8 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     seen: set[frozenset] = set()
     ops = 0
     for group, op in jobs:
-        members = [c for c in group if store.person(c) is not None]
+        members = [c for c in group
+                   if c in known_codes]
         if len(members) < 2:
             continue
         key = frozenset(members)
@@ -676,17 +884,22 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         blocked = continuity.blocking_pairs(rows, cfg)
     except Exception:  # noqa: BLE001
         blocked = set()
-    # Un par con continuidad NUNCA se bloquea (invariante spec 36), aunque otro
-    # par de pases de esas personas esté lejos en la imagen.
+    # Una continuidad levanta SOLO bloqueos blandos (spec 41). El bloqueo duro
+    # (dos caras distintas en el MISMO fotograma) es una contradicción física y
+    # ninguna similitud posterior lo anula.
     if rows:
         try:
-            blocked -= {frozenset((l["a"], l["b"]))
+            hard = continuity.hard_blocking_pairs(rows, cfg)
+            blocked = (blocked - hard) - {frozenset((l["a"], l["b"]))
                         for l in continuity.continuity_links(
                             rows, cfg, score_fn=_gallery_scorer(store, cfg, ruta, local_id))}
+            blocked |= hard
         except Exception:  # noqa: BLE001
             pass
     gallery_n = _gallery_count(store)
-    evidence_n = len(rows) + _evidence_total(ruta, local_id)
+    # Firma de contenido (no solo nº de filas): al tocar el tope de retención
+    # el total no cambia y la ficha no se reevaluaba (spec 41).
+    evidence_n = f"{len(rows)}+{_evidence_signature(ruta, local_id)}"
     done = 0
     for e in entries:
         cod = e["cod"]
@@ -697,10 +910,7 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             last_gallery = int(e.get("last_gallery_n", -1))
         except (TypeError, ValueError):
             last_gallery = -1
-        try:
-            last_evidence = int(e.get("last_evidence_n", -1))
-        except (TypeError, ValueError):
-            last_evidence = -1
+        last_evidence = str(e.get("last_evidence_n", ""))
         changed = (last_gallery != gallery_n or last_evidence != evidence_n)
         ready = (poses >= cfg.pending_min_poses
                  or age >= cfg.pending_max_wait_s
@@ -708,11 +918,12 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                  or age >= cfg.pending_hard_deadline_s)
         if not ready:
             continue
-        others = [p for p in store.persons() if p != cod]
+        others = [p for p in _identity_codes(store, ruta, local_id)
+                  if p != cod]
         if not others:
             # Sin nadie con quien comparar no se consume un intento ni se
             # confirma: una provisional aislada debe esperar a que exista
-            # galería. Antes, 4 ejecuciones del bucle la "confirmaban" sin
+            # galería/evidencia. Antes, 4 ejecuciones la "confirmaban" sin
             # haberla comparado con nadie.
             continue
         # intento de fusión (solo contra personas NO pendientes; si no queda
@@ -741,19 +952,28 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                           and age >= float(confirm_after_s))
             por_intentos = (changed and (attempts + 1) > cfg.pending_max_attempts)
             por_plazo = age >= cfg.pending_hard_deadline_s
-            # Mínimo de poses/tiempo: no dar por "nueva definitiva" una ficha
-            # de una sola pose antes de `pending_tentative_s`; si no, el corte
-            # de pista se consolida antes de que la continuidad pueda medirlo.
+            # Spec 41: el plazo duro NO fabrica certeza. Una ficha de una sola
+            # observación no se confirma porque pase el reloj (así llegaban a
+            # `confirmada` duplicados de una foto, antes de poder fusionarse).
+            # Se exige poses suficientes o pases independientes.
             tentative_ok = (poses >= cfg.pending_min_poses
                             or _evidence_passes(ruta, local_id, cod)
-                            >= int(getattr(cfg, "pending_confirm_min_obs", 2))
-                            or age >= cfg.pending_hard_deadline_s)
+                            >= int(getattr(cfg, "pending_confirm_min_obs", 2)))
             if (por_intentos or por_plazo or por_tiempo) and tentative_ok:
                 e["confirmed"] = True
                 log(f"[consolidar] {cod} confirmada como persona NUEVA definitiva "
                     f"(intentos={int(e.get('attempts', 0))}, poses={poses}"
                     f"{', por tiempo' if por_tiempo else ''})")
                 done += 1
+            elif por_plazo and not e.get("escalated"):
+                # Plazo duro sin evidencia suficiente: se marca para revisión
+                # y SIGUE en la cola (spec 41). Antes se confirmaba "por
+                # tiempo" con una sola observación y salía de la consolidación,
+                # justo cuando las fichas de una foto se duplicaban.
+                e["escalated"] = True
+                log(f"[consolidar] {cod} sin evidencia suficiente tras el "
+                    f"plazo duro; queda TENTATIVA para revisión "
+                    f"(poses={poses}, pases={_evidence_passes(ruta, local_id, cod)})")
             continue
         # --- fusión (con snapshot del store para reversibilidad) ---
         dst = cand
@@ -782,19 +1002,20 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         done += 1
     # guardar cola (entradas listas ya procesadas se eliminan en la escritura)
     remaining = []
+    known = set(_identity_codes(store, ruta, local_id))
     for e in entries:
         cod = e["cod"]
-        # si fue fusionada desapareció del store; si fue confirmada/descartada,
-        # intentos>max => fuera de la cola
-        p = store.person(cod)
-        age = now - float(e.get("ts", now))
+        # Una ficha solo desaparece de la cola si NO existe en la galería ni en
+        # la evidencia (fue fusionada o borrada), o si ya se confirmó. Spec 41:
+        # antes `store.person(cod) is None` expulsaba fichas con foto y
+        # evidencia pero sin `face_enc_v2`, que es justo el caso a consolidar.
+        exists = cod in known
         attempts = int(e.get("attempts", 0))
         poses = _distinct_poses(store, cod, ruta, local_id)
         tentative_ok = (poses >= cfg.pending_min_poses
                         or _evidence_passes(ruta, local_id, cod)
-                        >= int(getattr(cfg, "pending_confirm_min_obs", 2))
-                        or age >= cfg.pending_hard_deadline_s)
-        if (p is None or e.get("confirmed")
+                        >= int(getattr(cfg, "pending_confirm_min_obs", 2)))
+        if (not exists or e.get("confirmed")
                 or (attempts > cfg.pending_max_attempts and tentative_ok)):
             continue
         remaining.append(e)
@@ -840,18 +1061,115 @@ def _mysql(ruta: str, sql: str) -> list[str]:
     return _m(ruta, sql)
 
 
-def _merge_bd(ruta: str, src_cod: str, dst_cod: str) -> None:
-    """Reasigna estancias de src a dst y borra la fila de personas de src."""
+def _merge_evidence(ruta: str, local_id: str, src: str, dst: str,
+                    cap: int = 80) -> int:
+    """Re-etiqueta en el ledger de evidencia las filas de `src` como `dst`.
+
+    Spec 41: la fusión del store movía la galería pero dejaba la evidencia
+    apuntando a un código que ya no existe; esa evidencia se volvía invisible
+    para la siguiente consolidación. Aquí se traslada, sin borrar pases.
+    """
+    path = _evidence_path(str(ruta), str(local_id))
+    if not os.path.isfile(path):
+        return 0
     try:
-        rows = _mysql(ruta, f"SELECT id FROM personas WHERE cod_interno='{dst_cod}'")
-        if not rows:
-            return
-        dst_pid = rows[0]
-        _mysql(ruta, f"UPDATE estancias SET persona_id={dst_pid} "
-                     f"WHERE persona_id IN (SELECT id FROM personas WHERE cod_interno='{src_cod}')")
-        _mysql(ruta, f"DELETE FROM personas WHERE cod_interno='{src_cod}'")
-    except Exception as e:  # noqa: BLE001
-        print(f"[consolidar] aviso BD al fusionar {src_cod}->{dst_cod}: {e}", flush=True)
+        from filelock import FileLock  # noqa: E402
+    except Exception:  # noqa: BLE001
+        FileLock = None  # type: ignore[assignment]
+    try:
+        ctx = (FileLock(path + ".lock", timeout=10) if FileLock
+               else _null_context())
+        with ctx:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            persons = data.get("persons") if isinstance(data, dict) else None
+            if not isinstance(persons, dict):
+                return 0
+            rows = persons.pop(src, None) or []
+            if not rows:
+                return 0
+            target = persons.setdefault(dst, [])
+            try:
+                from motor.core.identity_evidence import _entry_key  # noqa
+                seen = {_entry_key(r) for r in target}
+            except Exception:  # noqa: BLE001
+                seen = set()
+            moved = 0
+            for row in rows:
+                key = None
+                try:
+                    key = _entry_key(row)
+                except Exception:  # noqa: BLE001
+                    pass
+                if key is not None and key in seen:
+                    continue
+                target.append(row)
+                if key is not None:
+                    seen.add(key)
+                moved += 1
+            try:
+                from motor.core.identity_evidence import _apply_cap  # noqa
+                persons[dst] = _apply_cap(target, max(0, int(cap)))
+            except Exception:  # noqa: BLE001
+                persons[dst] = target[-max(1, int(cap)):] if cap else target
+            data["persons"] = persons
+            tmp = f"{path}.{os.getpid()}.merge.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, path)
+            _EVIDENCE_CACHE.clear()
+            return moved
+    except Exception as exc:  # noqa: BLE001
+        print(f"[consolidar] aviso evidencia al fusionar {src}->{dst}: {exc}",
+              flush=True)
+        return 0
+
+
+class _null_context:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _merge_bd(ruta: str, src_cod: str, dst_cod: str) -> str:
+    """Fusiona la fila de BD de `src` en `dst` con la semántica de identidad.
+
+    Spec 41: la versión anterior hacía `DELETE FROM personas` del origen. Eso
+    rompía la regla del proyecto (nada se borra) y dejaba las estancias con un
+    `persona_id` reciclado. Ahora se usa `IdentityDB.fusionar`: el origen queda
+    `estado='fusionada'` con `fusionada_en=dst`, y se mueven avistamientos,
+    estancias y restricciones dejando historial.
+
+    Casos:
+      - ambas filas existen -> `fusionar(src_id, dst_id)`;
+      - solo existe origen -> se renombra `cod_interno` a `dst` (no se borra);
+      - solo existe destino / ninguna -> nada que hacer (`"sin_filas"`).
+
+    Devuelve `"ok"` (BD fusionada), `"renombrada"`, `"sin_filas"` (no hay nada
+    que mover) o `"error"` (no se pudo consultar/escribir: se sigue con la
+    galería y queda anotado en el journal para reconciliar).
+    """
+    from motor.core.identity_db import IdentityDB, mysql_runner
+    try:
+        pid = {}
+        for cod in (src_cod, dst_cod):
+            rows = _mysql(ruta, "SELECT id FROM personas WHERE cod_interno='"
+                          + str(cod).replace("'", "") + "' LIMIT 1")
+            pid[cod] = int(rows[0]) if rows else None
+        src_id, dst_id = pid[src_cod], pid[dst_cod]
+        if src_id is None:
+            return "sin_filas"
+        db = IdentityDB(mysql_runner(ruta))
+        if dst_id is None:
+            return "renombrada" if db.renombrar_cod(src_id, dst_cod) else "error"
+        db.fusionar(src_id, dst_id, fuente="consolidacion")
+        return "ok"
+    except Exception as e:  # noqa: BLE001 — se registra y se sigue
+        print(f"[consolidar] aviso BD al fusionar {src_cod}->{dst_cod}: {e}",
+              flush=True)
+        return "error"
 
 
 # ---------------------------------------------------------------------------
