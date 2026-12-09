@@ -428,6 +428,10 @@ function procesa_foto_sidecar(
         error_log("[clasificadorV2] frame original no publicado foto={$foto_id} corr={$identificador_unico}");
     }
     ingest_photo_audit((int)$foto_id, $identificador_unico, $local_id, $camara_id);
+    // Spec 41: el sidecar ya está persistido en `avistamientos`. Se archiva
+    // junto a la evidencia para no dejar huérfanos en motor/caras (el escáner
+    // ignora .json, pero acumularlos ensucia el árbol y confunde al depurar).
+    avist_archivar_sidecar($ruta, $local_id, (string)$foto_id);
 
     $fila = DB::selectOne("SELECT estancia_id FROM fotos WHERE id = ?", [(int)$foto_id]);
     $estancia_id = $fila ? (int)$fila["estancia_id"] : 0;
