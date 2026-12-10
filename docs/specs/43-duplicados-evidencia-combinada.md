@@ -131,3 +131,32 @@ stream y, si pasa, se añade a la galería del destino con su pose y procedencia
 
 Herramienta: `tools/enrich_gallery.py` admite la evidencia de fichas ya fusionadas
 antes de este cambio (`--cod`, `--group` o `--all`; dry-run salvo `--apply`).
+
+## G. Incidente y corrección: silueta degenerada (2026-12-10)
+
+Tras activar la evidencia combinada se detectaron dos fusiones automáticas
+sospechosas (`43re52→cD0qtq`, cara 0,182; `FeSnbmX→f8klGgC`, cara 0,198), ambas
+con `sil` ~0,91-0,97.
+
+Medición: la silueta NO discrimina en producción. De 171 pares de personas
+DISTINTAS, todos dan similitud >= 0,975 (mediana 0,997, máximo 1,0). Con
+`combined_sil_min=0,90` la regla se reducía a "cara >= 0,18", que está en rango
+de impostor (p90 0,16, máx 0,33) → riesgo de mezclar personas distintas.
+
+Corrección:
+
+- `RF_COMBINED_USE_SIL` (default **OFF**): la silueta deja de contar como señal
+  en el barrido y en el pool hasta que exista un descriptor discriminativo
+  validado (`tools/eval_merge.py`, pureza = 0). El descriptor de silueta actual
+  se retira del cómputo, no el torso.
+- `combined_face_band_min` 0,18 → **0,20** (por encima del impostor p90).
+- `combined_torso_min` 0,72 → **0,80** (más conservador; el torso se solapa).
+- Revertidas las dos fusiones falsas: se restauró la ficha origen desde el
+  snapshot (galería; los encodings ajenos ya los había podado `OUTLIER_COSINE`),
+  se devolvieron sus avistamientos en BD (`asignaciones_historial`) y sus filas
+  de evidencia. `9` y `25` vuelven a `tentativa`.
+
+Con los nuevos umbrales, `tools/eval_merge.py` sobre el snapshot real: **pureza
+0** y recall 0 automático (solo hay señal de cara en los pares actuales). La
+limpieza de duplicados existentes queda para `tools/merge_cases.py`; el
+automatismo protege sobre todo a partir de ahora (pool cross-cámara en caliente).

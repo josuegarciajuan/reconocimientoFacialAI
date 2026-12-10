@@ -541,9 +541,20 @@ class Config:
     # torso solos fusionan personas distintas (p4↔p45: sil 0,96, torso 0,78).
     combined_evidence: bool = True            # RF_COMBINED_EVIDENCE
     combined_require_face: bool = True        # RF_COMBINED_REQUIRE_FACE
-    combined_face_band_min: float = 0.18      # RF_COMBINED_FACE_BAND_MIN
+    # Suelo de cara SUBIDO 0,18 -> 0,20 (2026-12-10): con la silueta degenerada
+    # (ver `combined_use_sil`) el par reconocido 43re52↔cD0qtq entró con cara
+    # 0,182 (rango de impostor) y se fusionaron dos personas distintas.
+    combined_face_band_min: float = 0.20      # RF_COMBINED_FACE_BAND_MIN
     combined_sil_min: float = 0.90            # RF_COMBINED_SIL_MIN
-    combined_torso_min: float = 0.72          # RF_COMBINED_TORSO_MIN
+    # Silueta DESACTIVADA por defecto (2026-12-10): medido en producción, TODOS
+    # los pares de personas DISTINTAS dan >= 0,975 (mediana 0,997). No discrimina
+    # y convertía la regla en "cara >= banda", fusionando personas distintas.
+    # Solo activar `RF_COMBINED_USE_SIL=1` si se reemplaza por un descriptor
+    # discriminativo y se valida con tools/eval_merge.py (pureza = 0).
+    combined_use_sil: bool = False            # RF_COMBINED_USE_SIL
+    # Torso 0,72 -> 0,80 (2026-12-10): el torso se solapa (inter máx ~0,90) y
+    # 0,72 dejaba pasar pares de personas distintas; 0,80 es más conservador.
+    combined_torso_min: float = 0.80          # RF_COMBINED_TORSO_MIN
     combined_min_signals: int = 2             # RF_COMBINED_MIN_SIGNALS
     # Frescura mínima de la observación de torso para contar como señal.
     combined_torso_fresh_min: float = 0.50    # RF_COMBINED_TORSO_FRESH_MIN
@@ -1157,6 +1168,8 @@ class Config:
             ruta, "RF_COMBINED_FACE_BAND_MIN", cfg.combined_face_band_min)
         cfg.combined_sil_min = get_float(
             ruta, "RF_COMBINED_SIL_MIN", cfg.combined_sil_min)
+        cfg.combined_use_sil = get_bool(
+            ruta, "RF_COMBINED_USE_SIL", cfg.combined_use_sil)
         cfg.combined_torso_min = get_float(
             ruta, "RF_COMBINED_TORSO_MIN", cfg.combined_torso_min)
         cfg.combined_min_signals = get_int(
