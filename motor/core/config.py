@@ -547,6 +547,20 @@ class Config:
     combined_min_signals: int = 2             # RF_COMBINED_MIN_SIGNALS
     # Frescura mínima de la observación de torso para contar como señal.
     combined_torso_fresh_min: float = 0.50    # RF_COMBINED_TORSO_FRESH_MIN
+    # POOL DE PENDIENTES GLOBAL POR LOCAL (2026-12-10). Una captura de otra
+    # cámara aún sin clasificar (candidato o sesión abierta) se compara con la
+    # observación nueva; si el par reúne evidencia combinada se funden en UNA
+    # sola identidad (sin topología/posiciones fijas de cámaras). La única
+    # guarda espacial es "dos cuerpos a la vez en la MISMA cámara".
+    # OFF = comportamiento histórico (pendientes por cámara).
+    pending_pool_cross_camera: bool = True    # RF_PENDING_POOL_CROSS_CAMERA
+    # Señales mínimas (independientes) para unificar cross-cámara en caliente.
+    # Reutiliza `combined_face_band_min`, `combined_sil_min` y
+    # `combined_torso_min`; la cara sigue siendo ancla si `combined_require_face`.
+    pending_pool_min_signals: int = 2         # RF_PENDING_POOL_MIN_SIGNALS
+    # Simultaneidad para la guarda "dos cuerpos a la vez" cuando la `key` no
+    # trae event_id+frame_idx (capturas a <= este Δt en la misma cámara).
+    pending_pool_same_frame_dt_s: float = 0.05  # RF_PENDING_POOL_SAME_FRAME_DT_S
     # Una provisional con < `pending_min_poses` poses no se confirma como nueva
     # hasta este plazo (30 min). Antes, 4 intentos a 60 s la daban por definitiva
     # con poses=1 y el corte de pista ya no se podía fusionar (spec 36).
@@ -1149,6 +1163,13 @@ class Config:
             ruta, "RF_COMBINED_MIN_SIGNALS", cfg.combined_min_signals)
         cfg.combined_torso_fresh_min = get_float(
             ruta, "RF_COMBINED_TORSO_FRESH_MIN", cfg.combined_torso_fresh_min)
+        cfg.pending_pool_cross_camera = get_bool(
+            ruta, "RF_PENDING_POOL_CROSS_CAMERA", cfg.pending_pool_cross_camera)
+        cfg.pending_pool_min_signals = get_int(
+            ruta, "RF_PENDING_POOL_MIN_SIGNALS", cfg.pending_pool_min_signals)
+        cfg.pending_pool_same_frame_dt_s = get_float(
+            ruta, "RF_PENDING_POOL_SAME_FRAME_DT_S",
+            cfg.pending_pool_same_frame_dt_s)
         cfg.pending_tentative_s = get_float(
             ruta, "RF_PENDING_TENTATIVE_S", cfg.pending_tentative_s)
         cfg.pending_confirm_min_obs = get_int(

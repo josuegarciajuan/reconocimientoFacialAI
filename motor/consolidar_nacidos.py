@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from motor.core.config import Config                    # noqa: E402
 from motor.core.store import FaceStore                  # noqa: E402
 from motor.core.matching import best_cosine_robust      # noqa: E402
+from motor.core import combined_evidence as ce          # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -543,26 +544,23 @@ def _combined_pair_signals(store: FaceStore, cfg: Config, ruta: str | None,
     """
     signals: dict[str, float] = {}
 
+    face = None
     ca, cb = cents.get(a), cents.get(b)
     if ca is not None and cb is not None:
         face = float(ca @ cb)
-        if face >= float(getattr(cfg, "combined_face_band_min", 0.18)):
-            signals["face"] = round(face, 4)
 
-    if not signals and bool(getattr(cfg, "combined_require_face", True)):
+    # Ancla de cara: sin señal de cara el par no es candidato combinado. Se
+    # comprueba ANTES de calcular silueta/torso para no encarecer el barrido.
+    if not ce.qualify_signals({ce.FACE: face}, cfg):
         return {}
 
-    sil = _silhouette_best(store, a, b)
-    if sil is not None and sil >= float(getattr(cfg, "combined_sil_min", 0.90)):
-        signals["sil"] = round(sil, 4)
-
-    torso = _torso_hist_best(
+    raw: dict[str, float | None] = {ce.FACE: face}
+    raw[ce.SIL] = _silhouette_best(store, a, b)
+    raw[ce.TORSO] = _torso_hist_best(
         store, a, b,
         fresh_min=float(getattr(cfg, "combined_torso_fresh_min", 0.50)),
         ttl_days=float(getattr(cfg, "torso_ttl_days", 30.0)))
-    if torso is not None and torso >= float(
-            getattr(cfg, "combined_torso_min", 0.72)):
-        signals["torso"] = round(torso, 4)
+    signals = ce.qualify_signals(raw, cfg)
 
     # "Tercero persistente": solo si el flag existente está activo. Medido en
     # producción: p25↔p45 (personas DISTINTAS) es un runner-up persistente, así

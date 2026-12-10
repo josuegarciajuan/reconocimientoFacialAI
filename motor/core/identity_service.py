@@ -40,6 +40,7 @@ import numpy as np
 from motor.core.classification_engine import ClassificationEngine, DecisionInput
 from motor.core.camara_calib import ContextoCamara
 from motor.core import matching
+from motor.core import combined_evidence as ce
 
 MATCH = "match"
 PROVISIONAL = "provisional"
@@ -76,6 +77,27 @@ def _as_vector(embedding) -> np.ndarray:
     if n > 0:
         v = v / n
     return v
+
+
+def _as_list(value) -> list | None:
+    """Lista de floats o None (para bbox persistido)."""
+    if value is None:
+        return None
+    try:
+        return [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_array(value):
+    """ndarray float32 o None (torso/silueta persistidos)."""
+    if value is None:
+        return None
+    try:
+        arr = np.asarray(value, dtype=np.float32).ravel()
+    except (TypeError, ValueError):
+        return None
+    return arr if arr.size else None
 
 
 def _second_person_of(scores: dict | None, person: str | None) -> str | None:
@@ -181,6 +203,12 @@ class Observation:
     # confirmados no puede evaluarse (la foto enmarcada se publicaba por esa vía).
     frame_w: float = 0.0
     frame_h: float = 0.0
+    # Apariencia de ESTA observación (pool de pendientes cross-cámara,
+    # 2026-12-10). El worker los adjunta solo cuando hay pendientes en el pool;
+    # None en el camino histórico. Se persisten con el candidato para que la
+    # evidencia combinada sobreviva a un reinicio.
+    torso: object = None
+    sil: object = None
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
@@ -314,6 +342,20 @@ class _Session:
             self.crops = self.crops[-8:]
         return True
 
+    def add_evidence(self, obs: Observation, *, cos: float = 0.0) -> None:
+        """Absorbe una observación de OTRA cámara con evidencia combinada.
+
+        No exige coherencia facial con el centroide: es el caso en que la cara
+        en banda débil + torso/silueta demuestran que es la misma persona. El
+        llamador ya validó la evidencia y la guarda de coocurrencia.
+        """
+        self.last_add_cos = float(cos)
+        self.observations.append(obs)
+        self.last = max(self.last, float(obs.ts or self.last))
+        if obs.crop:
+            self.crops.append(obs.crop)
+            self.crops = self.crops[-8:]
+
     def best_crops(self, n: int = 3) -> list:
         """Recortes de las n mejores observaciones (por calidad)."""
         obs = sorted(self.observations, key=lambda o: o.quality_rank(), reverse=True)
@@ -436,6 +478,14 @@ class _Candidate:
             self.crops = self.crops[-8:]
         return True
 
+    def add_evidence(self, obs: Observation) -> None:
+        """Absorbe una observación equivalente por evidencia combinada."""
+        self.observations.append(obs)
+        self.last = max(self.last, float(obs.ts or self.last))
+        if obs.crop:
+            self.crops.append(obs.crop)
+            self.crops = self.crops[-8:]
+
     def centroid(self) -> np.ndarray | None:
         if not self.observations:
             return None
@@ -520,7 +570,12 @@ class AutonomousIdentityService:
         # se transporta a la ADMISIÓN cuando una cara se resuelve por memoria.
         self._cam_memory: dict[tuple[int, str], tuple[float, str, object, float]] = {}
         # Candidatos sin identidad confirmada (nunca escriben galería/BD).
-        self._candidates: dict[tuple[int, str], list[_Candidate]] = {}
+        # POOL GLOBAL POR LOCAL (2026-12-10): una lista plana por `local_id`,
+        # sin indexar por cámara. Un pendiente de la cámara 14 se compara con
+        # una observación de la 17; antes la clave `(local, camera)` lo hacía
+        # estructuralmente imposible y la misma persona creaba dos fichas.
+        self._candidates: dict[int, list[_Candidate]] = {}
+        self.pool_unified = 0
         self.late_birth_suppressed = 0
         self.provisional_tentative = 0
         self.candidate_confirmed = 0
@@ -765,11 +820,14 @@ class AutonomousIdentityService:
             )
 
         # 1d) CANDIDATO (2026-12-07): una cara que no es match NO crea persona.
-        #     Se prueba primero a acumular en una sesión ABIERTA compatible; si
-        #     no encaja (otra pista/evento), se compara con los candidatos de la
-        #     cámara y, al reunir evidencia, nace una única identidad. Antes,
-        #     al caducar la sesión, cualquier cara aislada se publicaba como
-        #     `late_new`: 239 de 277 altas de producción.
+        #     Se prueba primero a acumular en una sesión ABIERTA compatible. Si
+        #     no encaja (otra pista/evento), se prueba el POOL GLOBAL DEL LOCAL
+        #     (2026-12-10): una captura de OTRA cámara aún pendiente puede ser
+        #     la misma persona (caso Josue 33↔34: 27 s entre cámaras). Con
+        #     evidencia combinada se funden en UNA sola sesión/identidad; sin
+        #     ella, ambos siguen pendientes y se reevalúa al siguiente ingreso.
+        #     Antes, al caducar la sesión, cualquier cara aislada se publicaba
+        #     como `late_new`: 239 de 277 altas de producción.
         session = self._compatible_session(key, obs)
         if session is None:
             cand = self._candidate_match(obs, int(local_id), camera_id, now)
@@ -780,6 +838,9 @@ class AutonomousIdentityService:
                 return IdentityDecision(
                     DEFER, "candidate_pending", session_key=key,
                     observations=cand.size, representative=cand.representative())
+        if session is None:
+            session = self._pool_fold_session(
+                key, obs, int(local_id), camera_id, now)
 
         # 2) Acumular en la sesión compatible (o abrir una nueva).
         if session is None:
@@ -875,32 +936,129 @@ class AutonomousIdentityService:
             return None
         return person, float(cos)
 
-    # -- candidatos sin identidad (2026-12-07) --------------------------
+    # -- candidatos sin identidad: POOL GLOBAL POR LOCAL (2026-12-10) ---
+
+    def _pool_cross_camera(self) -> bool:
+        # El pool cross-cámara reutiliza la evidencia combinada: si el operador
+        # apaga `combined_evidence`, tampoco se unifica en caliente.
+        return bool(getattr(self.cfg, "pending_pool_cross_camera", True)
+                    and getattr(self.cfg, "combined_evidence", True))
 
     def _candidate_match(self, obs: Observation, local_id: int,
                          camera_id: str, now: float) -> _Candidate | None:
-        """Candidato de la misma cámara compatible (NO crea candidatos).
+        """Candidato compatible del POOL del local (no crea candidatos).
 
         Los candidatos se siembran al caducar una sesión sin match
         (`_remember_candidate`): así una pista normal sigue agregando en su
         sesión y solo lo que no pudo resolver queda a la espera de reaparecer.
+
+        Misma cámara: basta el coseno del centroide (`identity_candidate_cos`),
+        igual que antes. Otra cámara (`pending_pool_cross_camera`): NO se exige
+        parecido facial de match; se exige EVIDENCIA COMBINADA (cara en banda
+        débil + torso/silueta) y que no sean dos cuerpos a la vez en la misma
+        cámara (guarda no topológica).
         """
         self._prune_candidates(now, local_id=local_id)
         cfg = self.cfg
+        cross = self._pool_cross_camera()
         th = float(getattr(cfg, "identity_candidate_cos", 0.45))
-        bucket = self._candidates.get((int(local_id), str(camera_id)), [])
-        best, best_cos = None, -1.0
+        min_signals = int(getattr(cfg, "pending_pool_min_signals", 2))
+        bucket = self._candidates.get(int(local_id), [])
+        best, best_score = None, -1.0
+        best_cross = False
         for c in bucket:
             cent = c.centroid()
             if cent is None:
                 continue
-            cos = cosine(cent, obs.embedding)
-            if cos > best_cos:
-                best, best_cos = c, cos
-        if best is not None and best_cos >= th:
+            same_cam = str(c.camera_id) == str(camera_id)
+            if not same_cam and not cross:
+                continue
+            if ce.any_same_frame_conflict(obs, c.observations, cfg):
+                # Dos cuerpos a la vez en ESTA cámara: jamás el mismo.
+                continue
+            if same_cam:
+                cos = cosine(cent, obs.embedding)
+                # Prioridad a la coincidencia por cámara (comportamiento
+                # histórico): el camino cross-cámara solo decide cuando no hay
+                # candidato compatible en la propia cámara.
+                score = 100.0 + float(cos)
+                if cos < th:
+                    continue
+            else:
+                evidence = ce.pair_evidence(
+                    obs, c.observations, cfg, min_signals=min_signals)
+                if not evidence:
+                    continue
+                # Prioriza más señales y mejor cara; desempata el coseno.
+                score = float(len(evidence)) * 10.0 + float(
+                    evidence.get(ce.FACE, 0.0))
+            if score > best_score:
+                best, best_score, best_cross = c, score, not same_cam
+        if best is None:
+            return None
+        if best_cross:
+            best.add_evidence(obs)
+            self.pool_unified += 1
+        else:
             best.add(obs, th)
-            return best
-        return None
+        return best
+
+    def _pool_fold_session(self, key: str, obs: Observation, local_id: int,
+                           camera_id: str, now: float) -> _Session | None:
+        """Absorbe una sesión abierta de OTRA cámara en una sesión de la actual.
+
+        Es el caso real (2026-12-10): captura en la cámara A aún sin clasificar
+        (sesión abierta) cuando llega la captura de la cámara B. Si el par
+        supera evidencia combinada y no coexisten en el mismo fotograma de la
+        misma cámara, las dos evidencias se funden en UNA sola sesión; al nacer
+        lo hacen como una única identidad, sin segunda alta.
+
+        Devuelve la sesión nueva (ya con las observaciones de ambas cámaras) o
+        None. Si no hay evidencia, las sesiones siguen vivas y se reevalúa en
+        la siguiente observación.
+        """
+        if not self._pool_cross_camera():
+            return None
+        cfg = self.cfg
+        min_signals = int(getattr(cfg, "pending_pool_min_signals", 2))
+        best, best_score = None, -1.0
+        for skey in list(self._sessions.keys()):
+            for s in self._sessions.get(skey, []):
+                if s.local_id != int(local_id):
+                    continue
+                if str(s.camera_id) == str(camera_id):
+                    continue
+                if s.person is not None or s.blocked or not s.observations:
+                    continue
+                if ce.any_same_frame_conflict(obs, s.observations, cfg):
+                    continue
+                evidence = ce.pair_evidence(
+                    obs, s.observations, cfg, min_signals=min_signals)
+                if not evidence:
+                    continue
+                score = float(len(evidence)) * 10.0 + float(
+                    evidence.get(ce.FACE, 0.0))
+                if score > best_score:
+                    best, best_score = (skey, s), score
+        if best is None:
+            return None
+        foreign_key, foreign = best
+        # Sesión nueva para la pista ACTUAL con la evidencia de ambas cámaras.
+        current = self._new_session(key, int(local_id), camera_id, obs, now)
+        for o in foreign.observations:
+            current.add_evidence(o)
+        current.created = min(float(foreign.created), float(current.created))
+        current.last = max(float(foreign.last), float(current.last))
+        self._remove_session(foreign_key, foreign)
+        self.pool_unified += 1
+        return current
+
+    def _remove_session(self, key: str, session: _Session) -> None:
+        remaining = [s for s in self._sessions.get(key, []) if s is not session]
+        if remaining:
+            self._sessions[key] = remaining
+        else:
+            self._sessions.pop(key, None)
 
     def _candidate_ready(self, cand: _Candidate) -> bool:
         cfg = self.cfg
@@ -936,18 +1094,19 @@ class AutonomousIdentityService:
             observations=cand.size, representative=rep, candidates=best)
 
     def _drop_candidate(self, cand: _Candidate) -> None:
-        bucket = self._candidates.get((cand.local_id, cand.camera_id), [])
-        self._candidates[(cand.local_id, cand.camera_id)] = [
-            c for c in bucket if c is not cand]
+        bucket = self._candidates.get(int(cand.local_id), [])
+        keep = [c for c in bucket if c is not cand]
+        if keep:
+            self._candidates[int(cand.local_id)] = keep
+        else:
+            self._candidates.pop(int(cand.local_id), None)
 
     def _enforce_candidate_cap(self, local_id: int) -> None:
         cap = max(1, int(getattr(self.cfg, "identity_candidate_max", 256)))
-        flat = [(key, c) for key, bucket in self._candidates.items()
-                for c in bucket if key[0] == int(local_id)]
-        if len(flat) <= cap:
+        bucket = self._candidates.get(int(local_id), [])
+        if len(bucket) <= cap:
             return
-        flat.sort(key=lambda kv: kv[1].last)
-        for _key, cand in flat[:len(flat) - cap]:
+        for cand in sorted(bucket, key=lambda c: c.last)[:len(bucket) - cap]:
             self._drop_candidate(cand)
 
     def _prune_candidates(self, now: float, *, local_id: int | None = None) -> None:
@@ -956,7 +1115,7 @@ class AutonomousIdentityService:
             self._candidates.clear()
             return
         for key in list(self._candidates.keys()):
-            if local_id is not None and key[0] != int(local_id):
+            if local_id is not None and int(key) != int(local_id):
                 continue
             keep = []
             for cand in self._candidates[key]:
@@ -982,8 +1141,7 @@ class AutonomousIdentityService:
         cand.observations = list(session.observations)
         cand.crops = list(session.crops)
         cand.last = session.last
-        bucket = self._candidates.setdefault(
-            (int(session.local_id), str(session.camera_id)), [])
+        bucket = self._candidates.setdefault(int(session.local_id), [])
         bucket.append(cand)
         self._enforce_candidate_cap(session.local_id)
 
@@ -1402,9 +1560,15 @@ class AutonomousIdentityService:
     # -- persistencia de candidatos -------------------------------------
 
     def candidates_to_dict(self) -> dict:
-        """Serializa los candidatos (sin recortes: pesan y son recuperables)."""
+        """Serializa el pool de candidatos (sin recortes: pesan).
+
+        Formato v2: lista plana con `local_id`/`camera_id` en cada entrada (el
+        pool en memoria está indexado por local). El v1 tenía exactamente la
+        misma forma, así que un estado v1 se carga sin pérdida: la migración a
+        la estructura por local ocurre en memoria al cargar.
+        """
         out = []
-        for (_local, _cam), bucket in self._candidates.items():
+        for _local, bucket in self._candidates.items():
             for c in bucket:
                 obs = []
                 for o in c.observations:
@@ -1412,13 +1576,35 @@ class AutonomousIdentityService:
                         emb = [float(v) for v in _as_vector(o.embedding)]
                     except Exception:  # noqa: BLE001
                         continue
-                    obs.append({
+                    entry = {
                         "embedding": emb, "sharpness": float(o.sharpness),
                         "det_score": float(o.det_score), "face_side": float(o.face_side),
                         "pose": o.pose, "ts": float(o.ts), "key": o.key,
                         "camera_id": o.camera_id, "yaw": float(o.yaw),
                         "pitch": float(o.pitch),
-                    })
+                    }
+                    bbox = getattr(o, "bbox", None)
+                    if bbox:
+                        entry["bbox"] = [float(v) for v in bbox]
+                    for name in ("frame_w", "frame_h"):
+                        val = float(getattr(o, name, 0.0) or 0.0)
+                        if val:
+                            entry[name] = val
+                    torso = getattr(o, "torso", None)
+                    if torso is not None:
+                        try:
+                            entry["torso"] = [float(v) for v in np.asarray(
+                                torso, dtype=np.float32).ravel()]
+                        except (TypeError, ValueError):
+                            pass
+                    sil = getattr(o, "sil", None)
+                    if sil is not None:
+                        try:
+                            entry["sil"] = [float(v) for v in np.asarray(
+                                sil, dtype=np.float32).ravel()]
+                        except (TypeError, ValueError):
+                            pass
+                    obs.append(entry)
                 if not obs:
                     continue
                 out.append({
@@ -1426,13 +1612,19 @@ class AutonomousIdentityService:
                     "camera_id": str(c.camera_id), "created": float(c.created),
                     "last": float(c.last), "observations": obs,
                 })
-        return {"version": 1, "candidates": out}
+        return {"version": 2, "candidates": out}
 
     def load_candidates(self, data: dict | None) -> int:
-        """Restaura candidatos persistidos (tolerante a datos corruptos)."""
+        """Restaura candidatos persistidos (tolerante a datos corruptos).
+
+        Acepta el formato v1 (claves por cámara en el estado viejo, la lista
+        serializada ya era plana) y el v2: en ambos casos se reconstruye el
+        pool POR LOCAL en memoria sin perder candidatos.
+        """
         if not isinstance(data, dict):
             return 0
         n = 0
+        last_local = None
         for d in data.get("candidates") or []:
             try:
                 cand = _Candidate(key=str(d["key"]), local_id=int(d["local_id"]),
@@ -1451,15 +1643,21 @@ class AutonomousIdentityService:
                         key=str(o.get("key") or ""),
                         camera_id=str(o.get("camera_id") or ""),
                         yaw=float(o.get("yaw") or 0.0),
-                        pitch=float(o.get("pitch") or 0.0)))
+                        pitch=float(o.get("pitch") or 0.0),
+                        bbox=_as_list(o.get("bbox")),
+                        frame_w=float(o.get("frame_w") or 0.0),
+                        frame_h=float(o.get("frame_h") or 0.0),
+                        torso=_as_array(o.get("torso")),
+                        sil=_as_array(o.get("sil"))))
             except (KeyError, TypeError, ValueError):
                 continue
             if not cand.observations:
                 continue
-            self._candidates.setdefault(
-                (int(cand.local_id), str(cand.camera_id)), []).append(cand)
+            self._candidates.setdefault(int(cand.local_id), []).append(cand)
+            last_local = int(cand.local_id)
             n += 1
-        self._enforce_candidate_cap(int(cand.local_id)) if n else None
+        if last_local is not None:
+            self._enforce_candidate_cap(last_local)
         return n
 
     def record_admission(self, accepted: bool, reason: str) -> None:
@@ -1491,6 +1689,7 @@ class AutonomousIdentityService:
             "candidate_confirmed": self.candidate_confirmed,
             "candidate_expired": self.candidate_expired,
             "candidates_active": sum(len(v) for v in self._candidates.values()),
+            "pool_unified": self.pool_unified,
             "gallery_quarantine_errors": self.gallery_quarantine_errors,
             "defer_reasons": dict(self.defer_reasons),
             "pending_publications": len(self.pending),
