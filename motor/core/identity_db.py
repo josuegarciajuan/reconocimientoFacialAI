@@ -222,9 +222,12 @@ class IdentityDB:
         self.run("UPDATE personas SET estado = 'fusionada', fusionada_en = ? "
                  "WHERE id = ?", [dst, src])
         # La persona destino hereda lo que hubiera quedado tentativo en origen.
-        self.run("UPDATE personas SET estado = 'confirmada', confirmada_en = ? "
+        # `confirmada_en` es DATETIME: usar NOW() del servidor, nunca un epoch
+        # float (`time.time()`), que MySQL rechaza con error 1292 y dejaba la
+        # fusión a medias (estado movido, destino sin confirmar, excepción).
+        self.run("UPDATE personas SET estado = 'confirmada', confirmada_en = NOW() "
                  "WHERE id = ? AND estado = 'tentativa' AND ? = 'consolidacion'",
-                 [self.clock(), dst, fuente])
+                 [dst, fuente])
         return {"avistamientos": len(movidos), "estancias": n_est,
                 "historial_ids": hist}
 
@@ -282,9 +285,10 @@ class IdentityDB:
         ids = [int(a) for a in (avistamiento_ids or [])]
         if not ids:
             return None
+        # `confirmada_en` es DATETIME: NOW() del servidor (ver `fusionar`).
         self.run("INSERT INTO personas (local_id, nombre, cod_interno, estado, "
-                 "confirmada_en) VALUES (?, '', ?, 'confirmada', ?)",
-                 [local_id, cod_nuevo or self._nuevo_codigo(), self.clock()])
+                 "confirmada_en) VALUES (?, '', ?, 'confirmada', NOW())",
+                 [local_id, cod_nuevo or self._nuevo_codigo()])
         filas = self.run("SELECT LAST_INSERT_ID()")
         nueva = int(filas[0][0])
         for av in ids:

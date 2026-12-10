@@ -179,3 +179,28 @@ def test_fusionar_rechaza_ciclo_reciproco():
     db = IdentityDB(r, clock=lambda: 1.0)
     with pytest.raises(IdentityDBError):
         db.fusionar(3, 1)
+
+
+# ---------------------------------------------------------------------------
+# Regresión 2026-12-10: `confirmada_en` es DATETIME y se pasaba `time.time()`
+# (epoch float) -> MySQL error 1292 y la fusión quedaba a medias. Debe usarse
+# NOW() del servidor, tanto al fusionar como al separar.
+# ---------------------------------------------------------------------------
+
+def test_confirmada_en_usa_now_no_epoch_float():
+    r = FakeRunner(personas={1: "tentativa", 2: "confirmada"})
+    db = IdentityDB(r, clock=lambda: 1796897380.5)
+    db.fusionar(1, 2, fuente="consolidacion")
+    st = r.statements()
+    assert any("estado = 'confirmada', confirmada_en = NOW()" in s for s in st)
+    assert not any("1796897380" in s for s in st)
+
+
+def test_separar_inserta_confirmada_en_con_now():
+    r = FakeRunner()
+    db = IdentityDB(r, clock=lambda: 1796897380.5)
+    db.separar(1, [10])
+    st = r.statements()
+    assert any(s.upper().startswith("INSERT INTO PERSONAS")
+               and "NOW()" in s for s in st)
+    assert not any("1796897380" in s for s in st)
