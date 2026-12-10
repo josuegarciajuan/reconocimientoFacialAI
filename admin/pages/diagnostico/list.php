@@ -47,6 +47,27 @@ $diagCriticas  = (is_array($diagInforme) && is_array($diagInforme["criticas"] ??
 </div>
 <?php endif; ?>
 
+<?php
+// Salud de la ingesta a BD: avisa si el clasificador acumula caras sin guardar
+// (el fallo del 2026-12-10 dejó el listado vacío en silencio durante horas).
+$diagIngestaNivel = is_array($diagIngesta ?? null) ? (string)($diagIngesta["nivel"] ?? "ok") : "ok";
+if ($diagIngestaNivel !== "ok"):
+    $diagIngestaColor = $diagIngestaNivel === "alerta" ? "#b91c1c" : "#d97706";
+    $diagIngestaClase = $diagIngestaNivel === "alerta" ? "text-red-600" : "text-yellow-600";
+    $diagIngestaTitulo = $diagIngestaNivel === "alerta" ? "⚠ Ingesta a BD bloqueada" : "⏳ Ingesta a BD retrasada";
+?>
+<div class="intro-y box p-5 mt-5" style="border-left:4px solid <?= $diagIngestaColor; ?>">
+    <div class="font-bold <?= $diagIngestaClase; ?>"><?= $diagIngestaTitulo; ?></div>
+    <div class="text-sm text-gray-600 dark:text-gray-500 mt-1">
+        <?= htmlspecialchars((string)($diagIngesta["mensaje"] ?? ""), ENT_QUOTES); ?>
+    </div>
+    <div class="text-xs text-gray-500 dark:text-gray-600 mt-2">
+        Comprueba el servicio del clasificador (<code>systemctl status rf-clasificador</code>) y su log
+        (<code>journalctl -u rf-clasificador</code>).
+    </div>
+</div>
+<?php endif; ?>
+
 <?php if ($diagGenerando): ?>
 <div class="intro-y box p-5 mt-5" style="border-left:4px solid #d97706">
     <div class="font-bold text-yellow-600">⏳ Generando informe… recarga en ~1-2 minutos</div>

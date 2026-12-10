@@ -92,4 +92,18 @@ if (is_readable($diagJsonPath)) {
     }
 }
 
+/* ------------------------------------------------------------------ *
+ * Salud de la ingesta a BD (clasificadorV2.php). Si el daemon queda vivo pero
+ * sin guardar (p. ej. conexión MySQL muerta), las caras se apilan en
+ * motor/caras/ y el listado sale vacío en silencio. Esta señal lo denuncia.
+ * ------------------------------------------------------------------ */
+require_once __DIR__ . "/../../../libs/ingesta_salud.php";
+$diagPendientes = ingesta_escanear_pendientes($diagBase . "/motor/caras");
+$diagIngesta = ingesta_estado(
+    (int)$diagPendientes["total"],
+    (int)$diagPendientes["mas_antiguo"],
+    ingesta_ultima_estancia_ts($diagLocalId),
+    time()
+);
+
 require __DIR__ . "/list.php";
