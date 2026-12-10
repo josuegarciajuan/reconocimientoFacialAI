@@ -511,6 +511,15 @@ export function crearVisor(contenedor, maqueta, opciones) {
   raiz.add(capaLineas);
   const lineasPorId = new Map();
   const datosLineas = new Map();
+
+  /* Capas de la calibración manual (pines + líneas en fantasma). */
+  const capaPines = new THREE.Group();
+  capaPines.name = 'pines3d';
+  raiz.add(capaPines);
+  const capaFantasma = new THREE.Group();
+  capaFantasma.name = 'fantasma3d';
+  raiz.add(capaFantasma);
+  const pines = new Map();
   let edicion = null; // {lineaId, cota, alto, a:Mesh, b:Mesh, g:Group}
   const onLineaEditada = typeof opts.onLineaEditada === 'function' ? opts.onLineaEditada : null;
 
@@ -676,6 +685,62 @@ export function crearVisor(contenedor, maqueta, opciones) {
     }
   });
 
+  /* ---------------- Marcado de puntos para calibrar ---------------- */
+  let marcado = null;      // {plantaId, cota, onPunto, down: {x,y}|null}
+  const UMBRAL_CLIC_PX = 6;
+
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    if (!marcado) return;
+    marcado.down = { x: e.clientX, y: e.clientY };
+  });
+  renderer.domElement.addEventListener('pointerup', (e) => {
+    if (!marcado || !marcado.down) return;
+    const dx = e.clientX - marcado.down.x;
+    const dy = e.clientY - marcado.down.y;
+    marcado.down = null;
+    // Solo cuenta como clic si no se ha arrastrado (girar la vista no marca).
+    if (Math.hypot(dx, dy) > UMBRAL_CLIC_PX) return;
+    const p = puntoEnSuelo(e, marcado.cota);
+    if (!p) return;
+    if (marcado.onPunto) marcado.onPunto({ x: p.x, z: p.z });
+  });
+
+  function crearPin(n, x, z, cota, color) {
+    const g = new THREE.Group();
+    const esfera = new THREE.Mesh(
+      new THREE.SphereGeometry(0.16, 14, 10),
+      new THREE.MeshBasicMaterial({ color: color })
+    );
+    esfera.position.set(x, cota + 0.10, z);
+    g.add(esfera);
+    const barra = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.02, 0.02, 0.9, 6),
+      new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 0.7 })
+    );
+    barra.position.set(x, cota + 0.55, z);
+    g.add(barra);
+    const et = etiquetaCamara(String(n), cota + 1.05);
+    et.position.set(x, cota + 1.05, z);
+    g.add(et);
+    return g;
+  }
+
+  function quitarGrupo(g) {
+    if (!g) return;
+    g.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material && o.material.dispose) o.material.dispose();
+      if (o.isCSS2DObject && o.element && o.element.parentNode) {
+        o.element.parentNode.removeChild(o.element);
+      }
+    });
+    if (g.parent) g.parent.remove(g);
+  }
+
+  function quitarFantasma() {
+    [...capaFantasma.children].forEach((c) => quitarGrupo(c));
+  }
+
   function coordsEdicion() {
     if (!edicion) return null;
     return {
@@ -821,6 +886,91 @@ export function crearVisor(contenedor, maqueta, opciones) {
     },
     /** Coordenadas actuales de la línea en edición (o null). */
     lineaEnEdicion() { return coordsEdicion(); },
+
+    /* ---------------- Calibración manual ---------------- */
+    /** Entra en modo marcado: planta aislada, vista cenital y clics al suelo. */
+    iniciarMarcado(plantaId, opciones) {
+      const o = opciones || {};
+      const p = (maqueta.plantas || []).find((x) => String(x.id) === String(plantaId))
+        || (maqueta.plantas || [])[0] || {};
+      const pid = p.id !== undefined ? p.id : plantaId;
+      if (grupos[pid]) {
+        Object.keys(grupos).forEach((k) => { grupos[k].visible = String(k) === String(pid); });
+      }
+      const cota = Number(p.cota) || 0;
+      // Vista cenital sobre el centro de la planta.
+      const c = p.contorno || [];
+      let mx = cx, mz = cz;
+      if (c.length) {
+        mx = c.reduce((a, v) => a + v[0], 0) / c.length;
+        mz = c.reduce((a, v) => a + v[1], 0) / c.length;
+      }
+      const altura = Math.max(9, tam * 0.85);
+      controles.target.set(mx - cx, cota, mz - cz);
+      cam.position.set(mx - cx, cota + altura, mz - cz + 0.01);
+      controles.update();
+      marcado = { plantaId: pid, cota, onPunto: o.onPunto || null, down: null };
+      capaPines.visible = true;
+      pintar();
+      return true;
+    },
+    /** Pinta (o repinta) un pin numerado en el suelo de la planta. */
+    ponerPin(n, x, z, color) {
+      const viejo = pines.get(String(n));
+      if (viejo) { quitarGrupo(viejo); pines.delete(String(n)); }
+      const cota = marcado ? marcado.cota : 0;
+      const g = crearPin(n, x, z, cota, color === undefined ? 0x00a2ff : color);
+      capaPines.add(g);
+      pines.set(String(n), g);
+      pintar();
+    },
+    quitarPin(n) {
+      const g = pines.get(String(n));
+      if (g) { quitarGrupo(g); pines.delete(String(n)); pintar(); }
+    },
+    quitarPines() {
+      [...pines.keys()].forEach((k) => this.quitarPin(k));
+    },
+    /** Líneas provisionales de la calibración (fantasma azul). */
+    mostrarFantasma(lineas) {
+      quitarFantasma();
+      const cota = marcado ? marcado.cota : 0;
+      (lineas || []).forEach((l) => {
+        if (!l || !l.a || !l.b) return;
+        const ax = Number(l.a[0]), az = Number(l.a[1]);
+        const bx = Number(l.b[0]), bz = Number(l.b[1]);
+        if (![ax, az, bx, bz].every(Number.isFinite)) return;
+        const pts = [
+          new THREE.Vector3(ax, cota + 0.05, az),
+          new THREE.Vector3(bx, cota + 0.05, bz),
+        ];
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const mat = new THREE.LineBasicMaterial({ color: 0x00a2ff, transparent: true, opacity: 0.95 });
+        capaFantasma.add(new THREE.Line(geo, mat));
+        // Cortina vertical tenue en los extremos.
+        [ [ax, az], [bx, bz] ].forEach(([x, z]) => {
+          const g2 = new THREE.BufferGeometry().setFromPoints([
+            new THREE.Vector3(x, cota + 0.05, z),
+            new THREE.Vector3(x, cota + 2.0, z),
+          ]);
+          capaFantasma.add(new THREE.Line(g2,
+            new THREE.LineBasicMaterial({ color: 0x00a2ff, transparent: true, opacity: 0.25 })));
+        });
+      });
+      pintar();
+    },
+    /** Sale del modo marcado y limpia pines y fantasma. */
+    finalizarMarcado() {
+      marcado = null;
+      this.quitarPines();
+      quitarFantasma();
+      capaPines.visible = false;
+      capaFantasma.visible = true;
+      Object.keys(grupos).forEach((k) => { grupos[k].visible = true; });
+      pintar();
+    },
+    /** ¿Está activo el modo marcado? */
+    marcando() { return marcado !== null; },
     /** Sale del modo edición sin guardar. */
     finalizarEdicion() { quitarEdicion(); pintar(); },
 

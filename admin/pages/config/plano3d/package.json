@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "//": "Marca los .js de esta carpeta como módulos ES también para Node (tests). El navegador ya los carga con <script type=module>. No se publica nada ni se instala nada."
+}

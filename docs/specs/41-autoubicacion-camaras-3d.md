@@ -181,3 +181,93 @@ y a 180 s por cámara. Un trabajo por local (`flock`).
   realidad. La tarjeta muestra el alambre para verlo.
 - El ajuste no mueve la cámara **en la maqueta**; solo cambia su calibración
   óptica. Corregir la maqueta es un cambio de dato aparte.
+
+## Calibración manual contra la maqueta 3D (2026-12-11)
+
+El ajuste automático resuelve la mayoría de cámaras, pero hay casos en los que
+la escena no da bordes fiables (pared lisa, mucha gente, cámara muy picada).
+Para esos casos, la calibración manual ya no se hace contra el croquis 2D sino
+**contra la maqueta**: el usuario marca el mismo punto en la imagen y en el 3D,
+y el 3D devuelve metros directamente (sin pasar por la afinidad croquis→metros,
+que era una fuente de error).
+
+### Fotograma de calibración
+
+`a=frame&camara=N[&fresco=1]` sirve un JPEG acotado al local (nunca la URL
+RTSP), con `Cache-Control: no-store` y cabeceras `X-Frame-Origen`
+(`fresco|snapshot`), `X-Frame-Edad`, `X-Frame-Ancho` y `X-Frame-Alto`.
+
+- Reutiliza el último fotograma de trabajo si tiene <20 s.
+- Si no, captura con `motor/capturar_frames.py` (1280 px, `flock` por cámara,
+  timeout 15 s).
+- Si la captura falla, cae al snapshot de la rejilla y luego a `dofoto.py`.
+- El cliente lo carga con `fetch` + `blob`, así que **los errores se ven**: si
+  no hay imagen, la interfaz dice el motivo y ofrece «Recargar imagen». Antes
+  la imagen se cargaba con `<img src>` y un `onerror` silencioso, de ahí el
+  «no aparece» sin más pistas.
+
+### Dos modos de marcado
+
+| Modo | Cómo funciona |
+|---|---|
+| **Marcar en 3D** | Un clic en la imagen + un clic en la maqueta = un par. La maqueta pasa a vista cenital de la planta de la cámara. |
+| **Arrastrar el alambre** | Se proyectan puntos de referencia de la maqueta sobre la foto (esquinas de muro, jambas, rodapié, mobiliario): el usuario los arrastra a su sitio real y la pose se ajusta sola. |
+
+En ambos modos:
+
+- **Imán**: `plano3d/snap.js` (puro, con tests en Node) devuelve los vértices
+  referenciables de la planta y pega el clic al más cercano a menos de 0,30 m
+  (se prefiere jamba > muro > mobiliario). Se puede evitar con `Alt`.
+- **Residuos por par** en la lista, con semáforo y texto (no solo color).
+- **Fantasma**: las líneas de esa cámara se redibujan ya reproyectadas con la
+  calibración provisional.
+- **Advertencias** que evitan calibraciones falsamente buenas: puntos
+  agrupados, área cubierta pequeña, error alto y par atípico.
+- **Accesibilidad**: `aria-live` con el paso actual, pines movibles con flechas
+  (Shift = 5 px) y botón de texto para descartar cada punto.
+
+### Ajuste
+
+`motor/core/plano3d_puntos.py`:
+
+- `sugerir()` elige hasta 16 hitos visibles con **máxima dispersión** en la
+  imagen (evita puntos amontonados, que dan error pequeño y calibración mala).
+  Si hay menos de 6 esquinas a la vista añade puntos del rodapié.
+- `ajustar()` minimiza el error de reproyección con **el mismo modelo de
+  cámara** que proyecta las líneas (no PnP de OpenCV, que introduciría una
+  discrepancia de convenciones): rejilla gruesa + multiarranque + Nelder-Mead
+  sobre (x, z, alto, rumbo, pitch, roll, fov), con pérdida Huber y recorte.
+  Devuelve `residuos` por punto, `atipico`, `fiable` y la `proyeccion` de los
+  puntos que se le pidan (para recolocar las asas no arrastradas).
+
+Con un punto mal marcado la pose sigue saliendo bien y el punto se señala como
+atípico.
+
+### Guardado
+
+- **Solo puntos de suelo** → homografía (camino existente, `metodo=homografia`).
+- **Algún punto con altura** (dintel, mesa, techo) → pose completa
+  (`pose_auto=1`, `metodo=asistida`), que entra en la precedencia normal: manda
+  sobre el ancla del croquis.
+- Los pares se guardan en `plano3d_camara_calib.puntos` (migración
+  `2026-12-11-plano3d-calib-puntos.sql`), así que la calibración se puede
+  **reabrir y retocar** en vez de empezar de cero.
+- Tras guardar se recalculan las líneas de esa cámara.
+
+### Endpoints nuevos
+
+| Acción | Uso |
+|---|---|
+| `a=frame&camara=N[&fresco=1]` | JPEG para marcar puntos. |
+| `a=calibrar_vista_previa` (POST) | Homografía provisional, residuos, atípico, advertencias y líneas reproyectadas. |
+| `a=calibrar_sugerir&camara=N` | Puntos de referencia visibles con su proyección. |
+| `a=calibrar_resolver` (POST) | Pose por ajuste de puntos + reproyección para recolocar asas. |
+
+### Pruebas
+
+- `motor/tests/test_plano3d_puntos.py` — hitos, dispersión, residuo cero con la
+  pose exacta, recuperación de la pose, tolerancia a un punto malo, solo suelo.
+- `tests/js/plano3d_snap.test.mjs` — imán: candidatos, empates por peso,
+  tolerancia, planta vacía (`node --test tests/js/`).
+- `tests/plano3d_lineas_contrato_test.php` — guardas estáticas de todo lo
+  anterior (endpoints, cabeceras del fotograma, módulos, accesibilidad).

@@ -28,6 +28,12 @@
  *   a=autocalib_revertir (JSON POST) → {camara} vuelve a la calibración previa
  *   a=autocalib_ajustes  (GET/POST)  → modo revisar|auto|avisar y umbrales
  *
+ *   --- v3: calibración manual contra la maqueta 3D ---
+ *   a=frame&camara=N[&fresco=1]      → JPEG del fotograma para marcar puntos
+ *   a=calibrar_vista_previa (JSON)   → homografía provisional + residuos por par
+ *   a=calibrar_sugerir&camara=N      → puntos de referencia de la maqueta
+ *   a=calibrar_resolver     (JSON)   → pose por PnP desde puntos arrastrados
+ *
  * Seguridad: toda operación se acota al `local_id` de la sesión; cámaras y
  * líneas ajenas responden 404. Nunca se expone la URL RTSP.
  */
@@ -210,6 +216,81 @@ switch ($accion) {
         }
         $puntos = is_array($body["puntos"] ?? null) ? $body["puntos"] : [];
         $maqueta_cal = plano3d_cargar($local, $errs);
+        $planta_cal = l3da_planta_de($maqueta_cal, $cid);
+        $cota_cal = (float)($planta_cal["cota"] ?? 0);
+        // ¿Hay puntos a distintas alturas? Entonces la homografía de suelo no
+        // vale: se resuelve la POSE completa con el ajuste por puntos.
+        $con_altura = false;
+        foreach ($puntos as $p) {
+            if (is_array($p) && is_array($p["world"] ?? null) && count($p["world"]) >= 3) {
+                if (abs((float)$p["world"][2] - $cota_cal) > 0.05) {
+                    $con_altura = true;
+                    break;
+                }
+            }
+        }
+        if ($con_altura) {
+            $cam_cal = l3da_camara_para_ajuste($local, $cid, $maqueta_cal);
+            if ($cam_cal === null) {
+                http_response_code(400);
+                echo json_encode(["ok" => false, "error" => "La cámara no está en la maqueta."]);
+                break;
+            }
+            $cam_cal["aspecto"] = l3d_aspecto_camara($cid);
+            $pose_res = l3d_run_py("motor/core/plano3d_puntos.py", [
+                "accion" => "ajustar",
+                "puntos" => $puntos,
+                "planta" => $planta_cal,
+                "cota"   => $cota_cal,
+                "pose"   => $cam_cal,
+            ], 90);
+            if (!$pose_res || empty($pose_res["ok"])) {
+                http_response_code(400);
+                echo json_encode(["ok" => false,
+                    "error" => "No se pudo resolver la pose con esos puntos."], JSON_UNESCAPED_UNICODE);
+                break;
+            }
+            $pose = $pose_res["pose"];
+            $err = (float)($pose_res["residuo_px"] ?? 999);
+            $conf = $err <= 4 ? 0.95 : ($err <= 10 ? 0.85 : ($err <= 20 ? 0.65 : 0.4));
+            $asp = $cam_cal["aspecto"] > 0.05 ? $cam_cal["aspecto"] : 0;
+            $fov_v = $asp > 0.05
+                ? rad2deg(2 * atan(tan(deg2rad((float)$pose["fov"]) / 2) / $asp)) : 0.0;
+            lineas3d_calib_guardar($local, $cid, [
+                "planta_id" => (int)($cam_cal["planta_id"] ?? 0),
+                "pitch" => (float)$pose["pitch"],
+                "fov_h" => (float)$pose["fov"],
+                "fov_v" => $fov_v,
+                "roll"  => (float)$pose["roll"],
+                "cam_x" => (float)$pose["x"], "cam_z" => (float)$pose["z"],
+                "cam_alto" => (float)$pose["alto"],
+                "cam_rumbo" => (float)$pose["rumbo"],
+                "maqueta_hash" => lineas3d_maqueta_hash($maqueta_cal),
+                "confianza" => $conf,
+                "lente" => (string)($pose_res["lente"] ?? "rectilinea"),
+                "k1" => (float)($pose_res["k1"] ?? 0),
+                "k2" => (float)($pose_res["k2"] ?? 0),
+                "aspecto" => $asp,
+                "residuo_px" => $err,
+                "metodo" => "asistida",
+                "pose_auto" => 1,
+                "autocalib_en" => date("Y-m-d H:i:s"),
+                "puntos" => $puntos,
+                "algoritmo_version" => LINEAS3D_ALGORITMO_VERSION,
+            ]);
+            $calib2 = lineas3d_calib_local($local);
+            $propias2 = array_values(array_filter(lineas3d_datos_local($local),
+                static function ($l) use ($cid) {
+                    return (int)$l["camara_id"] === $cid;
+                }));
+            $n2 = l3d_recalcular($local, $propias2, $maqueta_cal, $calib2);
+            $payload2 = l3d_payload($local);
+            $payload2["recalculadas"] = $n2;
+            $payload2["error_px"] = $err;
+            $payload2["pose"] = $pose;
+            echo json_encode($payload2, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            break;
+        }
         $res = l3d_run_py("motor/core/plano3d_geometry.py", [
             "accion"   => "calibrar",
             "puntos"   => $puntos,
@@ -224,6 +305,19 @@ switch ($accion) {
         $err = (float)($res["error"] ?? 999);
         // Confianza de la calibración por error de reproyección (px).
         $conf = $err <= 4 ? 0.95 : ($err <= 10 ? 0.8 : ($err <= 20 ? 0.6 : 0.35));
+        // Los pares se guardan para poder reabrir y ajustar la calibración.
+        $pares_guardar = [];
+        foreach ($puntos as $p) {
+            if (!is_array($p) || !is_array($p["img"] ?? null) || !is_array($p["world"] ?? null)) {
+                continue;
+            }
+            $fila = ["img" => [(float)$p["img"][0], (float)$p["img"][1]],
+                     "world" => [(float)$p["world"][0], (float)$p["world"][1]]];
+            if (count($p["world"]) >= 3) {
+                $fila["world"][] = (float)$p["world"][2];
+            }
+            $pares_guardar[] = $fila;
+        }
         $maqueta = plano3d_cargar($local, $errs);
         $cam_map = lineas3d_camaras_maqueta($maqueta);
         $cm = $cam_map[$cid] ?? null;
@@ -239,6 +333,11 @@ switch ($accion) {
             "maqueta_hash" => lineas3d_maqueta_hash($maqueta),
             "confianza"    => $conf,
             "homografia"   => $res["h"],
+            "puntos"       => $pares_guardar,
+            "residuo_px"   => $err,
+            "metodo"       => "homografia",
+            "pose_auto"    => 0,
+            "aspecto"      => l3d_aspecto_camara($cid),
             "algoritmo_version" => LINEAS3D_ALGORITMO_VERSION,
         ]);
         // Recalcula las líneas de esa cámara con la nueva homografía.
@@ -251,6 +350,151 @@ switch ($accion) {
         $payload["recalculadas"] = $n;
         $payload["error_px"] = $err;
         echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "calibrar_vista_previa": {
+        $body = json_decode((string)file_get_contents("php://input"), true);
+        if (!is_array($body)) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "Datos inválidos."]);
+            break;
+        }
+        $cid = (int)($body["camara"] ?? 0);
+        if (!lineas3d_camara_del_local($local, $cid)) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Cámara no encontrada en este local."]);
+            break;
+        }
+        $puntos = is_array($body["puntos"] ?? null) ? $body["puntos"] : [];
+        // Líneas de esa cámara, para dibujarlas ya reproyectadas (fantasma).
+        $lineas = [];
+        foreach (lineas3d_datos_local($local) as $l) {
+            if ((int)$l["camara_id"] !== $cid) {
+                continue;
+            }
+            $lineas[] = [
+                "linea_id" => (int)$l["linea_id"],
+                "img_x1" => (float)($l["img_x1"] ?? 0),
+                "img_y1" => (float)($l["img_y1"] ?? 0),
+                "img_x2" => (float)($l["img_x2"] ?? 0),
+                "img_y2" => (float)($l["img_y2"] ?? 0),
+            ];
+        }
+        $res = l3d_run_py("motor/core/plano3d_geometry.py", [
+            "accion" => "calibrar_vista_previa",
+            "puntos" => $puntos,
+            "lineas" => $lineas,
+        ], 30);
+        if (!$res) {
+            http_response_code(502);
+            echo json_encode(["ok" => false, "error" => "El cálculo de la calibración no respondió."]);
+            break;
+        }
+        if (empty($res["ok"])) {
+            http_response_code(400);
+        }
+        echo json_encode($res, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "calibrar_sugerir": {
+        $cid = (int)($_GET["camara"] ?? 0);
+        if (!lineas3d_camara_del_local($local, $cid)) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Cámara no encontrada en este local."]);
+            break;
+        }
+        $maqueta_s = plano3d_cargar($local, $errs);
+        if ($maqueta_s === null) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "El local no tiene maqueta 3D."]);
+            break;
+        }
+        $cam_s = l3da_camara_para_ajuste($local, $cid, $maqueta_s);
+        if ($cam_s === null) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "La cámara no está en la maqueta."]);
+            break;
+        }
+        $planta_s = l3da_planta_de($maqueta_s, $cid);
+        $aspecto_s = l3d_aspecto_camara($cid);
+        $cam_s["aspecto"] = $aspecto_s > 0.05 ? $aspecto_s : 0;
+        $res = l3d_run_py("motor/core/plano3d_puntos.py", [
+            "accion" => "sugerir",
+            "planta" => $planta_s,
+            "cota"   => (float)($planta_s["cota"] ?? 0),
+            "pose"   => $cam_s,
+            "max"    => 16,
+        ], 30);
+        if (!$res || empty($res["ok"])) {
+            http_response_code(502);
+            echo json_encode(["ok" => false, "error" => "No se pudieron calcular los puntos de referencia."]);
+            break;
+        }
+        $res["pose_base"] = [
+            "x" => $cam_s["x"], "z" => $cam_s["z"], "alto" => $cam_s["alto"],
+            "rumbo" => $cam_s["rumbo"], "pitch" => $cam_s["pitch"] ?? 0,
+            "fov" => $cam_s["fov"], "lente" => $cam_s["lente"] ?? "rectilinea",
+        ];
+        echo json_encode($res, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "calibrar_resolver": {
+        $body = json_decode((string)file_get_contents("php://input"), true);
+        if (!is_array($body)) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "Datos inválidos."]);
+            break;
+        }
+        $cid = (int)($body["camara"] ?? 0);
+        if (!lineas3d_camara_del_local($local, $cid)) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Cámara no encontrada en este local."]);
+            break;
+        }
+        $maqueta_r = plano3d_cargar($local, $errs);
+        $cam_r = l3da_camara_para_ajuste($local, $cid, $maqueta_r);
+        if ($cam_r === null) {
+            http_response_code(400);
+            echo json_encode(["ok" => false, "error" => "La cámara no está en la maqueta."]);
+            break;
+        }
+        $planta_r = l3da_planta_de($maqueta_r, $cid);
+        $aspecto_r = l3d_aspecto_camara($cid);
+        $cam_r["aspecto"] = $aspecto_r > 0.05 ? $aspecto_r : 0;
+        $puntos_r = is_array($body["puntos"] ?? null) ? $body["puntos"] : [];
+        $res = l3d_run_py("motor/core/plano3d_puntos.py", [
+            "accion" => "ajustar",
+            "puntos" => $puntos_r,
+            "planta" => $planta_r,
+            "cota"   => (float)($planta_r["cota"] ?? 0),
+            "pose"   => $cam_r,
+            "reproyectar" => is_array($body["reproyectar"] ?? null) ? $body["reproyectar"] : [],
+        ], 60);
+        if (!$res) {
+            http_response_code(502);
+            echo json_encode(["ok" => false, "error" => "El ajuste no respondió."]);
+            break;
+        }
+        if (empty($res["ok"])) {
+            http_response_code(400);
+            echo json_encode($res, JSON_UNESCAPED_UNICODE);
+            break;
+        }
+        // Con la pose nueva se recalculan los puntos de referencia para que la
+        // interfaz re coloque las asas restantes.
+        $cam_nueva = array_merge($cam_r, $res["pose"]);
+        $sug = l3d_run_py("motor/core/plano3d_puntos.py", [
+            "accion" => "sugerir",
+            "planta" => $planta_r,
+            "cota"   => (float)($planta_r["cota"] ?? 0),
+            "pose"   => $cam_nueva,
+            "max"    => 16,
+        ], 30);
+        $res["puntos_sugeridos"] = is_array($sug) ? ($sug["puntos"] ?? []) : [];
+        echo json_encode($res, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
     }
 
@@ -416,6 +660,31 @@ switch ($accion) {
         }
         http_response_code(400);
         echo json_encode(["ok" => false, "error" => "Indica linea_id o camara."]);
+        break;
+    }
+
+    case "frame": {
+        $cid = (int)($_GET["camara"] ?? 0);
+        $forzar = (string)($_GET["fresco"] ?? "") === "1";
+        $r = l3da_frame_para_calibrar($local, $cid, $forzar);
+        if (empty($r["ok"])) {
+            http_response_code(404);
+            header("Content-Type: text/plain; charset=utf-8");
+            echo (string)($r["motivo"] ?? "Sin imagen");
+            break;
+        }
+        $ruta = (string)$r["ruta"];
+        $dim = @getimagesize($ruta);
+        header("Content-Type: image/jpeg");
+        header("Cache-Control: no-store");
+        header("X-Frame-Origen: " . (string)($r["origen"] ?? ""));
+        header("X-Frame-Edad: " . (int)($r["edad"] ?? 0));
+        if (is_array($dim)) {
+            header("X-Frame-Ancho: " . (int)$dim[0]);
+            header("X-Frame-Alto: " . (int)$dim[1]);
+        }
+        header("Content-Length: " . (string)filesize($ruta));
+        readfile($ruta);
         break;
     }
 

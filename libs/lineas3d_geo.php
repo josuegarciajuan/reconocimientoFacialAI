@@ -790,3 +790,83 @@ function l3da_lanzar(int $local, array $camaras = []): array
     return ["ok" => $pid > 0, "pid" => $pid, "camaras" => $ids,
             "estado" => $st, "error" => $pid > 0 ? "" : "No se pudo lanzar el proceso."];
 }
+
+/* =========================================================================
+ * Fotograma para la calibración (imagen fresca, acotada por local)
+ * ====================================================================== */
+
+/**
+ * Devuelve un fotograma utilizable de la cámara para calibrar a mano.
+ *
+ * Reutiliza el último fotograma de trabajo si es reciente; si no, captura uno
+ * nuevo con `capturar_frames.py` (1280 px). Si la captura falla, cae al
+ * snapshot de la rejilla de cámaras. Nunca abre dos streams a la vez sobre la
+ * misma cámara (flock por cámara).
+ *
+ * @return array{ok:bool,ruta?:string,origen?:string,edad?:int,motivo?:string}
+ */
+function l3da_frame_para_calibrar(int $local, int $cid, bool $forzar = false, int $edad_max = 20): array
+{
+    if ($local <= 0 || $cid <= 0) {
+        return ["ok" => false, "motivo" => "Identificadores inválidos."];
+    }
+    $cam = DB::selectOne(
+        "SELECT id, url_conexion FROM camaras WHERE id = ? AND local_id = ?",
+        [$cid, $local]
+    );
+    if (!$cam) {
+        return ["ok" => false, "motivo" => "Cámara no encontrada en este local."];
+    }
+
+    // 1) Fotograma de trabajo reciente (rápido, sin abrir stream).
+    $frescos = l3da_frames($cid);
+    if (!$forzar && $frescos) {
+        $ultimo = end($frescos);
+        $edad = time() - (int)@filemtime($ultimo);
+        if ($edad <= $edad_max) {
+            return ["ok" => true, "ruta" => $ultimo, "origen" => "fresco", "edad" => $edad];
+        }
+    }
+
+    // 2) Captura nueva (un proceso por cámara, con timeout).
+    $t0 = time();
+    $lock = l3da_dir() . "cam{$cid}.captura.lock";
+    $destino = l3da_dir();
+    $py = defined("RUTA_PYTHON") ? RUTA_PYTHON : "python3";
+    $script = rtrim(RUTA_PROYECTO, "/") . "/motor/capturar_frames.py";
+    if (is_file($script) && (string)$cam["url_conexion"] !== "") {
+        $cmd = "timeout 15 " . escapeshellarg($py) . " " . escapeshellarg($script)
+            . " " . escapeshellarg((string)$cid)
+            . " " . escapeshellarg((string)$cam["url_conexion"])
+            . " " . escapeshellarg(rtrim(RUTA_PROYECTO, "/"))
+            . " " . escapeshellarg($destino)
+            . " 1 1280 0 2>/dev/null";
+        // flock -n: si ya hay una captura en marcha, no se duplica.
+        @exec("flock -n " . escapeshellarg($lock) . " " . $cmd);
+        // El nombre del fichero se reutiliza, así que se mira la fecha.
+        $mejor = null;
+        $mejor_mt = 0;
+        foreach (l3da_frames($cid) as $f) {
+            $mt = (int)@filemtime($f);
+            if (is_file($f) && $mt >= $t0 && $mt >= $mejor_mt) {
+                $mejor = $f;
+                $mejor_mt = $mt;
+            }
+        }
+        if ($mejor !== null) {
+            return ["ok" => true, "ruta" => $mejor, "origen" => "fresco", "edad" => 0];
+        }
+    }
+
+    // 3) Último recurso: el snapshot de la rejilla.
+    $snap = snapshot_abs($cid);
+    if (is_file($snap)) {
+        return ["ok" => true, "ruta" => $snap, "origen" => "snapshot",
+                "edad" => max(0, time() - (int)@filemtime($snap))];
+    }
+    // 4) Intento síncrono con dofoto (deja el snapshot compartido).
+    if (l3d_capturar_fresco($cam) && is_file($snap)) {
+        return ["ok" => true, "ruta" => $snap, "origen" => "snapshot", "edad" => 0];
+    }
+    return ["ok" => false, "motivo" => "No se pudo obtener ninguna imagen de la cámara."];
+}

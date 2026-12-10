@@ -196,6 +196,12 @@ function lineas3d_calib_local(int $local_id): array
         } else {
             $f["homografia"] = null;
         }
+        if (!empty($f["puntos"] ?? null) && is_string($f["puntos"])) {
+            $p = json_decode((string)$f["puntos"], true);
+            $f["puntos"] = is_array($p) ? $p : null;
+        } elseif (isset($f["puntos"])) {
+            $f["puntos"] = null;
+        }
         $out[(int)$f["camara_id"]] = $f;
     }
     return $out;
@@ -380,6 +386,35 @@ function lineas3d_calib_guardar(int $local_id, int $camara_id, array $d): bool
     }
     if (isset($cols["autocalib_en"])) {
         $datos["autocalib_en"] = !empty($d["autocalib_en"]) ? (string)$d["autocalib_en"] : null;
+    }
+    if (isset($cols["puntos"]) && isset($d["puntos"])) {
+        // Pares de la calibración manual: [{img:[u,v], world:[x,y,z]}, ...]
+        $pares = null;
+        if (is_array($d["puntos"])) {
+            $limpio = [];
+            foreach ($d["puntos"] as $p) {
+                if (!is_array($p) || !is_array($p["img"] ?? null) || !is_array($p["world"] ?? null)) {
+                    continue;
+                }
+                $img = array_slice(array_values($p["img"]), 0, 2);
+                $wd = array_slice(array_values($p["world"]), 0, 3);
+                if (count($img) < 2 || count($wd) < 2) {
+                    continue;
+                }
+                $fila = ["img" => [round((float)$img[0], 2), round((float)$img[1], 2)],
+                         "world" => [round((float)$wd[0], 3), round((float)$wd[1], 3)]];
+                if (count($wd) >= 3) {
+                    $fila["world"][] = round((float)$wd[2], 3);
+                }
+                $limpio[] = $fila;
+            }
+            $pares = $limpio ? json_encode($limpio, JSON_UNESCAPED_SLASHES) : null;
+        } elseif (is_string($d["puntos"]) && $d["puntos"] !== "") {
+            $pares = $d["puntos"];
+        }
+        if ($pares !== null) {
+            $datos["puntos"] = $pares;
+        }
     }
 
     $campos = array_keys($datos);

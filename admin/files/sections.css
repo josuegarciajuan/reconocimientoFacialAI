@@ -1927,3 +1927,74 @@ img.rf-local-logo {
 .p3d-auto__acciones { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .p3d-auto__progreso { list-style: none; padding: 0; margin: 0 0 0.5rem; font-size: 0.72rem; }
 .p3d-auto__progreso li { padding: 0.1rem 0; }
+
+/* ---------- Calibración manual cámara ↔ maqueta 3D ---------- */
+.p3d-cal-host:empty { display: none; }
+.p3d-cal {
+  margin: 0.6rem 0 0.8rem;
+  padding: 0.8rem;
+  border: 1px solid rgba(37, 150, 190, 0.35);
+  border-radius: 0.5rem;
+  background: rgba(37, 150, 190, 0.05);
+}
+.p3d-cal__cab { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.p3d-cal__titulo { font-size: 0.85rem; font-weight: 700; margin: 0; }
+.p3d-cal__sel { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.75rem; }
+.p3d-cal__sel select { font-size: 0.75rem; padding: 0.15rem 0.3rem; border-radius: 0.3rem; }
+.p3d-cal__cab button:last-child { margin-left: auto; }
+.p3d-cal__modos { display: flex; gap: 0.35rem; margin: 0.5rem 0 0.35rem; }
+.p3d-cal__modos [aria-pressed="true"] { background: #2596be; color: #fff; }
+.p3d-cal__paso { font-size: 0.78rem; color: #4b5563; margin: 0 0 0.5rem; min-height: 1.2em; }
+.dark .p3d-cal__paso { color: #9aa4b2; }
+.p3d-cal__rejilla { display: grid; grid-template-columns: 1fr; gap: 0.75rem; }
+@media (min-width: 900px) {
+  .p3d-cal__rejilla { grid-template-columns: 1.4fr 1fr; }
+}
+.p3d-cal__lienzo { position: relative; border-radius: 0.4rem; overflow: hidden; background: #0b0f14; }
+.p3d-cal__canvas { display: block; width: 100%; height: auto; cursor: crosshair; }
+.p3d-cal__canvas:focus-visible { outline: 2px solid #2596be; outline-offset: 2px; }
+.p3d-cal__loader {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: #cbd5e1; font-size: 0.8rem; background: rgba(11, 15, 20, 0.85);
+}
+.p3d-cal__loader[hidden] { display: none; }
+.p3d-cal__error {
+  margin: 0.5rem; padding: 0.5rem 0.6rem; border-radius: 0.35rem;
+  background: rgba(192, 57, 43, 0.12); color: #b03a2e; font-size: 0.76rem;
+}
+.p3d-cal__img-pie { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.35rem; flex-wrap: wrap; }
+.p3d-cal__meta { font-size: 0.7rem; color: #6b7280; }
+.p3d-cal__img-pie button { margin-left: auto; }
+.p3d-cal__sub { font-size: 0.78rem; font-weight: 600; margin: 0 0 0.3rem; }
+.p3d-cal__pares { list-style: none; margin: 0 0 0.4rem; padding: 0; max-height: 14rem; overflow: auto; }
+.p3d-cal__par {
+  display: flex; align-items: center; gap: 0.4rem;
+  font-size: 0.72rem; padding: 0.18rem 0; border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+.dark .p3d-cal__par { border-color: rgba(255, 255, 255, 0.08); }
+.p3d-cal__par-num {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 1.15rem; height: 1.15rem; border-radius: 50%; color: #fff;
+  font-weight: 700; font-size: 0.66rem; flex: none;
+}
+.p3d-cal__par-txt { flex: 1 1 auto; }
+.p3d-cal__borrar {
+  border: 0; background: transparent; cursor: pointer; color: #9ca3af;
+  font-size: 0.8rem; padding: 0 0.2rem; line-height: 1;
+}
+.p3d-cal__borrar:hover { color: #c0392b; }
+.p3d-cal__chip {
+  font-size: 0.62rem; font-weight: 700; padding: 0.1rem 0.3rem; border-radius: 999px;
+  color: #fff; white-space: nowrap;
+}
+.p3d-cal__chip--ok { background: #2e9e44; }
+.p3d-cal__chip--medio { background: #d39a00; }
+.p3d-cal__chip--malo { background: #c0392b; }
+.p3d-cal__avisos { font-size: 0.72rem; margin: 0.3rem 0; }
+.p3d-cal__aviso { margin: 0.15rem 0; color: #4b5563; }
+.dark .p3d-cal__aviso { color: #9aa4b2; }
+.p3d-cal__aviso--medio { color: #8a6d00; }
+.p3d-cal__aviso--malo { color: #b03a2e; }
+.p3d-cal__acciones { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.4rem; }
+.p3d-cal__msg { font-size: 0.74rem; color: #4b5563; margin: 0.35rem 0 0; }
+.dark .p3d-cal__msg { color: #9aa4b2; }

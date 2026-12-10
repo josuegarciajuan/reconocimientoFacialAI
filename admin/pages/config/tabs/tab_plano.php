@@ -315,40 +315,8 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
     </div>
 </div>
 
-<!-- ============ Modal: calibración asistida cámara ↔ plano ============ -->
-<div id="plano3dCalibModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="calibTitulo">
-    <div class="modal__content box p-5" style="max-width:1000px">
-        <div class="flex items-center mb-3">
-            <h3 id="calibTitulo" class="media-modal__title mr-auto">🎯 Calibrar cámara con el plano</h3>
-            <a href="javascript:;" class="button button--sm text-white bg-theme-6 ml-3" onclick="Plano3DUI.cerrarCalibracion()">Cerrar</a>
-        </div>
-        <p class="text-xs text-gray-500 dark:text-gray-600 mb-2">
-            Marca el MISMO punto primero en la imagen de la cámara y después en el plano (o al revés).
-            Con 4 o más pares la línea se coloca con precisión real. Pulsa «Calibrar» al terminar.
-        </p>
-        <div class="flex flex-wrap items-center gap-2 mb-3">
-            <label class="text-xs">Cámara:</label>
-            <select id="calibCamSel" class="input border"></select>
-            <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.calibLimpiar()">Limpiar puntos</button>
-            <span id="calibMsg" class="text-xs text-gray-500 dark:text-gray-600 ml-auto"></span>
-        </div>
-        <div class="flex flex-wrap gap-3">
-            <div class="flex-1 min-w-0" style="min-width:280px">
-                <div class="field-label">Imagen de la cámara (clic para marcar)</div>
-                <div class="plan-wrap"><canvas id="calibCamCanvas" style="width:100%;cursor:crosshair"></canvas></div>
-            </div>
-            <div class="flex-1 min-w-0" style="min-width:280px">
-                <div class="field-label">Plano del local (mismo punto)</div>
-                <div class="plan-wrap"><canvas id="calibPlanCanvas" style="width:100%;cursor:crosshair"></canvas></div>
-            </div>
-        </div>
-        <div id="calibPares" class="text-xs text-gray-500 dark:text-gray-600 my-2"></div>
-        <div class="flex flex-wrap gap-2 items-center">
-            <button type="button" class="button text-white bg-theme-1 shadow-md" id="calibGuardarBtn" onclick="Plano3DUI.guardarCalibracion()">Calibrar cámara</button>
-            <a href="javascript:;" class="button text-white bg-theme-6 shadow-md" onclick="Plano3DUI.cerrarCalibracion()">Cancelar</a>
-        </div>
-    </div>
-</div>
+<!-- ============ Calibración manual cámara ↔ maqueta 3D (acoplada) ============ -->
+<div id="plano3dCalib" class="p3d-cal-host"></div>
 
 <link rel="stylesheet" href="./pages/config/plano3d/cam_visor.css">
 
@@ -363,6 +331,7 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
 <script type="module">
 import { crearVisor, aplicarTexturaPlano } from './pages/config/plano3d/viewer.js';
 import { montarVisorCamara } from './pages/config/plano3d/cam_visor.js';
+import { crearCalibrador } from './pages/config/plano3d/calibrar.js';
 
 const AJAX = 'pages/config/acciones_ajax.php';
 const PLANO_URL = <?= json_encode($plano_activo_rel ?: ""); ?>;
@@ -736,154 +705,57 @@ UI.cancelarEdicion = function () {
   if (acc) acc.classList.add('hidden');
 };
 
-/* ================= Calibración asistida cámara ↔ plano ================= */
-const Calib = { camara: 0, pares: [], pendImg: null, cargada: false };
+/* ================= Calibración manual contra la maqueta 3D ================= */
+let calibrador = null;
 
-function calibCanvasCoords(canvas, ev) {
-  const r = canvas.getBoundingClientRect();
-  const x = (ev.clientX - r.left) * (canvas.width / r.width);
-  const y = (ev.clientY - r.top) * (canvas.height / r.height);
-  return [Math.round(x), Math.round(y)];
-}
-
-function calibDibujar() {
-  const cam = document.getElementById('calibCamCanvas');
-  const pl = document.getElementById('calibPlanCanvas');
-  if (!cam || !pl) return;
-  const cc = cam.getContext('2d');
-  const pc = pl.getContext('2d');
-  cc.clearRect(0, 0, cam.width, cam.height);
-  pc.clearRect(0, 0, pl.width, pl.height);
-  if (Calib.camImg) cc.drawImage(Calib.camImg, 0, 0, cam.width, cam.height);
-  if (Calib.planImg) pc.drawImage(Calib.planImg, 0, 0, pl.width, pl.height);
-  const marca = (ctx, x, y, num, color) => {
-    ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2);
-    ctx.fillStyle = color; ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#fff'; ctx.font = 'bold 12px sans-serif';
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(String(num), x, y);
-  };
-  Calib.pares.forEach((p, i) => {
-    marca(cc, p.img[0], p.img[1], i + 1, '#c0392b');
-    marca(pc, p.plano[0], p.plano[1], i + 1, '#2e9e44');
-  });
-  if (Calib.pendImg) marca(cc, Calib.pendImg[0], Calib.pendImg[1], '?', '#f39c12');
-  const info = document.getElementById('calibPares');
-  if (info) info.textContent = Calib.pares.length + ' pares marcados (mínimo 4).';
-}
-
-async function calibCargarCamara(cid) {
-  Calib.camara = cid;
-  Calib.pares = [];
-  Calib.pendImg = null;
-  const datos = Lineas3D.datos;
-  if (!datos) return;
-  const cam = document.getElementById('calibCamCanvas');
-  const pl = document.getElementById('calibPlanCanvas');
-  if (!cam || !pl) return;
-  cam.width = 750; cam.height = 562;
-  const p2 = (maqueta && maqueta.plano2d) || {};
-  pl.width = Math.max(200, parseInt(p2.ancho, 10) || 750);
-  pl.height = Math.max(150, parseInt(p2.alto, 10) || 562);
-
-  Calib.camImg = await new Promise((res) => {
-    const im = new Image();
-    im.onload = () => res(im);
-    im.onerror = () => res(null);
-    im.src = 'fotos_camara/' + cid + '.jpg?t=' + Date.now();
-  });
-  Calib.planImg = await new Promise((res) => {
-    if (!PLANO_URL) { res(null); return; }
-    const im = new Image();
-    im.onload = () => res(im);
-    im.onerror = () => res(null);
-    im.src = PLANO_URL + '?v=' + Date.now();
-  });
-  calibDibujar();
-}
-
-UI.abrirCalibracion = async function () {
-  const m = document.getElementById('plano3dCalibModal');
-  if (!m) return;
-  if (!Lineas3D.datos) {
-    try { aplicarDatosLineas(await cargarLineas3D('listar')); } catch (e) { /* noop */ }
-  }
-  const sel = document.getElementById('calibCamSel');
-  sel.innerHTML = '';
-  const cams = Object.values((Lineas3D.datos && Lineas3D.datos.camaras) || {});
-  if (!cams.length) { alert('Este local no tiene cámaras con líneas.'); return; }
-  cams.forEach((c) => {
-    const o = document.createElement('option');
-    o.value = c.id;
-    o.textContent = c.nombre || ('Cámara ' + c.id);
-    sel.appendChild(o);
-  });
-  m.classList.add('show');
-  m.style.marginTop = '0'; m.style.marginLeft = '0'; m.style.zIndex = '99999';
-  if (m.parentNode !== document.body) document.body.appendChild(m);
-  await calibCargarCamara(parseInt(sel.value, 10));
-};
-
-UI.cerrarCalibracion = function () {
-  const m = document.getElementById('plano3dCalibModal');
-  if (m) m.classList.remove('show');
-};
-
-UI.calibLimpiar = function () {
-  Calib.pares = [];
-  Calib.pendImg = null;
-  calibDibujar();
-};
-
-UI.guardarCalibracion = async function () {
-  const msg = document.getElementById('calibMsg');
-  if (Calib.pares.length < 4) {
-    if (msg) msg.textContent = 'Marca al menos 4 pares de puntos.';
-    return;
-  }
-  if (msg) msg.textContent = 'Calculando…';
-  try {
-    const r = await fetch(LINEAS_AJAX + '?a=calibrar_camara', {
-      method: 'POST', credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ camara: Calib.camara, puntos: Calib.pares }),
-    });
-    const d = await r.json();
-    if (d && d.ok) {
-      if (msg) msg.textContent = 'Calibrada (error ' + (d.error_px ?? '?') + ' px).';
+function calibradorDe() {
+  if (calibrador) return calibrador;
+  calibrador = crearCalibrador({
+    contenedor: document.getElementById('plano3dCalib'),
+    ajax: LINEAS_AJAX,
+    getVisor: () => visor,
+    getMaqueta: () => maqueta,
+    getCamaras: () => {
+      // Todas las cámaras colocadas en la maqueta (tengan líneas o no),
+      // completando el nombre con el que ya trae el endpoint.
+      const mapa = (Lineas3D.datos && Lineas3D.datos.camaras) || {};
+      const out = new Map();
+      Object.values(mapa).forEach((c) => out.set(String(c.id), { id: c.id, nombre: c.nombre }));
+      ((maqueta && maqueta.plantas) || []).forEach((pl) => {
+        (pl.camaras || []).forEach((c) => {
+          if (!out.has(String(c.id))) {
+            out.set(String(c.id), { id: c.id, nombre: c.nombre || ('Cámara ' + c.id) });
+          }
+        });
+      });
+      return [...out.values()];
+    },
+    getCalib: () => (Lineas3D.datos && Lineas3D.datos.calib) || {},
+    tolerancia: 0.30,
+    onGuardado: (d) => {
       aplicarDatosLineas(d);
       if (visor) { visor.fijarLineas(lineasParaVisor(d)); visor.mostrarLineas(true); }
       Lineas3D.cargado = true;
       Lineas3D.activo = true;
-      UI.cerrarCalibracion();
-    } else {
-      if (msg) msg.textContent = (d && d.error) || 'No se pudo calibrar.';
-    }
-  } catch (e) {
-    if (msg) msg.textContent = 'Error de red: ' + e.message;
+    },
+  });
+  return calibrador;
+}
+
+/** Abre la calibración (opcionalmente de una cámara concreta). */
+UI.abrirCalibracion = async function (camaraId) {
+  if (!visor) montarVisor();
+  if (!Lineas3D.datos) {
+    try { aplicarDatosLineas(await cargarLineas3D('listar')); } catch (e) { /* noop */ }
   }
+  const cams = Object.values((Lineas3D.datos && Lineas3D.datos.camaras) || {});
+  if (!cams.length) { alert('Este local no tiene cámaras con líneas.'); return; }
+  await calibradorDe().abrir(camaraId || cams[0].id);
 };
 
-// Listeners de los lienzos de calibración (una sola vez).
-document.addEventListener('DOMContentLoaded', () => {
-  const cam = document.getElementById('calibCamCanvas');
-  const pl = document.getElementById('calibPlanCanvas');
-  const sel = document.getElementById('calibCamSel');
-  if (sel) sel.addEventListener('change', () => calibCargarCamara(parseInt(sel.value, 10)));
-  if (cam) cam.addEventListener('click', (ev) => {
-    Calib.pendImg = calibCanvasCoords(cam, ev);
-    calibDibujar();
-  });
-  if (pl) pl.addEventListener('click', (ev) => {
-    if (!Calib.pendImg) return;
-    const p = calibCanvasCoords(pl, ev);
-    Calib.pares.push({ img: Calib.pendImg, plano: p });
-    Calib.pendImg = null;
-    calibDibujar();
-  });
-});
-
+UI.cerrarCalibracion = function () {
+  if (calibrador) calibrador.cerrar();
+};
 
 UI.abrirPanel = function () {
   if (VISTA_INICIAL === '3d' || maqueta) mostrarVista('3d');
