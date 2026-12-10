@@ -105,6 +105,16 @@ def _cfg_for(policy: str, cfgdir: str | None) -> Config:
         cfg.birth_min_obs = 3
         cfg.birth_min_poses = 2
         cfg.birth_min_track_s = 3.0
+    if policy == "deferred_merge":
+        # El replay por filas no tiene fichas que fusionar; se aproxima con la
+        # misión diferida activa + la puerta de nacimiento (el efecto real de
+        # la cola se mide en el barrido, no aquí).
+        cfg.combined_mode = "deferred"
+        cfg.birth_gate = True
+    if policy == "projection":
+        # Sin modelo entrenado la proyección degrada al embedding crudo, que es
+        # exactamente el camino de `production_actual`.
+        cfg.projection = "active"
     return cfg
 
 

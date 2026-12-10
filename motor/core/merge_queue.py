@@ -135,15 +135,57 @@ def evaluate(cfg: Any, signals: dict | None, *, face: float,
 
 
 class MergeQueue:
-    """Cola en memoria de candidatos de fusión con TTL y reevaluación."""
+    """Cola de candidatos de fusión con TTL, reevaluación y persistencia.
 
-    def __init__(self, cfg: Any, *, clock=time.time):
+    Con `path` la cola sobrevive entre pasadas del barrido de consolidación:
+    un par debe confirmarse en DOS pasadas (o expirar el TTL) antes de fusionar.
+    """
+
+    def __init__(self, cfg: Any, *, clock=time.time, path: str | None = None):
         self.cfg = cfg
         self.clock = clock
+        self.path = path
         self._items: dict[tuple[str, str], MergeCandidate] = {}
+        self._load()
 
     def _ttl(self) -> float:
         return float(getattr(self.cfg, "combined_defer_s", 900.0))
+
+    # -- persistencia --------------------------------------------------
+
+    def _load(self) -> None:
+        if not self.path:
+            return
+        try:
+            import json
+            import os
+            if not os.path.isfile(self.path):
+                return
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            for row in data.get("candidates") or []:
+                try:
+                    c = MergeCandidate(**row)
+                    self._items[_pair_key(c.src, c.dst)] = c
+                except (TypeError, ValueError):
+                    continue
+        except Exception:  # noqa: BLE001 — cola corrupta => vacía
+            self._items = {}
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        try:
+            import json
+            import os
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)) or ".",
+                        exist_ok=True)
+            tmp = f"{self.path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"candidates": self.pending()}, fh)
+            os.replace(tmp, self.path)
+        except Exception:  # noqa: BLE001 — no persistir no rompe el barrido
+            return
 
     def see(self, a: str, b: str, *, signals: dict | None, face: float,
             same_frame: bool = False, sil_score: float | None = None,
@@ -162,9 +204,11 @@ class MergeQueue:
                               "misma_frame", "cara_bajo_ancla"):
                 # Un par inseguro no debe quedar eternamente en cola.
                 self._items.pop(key, None)
+                self._save()
             return False
         if mode == "auto":
             self._items.pop(key, None)
+            self._save()
             return True
         item = self._items.get(key)
         if item is None:
@@ -175,14 +219,21 @@ class MergeQueue:
         item.signals = dict(signals or {})
         item.face = float(face)
         item.reason = reason
-        max_reeval = int(getattr(self.cfg, "combined_defer_max_reeval", 64))
+        max_reeval = max(1, int(getattr(
+            self.cfg, "combined_defer_max_reeval", 64)))
         # Con TODAS las guardas presentes, la fusión diferida se ejecuta cuando
         # el par ha sido confirmado al menos dos veces (o al agotar el TTL).
         confirmed_twice = item.reeval >= 2
         expired = (now - item.created) >= self._ttl()
+        if item.reeval > max_reeval:
+            self._items.pop(key, None)
+            self._save()
+            return False
         if confirmed_twice or expired:
             self._items.pop(key, None)
+            self._save()
             return True
+        self._save()
         return False
 
     def prune(self, now: float | None = None) -> int:
@@ -191,6 +242,8 @@ class MergeQueue:
         drop = [k for k, v in self._items.items() if (now - v.last) > ttl]
         for k in drop:
             self._items.pop(k, None)
+        if drop:
+            self._save()
         return len(drop)
 
     def pending(self) -> list[dict]:

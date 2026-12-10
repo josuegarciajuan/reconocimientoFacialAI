@@ -1500,7 +1500,7 @@ class Config:
         cfg.combined_defer_s = get_float(
             ruta, "RF_COMBINED_DEFER_S", cfg.combined_defer_s)
         cfg.combined_defer_max_reeval = get_int(
-            ruta, "RF_COMBINED_DEFER_MAX_REEEVAL", cfg.combined_defer_max_reeval)
+            ruta, "RF_COMBINED_DEFER_MAX_REEVAL", cfg.combined_defer_max_reeval)
 
         cfg.birth_gate = get_bool(ruta, "RF_BIRTH_GATE", cfg.birth_gate)
         cfg.birth_pending_s = get_float(

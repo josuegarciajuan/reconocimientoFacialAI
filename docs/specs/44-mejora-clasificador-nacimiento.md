@@ -48,25 +48,38 @@ duplicados.
 
 ## F3 — Decisión calibrada
 
-- `motor/core/calibration_pose.py`: modelo logístico por pose/calidad,
-  `shadow` por defecto, registro en `pose_calib_shadow_<local>.jsonl`.
-- Fusión diferida consolidada en el barrido periódico.
-- Veto de silueta comparativo (`log` vs `veto_merge`).
+- `motor/core/calibration_pose.py`: modelo logístico por pose/calidad.
+  `RF_POSE_CALIB=active` por defecto, pero **sin modelo entrenado no cambia
+  ninguna decisión**: solo registra cuando existe `RF_POSE_CALIB_MODEL`.
+- Fusión diferida persistente (`motor/merge_candidates/<local>.json`): un par
+  debe confirmarse en DOS barridos (o expirar el TTL) antes de fusionar.
+- Veto de silueta aplicado en la fusión (`RF_SILUETA_MODE=veto_merge`); nunca
+  en nacimientos ni asignaciones.
 
-## F4 — Representación (todo off/shadow por defecto)
+## F4 — Representación (off por defecto, requieren modelo/datos)
 
 - `motor/core/metric_projection.py` + `tools/metric_learn/train.py`:
-  proyección lineal auto-supervisada (`RF_PROJECTION=off|shadow|active`).
-- `motor/core/symmetry.py`: simetría de perfil (`RF_SYMMETRY=off`).
+  proyección lineal auto-supervisada (`RF_PROJECTION=off|shadow|active`). Sin
+  modelo entrenado, `active` degrada al embedding crudo.
+- `motor/core/symmetry.py`: simetría de perfil (`RF_SYMMETRY=off`); módulo
+  offline, no conectado al camino caliente.
 - `motor/core/vlm_offline.py`: VLM solo para la cola de fusiones
-  (`RF_VLM_OFFLINE_MERGE=0`).
+  (`RF_VLM_OFFLINE_MERGE=0`); requiere proveedor `compare` y medición previa.
+
+## Panel: comportamiento en modo real
+
+`admin/pages/diagnostico` muestra un bloque **“Puerta de nacimiento (modo
+real)”** con el resumen de `birth_gate_audit_<local>.jsonl`: total de
+comprobaciones, decisiones (`allow`/`pending`/`tentative`/`deny`), vías
+(`normal`/`late`/`candidate`/`profile_only`), y las últimas 12 altas con
+cámara, motivo y persona. Es solo lectura.
 
 ## Flags nuevas
 
 Ver la tabla del plan; todas se leen en `Config.from_env` con defaults seguros:
 `RF_SILUETA_MODE=log`, `RF_COMBINED_MODE=deferred`, `RF_BIRTH_GATE=on`,
-`RF_TEMPLATE_BANK=evidence`, `RF_POSE_CALIB=active`, `RF_PROJECTION=off`,
-`RF_SYMMETRY=off`, `RF_VLM_OFFLINE_MERGE=0`.
+`RF_TEMPLATE_BANK=evidence`, `RF_POSE_CALIB=active` (inerte sin modelo),
+`RF_PROJECTION=off`, `RF_SYMMETRY=off`, `RF_VLM_OFFLINE_MERGE=0`.
 
 ## Pruebas
 
