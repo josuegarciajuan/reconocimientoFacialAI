@@ -62,7 +62,7 @@ def test_defaults_match_benchmark():
     assert cfg.centroid_match_threshold == 0.32
     assert cfg.centroid_margin == 0.08
     assert cfg.centroid_secure_threshold >= cfg.centroid_match_threshold + 0.03
-    assert cfg.stream_cascade_birth == "shadow"
+    assert cfg.stream_cascade_birth == "active"
 
 
 def test_torso_confirms_gray_band_but_not_low_band():

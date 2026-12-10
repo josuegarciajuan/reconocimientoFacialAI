@@ -65,7 +65,7 @@ duplicados.
 
 Ver la tabla del plan; todas se leen en `Config.from_env` con defaults seguros:
 `RF_SILUETA_MODE=log`, `RF_COMBINED_MODE=deferred`, `RF_BIRTH_GATE=on`,
-`RF_TEMPLATE_BANK=evidence`, `RF_POSE_CALIB=shadow`, `RF_PROJECTION=off`,
+`RF_TEMPLATE_BANK=evidence`, `RF_POSE_CALIB=active`, `RF_PROJECTION=off`,
 `RF_SYMMETRY=off`, `RF_VLM_OFFLINE_MERGE=0`.
 
 ## Pruebas
