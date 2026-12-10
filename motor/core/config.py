@@ -839,7 +839,7 @@ class Config:
     # candidatos consulta torso/silueta/atributos y solo asigna con >= 2
     # acuerdos independientes. "off" | "shadow" (calcula y registra, no decide)
     # | "active" (asigna al candidato confirmado en vez de nacer).
-    stream_cascade_birth: str = "shadow"      # RF_STREAM_CASCADE_BIRTH
+    stream_cascade_birth: str = "active"      # RF_STREAM_CASCADE_BIRTH
     stream_cascade_topk: int = 3              # RF_STREAM_CASCADE_TOPK
     # Medido 2026-12-04 sobre 13 personas: el descriptor de color no separa
     # individuos (FPR 38-76% en todas sus variantes). Se apaga como capa de
@@ -928,7 +928,7 @@ class Config:
     purity_p5: float = 0.20                   # RF_PURITY_P5
 
     # Calibración por pose/calidad (offline; `shadow` solo registra).
-    pose_calib: str = "shadow"                # RF_POSE_CALIB
+    pose_calib: str = "active"                # RF_POSE_CALIB
     pose_calib_model: str = ""                # RF_POSE_CALIB_MODEL
     pose_calib_min: float = 0.50              # RF_POSE_CALIB_MIN
 
