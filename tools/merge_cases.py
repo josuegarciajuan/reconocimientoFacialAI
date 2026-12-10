@@ -136,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             ok += 1
             continue
         if _merge_pair(args.ruta, str(args.local), store, src, dst,
-                       op="merge_manual"):
+                       op="merge_manual", cfg=cfg):
             ok += 1
         else:
             skipped += 1

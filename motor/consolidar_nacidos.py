@@ -896,10 +896,110 @@ def _distinct_poses(store: FaceStore, cod: str,
 # worker
 # ---------------------------------------------------------------------------
 
+def _row_embedding(row: dict) -> np.ndarray | None:
+    """Embedding normalizado de una fila de evidencia (o None si no la tiene)."""
+    import base64
+    text = row.get("emb")
+    if not text:
+        return None
+    try:
+        a = np.frombuffer(base64.b64decode(text),
+                          dtype=np.float16).astype(np.float32)
+    except Exception:  # noqa: BLE001 — fila corrupta se ignora
+        return None
+    n = float(np.linalg.norm(a))
+    if not a.size or n <= 1e-9:
+        return None
+    return a / n
+
+
+def _enrich_gallery_from_evidence(cfg: Config, store: FaceStore,
+                                  rows: list[dict], dst: str,
+                                  log=print) -> int:
+    """Migra a la galería `dst` los encodings de EVIDENCIA que la admisión admite.
+
+    Antes, fusionar dos personas movía la galería y las filas de evidencia, pero
+    los encodings que solo vivían en la evidencia NO entraban en la galería: una
+    ficha sin galería (Josué 33/34, Kenia 37) fusionaba y no aportaba ni un
+    rasgo facial, así que el centroide no aprendía poses nuevas.
+
+    Reglas de admisión (paridad con `stream_inference_worker.should_admit`, con lo
+    que la evidencia guarda): lado mínimo (el de match si el pase fue un match
+    seguro), frontalidad (|yaw|/|pitch| dentro de los límites de match) y
+    deduplicación (coseno > `identity_dup_cosine` contra lo ya guardado o contra
+    lo aceptado). La nitidez NO se puede reevaluar (la evidencia no guarda el
+    Laplaciano); se documenta como diferencia consciente. Tope
+    `identity_max_encodings`: la galería nunca supera ese tamaño por esta vía.
+
+    Devuelve cuántos encodings se añadieron.
+    """
+    cap = int(getattr(cfg, "identity_max_encodings", 60))
+    dest = store.person_encodings(dst)
+    mat: np.ndarray | None = None
+    if dest is not None and len(dest):
+        mat = np.asarray(dest, dtype=np.float32)
+        n = np.linalg.norm(mat, axis=1, keepdims=True)
+        n[n == 0] = 1.0
+        mat = mat / n
+    have = 0 if mat is None else len(mat)
+    if have >= cap:
+        return 0
+
+    max_yaw = float(getattr(cfg, "identity_match_max_yaw", 60.0))
+    max_pitch = float(getattr(cfg, "identity_max_pitch", 45.0))
+    dup = float(getattr(cfg, "identity_dup_cosine", 0.97))
+    min_side_secure = float(getattr(cfg, "identity_match_min_side", 40.0))
+    min_side = float(getattr(cfg, "identity_gallery_min_side", 56.0))
+    secure_thr = float(getattr(cfg, "centroid_secure_threshold", 0.45))
+
+    cands: list[tuple[float, float, np.ndarray, str, str]] = []
+    for r in rows:
+        if not isinstance(r, dict) or str(r.get("kind") or "") == "object":
+            continue
+        emb = _row_embedding(r)
+        if emb is None:
+            continue
+        side = _safe_float(r.get("side"), 0.0)
+        if side <= 0:
+            continue
+        if (abs(_safe_float(r.get("yaw"), 0.0)) > max_yaw
+                or abs(_safe_float(r.get("pitch"), 0.0)) > max_pitch):
+            continue
+        score = _safe_float(r.get("score"), 0.0)
+        need = min_side_secure if score >= secure_thr else min_side
+        if side < need:
+            continue
+        cands.append((score, side, emb,
+                      str(r.get("pose") or ""), str(r.get("camera_id") or "")))
+
+    # Mejor score/lado primero: si se llega al tope, entra lo más fiable.
+    cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    embs: list[np.ndarray] = []
+    quals: list[float] = []
+    poses: list[str] = []
+    srcs: list[str] = []
+    for _score, side, emb, pose, cam in cands:
+        if have + len(embs) >= cap:
+            break
+        if mat is not None and len(mat):
+            if float(np.max(mat @ emb)) > dup:
+                continue
+        embs.append(emb)
+        quals.append(float(side))
+        poses.append(pose)
+        srcs.append(f"merge_evidence:{cam}")
+        mat = emb[None, :] if mat is None else np.vstack([mat, emb[None, :]])
+    if embs:
+        store.add(dst, embs, quals, poses, sources=srcs, sils=None)
+        log(f"[consolidar] {dst}: +{len(embs)} encodings desde evidencia")
+    return len(embs)
+
+
 def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
                 log=print, op: str = "merge",
                 details: dict | None = None,
-                estados: dict[str, str] | None = None) -> bool:
+                estados: dict[str, str] | None = None,
+                cfg: Config | None = None) -> bool:
     """Fusiona `src` en `dst` con snapshot reversible + journal (una unidad).
 
     Orden (spec 41): snapshot -> BD -> galería -> evidencia -> carpetas.
@@ -945,10 +1045,19 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
         #    duplicación recuperable (nunca una pérdida): el journal conserva la
         #    copia de la persona fuente y el snapshot del store.
         merged = store.merge_undoable(dst, src)
+        # Enriquecimiento: los encodings que solo vivían en la evidencia de la
+        # fuente se evalúan con la admisión y, si pasan, entran en la galería
+        # del destino (antes solo cambiaban de dueño en el ledger y el matcher
+        # no los veía). Debe ir ANTES de `_merge_evidence`, que borra las filas
+        # de `src`.
+        _cfg = cfg if cfg is not None else Config()
+        gallery_added = _enrich_gallery_from_evidence(
+            _cfg, store, _evidence_rows(ruta, local_id, src), dst, log=log)
         moved_ev = _merge_evidence(ruta, local_id, src, dst)
         _merge_folders(ruta, local_id, src, dst)
         entry = {"ts": time.time(), "op": op, "src": src, "dst": dst,
                  "encodings_moved": merged.get("encodings_moved", 0),
+                 "gallery_added": gallery_added,
                  "evidence_moved": moved_ev,
                  "bd": bd_status,
                  "snapshot": "face_enc_v2.bak"}
@@ -958,6 +1067,7 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
             fh.write(json.dumps(entry) + "\n")
         log(f"[consolidar] {src} FUSIONADA en {dst} "
             f"({merged.get('encodings_moved', 0)} encodings, "
+            f"+{gallery_added} a galería desde evidencia, "
             f"{moved_ev} pases de evidencia)")
         return True
     except Exception as exc:  # noqa: BLE001 — una fusión fallida no rompe el barrido
@@ -1135,7 +1245,7 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                 continue
             details = combined_details.get(pair) if op == "merge_combined" else None
             if _merge_pair(ruta, local_id, store, other, canon, log=log,
-                           op=op, details=details, estados=estados):
+                           op=op, details=details, estados=estados, cfg=cfg):
                 ops += 1
                 absorbed.add(other)
                 if estados:
@@ -1318,7 +1428,7 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         # movía la evidencia: el código seguía en el ledger, volvía a entrar en
         # `_identity_codes` y la cola lo re-proponía cada barrido (bucle wDFw).
         if _merge_pair(ruta, local_id, store, cod, dst, log=log,
-                       op="merge_nacido", estados=estados):
+                       op="merge_nacido", estados=estados, cfg=cfg):
             absorbed.add(cod)
             if estados:
                 estados[cod] = "fusionada"
