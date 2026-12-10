@@ -668,6 +668,7 @@ class InferenceWorker:
         self._sil_cache: dict[str, object] = {}
         self._torso_cache: dict[str, object] = {}
         self.torso_admitted = 0
+        self.symmetry_used = 0
         self.profile_resolved = 0
         # Escalera previa al nacimiento (docs/specs/34).
         self.birth_checked = 0
@@ -1559,6 +1560,36 @@ class InferenceWorker:
                 yaw_90=self.cfg.yaw_90, pitch_frontal=self.cfg.pitch_frontal)
         except Exception:  # noqa: BLE001
             pose_label = None
+        # F4.2.2: simetría de perfil. SOLO afecta a la consulta (nunca crea ni
+        # escribe en la galería). `shadow` registra; `aux` mezcla la variante
+        # simétrica con bajo peso para comparar perfiles. Default `off`.
+        if str(getattr(self.cfg, "symmetry", "off")).lower() in ("shadow", "aux") \
+                and pose_label in ("pi", "pd"):
+            try:
+                from motor.core import symmetry as _sym
+                _crop = self.crop(img, face)
+                _sym_img = (_sym.symmetry_crop(_crop)
+                            if _crop is not None else None)
+                if _sym_img is not None:
+                    _faces = _default_analyze(
+                        _sym_img,
+                        int(getattr(self.cfg, "crop_det_size", 640)), 0.3)
+                    if _faces:
+                        _se = max(_faces, key=lambda f: f.det_score).embedding
+                        _n = float(np.linalg.norm(_se))
+                        _raw = np.asarray(embedding, dtype=np.float32)
+                        _rn = float(np.linalg.norm(_raw))
+                        if _n > 1e-9 and _rn > 1e-9:
+                            _se = _se / _n
+                            _raw = _raw / _rn
+                            if str(getattr(self.cfg, "symmetry")) == "aux":
+                                _mixed = 0.75 * _raw + 0.25 * _se
+                                _mn = float(np.linalg.norm(_mixed))
+                                if _mn > 1e-9:
+                                    embedding = _mixed / _mn
+                            self.symmetry_used += 1
+            except Exception:  # noqa: BLE001 — la simetría nunca rompe el flujo
+                pass
         self._prof_t1("embed", t_embed)
 
         ts = float(candidate.frame_ts or self.clock())
@@ -2383,6 +2414,7 @@ class InferenceWorker:
             "admission_skipped": self.admission_skipped,
             "admission_reasons": dict(self.admission_reasons),
             "torso_admitted": self.torso_admitted,
+            "symmetry_used": getattr(self, "symmetry_used", 0),
             "profile_resolved": self.profile_resolved,
             # Spec 41: detecciones de un objeto confirmado que no crearon
             # identidad (foto enmarcada). Debe ser > 0 en esa cámara y 0 en el
