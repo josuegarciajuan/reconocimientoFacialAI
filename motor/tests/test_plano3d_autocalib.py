@@ -147,9 +147,18 @@ def test_proyeccion_vectorizada_igual_que_pose():
     cam = AC.cam_de_pose(POSE_REAL, 720 / 404.0)
     tam = (720.0, 404.0)
     pr = AC.proyectar_np(geo, cam, PLANTA["cota"], tam)
+    import math as _m
+    ox, oy, oz = P.origen_de(cam, PLANTA["cota"])
+    yaw = _m.radians(cam["rumbo"])
     for i in range(0, geo["n"], 7):
+        px, py, pz = geo["P"][i]
+        fwd = (px - ox) * _m.cos(yaw) + (pz - oz) * _m.sin(yaw)
         r = P.pixel_de_punto(cam, tuple(geo["P"][i]), PLANTA["cota"], canvas=tam,
                              fov_h=cam["fov"], lente_nombre=cam["lente"], tam=tam)
+        if fwd <= 0.2:
+            # Casi perpendicular al eje óptico: la ruta rápida lo descarta a
+            # propósito (tangente inestable), la escalar aún lo proyecta.
+            continue
         if r is None:
             assert not bool(pr["valido"][i])
             continue

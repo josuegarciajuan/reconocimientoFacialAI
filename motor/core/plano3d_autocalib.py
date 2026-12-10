@@ -154,7 +154,7 @@ def preparar_mapa(ruta: str) -> dict | None:
 # Coste: cuánto se parece el alambre a los bordes reales
 # --------------------------------------------------------------------------
 
-def preparar_geometria(planta: dict, paso_m: float = 0.35) -> dict:
+def preparar_geometria(planta: dict, paso_m: float = 0.45) -> dict:
     """Puntos 3D del alambre en arrays numpy (una vez por planta)."""
     m = wire.muestras_3d(planta, paso_m)
     P = np.array([x["p"] for x in m], dtype="float64")
@@ -475,7 +475,7 @@ def _limites(prior: dict) -> list[tuple[float, float]]:
 
 
 def _opt_pose(base: dict, planta: dict, cota: float, mapas: list[dict],
-              prior: dict, iteraciones: int = 160,
+              prior: dict, iteraciones: int = 110,
               geo: dict | None = None) -> tuple[dict, dict]:
     if geo is None:
         geo = preparar_geometria(planta)
@@ -487,9 +487,9 @@ def _opt_pose(base: dict, planta: dict, cota: float, mapas: list[dict],
     lim = _limites(prior)
     # 1) Rejilla gruesa (rumbo, pitch, fov) — barata y evita mínimos locales.
     mejor = (list(v0), f(v0))
-    for dyaw in (-10.0, -5.0, 0.0, 5.0, 10.0):
-        for dpitch in (-8.0, -4.0, 0.0, 4.0, 8.0):
-            for kfov in (0.9, 1.0, 1.1):
+    for dyaw in (-8.0, 0.0, 8.0):
+        for dpitch in (-6.0, 0.0, 6.0):
+            for kfov in (0.92, 1.0, 1.08):
                 cand = list(v0)
                 cand[0] = max(lim[0][0], min(lim[0][1], v0[0] + dyaw))
                 cand[1] = max(lim[1][0], min(lim[1][1], v0[1] + dpitch))
@@ -516,8 +516,8 @@ def _ambiguedad(base: dict, planta: dict, cota: float, mapas: list[dict],
 
     v0 = _a_params(pose_opt)
     costes = []
-    for dyaw in (-12.0, -6.0, 0.0, 6.0, 12.0):
-        for dpitch in (-10.0, -5.0, 0.0, 5.0, 10.0):
+    for dyaw in (-10.0, 0.0, 10.0):
+        for dpitch in (-8.0, 0.0, 8.0):
             cand = list(v0)
             cand[0] += dyaw
             cand[1] += dpitch
@@ -587,7 +587,7 @@ def autocalibrar(camara: dict, planta: dict, cota: float,
             b = dict(base, lente=tipo)
             if tipo == "gran_angular":
                 b["k1"] = -0.25
-            p, met = _opt_pose(b, planta, cota, mapas, prior, iteraciones=110, geo=geo)
+            p, met = _opt_pose(b, planta, cota, mapas, prior, iteraciones=70, geo=geo)
             mejora = (mejor_met["coste"] - met["coste"]) / max(1e-6, mejor_met["coste"])
             if mejora > 0.15:
                 mejor_tipo, mejor_pose, mejor_met = tipo, p, met
