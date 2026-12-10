@@ -61,10 +61,13 @@ duplicados.
 - `motor/core/metric_projection.py` + `tools/metric_learn/train.py`:
   proyección lineal auto-supervisada (`RF_PROJECTION=off|shadow|active`). Sin
   modelo entrenado, `active` degrada al embedding crudo.
-- `motor/core/symmetry.py`: simetría de perfil (`RF_SYMMETRY=off`); módulo
-  offline, no conectado al camino caliente.
-- `motor/core/vlm_offline.py`: VLM solo para la cola de fusiones
-  (`RF_VLM_OFFLINE_MERGE=0`); requiere proveedor `compare` y medición previa.
+- `motor/core/symmetry.py` + `tools/symmetry_eval.py`: simetría de perfil
+  (`RF_SYMMETRY=off`). El evaluador compara AUC crudo vs simétrico sobre pares
+  etiquetados; solo recomienda `aux` si mejora. Tras el reset no hay pares de
+  imágenes con los que medirlo, así que queda `off`.
+- `motor/core/vlm_offline.py` + `tools/vlm_merge_pending.py`: VLM solo para la
+  cola de fusiones (`RF_VLM_OFFLINE_MERGE=0`); la herramienta está lista, pero
+  sin Ollama accesible no se ha medido y permanece apagada.
 
 ## Panel: comportamiento en modo real
 
@@ -105,8 +108,9 @@ usuario; no se ejecuta automáticamente.
   Sobre el snapshot conserva el 99.2 % de los pares genuinos y descarta el 17 %
   de los impostores en banda gris.
 - `deploy/models/projection.json`: PCA 512→64. AUC crudo 0.9985 vs proyectado
-  0.9985 (no mejora, no empeora). Se deja activa por decisión del operador; si
-  el AUC empeora en la próxima medición, `RF_PROJECTION=off`.
+  0.9985: **no mejora**. Según el criterio del plan ("lo que no mejore, se
+  apaga"), `RF_PROJECTION=off` por defecto. El modelo y el entrenador quedan
+  disponibles para cuando haya datos que justifiquen activarla.
 
 ### Replay (snapshot inmutable)
 
@@ -115,13 +119,14 @@ usuario; no se ejecuta automáticamente.
 | S0 solo cara | 365 | 0 | 21 | 5 | 0 | 0 |
 | producción | 365 | 1 | 20 | 5 | 0 | 0 |
 | silueta forzada | 365 | 1 | 20 | 5 | 0 | 0 |
-| birth gate | 365 | 1 | 14 | 3 | 0 | 16 |
+| birth gate | 365 | 1 | 20 | 5 | 0 | 16 |
 | deferred merge | 365 | 1 | 20 | 5 | 0 | 0 |
 | proyección | 365 | 1 | 20 | 5 | 0 | 0 |
 
-El replay por filas no puede simular la resolución de pendientes: las altas
-diferidas siguen contando en la galería del banco. Sirve para ver que la puerta
-retrasa 16 altas sin crear infiltrados, no como medida final de duplicados.
+El replay por filas no modela la resolución de pendientes: la política
+`birth_gate` solo cuenta cuántas altas se diferirían (16) y deja el resto de
+métricas igual que producción. No es una medida final de duplicados; para eso
+hace falta la ventana de producción.
 
 ### Pureza y fusión combinada
 

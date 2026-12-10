@@ -198,15 +198,11 @@ def run(rows: list[dict], policy: str, cfgdir: str | None = None,
                 g = birth_gate(observations=[_obs(r)], rep=_obs(r), cfg=cfg,
                                age_s=0.0, path="normal")
                 if not g.allow:
-                    # La puerta retrasa el alta, no la borra: para medir el
-                    # resto de métricas la fila sigue en la galería del replay
-                    # (el snapshot no puede simular la resolución de pendientes).
+                    # La puerta retrasa el alta. El replay por filas no puede
+                    # simular la resolución de pendientes, así que NO altera el
+                    # resto de métricas: solo cuenta cuántas altas se difieren.
                     birth_skipped += 1
                     pending_first.setdefault(F, now[0])
-                    by_path["birth_pending"] += 1
-                    store.g.setdefault(F, []).append(r)
-                    latencies.append(time.perf_counter() - t0)
-                    continue
             if ideal_exists:
                 res["miss_new"] += 1
                 miss.append((L, F, F not in store.g))

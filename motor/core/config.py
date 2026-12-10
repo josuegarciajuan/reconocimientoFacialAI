@@ -933,7 +933,7 @@ class Config:
     pose_calib_min: float = 0.50              # RF_POSE_CALIB_MIN
 
     # Representación: proyección métrica, simetría y VLM offline.
-    projection: str = "active"                # RF_PROJECTION
+    projection: str = "off"                   # RF_PROJECTION
     projection_model: str = ""                # RF_PROJECTION_MODEL
     projection_alpha: float = 0.5             # RF_PROJECTION_ALPHA
     symmetry: str = "off"                     # RF_SYMMETRY
