@@ -106,4 +106,46 @@ $diagIngesta = ingesta_estado(
     time()
 );
 
+/* ------------------------------------------------------------------ *
+ * Puerta de NACIMIENTO (2026-12-10): resumen de birth_gate_audit.
+ * Solo lectura. Permite ver en el panel, en modo real, cuántas altas se
+ * permiten, cuántas quedan pendientes o tentativas y por qué vía.
+ * ------------------------------------------------------------------ */
+$diagBirth = ["total" => 0, "por_decision" => [], "por_path" => [],
+              "ultimos" => []];
+$diagBirthPath = $diagBase . "/motor/stream_published/birth_gate_audit_"
+               . $diagLocalId . ".jsonl";
+if (is_readable($diagBirthPath)) {
+    $diagBirthLines = @file($diagBirthPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if (is_array($diagBirthLines)) {
+        $diagBirthLines = array_slice($diagBirthLines, -500);
+        $diagDesconocidas = 0;
+        foreach (array_reverse($diagBirthLines) as $diagLine) {
+            $diagRow = json_decode($diagLine, true);
+            if (!is_array($diagRow)) {
+                $diagDesconocidas++;
+                continue;
+            }
+            $diagBirth["total"]++;
+            $dec = (string)($diagRow["decision"] ?? "?");
+            $path = (string)($diagRow["path"] ?? "?");
+            $diagBirth["por_decision"][$dec] = ($diagBirth["por_decision"][$dec] ?? 0) + 1;
+            $diagBirth["por_path"][$path] = ($diagBirth["por_path"][$path] ?? 0) + 1;
+            if (count($diagBirth["ultimos"]) < 12) {
+                $diagBirth["ultimos"][] = [
+                    "ts" => (int)($diagRow["ts"] ?? 0),
+                    "camara" => (string)($diagRow["camera_id"] ?? ""),
+                    "via" => $path,
+                    "decision" => $dec,
+                    "motivo" => (string)($diagRow["reason"] ?? ""),
+                    "persona" => (string)($diagRow["person"] ?? ""),
+                ];
+            }
+        }
+        if ($diagDesconocidas > 0) {
+            $diagBirth["desconocidas"] = $diagDesconocidas;
+        }
+    }
+}
+
 require __DIR__ . "/list.php";

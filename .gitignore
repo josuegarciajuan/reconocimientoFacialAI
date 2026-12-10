@@ -133,3 +133,8 @@ contrato_firmado.php
 # Campaña de recall (evidencia independiente): spool de producción, anillo de
 # desarrollo, manifiestos, snapshot de BD y cachés del oráculo. Todo runtime.
 motor/campania/
+
+# Cola de fusión diferida (runtime, datos; no en git)
+motor/merge_candidates/
+# Trazas del stream (birth_gate_audit, pose_calib_shadow, projection_shadow)
+motor/stream_published/

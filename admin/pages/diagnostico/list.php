@@ -68,6 +68,65 @@ if ($diagIngestaNivel !== "ok"):
 </div>
 <?php endif; ?>
 
+<?php
+// Puerta de NACIMIENTO en modo real: altas permitidas, pendientes, tentativas
+// y por qué vía. Es la traza directa de `birth_gate_audit_<local>.jsonl`.
+$diagBirthTotal = (int)($diagBirth["total"] ?? 0);
+$diagBirthDec = is_array($diagBirth["por_decision"] ?? null) ? $diagBirth["por_decision"] : [];
+$diagBirthPath = is_array($diagBirth["por_path"] ?? null) ? $diagBirth["por_path"] : [];
+$diagBirthUlt = is_array($diagBirth["ultimos"] ?? null) ? $diagBirth["ultimos"] : [];
+?>
+<div class="intro-y box p-5 mt-5">
+    <div class="flex flex-wrap items-center">
+        <div class="font-bold mr-auto">🚪 Puerta de nacimiento (modo real)</div>
+        <div class="text-xs text-gray-500 dark:text-gray-600">
+            últimas <?= (int)$diagBirthTotal; ?> comprobaciones
+        </div>
+    </div>
+    <?php if ($diagBirthTotal === 0): ?>
+        <div class="text-sm text-gray-600 dark:text-gray-500 mt-2">
+            Sin comprobaciones registradas todavía (o el local no tiene capturas).
+        </div>
+    <?php else: ?>
+        <div class="text-sm text-gray-600 dark:text-gray-500 mt-2">
+            <?php foreach ($diagBirthDec as $diagDec => $diagN): ?>
+                <span class="inline-block mr-4"><strong><?= htmlspecialchars((string)$diagDec, ENT_QUOTES); ?></strong>: <?= (int)$diagN; ?></span>
+            <?php endforeach; ?>
+        </div>
+        <div class="text-sm text-gray-600 dark:text-gray-500 mt-1">
+            <?php foreach ($diagBirthPath as $diagP => $diagN): ?>
+                <span class="inline-block mr-4">vía <strong><?= htmlspecialchars((string)$diagP, ENT_QUOTES); ?></strong>: <?= (int)$diagN; ?></span>
+            <?php endforeach; ?>
+        </div>
+        <div class="table-wrap mt-4">
+            <table class="table table-report table-report--bordered w-full">
+                <thead>
+                    <tr>
+                        <th class="whitespace-no-wrap">Hora</th>
+                        <th class="whitespace-no-wrap">Cámara</th>
+                        <th class="whitespace-no-wrap">Vía</th>
+                        <th class="whitespace-no-wrap">Decisión</th>
+                        <th class="whitespace-no-wrap">Motivo</th>
+                        <th class="whitespace-no-wrap">Persona</th>
+                    </tr>
+                </thead>
+                <tbody>
+                <?php foreach ($diagBirthUlt as $diagB): ?>
+                    <tr>
+                        <td><?= $diagB["ts"] > 0 ? htmlspecialchars(date("d/m H:i:s", (int)$diagB["ts"]), ENT_QUOTES) : "—"; ?></td>
+                        <td><?= htmlspecialchars((string)$diagB["camara"], ENT_QUOTES); ?></td>
+                        <td><?= htmlspecialchars((string)$diagB["via"], ENT_QUOTES); ?></td>
+                        <td><?= htmlspecialchars((string)$diagB["decision"], ENT_QUOTES); ?></td>
+                        <td><?= htmlspecialchars((string)$diagB["motivo"], ENT_QUOTES); ?></td>
+                        <td><?= htmlspecialchars((string)($diagB["persona"] !== "" ? $diagB["persona"] : "—"), ENT_QUOTES); ?></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    <?php endif; ?>
+</div>
+
 <?php if ($diagGenerando): ?>
 <div class="intro-y box p-5 mt-5" style="border-left:4px solid #d97706">
     <div class="font-bold text-yellow-600">⏳ Generando informe… recarga en ~1-2 minutos</div>
