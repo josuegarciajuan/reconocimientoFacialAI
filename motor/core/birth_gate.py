@@ -185,7 +185,7 @@ def birth_gate(*, observations, rep,
     # 2) Candidatos: si la cara ya casa con una ficha (match) no debe nacer;
     # este check se delega en la decisión previa, pero si el llamador pasa
     # scores y el top supera el ancla, se marca para reevaluar.
-    if candidate_scores:
+    if candidate_scores and bool(getattr(cfg, "birth_use_evidence", True)):
         try:
             top = max(float(v) for v in candidate_scores.values())
         except (TypeError, ValueError):
@@ -204,13 +204,19 @@ def birth_gate(*, observations, rep,
                                pose_count=poses, frontal=frontal)
 
     # Sin evidencia suficiente: pending hasta el tope; luego tentativa.
+    # `birth_pending_s` (10 min) es la espera NORMAL: se reevalúa en cada pase
+    # y se registra que ya pasó el plazo cómodo; `birth_max_defer_s` (15 min)
+    # es el tope duro tras el cual nace TENTATIVA (auto-fusión posterior).
+    pending_s = float(getattr(cfg, "birth_pending_s", 600.0))
     max_defer = float(getattr(cfg, "birth_max_defer_s", 900.0))
     if track_s >= max_defer:
         checks["decision"] = TENTATIVE
         return BirthGateResult(TENTATIVE, "tope_diferido", checks, age_s=age_s,
                                pose_count=poses, frontal=frontal)
     checks["decision"] = PENDING
-    return BirthGateResult(PENDING, "evidencia_insuficiente", checks, age_s=age_s,
+    reason = ("pending_plazo_normal_cumplido" if track_s >= pending_s
+              else "evidencia_insuficiente")
+    return BirthGateResult(PENDING, reason, checks, age_s=age_s,
                            pose_count=poses, frontal=frontal)
 
 

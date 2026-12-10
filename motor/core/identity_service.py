@@ -262,6 +262,10 @@ class IdentityDecision:
     admission_score: float = 0.0
     admission_source: str = ""
     admission_verified: bool = False
+    # Ficha a la que se PARECE una tentativa (UI/auditoría). NUNCA influye en
+    # `decide`, `birth_check` ni fusiones: solo sirve para que el panel muestre
+    # "posible duplicado de X".
+    posible_duplicado_de: str | None = None
 
     @property
     def embeddings(self) -> list:
@@ -652,15 +656,49 @@ class AutonomousIdentityService:
         self._projection = None
         self._projection_loaded = False
 
+    def _good_face_contradiction(self, scores: dict | None) -> bool:
+        """¿El mejor candidato tiene cara buena y aun así no cuadra?
+
+        Solo veta fusiones/nacimientos cuando la evidencia facial es FUERTE:
+        al menos 2 plantillas frontales con calidad de la ficha candidata y un
+        coseno por debajo de `RF_COMBINED_FACE_MIN`. Una cara débil (perfil o
+        pocas plantillas) no puede declarar contradicción.
+        """
+        if not scores:
+            return False
+        try:
+            top = max(scores.items(), key=lambda kv: float(kv[1]))
+            cod, score = top[0], float(top[1])
+        except (TypeError, ValueError):
+            return False
+        floor = float(getattr(self.cfg, "combined_face_min", 0.30))
+        if score >= floor:
+            return False
+        try:
+            p = self.store.person(cod) or {}
+            encs = p.get("encodings") or []
+            poses = p.get("poses") or []
+            quals = p.get("quality") or []
+            good = sum(1 for i in range(len(encs))
+                       if (poses[i] if i < len(poses) else None) in
+                       (None, "f", "frontal")
+                       and (float(quals[i]) if i < len(quals) else 0.0) > 0.0)
+            return good >= 2
+        except Exception:  # noqa: BLE001 — la guarda nunca rompe la decisión
+            return False
+
     def _gate_birth(self, observations, rep, *, path: str,
                     profile_only: bool = False, age_s: float = 0.0,
                     camera_id: str = "", torso_fresh: bool = False,
-                    sil_score: float | None = None) -> bg.BirthGateResult:
+                    sil_score: float | None = None,
+                    candidate_scores: dict | None = None) -> bg.BirthGateResult:
         """Pasa un nacimiento por la puerta única y lo audita."""
         res = bg.birth_gate(
             observations=observations, rep=rep, cfg=self.cfg, age_s=age_s,
             path=path, profile_only=profile_only, torso_fresh=torso_fresh,
-            sil_score=sil_score)
+            sil_score=sil_score, candidate_scores=candidate_scores,
+            candidate_good_face_incompatible=self._good_face_contradiction(
+                candidate_scores))
         self.birth_checked += 1
         self.birth_by_path[path] = self.birth_by_path.get(path, 0) + 1
         if res.decision == bg.PENDING:
@@ -781,7 +819,8 @@ class AutonomousIdentityService:
             r = self._score(obs)
             plausible = bool(r.person) and float(r.best_score) >= self._new_low_floor()
             if session.ready_profile(self.cfg) and not plausible:
-                return self._create_provisional(session, obs, profile_only=True)
+                return self._create_provisional(
+                    session, obs, profile_only=True, candidate_scores=r.scores)
             self._defer("profile_known" if plausible else R_PROFILE_CASCADE)
             return IdentityDecision(
                 DEFER, R_PROFILE_CASCADE if not plausible else "profile_known",
@@ -943,7 +982,8 @@ class AutonomousIdentityService:
             return self._reinforce(session, obs)
 
         if session.ready(self.cfg):
-            return self._create_provisional(session, obs)
+            return self._create_provisional(
+                session, obs, candidate_scores=result.scores)
 
         self._defer("accumulating")
         return IdentityDecision(
@@ -1226,11 +1266,18 @@ class AutonomousIdentityService:
 
     def _candidate_birth(self, cand: _Candidate) -> IdentityDecision:
         rep = cand.representative()
+        scores = None
+        try:
+            if rep is not None:
+                scores = dict(self._score(rep).scores or {})
+        except Exception:  # noqa: BLE001
+            scores = None
         gate = self._gate_birth(
             cand.observations, rep, path="candidate",
             age_s=max(0.0, float(cand.last) - float(cand.created)),
             camera_id=str(cand.camera_id or ""),
-            torso_fresh=any(o.torso is not None for o in cand.observations))
+            torso_fresh=any(o.torso is not None for o in cand.observations),
+            candidate_scores=scores)
         if gate.decision == bg.PENDING:
             self._defer("candidate_pending")
             return IdentityDecision(
@@ -1260,7 +1307,9 @@ class AutonomousIdentityService:
             PROVISIONAL,
             "candidate_confirmed_tentative" if gate.tentative else "candidate_confirmed",
             person=cod, session_key=cand.key,
-            observations=cand.size, representative=rep, candidates=best)
+            observations=cand.size, representative=rep, candidates=best,
+            posible_duplicado_de=(_second_person_of(scores, None)
+                                  if gate.tentative else None))
 
     def _drop_candidate(self, cand: _Candidate) -> None:
         bucket = self._candidates.get(int(cand.local_id), [])
@@ -1415,7 +1464,8 @@ class AutonomousIdentityService:
                 session.observations, rep, path="late",
                 age_s=max(0.0, float(session.last) - float(session.created)),
                 camera_id=str(session.camera_id or ""),
-                torso_fresh=any(o.torso is not None for o in session.observations))
+                torso_fresh=any(o.torso is not None for o in session.observations),
+                candidate_scores=res.scores)
             if gate.decision == bg.PENDING or gate.decision == bg.DENY:
                 self._remember_candidate(session)
                 self.late_birth_suppressed += 1
@@ -1435,6 +1485,7 @@ class AutonomousIdentityService:
                 session_key=session.key, observations=session.size,
                 score=float(res.best_score), second=float(res.second_score),
                 second_person=_second_person_of(res.scores, cod),
+                posible_duplicado_de=_second_person_of(res.scores, cod),
                 representative=rep, profile_only=bool(session.frontal_observations(self.cfg) == 0),
                 candidates=session.best_candidates(
                     int(getattr(cfg, "identity_session_crops", 3)))), False
@@ -1453,6 +1504,8 @@ class AutonomousIdentityService:
             "late_new_tentative" if (gate is not None and gate.tentative) else "late_new",
             person=cod, session_key=session.key,
             observations=session.size, representative=rep,
+            posible_duplicado_de=(_second_person_of(res.scores, cod)
+                                  if (gate is not None and gate.tentative) else None),
             candidates=session.best_candidates(
                 int(getattr(cfg, "identity_session_crops", 3)))), False
 
@@ -1613,7 +1666,9 @@ class AutonomousIdentityService:
         return self._new_session(key, local_id, camera_id, obs, now)
 
     def _create_provisional(self, session: _Session, obs: Observation,
-                            profile_only: bool = False) -> IdentityDecision:
+                            profile_only: bool = False,
+                            candidate_scores: dict | None = None
+                            ) -> IdentityDecision:
         rep = session.representative() or obs
         gate = self._gate_birth(
             session.observations, rep,
@@ -1621,7 +1676,8 @@ class AutonomousIdentityService:
             profile_only=profile_only,
             age_s=max(0.0, float(session.last) - float(session.created)),
             camera_id=str(session.camera_id or ""),
-            torso_fresh=any(o.torso is not None for o in session.observations))
+            torso_fresh=any(o.torso is not None for o in session.observations),
+            candidate_scores=candidate_scores)
         if gate.decision == bg.PENDING:
             self._defer("birth_pending")
             return IdentityDecision(
@@ -1644,6 +1700,14 @@ class AutonomousIdentityService:
             "bootstrap" if not self.store.persons() else "new")
         if gate.tentative and not profile_only:
             reason = "new_tentative"
+        dup_of = None
+        if gate.tentative and candidate_scores:
+            dup_of = _second_person_of(candidate_scores, None)
+        bg.audit_birth(
+            self.ruta, self.local_id, camera_id=str(session.camera_id or ""),
+            path="profile_only" if profile_only else "normal",
+            decision=gate.decision, reason=gate.reason, checks=gate.checks,
+            person=cod, flags=bg.current_flags(self.cfg))
         # Alta con los 3 mejores embeddings de la sesión, no solo 1: nacer con
         # una sola plantilla congelaba las galerías (p50=1 encoding) y cada
         # pose nueva creaba otra persona. Cada candidato conserva SUS metadatos.
@@ -1651,6 +1715,7 @@ class AutonomousIdentityService:
             PROVISIONAL, reason,
             person=cod, session_key=session.key, observations=session.size,
             representative=rep, profile_only=profile_only,
+            posible_duplicado_de=dup_of,
             candidates=[] if profile_only else session.best_candidates(
                 int(getattr(self.cfg, "identity_session_crops", 3))),
         )

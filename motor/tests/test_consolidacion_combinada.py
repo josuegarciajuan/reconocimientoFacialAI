@@ -205,6 +205,10 @@ def test_torso_histograma_corrobora(tmp_path):
         "B": {"enc": [b], "app": torso},
     })
     cfg = _cfg()
+    # Fusión DIFERIDA: el primer barrido encola el candidato; el segundo
+    # (mismas guardas) ejecuta la fusión.
+    assert sweep_groups(str(tmp_path), "1", cfg, store,
+                        log=lambda *a: None) == 0
     assert sweep_groups(str(tmp_path), "1", cfg, store,
                         log=lambda *a: None) == 1
     js = [j for j in _journals(tmp_path) if j.get("op") == "merge_combined"]

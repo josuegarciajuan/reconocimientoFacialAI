@@ -121,7 +121,7 @@ class TemplateBank:
 
     def score(self, query: np.ndarray, cod: str,
               pose: str | None = None) -> float | None:
-        """Score robusto: 0,5·centroide(galería) + 0,5·centroide(evidencia)."""
+        """Score robusto: centroide(galería) + media top-k(evidencia)."""
         q = np.asarray(query, dtype=np.float32)
         g = self._gallery_vectors(cod, pose)
         ev = self._evidence_vectors(cod)
@@ -131,7 +131,11 @@ class TemplateBank:
         if g is not None and len(g):
             vals.append((1.0 - w) * matching.centroid_cosine(q, g))
         if ev:
-            vals.append(w * matching.centroid_cosine(q, np.stack(ev)))
+            # Media de los mejores k (no un max crudo): una plantilla de
+            # evidencia aislada no puede arrastrar el ranking.
+            k = 3
+            vals.append(w * matching.best_cosine_topk(
+                q, np.stack(ev), k=min(k, len(ev))))
         if not vals:
             return None
         return float(sum(vals))

@@ -1091,6 +1091,18 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
         return False
 
 
+def _pair_sil_score(store: FaceStore, a: str, b: str) -> float | None:
+    """Mejor similitud de silueta entre dos fichas (o None si no hay)."""
+    try:
+        sa = store.person_sils(a) or []
+        sb = store.person_sils(b) or []
+        if not sa or not sb:
+            return None
+        return ce._best_sil(sa, sb)
+    except Exception:  # noqa: BLE001 — sin silueta no hay veto
+        return None
+
+
 def undo_merge_entry(ruta: str, local_id: str, store: FaceStore,
                      entry: dict, log=print) -> bool:
     """Deshace una fusión desde su entrada de journal (galería + evidencia).
@@ -1275,6 +1287,15 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             codes = sorted(known_codes)
             cents = {c: _face_centroid(store, cfg, ruta, local_id, c)
                      for c in codes}
+            deferred = (str(getattr(cfg, "combined_mode", "deferred")
+                            or "deferred").lower() != "auto")
+            queue = None
+            if deferred:
+                from motor.core.merge_queue import MergeQueue
+                queue = MergeQueue(
+                    cfg, path=os.path.join(ruta, "motor", "merge_candidates",
+                                           f"{local_id}.json"))
+                queue.prune()
             cands: dict[frozenset, dict] = {}
             for i, a in enumerate(codes):
                 for b in codes[i + 1:]:
@@ -1302,6 +1323,12 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                             continue
                     except Exception:  # noqa: BLE001
                         pass
+                    if queue is not None:
+                        sil = _pair_sil_score(store, a, b)
+                        merge_now = queue.see(
+                            a, b, signals=signals, face=face, sil_score=sil)
+                        if not merge_now:
+                            continue
                     cands[pair] = signals
             for group in _complete_link_groups(cands):
                 jobs.append((list(group), "merge_combined"))
