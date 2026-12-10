@@ -52,6 +52,10 @@ function recorre_dir($path, $nivel) {
     static $fallos = [];
     static $ultimo_fallo = [];
     static $ultimo_log = [];
+    // Racha de fallos de CONEXIÓN (2006/2013) sin ningún éxito entre medias; si
+    // se alarga, el daemon se reinicia para reabrir conexión limpia.
+    static $fallos_conexion = 0;
+    static $ts_primer_fallo_conexion = 0;
 
     if (!is_dir($path)) {
         return;
@@ -93,6 +97,9 @@ function recorre_dir($path, $nivel) {
             try {
                 procesa_foto($ruta, $elemento);
                 unset($fallos[$ruta], $ultimo_fallo[$ruta]);
+                // Éxito real: la conexión funciona, se cierra la racha.
+                $fallos_conexion = 0;
+                $ts_primer_fallo_conexion = 0;
             } catch (Throwable $e) {
                 // Un deadlock/error transitorio NO debe tumbar el daemon: el
                 // fichero origen permanece (el rename no ocurrió) y se reintenta
@@ -101,10 +108,32 @@ function recorre_dir($path, $nivel) {
 
                 // Fallo de CONEXIÓN (2006/2013): es infraestructura, no un
                 // fichero irrecuperable. DB::conReintento ya intentó reconectar;
-                // si aun así falla, la BD está caída. Se aplica backoff (evita
-                // el bucle caliente) pero NO se cuenta para cuarentena: si no,
-                // una caída global vaciaría motor/caras/ entera a fallidos.
+                // si aun así falla, la BD está caída o la conexión quedó muerta.
                 if ($e instanceof PDOException && DB::esReconexionable($e->errorInfo)) {
+                    // Descartar el PDO inservible: una conexión muerta no se
+                    // arregla reintentando con ella (fue la causa del bloqueo).
+                    DB::abortarConexion();
+
+                    $fallos_conexion++;
+                    if ($ts_primer_fallo_conexion <= 0) {
+                        $ts_primer_fallo_conexion = $ahora;
+                    }
+                    if (clasificador_debe_reiniciar($fallos_conexion, $ts_primer_fallo_conexion, $ahora)) {
+                        // Salir permite que systemd (Restart=always) arranque un
+                        // proceso nuevo con conexión limpia, en lugar de quedar
+                        // vivo pero sin guardar nada durante horas.
+                        error_log(
+                            "[clasificadorV2] {$fallos_conexion} fallos de conexión seguidos "
+                            . "durante " . ($ahora - $ts_primer_fallo_conexion) . "s; "
+                            . "reinicio para reabrir la conexión a la BD"
+                        );
+                        exit(1);
+                    }
+
+                    // El backoff se aplica igualmente (evita el bucle caliente),
+                    // pero sin contar para cuarentena: si no, una caída global
+                    // vaciaría motor/caras/ entera a fallidos.
+                    $ultimo_fallo[$ruta] = $ahora;
                     clasificador_log_throttled(
                         $ultimo_log,
                         $ruta,

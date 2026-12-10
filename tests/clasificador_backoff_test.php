@@ -77,6 +77,25 @@ if (clasificador_dir_cuarentena('otra/ruta/foto.jpg') !== null) {
     throw new RuntimeException('ruta fuera de motor/caras debe devolver null');
 }
 
+// --- clasificador_debe_reiniciar: racha de fallos de conexión ---
+// Sin racha: nunca reiniciar.
+if (clasificador_debe_reiniciar(0, 0, 5000)) {
+    throw new RuntimeException('sin fallos de conexión no debe reiniciar');
+}
+// Pocos fallos y poco tiempo: seguir reintentando.
+if (clasificador_debe_reiniciar(3, 1000, 1000 + CLASIF_SEGUNDOS_SIN_EXITO - 1)) {
+    throw new RuntimeException('no debe reiniciar con pocos fallos y poco tiempo');
+}
+// Umbral de fallos alcanzado.
+if (!clasificador_debe_reiniciar(CLASIF_FALLOS_CONEXION_MAX, 1000, 1001)) {
+    throw new RuntimeException('debe reiniciar al alcanzar CLASIF_FALLOS_CONEXION_MAX');
+}
+// Racha demasiado larga en el tiempo aunque haya pocos fallos (el backoff por
+// fichero espacia los intentos, así que el contador solo no basta).
+if (!clasificador_debe_reiniciar(2, 1000, 1000 + CLASIF_SEGUNDOS_SIN_EXITO)) {
+    throw new RuntimeException('debe reiniciar al superar CLASIF_SEGUNDOS_SIN_EXITO');
+}
+
 // --- simulación del ciclo completo: 5 fallos -> cuarentena ---
 $fallos = 0;
 $accionFinal = null;

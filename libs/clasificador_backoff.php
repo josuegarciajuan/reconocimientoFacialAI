@@ -17,6 +17,19 @@ const CLASIF_BACKOFF_SEGS = 5;
 const CLASIF_LOG_WINDOW_SEGS = 60;
 
 /**
+ * Fallos de CONEXIÓN consecutivos (sin ningún éxito entre medias) que obligan a
+ * reiniciar el daemon: systemd (Restart=always) lo relanza con una conexión nueva.
+ */
+const CLASIF_FALLOS_CONEXION_MAX = 20;
+
+/**
+ * Segundos sin ningún éxito antes de reiniciar el daemon, incluso con menos
+ * fallos que CLASIF_FALLOS_CONEXION_MAX (el backoff por fichero espacia los
+ * intentos, así que el contador solo no basta para detectar un bloqueo).
+ */
+const CLASIF_SEGUNDOS_SIN_EXITO = 60;
+
+/**
  * Decide qué hacer tras un fallo de un fichero.
  *
  * @param int $fallosPrevios Fallos acumulados ANTES de este intento (>= 0).
@@ -55,6 +68,25 @@ function clasificador_log_permitido(int $ultimoLogTs, int $ahora): bool
         return true;
     }
     return ($ahora - $ultimoLogTs) >= CLASIF_LOG_WINDOW_SEGS;
+}
+
+/**
+ * ¿Debe reiniciarse el daemon por una racha de fallos de conexión?
+ *
+ * Se usa cuando el PDO ya se descartó (`DB::abortarConexion()`) y, aun así, los
+ * intentos siguen fallando: una conexión muerta no se arregla reintentando con
+ * ella, así que se sale del bucle y systemd relanza el proceso limpio.
+ *
+ * @param int $fallosConexion Fallos de conexión consecutivos sin ningún éxito.
+ * @param int $tsPrimerFallo  Instante (time()) del primer fallo de la racha; 0 = sin racha.
+ * @param int $ahora          Instante actual (time()).
+ */
+function clasificador_debe_reiniciar(int $fallosConexion, int $tsPrimerFallo, int $ahora): bool
+{
+    if ($fallosConexion >= CLASIF_FALLOS_CONEXION_MAX) {
+        return true;
+    }
+    return $tsPrimerFallo > 0 && ($ahora - $tsPrimerFallo) >= CLASIF_SEGUNDOS_SIN_EXITO;
 }
 
 /**

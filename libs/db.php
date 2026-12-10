@@ -158,22 +158,67 @@ final class DB
         });
     }
 
-    /** Inicia una transacción (para escrituras atómicas en lote). */
+    /**
+     * Inicia una transacción (para escrituras atómicas en lote).
+     *
+     * Si la conexión cacheada murió (2006/2013), `beginTransaction()` falla y el
+     * PDO inservible quedaría cacheado: todas las operaciones siguientes
+     * fallarían igual hasta reiniciar el proceso. Como aquí todavía no hay
+     * transacción abierta, descartar el PDO y reconectar es seguro, así que se
+     * reintenta una vez.
+     */
     public static function beginTransaction(): void
     {
-        self::conn()->beginTransaction();
+        $reconexiones = 0;
+        while (true) {
+            try {
+                self::conn()->beginTransaction();
+                return;
+            } catch (PDOException $e) {
+                if (!self::esReconexionable($e->errorInfo) || $reconexiones >= self::RECONNECT_RETRIES) {
+                    throw $e;
+                }
+                $reconexiones++;
+                self::abortarConexion();
+            }
+        }
     }
 
-    /** Confirma la transacción en curso. */
+    /** Confirma la transacción en curso (no-op si no hay ninguna abierta). */
     public static function commit(): void
     {
+        if (!self::enTransaccion()) {
+            return;
+        }
         self::conn()->commit();
     }
 
-    /** Revierte la transacción en curso. */
+    /**
+     * Revierte la transacción en curso (no-op si no hay ninguna abierta).
+     *
+     * Tras una conexión perdida el PDO ya puede haberse descartado con
+     * `abortarConexion()`; en ese caso no hay nada que revertir y un `rollBack`
+     * sobre una conexión nueva lanzaría "There is no active transaction".
+     */
     public static function rollBack(): void
     {
+        if (!self::enTransaccion()) {
+            return;
+        }
         self::conn()->rollBack();
+    }
+
+    /**
+     * Descarta el PDO cacheado aunque haya una transacción abierta.
+     *
+     * Solo para conexiones conocidas como muertas (2006/2013): una transacción
+     * sobre una conexión perdida ya no puede commitearse, así que conservar el
+     * PDO no preserva nada y sí bloquea la recuperación (`reset()` se niega a
+     * descartar mientras `inTransaction()` siga devolviendo true).
+     */
+    public static function abortarConexion(): void
+    {
+        self::$pdo = null;
     }
 
     /** ¿Hay conexión abierta con transacción explícita en curso? (no conecta) */
@@ -182,5 +227,6 @@ final class DB
         return self::$pdo !== null && self::$pdo->inTransaction();
     }
 
-    public static function inTransaction(): bool { return self::conn()->inTransaction(); }
+    /** ¿Hay una transacción explícita en curso? (no abre conexión nueva) */
+    public static function inTransaction(): bool { return self::enTransaccion(); }
 }

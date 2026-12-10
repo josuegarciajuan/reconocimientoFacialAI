@@ -10,12 +10,11 @@ declare(strict_types=1);
  * `conReintento()` con $pdo sin inicializar son puros, así que el test corre
  * sin MySQL.
  *
- * Caso NO cubierto aquí (por imposibilidad sin BD): "no reconectar dentro de
- * una transacción". Requiere un PDO real con `beginTransaction()` activo, y
- * crear un mock de PDO con inTransaction()=true sería frágil. Está garantizado
- * por lectura de código: en `conReintento()` se comprueba `enTransaccion()`
- * ANTES de reconectar, y `reset()` también se niega a descartar el PDO si hay
- * transacción abierta.
+ * Caso NO cubierto aquí (por imposibilidad sin BD): "reconexión DENTRO de una
+ * transacción activa" (código 2006 con `inTransaction()`=true). Requiere un PDO
+ * real; crear un mock de PDO con inTransaction()=true sería frágil. Lo que sí se
+ * prueba es el contrato sin conexión: `inTransaction()` es puro y
+ * `commit()`/`rollBack()`/`abortarConexion()` no abren conexión ni lanzan.
  */
 require_once __DIR__ . '/../libs/db.php';
 
@@ -124,6 +123,24 @@ try {
 } catch (PDOException $e) {
     if ($llamadas3 !== DB::DEADLOCK_RETRIES) {
         throw new RuntimeException("reintentos inesperados: {$llamadas3} (esperado " . DB::DEADLOCK_RETRIES . ")");
+    }
+}
+
+// --- Transacciones sin conexión: no deben intentar conectar ni lanzar ---
+// inTransaction() con el PDO sin inicializar es puro (no abre conexión), y
+// commit()/rollBack() son no-op, así que no hay que tocar MySQL para probarlo.
+if (DB::inTransaction() !== false) {
+    throw new RuntimeException('inTransaction() sin conexión debe ser false');
+}
+DB::commit();
+DB::rollBack();
+DB::abortarConexion(); // idempotente con el PDO ya nulo
+if (DB::inTransaction() !== false) {
+    throw new RuntimeException('inTransaction() debe seguir false tras abortarConexion()');
+}
+foreach (['beginTransaction', 'commit', 'rollBack', 'abortarConexion', 'reset', 'esReconexionable'] as $metodo) {
+    if (!method_exists(DB::class, $metodo)) {
+        throw new RuntimeException("falta el método DB::{$metodo}()");
     }
 }
 
