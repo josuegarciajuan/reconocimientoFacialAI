@@ -319,7 +319,8 @@ class StreamCascade:
                                  cfg.centroid_match_threshold + 0.03),
             margin=cfg.centroid_margin,
             new_low_floor=cfg.centroid_new_low_floor,
-            silueta_confirm_enabled=bool(cfg.silueta_enabled),
+            # 2026-12-10: la silueta NUNCA confirma un nacimiento.
+            silueta_confirm_enabled=False,
         )
         ctx = CascadeContext(
             torso=self._torso_provider(torso_desc),

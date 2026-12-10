@@ -31,6 +31,7 @@ aplica la decisión con `PublicationSink` y `FaceStore`.
 from __future__ import annotations
 
 import dataclasses
+import os
 import threading
 import time
 from typing import Callable
@@ -41,6 +42,7 @@ from motor.core.classification_engine import ClassificationEngine, DecisionInput
 from motor.core.camara_calib import ContextoCamara
 from motor.core import matching
 from motor.core import combined_evidence as ce
+from motor.core import birth_gate as bg
 
 MATCH = "match"
 PROVISIONAL = "provisional"
@@ -275,6 +277,60 @@ class IdentityDecision:
         return self.action == PROVISIONAL
 
 
+def _diverse_candidates(observations, n: int = 3) -> list:
+    """Selección GREEDY de plantillas para nacer: calidad + diversidad de pose.
+
+    Antes se ordenaba solo por nitidez y una ficha nacía con 3 fotogramas casi
+    idénticos (p50=1 encoding efectivo). Ahora:
+      1. entra primero la mejor observación FRONTAL (si existe);
+      2. después, calidad, pero solo si aporta pose distinta o embedding no
+         redundante (coseno < 0.97 con las ya elegidas);
+      3. si no hay frontal, se fuerza al menos una segunda pose.
+    """
+    obs = sorted(observations, key=lambda o: o.quality_rank(), reverse=True)
+    if not obs:
+        return []
+    n = max(1, int(n))
+    chosen = []
+    used_labels = set()
+
+    def _label(o):
+        return str(getattr(o, "pose", None) or "")
+
+    frontals = [o for o in obs if _label(o) in ("f", "frontal")]
+    if frontals:
+        chosen.append(frontals[0])
+        used_labels.add(_label(frontals[0]))
+    for o in obs:
+        if len(chosen) >= n:
+            break
+        if any(o is c for c in chosen):
+            continue
+        label = _label(o)
+        diverse = label not in used_labels
+        if not diverse and chosen:
+            emb = _as_vector(o.embedding)
+            redundant = False
+            for c in chosen:
+                cemb = _as_vector(c.embedding)
+                if emb.size and cemb.size and cosine(cemb, emb) >= 0.97:
+                    redundant = True
+                    break
+            diverse = not redundant
+        if diverse or len(chosen) < 2:
+            chosen.append(o)
+            used_labels.add(label)
+    for o in obs:
+        if len(chosen) >= n:
+            break
+        if not any(o is c for c in chosen):
+            chosen.append(o)
+    return [AdmissionCandidate(
+        embedding=o.embedding, sharpness=float(o.sharpness),
+        face_side=float(o.face_side), pose=o.pose, yaw=float(o.yaw),
+        pitch=float(o.pitch), key=o.key) for o in chosen[:n]]
+
+
 @dataclasses.dataclass
 class _Session:
     """Grupo de observaciones compatibles de una misma pista/cámara."""
@@ -368,12 +424,7 @@ class _Session:
 
     def best_candidates(self, n: int = 3) -> list:
         """AdmissionCandidate de las n mejores observaciones (con metadatos)."""
-        obs = sorted(self.observations, key=lambda o: o.quality_rank(), reverse=True)
-        return [AdmissionCandidate(
-            embedding=o.embedding, sharpness=float(o.sharpness),
-            face_side=float(o.face_side), pose=o.pose, yaw=float(o.yaw),
-            pitch=float(o.pitch), key=o.key,
-        ) for o in obs][:max(1, int(n))]
+        return _diverse_candidates(self.observations, n)
 
     def frontal_observations(self, cfg) -> int:
         """Nº de observaciones con pose frontal (las que pueden generar cara)."""
@@ -504,12 +555,7 @@ class _Candidate:
                    if pose_class(o, cfg) == POSE_FRONTAL)
 
     def best_candidates(self, n: int = 3) -> list:
-        obs = sorted(self.observations, key=lambda o: o.quality_rank(), reverse=True)
-        return [AdmissionCandidate(
-            embedding=o.embedding, sharpness=float(o.sharpness),
-            face_side=float(o.face_side), pose=o.pose, yaw=float(o.yaw),
-            pitch=float(o.pitch), key=o.key,
-        ) for o in obs][:max(1, int(n))]
+        return _diverse_candidates(self.observations, n)
 
 
 class _CamaraCfg(ContextoCamara):
@@ -586,6 +632,53 @@ class AutonomousIdentityService:
         self.admitted = 0
         self.admission_rejected = 0
         self.admission_reasons: dict[str, int] = {}
+        # Puerta de nacimiento (2026-12-10): contadores por vía.
+        self.birth_checked = 0
+        self.birth_allowed = 0
+        self.birth_pending = 0
+        self.birth_tentative = 0
+        self.birth_denied = 0
+        self.birth_by_path: dict[str, int] = {}
+        self._purity_cache: tuple[float, set] = (0.0, set())
+        try:
+            sp = os.path.abspath(getattr(store, "path", "") or "")
+            self.ruta = os.path.abspath(os.path.join(
+                os.path.dirname(sp), "..", "..", "..")) if sp else ""
+            self.local_id = int(os.path.basename(os.path.dirname(sp)) or 1)
+        except (TypeError, ValueError):
+            self.ruta = ""
+            self.local_id = 1
+        self._template_bank = None
+        self._projection = None
+        self._projection_loaded = False
+
+    def _gate_birth(self, observations, rep, *, path: str,
+                    profile_only: bool = False, age_s: float = 0.0,
+                    camera_id: str = "", torso_fresh: bool = False,
+                    sil_score: float | None = None) -> bg.BirthGateResult:
+        """Pasa un nacimiento por la puerta única y lo audita."""
+        res = bg.birth_gate(
+            observations=observations, rep=rep, cfg=self.cfg, age_s=age_s,
+            path=path, profile_only=profile_only, torso_fresh=torso_fresh,
+            sil_score=sil_score)
+        self.birth_checked += 1
+        self.birth_by_path[path] = self.birth_by_path.get(path, 0) + 1
+        if res.decision == bg.PENDING:
+            self.birth_pending += 1
+        elif res.decision == bg.TENTATIVE:
+            self.birth_tentative += 1
+            self.birth_allowed += 1
+        elif res.decision == bg.ALLOW:
+            self.birth_allowed += 1
+        else:
+            self.birth_denied += 1
+        if bool(getattr(self.cfg, "birth_audit", True)):
+            bg.audit_birth(
+                self.ruta, getattr(self, "local_id", 1),
+                camera_id=camera_id, path=path, decision=res.decision,
+                reason=res.reason, checks=res.checks, person=None,
+                flags=bg.current_flags(self.cfg))
+        return res
 
     def _defer(self, reason: str) -> None:
         self.deferred += 1
@@ -713,6 +806,7 @@ class AutonomousIdentityService:
                 representative=obs)
 
         result = self._score(obs)
+        self._shadow_pose_calib(obs, result, camera_id)
         if result.verdict == MATCH and result.person and not low_quality:
             secure = float(result.best_score) >= self.secure_threshold()
             if secure or not bool(getattr(self.cfg, "identity_gray_confirm", True)):
@@ -857,6 +951,58 @@ class AutonomousIdentityService:
             observations=session.size, representative=session.representative(),
         )
 
+    def _log_projection_shadow(self, proj: dict, raw: dict) -> None:
+        """Registra en sombra el top crudo vs proyectado (best-effort)."""
+        try:
+            if not self.ruta:
+                return
+            import json as _json
+            top_raw = max(raw.items(), key=lambda kv: kv[1]) if raw else None
+            top_proj = max(proj.items(), key=lambda kv: kv[1]) if proj else None
+            if top_raw is None or top_proj is None:
+                return
+            p = os.path.join(self.ruta, "motor", "stream_published",
+                             f"projection_shadow_{self.local_id}.jsonl")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            entry = {"ts": time.time(),
+                     "raw_person": top_raw[0], "raw": round(float(top_raw[1]), 4),
+                     "proj_person": top_proj[0], "proj": round(float(top_proj[1]), 4)}
+            with open(p, "a", encoding="utf-8") as fh:
+                fh.write(_json.dumps(entry) + "\n")
+        except Exception:  # noqa: BLE001
+            return
+
+    def _shadow_pose_calib(self, obs: Observation, result, camera_id: str) -> None:
+        """Registra la probabilidad calibrada (modo shadow) sin decidir."""
+        cfg = self.cfg
+        mode = str(getattr(cfg, "pose_calib", "shadow") or "shadow").lower()
+        if mode == "off":
+            return
+        try:
+            if not getattr(self, "_pose_calib_loaded", False):
+                self._pose_calib_loaded = True
+                path = str(getattr(cfg, "pose_calib_model", "") or "")
+                from motor.core.calibration_pose import PoseCalibrator
+                self._pose_calib = PoseCalibrator.load(path) if path else None
+            model = getattr(self, "_pose_calib", None)
+            if model is None:
+                return
+            from motor.core import calibration_pose as cp
+            x = cp.feature_vector(
+                float(result.best_score),
+                yaw=float(getattr(obs, "yaw", 0.0) or 0.0),
+                pitch=float(getattr(obs, "pitch", 0.0) or 0.0),
+                side=float(obs.face_side or 0.0),
+                sharpness=float(obs.sharpness or 0.0),
+                n_templates=1, camera=camera_id)
+            proba = model.predict_proba(x)
+            cp.log_shadow(self.ruta, self.local_id, camera_id=camera_id,
+                          score=float(result.best_score), proba=proba,
+                          decision=str(result.verdict),
+                          gate=float(getattr(cfg, "pose_calib_min", 0.5)))
+        except Exception:  # noqa: BLE001 — la sombra nunca rompe la decisión
+            return
+
     def secure_threshold(self) -> float:
         """Umbral de match SEGURO en la escala que se está usando para puntuar.
 
@@ -940,7 +1086,10 @@ class AutonomousIdentityService:
 
     def _pool_cross_camera(self) -> bool:
         # El pool cross-cámara reutiliza la evidencia combinada: si el operador
-        # apaga `combined_evidence`, tampoco se unifica en caliente.
+        # apaga `combined_evidence`, tampoco se unifica en caliente. NOTA: unir
+        # pendientes NO es fusionar fichas; evita crear dos identidades por la
+        # misma persona y sigue permitido en `deferred` (la fusión de fichas ya
+        # creadas es lo que se difiere al barrido).
         return bool(getattr(self.cfg, "pending_pool_cross_camera", True)
                     and getattr(self.cfg, "combined_evidence", True))
 
@@ -1077,10 +1226,28 @@ class AutonomousIdentityService:
 
     def _candidate_birth(self, cand: _Candidate) -> IdentityDecision:
         rep = cand.representative()
+        gate = self._gate_birth(
+            cand.observations, rep, path="candidate",
+            age_s=max(0.0, float(cand.last) - float(cand.created)),
+            camera_id=str(cand.camera_id or ""),
+            torso_fresh=any(o.torso is not None for o in cand.observations))
+        if gate.decision == bg.PENDING:
+            self._defer("candidate_pending")
+            return IdentityDecision(
+                DEFER, "candidate_pending", session_key=cand.key,
+                observations=cand.size, representative=rep)
+        if gate.decision == bg.DENY:
+            self._drop_candidate(cand)
+            self._defer(f"birth_{gate.reason}")
+            return IdentityDecision(
+                DISCARD, f"birth_{gate.reason}", session_key=cand.key,
+                observations=cand.size, representative=rep)
         cod = str(self.code_factory())
         rep = dataclasses.replace(rep) if rep is not None else None
         self.provisional_created += 1
         self.candidate_confirmed += 1
+        if gate.tentative:
+            self.provisional_tentative += 1
         self._drop_candidate(cand)
         best = cand.best_candidates(int(getattr(self.cfg,
                                                 "identity_session_crops", 3)))
@@ -1090,7 +1257,9 @@ class AutonomousIdentityService:
                 if o.crop]
             rep = dataclasses.replace(rep, crop=crops[0] if crops else rep.crop)
         return IdentityDecision(
-            PROVISIONAL, "candidate_confirmed", person=cod, session_key=cand.key,
+            PROVISIONAL,
+            "candidate_confirmed_tentative" if gate.tentative else "candidate_confirmed",
+            person=cod, session_key=cand.key,
             observations=cand.size, representative=rep, candidates=best)
 
     def _drop_candidate(self, cand: _Candidate) -> None:
@@ -1173,22 +1342,29 @@ class AutonomousIdentityService:
         y debe dejar de ser objetivo hasta limpiarse.
         """
         min_coh = float(getattr(self.cfg, "identity_gallery_min_coherence", 0.0))
-        if min_coh <= 0.0 or len(scores) < 2:
+        purity_on = (bool(getattr(self.cfg, "purity_audit", True))
+                     and bool(getattr(self.cfg, "purity_quarantine", True)))
+        if (min_coh <= 0.0 and not purity_on) or len(scores) < 2:
             return scores
         top = max(scores.values())
         band = [c for c, s in scores.items() if s >= top - 0.20]
         out = dict(scores)
         try:
-            from motor.core.gallery_health import coherence
+            from motor.core.gallery_health import coherence, purity_suspect
             for c in band:
                 encs = self.store.person_encodings(c)
                 # `person_encodings` devuelve un ndarray: `encs or []` lanzaba
                 # "truth value of an array is ambiguous" y la excepción se
                 # absorbía, por lo que la cuarentena NUNCA se aplicaba.
-                if encs is None or len(encs) < 4:
-                    continue          # galería pequeña: no hay evidencia de imán
-                if coherence(self.store, c) < min_coh:
-                    out.pop(c, None)
+                n_enc = 0 if encs is None else len(encs)
+                if min_coh > 0.0 and n_enc >= 4:
+                    if coherence(self.store, c) < min_coh:
+                        out.pop(c, None)
+                        continue
+                if purity_on and n_enc >= 2:
+                    if purity_suspect(self.store, c, float(getattr(
+                            self.cfg, "purity_p5", 0.20))):
+                        out.pop(c, None)
         except Exception:  # noqa: BLE001 — la salud nunca rompe la decisión
             self.gallery_quarantine_errors += 1
             return scores
@@ -1233,6 +1409,17 @@ class AutonomousIdentityService:
         # única vez. `identity_late_birth_policy=always` recupera el alta.
         policy = str(getattr(self.cfg, "identity_late_birth_policy",
                             "confirmed")).strip().lower()
+        gate = None
+        if policy in ("tentative", "always"):
+            gate = self._gate_birth(
+                session.observations, rep, path="late",
+                age_s=max(0.0, float(session.last) - float(session.created)),
+                camera_id=str(session.camera_id or ""),
+                torso_fresh=any(o.torso is not None for o in session.observations))
+            if gate.decision == bg.PENDING or gate.decision == bg.DENY:
+                self._remember_candidate(session)
+                self.late_birth_suppressed += 1
+                return None, True
         if policy == "tentative":
             # Pase sin match claro: NO se pierde. Nace una persona TENTATIVA y
             # se anota a quién se parece (posible duplicado) para que la
@@ -1258,9 +1445,13 @@ class AutonomousIdentityService:
         cod = str(self.code_factory())
         session.person = cod
         self.provisional_created += 1
+        if gate is not None and gate.tentative:
+            self.provisional_tentative += 1
         self.late_resolved += 1
         return IdentityDecision(
-            PROVISIONAL, "late_new", person=cod, session_key=session.key,
+            PROVISIONAL,
+            "late_new_tentative" if (gate is not None and gate.tentative) else "late_new",
+            person=cod, session_key=session.key,
             observations=session.size, representative=rep,
             candidates=session.best_candidates(
                 int(getattr(cfg, "identity_session_crops", 3)))), False
@@ -1347,17 +1538,60 @@ class AutonomousIdentityService:
                       for cod in set(cent) | set(mx)}
         else:
             scores = cent
+        # Proyección métrica (F4.2.1): solo si está activa y hay modelo.
+        try:
+            mode_pj = str(getattr(cfg, "projection", "off") or "off").lower()
+            if mode_pj in ("shadow", "active"):
+                if not self._projection_loaded:
+                    self._projection_loaded = True
+                    from motor.core import metric_projection as mp
+                    self._projection = mp.load_for_cfg(cfg)
+                if self._projection is not None:
+                    from motor.core import metric_projection as mp
+                    proj = mp.scores_per_person(
+                        obs.embedding, self.store, self._projection,
+                        alpha=float(getattr(cfg, "projection_alpha", 0.5)))
+                    if mode_pj == "active":
+                        scores = {c: max(float(scores.get(c, 0.0)),
+                                         float(proj.get(c, 0.0)))
+                                  for c in set(scores) | set(proj)}
+                    else:
+                        self._log_projection_shadow(proj, scores)
+        except Exception:  # noqa: BLE001 — la proyección nunca rompe la decisión
+            pass
+        # Banco de plantillas galería ∪ evidencia (read-only). Solo cuando el
+        # flag está activo; si la evidencia no aporta, el ranking no cambia.
+        try:
+            from motor.core import template_bank as tb
+            if tb.enabled(cfg) and self.ruta and scores:
+                if self._template_bank is None:
+                    self._template_bank = tb.TemplateBank(
+                        self.ruta, self.local_id, self.store, cfg)
+                scores = self._template_bank.scores(
+                    obs.embedding, self.store.persons(), pose, base=scores)
+        except Exception:  # noqa: BLE001 — el banco nunca rompe la decisión
+            pass
         scores = self._drop_magnet(scores)
         return matching.decide(scores, eff, sharpness=float(obs.sharpness),
                                pose=None, store=self.store)
 
     def _compatible_session(self, key: str, obs: Observation) -> _Session | None:
-        """Sesión ya abierta que acepta esta observación (no crea ninguna)."""
+        """Sesión ya abierta que acepta esta observación (no crea ninguna).
+
+        Invariante F2.2.4: una clave de pista (local:cámara:track) apunta como
+        máximo a una identidad. Si dos CUERPOS coexisten en el mismo fotograma,
+        no se unen aunque el track ID se repita (cruce/ID reciclado): la guarda
+        de misma frame manda sobre el ID.
+        """
         cos_th = float(self.cfg.identity_session_cos)
         for s in self._sessions.get(key, []):
+            if ce.any_same_frame_conflict(obs, s.observations, self.cfg):
+                continue
             if s.person is not None and s.add(obs, cos_th):
                 return s
         for s in self._sessions.get(key, []):
+            if ce.any_same_frame_conflict(obs, s.observations, self.cfg):
+                continue
             if s.person is None and not s.blocked and s.add(obs, cos_th):
                 return s
         return None
@@ -1380,15 +1614,36 @@ class AutonomousIdentityService:
 
     def _create_provisional(self, session: _Session, obs: Observation,
                             profile_only: bool = False) -> IdentityDecision:
+        rep = session.representative() or obs
+        gate = self._gate_birth(
+            session.observations, rep,
+            path="profile_only" if profile_only else "normal",
+            profile_only=profile_only,
+            age_s=max(0.0, float(session.last) - float(session.created)),
+            camera_id=str(session.camera_id or ""),
+            torso_fresh=any(o.torso is not None for o in session.observations))
+        if gate.decision == bg.PENDING:
+            self._defer("birth_pending")
+            return IdentityDecision(
+                DEFER, "birth_pending", session_key=session.key,
+                observations=session.size, representative=rep)
+        if gate.decision == bg.DENY:
+            self._defer(f"birth_{gate.reason}")
+            return IdentityDecision(
+                DEFER, f"birth_{gate.reason}", session_key=session.key,
+                observations=session.size, representative=rep)
         cod = str(self.code_factory())
         session.person = cod
-        rep = session.representative() or obs
         session.published_rank = rep.quality_rank()
         self.provisional_created += 1
         if profile_only:
             self.profile_created += 1
+        if gate.tentative:
+            self.provisional_tentative += 1
         reason = "profile_only" if profile_only else (
             "bootstrap" if not self.store.persons() else "new")
+        if gate.tentative and not profile_only:
+            reason = "new_tentative"
         # Alta con los 3 mejores embeddings de la sesión, no solo 1: nacer con
         # una sola plantilla congelaba las galerías (p50=1 encoding) y cada
         # pose nueva creaba otra persona. Cada candidato conserva SUS metadatos.
@@ -1698,6 +1953,12 @@ class AutonomousIdentityService:
             "encodings_rejected": self.admission_rejected,
             "admission_reasons": dict(self.admission_reasons),
             "sessions_active": activas,
+            "birth_checked": self.birth_checked,
+            "birth_allowed": self.birth_allowed,
+            "birth_pending": self.birth_pending,
+            "birth_tentative": self.birth_tentative,
+            "birth_denied": self.birth_denied,
+            "birth_by_path": dict(self.birth_by_path),
         }
 
 

@@ -120,3 +120,66 @@ def report(store, cods=None, min_coh: float = 0.30) -> list[dict]:
             "split": split_plan(store, cod),
         })
     return out
+
+
+def _p5_internal(E: np.ndarray) -> float:
+    """Percentil 5 de los cosenos internos (pares distintos) de una galería."""
+    if E is None or len(E) < 2:
+        return 1.0
+    S = E @ E.T
+    iu = np.triu_indices(len(E), 1)
+    return float(np.percentile(S[iu], 5))
+
+
+def purity(store, cod: str) -> dict:
+    """Pureza de una ficha: ¿se parece más a otra ficha que a sí misma?
+
+    Devuelve `{"p5", "nearest", "nearest_cos", "suspect"}`. Una ficha con
+    encodings de otra persona baja su p5 interno y su `nearest_cos` (con el
+    centroide de otra ficha) puede superarlo: señal de contaminación.
+    """
+    E = gallery_matrix(store, cod)
+    p5 = _p5_internal(E)
+    nearest, nearest_cos = None, -1.0
+    own = None
+    if E is not None and len(E):
+        own = _unit(E.mean(axis=0))
+    for other in store.persons():
+        if other == cod:
+            continue
+        try:
+            import numpy as np  # noqa: F401
+            O = gallery_matrix(store, other)
+            if O is None or len(O) == 0 or own is None:
+                continue
+            c = _unit(O.mean(axis=0))
+            cos = float(own @ c)
+        except Exception:  # noqa: BLE001
+            continue
+        if cos > nearest_cos:
+            nearest, nearest_cos = other, cos
+    suspect = bool(E is not None and len(E) >= 2 and nearest is not None
+                   and p5 < nearest_cos)
+    return {"p5": round(p5, 3), "nearest": nearest,
+            "nearest_cos": round(nearest_cos, 3) if nearest else None,
+            "suspect": suspect}
+
+
+def purity_report(store, cfg=None, cods=None) -> list[dict]:
+    """Lista de fichas sospechosas (solo lectura)."""
+    threshold = float(getattr(cfg, "purity_p5", 0.20)) if cfg is not None else 0.20
+    out = []
+    for cod in (cods if cods is not None else store.persons()):
+        p = purity(store, cod)
+        if p["suspect"] and p["p5"] < threshold:
+            out.append({"cod": cod, **p})
+    return out
+
+
+def purity_suspect(store, cod: str, threshold: float = 0.20) -> bool:
+    """¿La ficha está en cuarentena por pureza? (barato, best-effort)."""
+    try:
+        p = purity(store, cod)
+    except Exception:  # noqa: BLE001 — la salud nunca rompe la decisión
+        return False
+    return bool(p["suspect"] and p["p5"] < float(threshold))

@@ -139,22 +139,19 @@ def _sin_bd(monkeypatch):
 # regla combinada
 # ---------------------------------------------------------------------------
 
-def test_fusiona_con_silueta_y_cara_en_banda(tmp_path):
-    """Dos fichas con silueta ~0,92 y coseno 0,22: 2 señales -> se fusionan."""
+def test_silueta_y_cara_baja_ya_no_fusionan(tmp_path):
+    """F1 (2026-12-10): la silueta no cuenta como señal independiente y la
+    cara debe llegar al ancla `combined_face_min` (0,30). 0,22 no fusiona."""
     a, b = _face(0.22)
     va, vb = _sil(0.08)                    # sim = 0,92
     store = _store(tmp_path, {
         "A": {"enc": [a], "sil": [va]},
         "B": {"enc": [b], "sil": [vb]},
     })
-    cfg = _cfg(combined_use_sil=True)   # silueta desactivada por defecto
+    cfg = _cfg(combined_use_sil=True)
     ops = sweep_groups(str(tmp_path), "1", cfg, store, log=lambda *a: None)
-    assert ops == 1
-    assert store.person("B") is None
-    # El destino es el canónico (más antiguo: A) y el journal es auditable.
-    js = [j for j in _journals(tmp_path) if j.get("op") == "merge_combined"]
-    assert js and js[0]["src"] == "B" and js[0]["dst"] == "A"
-    assert set(js[0]["details"]["signals"]) >= {"face", "sil"}
+    assert ops == 0
+    assert store.person("A") is not None and store.person("B") is not None
 
 
 def test_una_sola_senal_no_fusiona(tmp_path):
@@ -170,7 +167,7 @@ def test_una_sola_senal_no_fusiona(tmp_path):
 def test_par_bloqueado_por_coocurrencia_no_fusiona(tmp_path):
     """3 señales, pero los dos pases salen en el MISMO fotograma en sitios
     distintos: son dos cuerpos -> nunca se fusionan."""
-    a, b = _face(0.22)
+    a, b = _face(0.35)
     va, vb = _sil(0.05)                    # sim = 0,95
     torso = _uniform_torso()
     store = _store(tmp_path, {
@@ -201,7 +198,7 @@ def test_personas_distintas_coseno_025_no_fusionan(tmp_path):
 def test_torso_histograma_corrobora(tmp_path):
     """Cara 0,20 + histograma de torso idéntico: 2 señales -> fusiona y el
     journal registra ambas."""
-    a, b = _face(0.20)
+    a, b = _face(0.35)
     torso = _uniform_torso()
     store = _store(tmp_path, {
         "A": {"enc": [a], "app": torso},

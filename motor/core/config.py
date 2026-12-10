@@ -881,6 +881,65 @@ class Config:
     # bloquea el hilo del stream indefinidamente).
     decision_lock_timeout_s: float = 2.0      # RF_DECISION_LOCK_TIMEOUT_S
 
+    # ------------------------------------------------------------------
+    # MEJORA DEL CLASIFICADOR (2026-12-10): nacimiento, fusión diferida,
+    # banco de plantillas, pureza, calibración y representación.
+    # Todas las funcionalidades nuevas nacen apagadas o en sombra salvo las
+    # correcciones de seguridad; son reversibles por flag.
+    # ------------------------------------------------------------------
+
+    # Silueta: NUNCA confirma. `log` la calcula y registra sin votar;
+    # `veto_merge` solo puede impedir una fusión automática; `off` la apaga.
+    silueta_mode: str = "log"                 # RF_SILUETA_MODE
+    silueta_veto: float = 0.70                # RF_SILUETA_VETO
+    # Fusión automática por evidencia combinada: `deferred` crea candidatos con
+    # TTL y solo fusiona con las guardas; `auto` conserva el comportamiento
+    # histórico; `off` desactiva toda fusión automática.
+    combined_mode: str = "deferred"           # RF_COMBINED_MODE
+    combined_face_min: float = 0.30           # RF_COMBINED_FACE_MIN
+    combined_defer_s: float = 900.0           # RF_COMBINED_DEFER_S
+    combined_defer_max_reeval: int = 64       # RF_COMBINED_DEFER_MAX_REEVAL
+
+    # Puerta de nacimiento (F2): ninguna vía crea ficha sin pasar por ella.
+    birth_gate: bool = True                   # RF_BIRTH_GATE
+    birth_pending_s: float = 600.0            # RF_BIRTH_PENDING_S
+    birth_max_defer_s: float = 900.0          # RF_BIRTH_MAX_DEFER_S
+    birth_require_frontal: bool = True        # RF_BIRTH_REQUIRE_FRONTAL
+    birth_min_obs: int = 3                    # RF_BIRTH_MIN_OBS
+    birth_min_poses: int = 2                  # RF_BIRTH_MIN_POSES
+    birth_min_track_s: float = 3.0            # RF_BIRTH_MIN_TRACK_S
+    birth_use_evidence: bool = True           # RF_BIRTH_USE_EVIDENCE
+    birth_torso_support: bool = True          # RF_BIRTH_TORSO_SUPPORT
+    birth_sil_veto: bool = False              # RF_BIRTH_SIL_VETO
+    birth_audit: bool = True                  # RF_BIRTH_AUDIT
+
+    # Banco de plantillas galería ∪ evidencia (read-only para puntuar).
+    template_bank: str = "evidence"           # RF_TEMPLATE_BANK
+    template_bank_max: int = 32               # RF_TEMPLATE_BANK_MAX
+    template_bank_min_side: float = 40.0      # RF_TEMPLATE_BANK_MIN_SIDE
+    template_bank_min_norm: float = 0.0       # RF_TEMPLATE_BANK_MIN_NORM
+    template_bank_min_sharpness: float = 0.0  # RF_TEMPLATE_BANK_MIN_SHARPNESS
+    template_bank_weight: float = 0.5         # RF_TEMPLATE_BANK_WEIGHT
+
+    # Auditor de pureza: fichas cuyo percentil 5 interno es menor que su
+    # similitud con otra ficha se ponen en cuarentena (sin borrar).
+    purity_audit: bool = True                 # RF_PURITY_AUDIT
+    purity_quarantine: bool = True            # RF_PURITY_QUARANTINE
+    purity_p5: float = 0.20                   # RF_PURITY_P5
+
+    # Calibración por pose/calidad (offline; `shadow` solo registra).
+    pose_calib: str = "shadow"                # RF_POSE_CALIB
+    pose_calib_model: str = ""                # RF_POSE_CALIB_MODEL
+    pose_calib_min: float = 0.50              # RF_POSE_CALIB_MIN
+
+    # Representación: proyección métrica, simetría y VLM offline.
+    projection: str = "off"                   # RF_PROJECTION
+    projection_model: str = ""                # RF_PROJECTION_MODEL
+    projection_alpha: float = 0.5             # RF_PROJECTION_ALPHA
+    symmetry: str = "off"                     # RF_SYMMETRY
+    vlm_offline_merge: bool = False           # RF_VLM_OFFLINE_MERGE
+    merge_sil_veto: bool = False              # RF_MERGE_SIL_VETO
+
     # --- pesos-prior (SOLO desempate/reporte; la decisión usa autoridad/veto) ---
     w_cara: float = 0.70                # peso-prior capa cara (L1a)
     w_torso: float = 0.10               # peso-prior capa torso/ropa (L1b, apoyo)
@@ -1425,4 +1484,81 @@ class Config:
         cfg.calib_apply = get_bool(ruta, "RF_CALIB_APPLY", cfg.calib_apply)
         # Enrolamiento: umbral de nitidez de las caras del registro (ajustable sin código).
         cfg.enrollment_min_sharpness = get_float(ruta, "RF_ENROLL_MIN_SHARPNESS", cfg.enrollment_min_sharpness)
+
+        # --- Mejora del clasificador (2026-12-10) ---
+        _sm = str(get(ruta, "RF_SILUETA_MODE", cfg.silueta_mode) or "log").strip().lower()
+        cfg.silueta_mode = _sm if _sm in ("log", "veto_merge", "off") else "log"
+        # Compatibilidad: el modo decide si la silueta puede votar.
+        cfg.silueta_enabled = (cfg.silueta_mode != "off")
+        cfg.silueta_confirm_enabled = False
+        cfg.silueta_veto = get_float(ruta, "RF_SILUETA_VETO", cfg.silueta_veto)
+
+        _cm = str(get(ruta, "RF_COMBINED_MODE", cfg.combined_mode) or "deferred").strip().lower()
+        cfg.combined_mode = _cm if _cm in ("deferred", "off", "auto") else "deferred"
+        cfg.combined_face_min = get_float(
+            ruta, "RF_COMBINED_FACE_MIN", cfg.combined_face_min)
+        cfg.combined_defer_s = get_float(
+            ruta, "RF_COMBINED_DEFER_S", cfg.combined_defer_s)
+        cfg.combined_defer_max_reeval = get_int(
+            ruta, "RF_COMBINED_DEFER_MAX_REEEVAL", cfg.combined_defer_max_reeval)
+
+        cfg.birth_gate = get_bool(ruta, "RF_BIRTH_GATE", cfg.birth_gate)
+        cfg.birth_pending_s = get_float(
+            ruta, "RF_BIRTH_PENDING_S", cfg.birth_pending_s)
+        cfg.birth_max_defer_s = get_float(
+            ruta, "RF_BIRTH_MAX_DEFER_S", cfg.birth_max_defer_s)
+        if cfg.birth_max_defer_s < cfg.birth_pending_s:
+            cfg.birth_max_defer_s = cfg.birth_pending_s
+        cfg.birth_require_frontal = get_bool(
+            ruta, "RF_BIRTH_REQUIRE_FRONTAL", cfg.birth_require_frontal)
+        cfg.birth_min_obs = get_int(ruta, "RF_BIRTH_MIN_OBS", cfg.birth_min_obs)
+        cfg.birth_min_poses = get_int(
+            ruta, "RF_BIRTH_MIN_POSES", cfg.birth_min_poses)
+        cfg.birth_min_track_s = get_float(
+            ruta, "RF_BIRTH_MIN_TRACK_S", cfg.birth_min_track_s)
+        cfg.birth_use_evidence = get_bool(
+            ruta, "RF_BIRTH_USE_EVIDENCE", cfg.birth_use_evidence)
+        cfg.birth_torso_support = get_bool(
+            ruta, "RF_BIRTH_TORSO_SUPPORT", cfg.birth_torso_support)
+        cfg.birth_sil_veto = get_bool(
+            ruta, "RF_BIRTH_SIL_VETO", cfg.birth_sil_veto)
+        cfg.birth_audit = get_bool(ruta, "RF_BIRTH_AUDIT", cfg.birth_audit)
+
+        _tb = str(get(ruta, "RF_TEMPLATE_BANK", cfg.template_bank) or "evidence").strip().lower()
+        cfg.template_bank = _tb if _tb in ("evidence", "off") else "evidence"
+        cfg.template_bank_max = get_int(
+            ruta, "RF_TEMPLATE_BANK_MAX", cfg.template_bank_max)
+        cfg.template_bank_min_side = get_float(
+            ruta, "RF_TEMPLATE_BANK_MIN_SIDE", cfg.template_bank_min_side)
+        cfg.template_bank_min_norm = get_float(
+            ruta, "RF_TEMPLATE_BANK_MIN_NORM", cfg.template_bank_min_norm)
+        cfg.template_bank_min_sharpness = get_float(
+            ruta, "RF_TEMPLATE_BANK_MIN_SHARPNESS", cfg.template_bank_min_sharpness)
+        cfg.template_bank_weight = get_float(
+            ruta, "RF_TEMPLATE_BANK_WEIGHT", cfg.template_bank_weight)
+
+        cfg.purity_audit = get_bool(ruta, "RF_PURITY_AUDIT", cfg.purity_audit)
+        cfg.purity_quarantine = get_bool(
+            ruta, "RF_PURITY_QUARANTINE", cfg.purity_quarantine)
+        cfg.purity_p5 = get_float(ruta, "RF_PURITY_P5", cfg.purity_p5)
+
+        _pc = str(get(ruta, "RF_POSE_CALIB", cfg.pose_calib) or "shadow").strip().lower()
+        cfg.pose_calib = _pc if _pc in ("off", "shadow", "active") else "shadow"
+        cfg.pose_calib_model = str(
+            get(ruta, "RF_POSE_CALIB_MODEL", cfg.pose_calib_model) or "")
+        cfg.pose_calib_min = get_float(
+            ruta, "RF_POSE_CALIB_MIN", cfg.pose_calib_min)
+
+        _pj = str(get(ruta, "RF_PROJECTION", cfg.projection) or "off").strip().lower()
+        cfg.projection = _pj if _pj in ("off", "shadow", "active") else "off"
+        cfg.projection_model = str(
+            get(ruta, "RF_PROJECTION_MODEL", cfg.projection_model) or "")
+        cfg.projection_alpha = get_float(
+            ruta, "RF_PROJECTION_ALPHA", cfg.projection_alpha)
+        _sym = str(get(ruta, "RF_SYMMETRY", cfg.symmetry) or "off").strip().lower()
+        cfg.symmetry = _sym if _sym in ("off", "shadow", "aux") else "off"
+        cfg.vlm_offline_merge = get_bool(
+            ruta, "RF_VLM_OFFLINE_MERGE", cfg.vlm_offline_merge)
+        cfg.merge_sil_veto = get_bool(
+            ruta, "RF_MERGE_SIL_VETO", cfg.merge_sil_veto)
         return cfg

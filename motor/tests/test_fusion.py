@@ -365,11 +365,13 @@ def test_banda_baja_acuerdo_doble_llm_no_asocia():
 
 
 def test_banda_baja_acuerdo_local_mas_ia_match():
-    """Acuerdo LOCAL (silueta co-autoridad en ángulo) + acuerdo IA (un LLM)
-    sí asocian a top1."""
+    """Acuerdo LOCAL (torso) + acuerdo IA (un LLM) sí asocian a top1.
+
+    2026-12-10: la silueta ya NO cuenta como acuerdo local (no confirma).
+    """
     cfg = _cfg(new_low_floor=0.15)
     ctx = CascadeContext(
-        silueta=lambda cod: LayerScore(score=0.90, confidence=0.95),
+        torso=lambda cod: LayerScore(score=0.90, confidence=0.95),
         vlm=lambda cod: LayerScore(score=0.90, confidence=0.95),
     )
     res = run_cascade({"A": 0.19, "B": 0.17}, ctx, cfg,
@@ -379,10 +381,9 @@ def test_banda_baja_acuerdo_local_mas_ia_match():
     assert res.person == "A"
 
 
-def test_banda_baja_con_silueta_y_llm_positivo_pasa_a_revision():
-    """Incidente cámara 19: no crear un duplicado con evidencia favorable incompleta.
-    La silueta con confianza REAL alta (descriptor 106pt -> 0.95, ya no score==conf)
-    más señal positiva sin 2 acuerdos -> review."""
+def test_banda_baja_con_silueta_y_llm_positivo_no_crea_lectura_silueta():
+    """2026-12-10: la silueta positiva ya no provoca `review` (no vota). Con
+    solo un acuerdo IA, la decisión segura es `new` (nunca asociar a ciegas)."""
     cfg = _cfg(new_low_floor=0.15)
     ctx = CascadeContext(
         silueta=lambda cod: LayerScore(score=0.646360, confidence=0.95),
@@ -392,8 +393,7 @@ def test_banda_baja_con_silueta_y_llm_positivo_pasa_a_revision():
     res = run_cascade({"A": 0.236954, "B": 0.218139}, ctx, cfg,
                       LayerScore(score=0.236954, confidence=0.365127),
                       situation=Situation(pose="aba", sharpness=161.69))
-    assert res.verdict == "review"
-    assert res.person == "A"
+    assert res.verdict == "new"
 
 
 def test_banda_baja_por_debajo_del_suelo_new_directo():
