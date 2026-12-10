@@ -845,7 +845,21 @@ class AutonomousIdentityService:
                 representative=obs)
 
         result = self._score(obs)
-        self._shadow_pose_calib(obs, result, camera_id)
+        proba_calib = self._shadow_pose_calib(obs, result, camera_id)
+        if (str(getattr(self.cfg, "pose_calib", "off")).lower() == "active"
+                and proba_calib is not None
+                and result.verdict == MATCH and result.person
+                and float(result.best_score) < self.secure_threshold()
+                and proba_calib < float(getattr(self.cfg, "pose_calib_min", 0.5))):
+            # Calibración ACTIVA: un match de banda gris que el modelo (pose,
+            # tamaño, nitidez) considera poco fiable NO se publica; queda
+            # pendiente de confirmación. Nunca crea ni asigna por sí sola.
+            self._defer("pose_calib_low")
+            return IdentityDecision(
+                DEFER, "pose_calib_low", person=result.person, session_key=key,
+                score=float(result.best_score),
+                second=float(result.second_score), representative=obs,
+                second_person=_second_person_of(result.scores, result.person))
         if result.verdict == MATCH and result.person and not low_quality:
             secure = float(result.best_score) >= self.secure_threshold()
             if secure or not bool(getattr(self.cfg, "identity_gray_confirm", True)):
@@ -1012,21 +1026,30 @@ class AutonomousIdentityService:
         except Exception:  # noqa: BLE001
             return
 
-    def _shadow_pose_calib(self, obs: Observation, result, camera_id: str) -> None:
-        """Registra la probabilidad calibrada (modo shadow) sin decidir."""
+    def _shadow_pose_calib(self, obs: Observation, result, camera_id: str) -> float | None:
+        """Calcula la probabilidad calibrada y la registra.
+
+        `shadow`: solo registra. `active`: además devuelve la probabilidad para
+        que el llamador pueda degradar un match gris poco fiable (nunca crea ni
+        asigna identidad por sí sola).
+        """
         cfg = self.cfg
         mode = str(getattr(cfg, "pose_calib", "shadow") or "shadow").lower()
         if mode == "off":
-            return
+            return None
         try:
             if not getattr(self, "_pose_calib_loaded", False):
                 self._pose_calib_loaded = True
                 path = str(getattr(cfg, "pose_calib_model", "") or "")
+                if not path and self.ruta:
+                    cand = os.path.join(self.ruta, "deploy", "models",
+                                        "pose_calib.json")
+                    path = cand if os.path.isfile(cand) else ""
                 from motor.core.calibration_pose import PoseCalibrator
                 self._pose_calib = PoseCalibrator.load(path) if path else None
             model = getattr(self, "_pose_calib", None)
             if model is None:
-                return
+                return None
             from motor.core import calibration_pose as cp
             x = cp.feature_vector(
                 float(result.best_score),
@@ -1040,8 +1063,9 @@ class AutonomousIdentityService:
                           score=float(result.best_score), proba=proba,
                           decision=str(result.verdict),
                           gate=float(getattr(cfg, "pose_calib_min", 0.5)))
+            return float(proba)
         except Exception:  # noqa: BLE001 — la sombra nunca rompe la decisión
-            return
+            return None
 
     def secure_threshold(self) -> float:
         """Umbral de match SEGURO en la escala que se está usando para puntuar.
@@ -1296,6 +1320,13 @@ class AutonomousIdentityService:
         if gate.tentative:
             self.provisional_tentative += 1
         self._drop_candidate(cand)
+        dup_of = (_second_person_of(scores, None) if gate.tentative else None)
+        bg.audit_birth(
+            self.ruta, self.local_id, camera_id=str(cand.camera_id or ""),
+            path="candidate", decision=gate.decision, reason=gate.reason,
+            checks=gate.checks, person=cod,
+            flags=bg.current_flags(self.cfg),
+            extra={"posible_duplicado_de": dup_of})
         best = cand.best_candidates(int(getattr(self.cfg,
                                                 "identity_session_crops", 3)))
         if rep is not None:
@@ -1308,8 +1339,7 @@ class AutonomousIdentityService:
             "candidate_confirmed_tentative" if gate.tentative else "candidate_confirmed",
             person=cod, session_key=cand.key,
             observations=cand.size, representative=rep, candidates=best,
-            posible_duplicado_de=(_second_person_of(scores, None)
-                                  if gate.tentative else None))
+            posible_duplicado_de=dup_of)
 
     def _drop_candidate(self, cand: _Candidate) -> None:
         bucket = self._candidates.get(int(cand.local_id), [])
@@ -1598,6 +1628,13 @@ class AutonomousIdentityService:
                 if not self._projection_loaded:
                     self._projection_loaded = True
                     from motor.core import metric_projection as mp
+                    if not str(getattr(cfg, "projection_model", "") or "") \
+                            and self.ruta:
+                        cand = os.path.join(self.ruta, "deploy", "models",
+                                            "projection.json")
+                        if os.path.isfile(cand):
+                            cfg = dataclasses.replace(
+                                cfg, projection_model=cand)
                     self._projection = mp.load_for_cfg(cfg)
                 if self._projection is not None:
                     from motor.core import metric_projection as mp
@@ -1707,7 +1744,8 @@ class AutonomousIdentityService:
             self.ruta, self.local_id, camera_id=str(session.camera_id or ""),
             path="profile_only" if profile_only else "normal",
             decision=gate.decision, reason=gate.reason, checks=gate.checks,
-            person=cod, flags=bg.current_flags(self.cfg))
+            person=cod, flags=bg.current_flags(self.cfg),
+            extra={"posible_duplicado_de": dup_of})
         # Alta con los 3 mejores embeddings de la sesión, no solo 1: nacer con
         # una sola plantilla congelaba las galerías (p50=1 encoding) y cada
         # pose nueva creaba otra persona. Cada candidato conserva SUS metadatos.

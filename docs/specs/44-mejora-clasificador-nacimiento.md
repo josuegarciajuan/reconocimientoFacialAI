@@ -94,3 +94,51 @@ pytest motor/tests/test_replay_harness.py motor/tests/test_birth_gate.py \
 El código se despliega con `bash deploy/deploy_all.sh`. El **reset de datos**
 (F6) es destructivo y requiere backup verificado y confirmación explícita del
 usuario; no se ejecuta automáticamente.
+
+## Resultados medidos (2026-12-10)
+
+### Modelos entrenados desde el snapshot etiquetado
+
+- `deploy/models/pose_calib.json`: calibración por pose/calidad (10 cámaras,
+  leave-one-camera-out **AUC 0.989**, ECE 0.228). A `RF_POSE_CALIB=active` y
+  umbral 0.5 solo degrada a pendiente un match de banda gris; no crea ni asigna.
+  Sobre el snapshot conserva el 99.2 % de los pares genuinos y descarta el 17 %
+  de los impostores en banda gris.
+- `deploy/models/projection.json`: PCA 512→64. AUC crudo 0.9985 vs proyectado
+  0.9985 (no mejora, no empeora). Se deja activa por decisión del operador; si
+  el AUC empeora en la próxima medición, `RF_PROJECTION=off`.
+
+### Replay (snapshot inmutable)
+
+| Política | cara | cascada | miss | duplicados | infiltrados | altas diferidas |
+|---|---|---|---|---|---|---|
+| S0 solo cara | 365 | 0 | 21 | 5 | 0 | 0 |
+| producción | 365 | 1 | 20 | 5 | 0 | 0 |
+| silueta forzada | 365 | 1 | 20 | 5 | 0 | 0 |
+| birth gate | 365 | 1 | 14 | 3 | 0 | 16 |
+| deferred merge | 365 | 1 | 20 | 5 | 0 | 0 |
+| proyección | 365 | 1 | 20 | 5 | 0 | 0 |
+
+El replay por filas no puede simular la resolución de pendientes: las altas
+diferidas siguen contando en la galería del banco. Sirve para ver que la puerta
+retrasa 16 altas sin crear infiltrados, no como medida final de duplicados.
+
+### Pureza y fusión combinada
+
+- `tools/eval_merge.py` sobre el snapshot: **0 pares de etiquetas distintas**
+  propuestos; 1 par intra-etiqueta (face 0,874 + torso 0,892).
+- `tools/audit_purity.py`: 2 fichas marcadas (p5 0,034 y 0,174). Son
+  candidatas a contaminación; quedan en cuarentena de ranking, sin borrar.
+
+### Torso
+
+Medido sobre el snapshot (similitud de histograma): misma persona p50 0,837;
+distintas p95 0,810. Con `RF_COMBINED_TORSO_MIN=0.80`: recall 0,606 y FPR
+0,067. Se mantiene 0,80 (conservador, solo apoyo) hasta nueva medición.
+
+### Simetría y VLM
+
+- Simetría: requiere imágenes por persona; tras el reset no hay galería con la
+  que medir. Queda `off` (módulo y experimento disponibles).
+- VLM offline: herramienta `tools/vlm_merge_pending.py` lista, pero sin
+  proveedor Ollama accesible no se ha medido. `RF_VLM_OFFLINE_MERGE=0`.

@@ -108,6 +108,7 @@ $diagBirthUlt = is_array($diagBirth["ultimos"] ?? null) ? $diagBirth["ultimos"] 
                         <th class="whitespace-no-wrap">Decisión</th>
                         <th class="whitespace-no-wrap">Motivo</th>
                         <th class="whitespace-no-wrap">Persona</th>
+                        <th class="whitespace-no-wrap">Parecido a</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -119,6 +120,7 @@ $diagBirthUlt = is_array($diagBirth["ultimos"] ?? null) ? $diagBirth["ultimos"] 
                         <td><?= htmlspecialchars((string)$diagB["decision"], ENT_QUOTES); ?></td>
                         <td><?= htmlspecialchars((string)$diagB["motivo"], ENT_QUOTES); ?></td>
                         <td><?= htmlspecialchars((string)($diagB["persona"] !== "" ? $diagB["persona"] : "—"), ENT_QUOTES); ?></td>
+                        <td><?= htmlspecialchars((string)($diagB["parecido"] !== "" ? $diagB["parecido"] : "—"), ENT_QUOTES); ?></td>
                     </tr>
                 <?php endforeach; ?>
                 </tbody>
