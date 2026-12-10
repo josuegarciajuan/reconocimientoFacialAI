@@ -157,7 +157,11 @@ def _cam_de_params(base: dict, v: list[float]) -> dict:
 
 
 def _params_de_pose(p: dict) -> list[float]:
-    return [p["x"], p["z"], p["alto"], p["rumbo"], p["pitch"], p["roll"], p["fov"]]
+    """Vector de parámetros tolerante a claves ausentes."""
+    return [_num(p.get("x")), _num(p.get("z")),
+            max(0.3, _num(p.get("alto"), 2.4)),
+            _num(p.get("rumbo")), _num(p.get("pitch")), _num(p.get("roll")),
+            max(15.0, _num(p.get("fov"), 68.0))]
 
 
 def residuos_de(puntos: list[dict], cam: dict, cota: float,
