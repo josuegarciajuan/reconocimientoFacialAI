@@ -736,7 +736,44 @@ def proponer_linea(linea: dict, cam: dict | None, calib: dict | None, cota: floa
             return cerrar([list(a), list(b)], 0.9, "verificada", "calibrada",
                           "homografía de cámara")
 
-    # 2) Ancla del plano 2D (escala lienzo->croquis + afinidad).
+    def proyectar_por_camara(pose_auto: bool):
+        """Proyecta los dos extremos con la pose de la cámara (lente incluida)."""
+        cam_eff = dict(cam or {})
+        for k in ("lente", "k1", "k2", "aspecto"):
+            v = calib.get(k)
+            if v not in (None, ""):
+                cam_eff[k] = v
+        if pose_auto:
+            for k in ("cam_x", "cam_z", "cam_alto"):
+                if calib.get(k) not in (None, ""):
+                    cam_eff[{"cam_x": "x", "cam_z": "z", "cam_alto": "alto"}[k]] = _num(calib.get(k))
+            if calib.get("rumbo") not in (None, ""):
+                cam_eff["rumbo"] = _num(calib.get("rumbo"))
+        fov_h = _num(calib.get("fov_h"), _num((cam or {}).get("fov"), 68.0))
+        fov_v = _num(calib.get("fov_v"), 0.0)
+        if fov_v <= 5.0:
+            fov_v = lente.fov_vertical(fov_h, aspecto_de_camara(cam_eff, canvas))
+        pitch = _num(calib.get("pitch") if pose_auto or calib.get("pitch") else None,
+                     estimate_pitch(cam_eff, cota))
+        if calib.get("roll") not in (None, ""):
+            cam_eff["roll"] = _num(calib.get("roll"))
+        a = pixel_to_floor(cam_eff, _num(linea.get("img_x1")), _num(linea.get("img_y1")),
+                           pitch, fov_h, fov_v, cota, canvas)
+        b = pixel_to_floor(cam_eff, _num(linea.get("img_x2")), _num(linea.get("img_y2")),
+                           pitch, fov_h, fov_v, cota, canvas)
+        return cam_eff, a, b
+
+    # 2) Pose autoubicada (autocalibración aplicada): manda sobre el croquis.
+    if cam and str(calib.get("pose_auto") or "") not in ("", "0", "False", "false"):
+        cam_eff, a, b = proyectar_por_camara(True)
+        motivo = "pose autoubicada contra el directo"
+        tipo_lente = lente.normaliza_lente(cam_eff.get("lente"))
+        if tipo_lente != "rectilinea":
+            motivo += f" (lente {tipo_lente})"
+        return cerrar([[a[0], a[1]], [b[0], b[1]]], max(0.6, min(a[2], b[2])),
+                      "sin_verificar", "auto", motivo)
+
+    # 3) Ancla del plano 2D (escala lienzo->croquis + afinidad).
     tiene_plano = all(linea.get(k) is not None for k in
                       ("plano_x1", "plano_y1", "plano_x2", "plano_y2")) \
         and str(linea.get("plano_id") or "") != ""
@@ -748,37 +785,17 @@ def proponer_linea(linea: dict, cam: dict | None, calib: dict | None, cota: floa
         return cerrar([[ax, az], [bx, bz]], 0.8, "sin_verificar", "plano2d",
                       "anclada al plano 2D (escala corregida)")
 
-    # 3) Proyección por cámara.
+    # 4) Proyección por cámara con la pose declarada en la maqueta.
     if not cam:
         return {"linea_id": lid, "omitida": True, "motivo": "cámara sin posición en la maqueta"}
 
-    # Modelo de lente y pose: la calibración manda sobre la maqueta.
-    cam_eff = dict(cam)
-    for k in ("lente", "k1", "k2", "aspecto"):
-        v = calib.get(k)
-        if v not in (None, ""):
-            cam_eff[k] = v
-
-    fov_h = _num(calib.get("fov_h"), _num(cam.get("fov"), 68.0))
-    fov_v = _num(calib.get("fov_v"), 0.0)
-    if fov_v <= 5.0:
-        fov_v = lente.fov_vertical(fov_h, aspecto_de_camara(cam_eff, canvas))
-    pitch = _num(calib.get("pitch"), estimate_pitch(cam_eff, cota))
-    if calib.get("rumbo") not in (None, ""):
-        cam_eff["rumbo"] = _num(calib.get("rumbo"))
-    for k in ("cam_x", "cam_z", "cam_alto"):
-        if calib.get(k) not in (None, "") and calib.get("pose_auto"):
-            cam_eff[{"cam_x": "x", "cam_z": "z", "cam_alto": "alto"}[k]] = _num(calib.get(k))
-
-    a = pixel_to_floor(cam_eff, _num(linea.get("img_x1")), _num(linea.get("img_y1")),
-                       pitch, fov_h, fov_v, cota, canvas)
-    b = pixel_to_floor(cam_eff, _num(linea.get("img_x2")), _num(linea.get("img_y2")),
-                       pitch, fov_h, fov_v, cota, canvas)
+    cam_eff, a, b = proyectar_por_camara(False)
     conf = max(0.15, min(a[2], b[2]))
     estado = "pendiente" if conf < 0.6 else "sin_verificar"
     motivo = "proyección geométrica por cámara"
-    if lente.normaliza_lente(cam_eff.get("lente")) != "rectilinea":
-        motivo += f" (lente {lente.normaliza_lente(cam_eff.get('lente'))})"
+    tipo_lente = lente.normaliza_lente(cam_eff.get("lente"))
+    if tipo_lente != "rectilinea":
+        motivo += f" (lente {tipo_lente})"
     return cerrar([[a[0], a[1]], [b[0], b[1]]], conf, estado, "auto", motivo)
 
 

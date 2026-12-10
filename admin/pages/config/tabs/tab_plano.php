@@ -161,6 +161,9 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                                 onclick="Plano3DUI.recalcularLineas()">♻ Recalcular</button>
                         <button type="button" class="button button--sm text-white bg-theme-2 shadow-md"
                                 onclick="Plano3DUI.abrirCalibracion()">🎯 Calibrar cámara</button>
+                        <button type="button" id="plano3dAutoBtn" class="button button--sm text-white bg-theme-3 shadow-md"
+                                aria-expanded="false" aria-controls="plano3dAuto"
+                                onclick="Plano3DUI.toggleAuto()">🧭 Autoubicar cámaras</button>
                         <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.verTodas()">Todas</button>
                         <?php if ($plano_activo_rel !== ""): ?>
                         <a class="button button--sm text-white bg-theme-2 shadow-md"
@@ -175,6 +178,27 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                     <button type="button" class="button button--sm text-white bg-theme-6 shadow-md" onclick="Plano3DUI.cancelarEdicion()">Cancelar</button>
                 </div>
                 <div id="plano3dLineasLista" class="text-xs text-gray-500 dark:text-gray-600 mb-1 flex flex-wrap gap-2"></div>
+
+                <!-- Autoubicación de cámaras (v3) -->
+                <section id="plano3dAuto" class="p3d-auto hidden" aria-label="Autoubicación de cámaras">
+                    <div class="p3d-auto__bar">
+                        <label class="p3d-auto__modo">
+                            <span>Aplicación</span>
+                            <select id="plano3dAutoModo" onchange="Plano3DUI.autoCambiarModo(this.value)">
+                                <option value="revisar">Revisar siempre</option>
+                                <option value="auto">Aplicar si es fiable</option>
+                                <option value="avisar">Solo avisar</option>
+                            </select>
+                        </label>
+                        <button type="button" class="button button--sm text-white bg-theme-2 shadow-md"
+                                onclick="Plano3DUI.autoLanzar()">Autoubicar todas</button>
+                        <button type="button" id="plano3dAutoCancelar" class="button button--sm text-white bg-theme-6 shadow-md hidden"
+                                onclick="Plano3DUI.autoCancelar()">Cancelar</button>
+                        <span id="plano3dAutoEstado" class="p3d-auto__estado text-xs text-gray-600 dark:text-gray-500"
+                              role="status" aria-live="polite"></span>
+                    </div>
+                    <div id="plano3dAutoLista" class="p3d-auto__lista"></div>
+                </section>
                 <div id="plano3dLienzo" class="p3d-lienzo" role="img" aria-label="Maqueta 3D del local">
                     <p class="p3d-cargando" id="plano3dCargando">Cargando la maqueta 3D…</p>
                 </div>
@@ -966,6 +990,328 @@ window.abrirPlano3dModal = function () {
   document.body.classList.add('overflow-y-hidden');
   const t = document.getElementById('plano3dTexto');
   if (t && !t.value && maqueta && maqueta.fuente) t.value = maqueta.fuente.texto || '';
+};
+
+
+/* ================= Autoubicación de cámaras contra el directo ================= */
+const Auto = { abierto: false, timer: 0, datos: null, sondeo: 0 };
+
+function autoEl(id) { return document.getElementById(id); }
+
+function autoModoTexto(m) {
+  return m === 'auto' ? 'aplicar si es fiable' : (m === 'avisar' ? 'solo avisar' : 'revisar siempre');
+}
+
+function autoSemanaforo(c) {
+  const r = parseFloat(c.residuo_px || 0);
+  const cob = parseFloat(c.cobertura || 0);
+  const amb = parseFloat(c.ambiguedad || 0);
+  if (!r && !cob) return ['gris', 'sin datos'];
+  if (r <= 6 && cob >= 0.55 && amb <= 0.12) return ['ok', 'encaje bueno'];
+  if (r <= 12 && cob >= 0.35) return ['medio', 'encaje aceptable'];
+  return ['malo', 'encaje dudoso'];
+}
+
+function autoImagenUrl(bid, tipo) {
+  return LINEAS_AJAX + '?a=autocalib_img&id=' + encodeURIComponent(bid)
+    + '&tipo=' + encodeURIComponent(tipo) + '&t=' + Date.now();
+}
+
+function autoTarjeta(b) {
+  const card = document.createElement('article');
+  card.className = 'p3d-auto__card';
+  card.dataset.borrador = b.id;
+
+  const [nivel, etiqueta] = autoSemanaforo(b);
+  const cab = document.createElement('header');
+  cab.className = 'p3d-auto__cab';
+  const h = document.createElement('h3');
+  h.className = 'p3d-auto__titulo';
+  h.textContent = 'Cámara ' + (b.camara_id || '?') + ' · borrador #' + b.id;
+  const chip = document.createElement('span');
+  chip.className = 'p3d-auto__chip p3d-auto__chip--' + nivel;
+  chip.textContent = etiqueta;
+  cab.appendChild(h);
+  cab.appendChild(chip);
+  card.appendChild(cab);
+
+  if (b.imagenes && b.imagenes.actual && b.imagenes.propuesta) {
+    const cmp = document.createElement('div');
+    cmp.className = 'p3d-auto__cmp';
+    const imgA = document.createElement('img');
+    imgA.src = autoImagenUrl(b.id, 'actual');
+    imgA.alt = 'Alambre de la maqueta con la pose actual de la cámara';
+    imgA.loading = 'lazy';
+    const imgP = document.createElement('img');
+    imgP.className = 'p3d-auto__cmp-top';
+    imgP.src = autoImagenUrl(b.id, 'propuesta');
+    imgP.alt = 'Alambre de la maqueta con la pose propuesta';
+    imgP.loading = 'lazy';
+    imgP.style.clipPath = 'inset(0 50% 0 0)';
+    const rango = document.createElement('input');
+    rango.type = 'range';
+    rango.min = '0'; rango.max = '100'; rango.value = '50';
+    rango.className = 'p3d-auto__slider';
+    rango.setAttribute('aria-label', 'Comparar la pose actual (izquierda) con la propuesta (derecha)');
+    const leyenda = document.createElement('p');
+    leyenda.className = 'p3d-auto__leyenda text-xs';
+    leyenda.textContent = 'Izquierda: pose actual (rojo). Derecha: pose propuesta (verde). Desliza para comparar.';
+    rango.addEventListener('input', () => {
+      imgP.style.clipPath = 'inset(0 ' + (100 - parseInt(rango.value, 10)) + '% 0 0)';
+    });
+    cmp.appendChild(imgA);
+    cmp.appendChild(imgP);
+    cmp.appendChild(rango);
+    card.appendChild(cmp);
+    card.appendChild(leyenda);
+  }
+
+  const met = document.createElement('dl');
+  met.className = 'p3d-auto__met';
+  const datos = [
+    ['Residuo', (parseFloat(b.residuo_px || 0).toFixed(1)) + ' px'],
+    ['Cobertura', Math.round(100 * parseFloat(b.cobertura || 0)) + ' %'],
+    ['Ambigüedad', (parseFloat(b.ambiguedad || 0)).toFixed(2)],
+    ['Confianza', Math.round(100 * parseFloat(b.confianza || 0)) + ' %'],
+    ['Lente', b.lente || 'rectilinea'],
+  ];
+  if (b.pose) {
+    datos.push(['Pose propuesta', 'x ' + b.pose.x + ' · z ' + b.pose.z
+      + ' · rumbo ' + b.pose.rumbo + '° · pitch ' + b.pose.pitch + '°']);
+  }
+  datos.forEach(([k, v]) => {
+    const dt = document.createElement('dt');
+    dt.textContent = k;
+    const dd = document.createElement('dd');
+    dd.textContent = v;
+    met.appendChild(dt);
+    met.appendChild(dd);
+  });
+  card.appendChild(met);
+
+  if (b.mensaje) {
+    const p = document.createElement('p');
+    p.className = 'p3d-auto__motivo text-xs';
+    p.textContent = b.mensaje;
+    card.appendChild(p);
+  }
+
+  const acc = document.createElement('div');
+  acc.className = 'p3d-auto__acciones';
+  const bAplicar = document.createElement('button');
+  bAplicar.type = 'button';
+  bAplicar.className = 'button button--sm text-white bg-theme-1 shadow-md';
+  bAplicar.textContent = 'Aplicar';
+  bAplicar.onclick = () => UI.autoAplicar(b.id);
+  const bMan = document.createElement('button');
+  bMan.type = 'button';
+  bMan.className = 'button button--sm text-white bg-theme-2 shadow-md';
+  bMan.textContent = 'Ajustar a mano';
+  bMan.onclick = () => UI.abrirCalibracion(b.camara_id);
+  const bDesc = document.createElement('button');
+  bDesc.type = 'button';
+  bDesc.className = 'button button--sm text-white bg-theme-6 shadow-md';
+  bDesc.textContent = 'Descartar';
+  bDesc.onclick = () => UI.autoDescartar(b.id);
+  acc.appendChild(bAplicar);
+  acc.appendChild(bMan);
+  acc.appendChild(bDesc);
+  card.appendChild(acc);
+  return card;
+}
+
+function autoPintar(d) {
+  Auto.datos = d;
+  const lista = autoEl('plano3dAutoLista');
+  const estado = autoEl('plano3dAutoEstado');
+  const cancelar = autoEl('plano3dAutoCancelar');
+  const modo = autoEl('plano3dAutoModo');
+  if (modo && d.ajustes && d.ajustes.modo && document.activeElement !== modo) {
+    modo.value = d.ajustes.modo;
+  }
+  if (cancelar) cancelar.classList.toggle('hidden', !d.vivo);
+  if (estado) {
+    if (!d.disponible) {
+      estado.textContent = 'Falta aplicar la migración 2026-12-10-plano3d-autocalib.sql.';
+    } else if (d.vivo) {
+      estado.textContent = (d.mensaje || 'Analizando…') + ' Modo: ' + autoModoTexto((d.ajustes || {}).modo) + '.';
+    } else {
+      const nb = (d.borradores || []).length;
+      estado.textContent = nb
+        ? nb + ' cámara(s) con propuesta pendiente. Modo: ' + autoModoTexto((d.ajustes || {}).modo) + '.'
+        : 'Sin propuestas pendientes. Modo: ' + autoModoTexto((d.ajustes || {}).modo) + '.';
+    }
+  }
+  if (!lista) return;
+  lista.innerHTML = '';
+  const cams = d.camaras || [];
+  if (d.vivo && cams.length) {
+    const prog = document.createElement('ul');
+    prog.className = 'p3d-auto__progreso';
+    cams.forEach((c) => {
+      const li = document.createElement('li');
+      li.textContent = 'Cámara ' + c.id + ': ' + (c.paso || '') + (c.mensaje ? ' — ' + c.mensaje : '');
+      prog.appendChild(li);
+    });
+    lista.appendChild(prog);
+  }
+  (d.borradores || []).forEach((b) => lista.appendChild(autoTarjeta(b)));
+  (d.aplicadas || []).slice(0, 4).forEach((b) => {
+    const card = document.createElement('article');
+    card.className = 'p3d-auto__card p3d-auto__card--aplicada';
+    const h = document.createElement('h3');
+    h.className = 'p3d-auto__titulo';
+    h.textContent = 'Cámara ' + b.camara_id + ' · aplicada (' + b.estado + ')';
+    const p = document.createElement('p');
+    p.className = 'text-xs';
+    p.textContent = 'Residuo ' + parseFloat(b.residuo_px || 0).toFixed(1) + ' px · confianza '
+      + Math.round(100 * parseFloat(b.confianza || 0)) + '%';
+    const bRev = document.createElement('button');
+    bRev.type = 'button';
+    bRev.className = 'button button--sm text-white bg-theme-6 shadow-md';
+    bRev.textContent = 'Revertir';
+    bRev.onclick = () => UI.autoRevertir(b.camara_id);
+    card.appendChild(h);
+    card.appendChild(p);
+    card.appendChild(bRev);
+    lista.appendChild(card);
+  });
+}
+
+async function autoPedir() {
+  const r = await fetch(LINEAS_AJAX + '?a=autocalib_estado', { cache: 'no-store', credentials: 'same-origin' });
+  return r.json();
+}
+
+async function autoRefrescar() {
+  try {
+    const d = await autoPedir();
+    if (d && d.ok) {
+      autoPintar(d);
+      if (Auto.abierto && d.vivo) autoProgramar();
+      if (!d.vivo && Auto.sondeo) { Auto.sondeo = 0; }
+    }
+  } catch (e) {
+    const estado = autoEl('plano3dAutoEstado');
+    if (estado) estado.textContent = 'No se pudo consultar el estado: ' + e.message;
+  }
+}
+
+function autoProgramar() {
+  clearTimeout(Auto.timer);
+  Auto.timer = setTimeout(autoRefrescar, 2500);
+}
+
+UI.toggleAuto = async function () {
+  const panel = autoEl('plano3dAuto');
+  const btn = autoEl('plano3dAutoBtn');
+  Auto.abierto = !Auto.abierto;
+  if (panel) panel.classList.toggle('hidden', !Auto.abierto);
+  if (btn) btn.setAttribute('aria-expanded', Auto.abierto ? 'true' : 'false');
+  if (Auto.abierto) await autoRefrescar();
+};
+
+UI.autoLanzar = async function () {
+  const btn = autoEl('plano3dAutoBtn');
+  const estado = autoEl('plano3dAutoEstado');
+  if (estado) estado.textContent = 'Lanzando la autoubicación…';
+  try {
+    const r = await fetch(LINEAS_AJAX + '?a=autocalib_lanzar', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ camaras: [] }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      if (estado) estado.textContent = d.error || 'No se pudo lanzar.';
+      return;
+    }
+    if (estado) estado.textContent = 'Autoubicando ' + (d.camaras || []).length + ' cámara(s)…';
+    autoProgramar();
+  } catch (e) {
+    if (estado) estado.textContent = 'Error de red: ' + e.message;
+  }
+};
+
+UI.autoCancelar = async function () {
+  try {
+    await fetch(LINEAS_AJAX + '?a=autocalib_cancelar', { method: 'POST', credentials: 'same-origin' });
+    const estado = autoEl('plano3dAutoEstado');
+    if (estado) estado.textContent = 'Cancelación solicitada…';
+  } catch (e) { /* noop */ }
+};
+
+UI.autoAplicar = async function (bid) {
+  const estado = autoEl('plano3dAutoEstado');
+  if (estado) estado.textContent = 'Aplicando el borrador #' + bid + '…';
+  try {
+    const r = await fetch(LINEAS_AJAX + '?a=autocalib_aplicar', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ borrador_id: bid }),
+    });
+    const d = await r.json();
+    if (d && d.ok) {
+      aplicarDatosLineas(d);
+      Lineas3D.cargado = true;
+      if (visor) { visor.fijarLineas(lineasParaVisor(d)); visor.mostrarLineas(true); }
+      if (estado) estado.textContent = 'Aplicado. ' + (d.recalculadas || 0) + ' línea(s) recalculadas.';
+      await autoRefrescar();
+    } else if (estado) {
+      estado.textContent = (d && d.error) || 'No se pudo aplicar.';
+    }
+  } catch (e) {
+    if (estado) estado.textContent = 'Error de red: ' + e.message;
+  }
+};
+
+UI.autoDescartar = async function (bid) {
+  try {
+    const r = await fetch(LINEAS_AJAX + '?a=autocalib_descartar', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ borrador_id: bid }),
+    });
+    const d = await r.json();
+    if (d && d.ok) {
+      const datos = Object.assign({}, Auto.datos || {}, { borradores: d.borradores || [] });
+      autoPintar(datos);
+    }
+  } catch (e) { /* noop */ }
+};
+
+UI.autoRevertir = async function (cid) {
+  if (!confirm('¿Volver a la calibración anterior de la cámara ' + cid + '?')) return;
+  try {
+    const r = await fetch(LINEAS_AJAX + '?a=autocalib_revertir', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ camara: cid }),
+    });
+    const d = await r.json();
+    if (d && d.ok) {
+      aplicarDatosLineas(d);
+      if (visor) { visor.fijarLineas(lineasParaVisor(d)); visor.mostrarLineas(true); }
+      await autoRefrescar();
+    } else {
+      alert((d && d.error) || 'No se pudo revertir.');
+    }
+  } catch (e) {
+    alert('Error de red: ' + e.message);
+  }
+};
+
+UI.autoCambiarModo = async function (modo) {
+  try {
+    const r = await fetch(LINEAS_AJAX + '?a=autocalib_ajustes', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modo: modo }),
+    });
+    const d = await r.json();
+    const estado = autoEl('plano3dAutoEstado');
+    if (estado && d && d.ok) estado.textContent = 'Modo de aplicación: ' + autoModoTexto(modo) + '.';
+  } catch (e) { /* noop */ }
 };
 
 // Arranque.

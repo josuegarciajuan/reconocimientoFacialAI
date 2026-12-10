@@ -99,9 +99,43 @@ exige(strpos($geo, 'def encajar_a_geometria') !== false, 'geometría encaja a mu
 exige(strpos($geo, 'def segmentos_de_planta') !== false, 'geometría indexa muros y vanos');
 exige(strpos($geo, 'plano3d_lente') !== false, 'geometría usa el modelo de lente');
 exige(is_file($root . '/motor/tests/test_plano3d_lente.py'), 'existe el test de lentes');
-exige(strpos($ajax, 'l3d_aspecto_camara') !== false, 'endpoint usa el aspecto real del fotograma');
-exige(strpos($ajax, 'l3d_snap_opciones') !== false, 'endpoint permite ajustar o desactivar el encaje');
+$geoLib = leer('libs/lineas3d_geo.php');
+exige(strpos($geoLib, 'l3d_aspecto_camara') !== false, 'la capa php usa el aspecto real del fotograma');
+exige(strpos($geoLib, 'l3d_snap_opciones') !== false, 'la capa php permite ajustar o desactivar el encaje');
 exige(strpos($lib, '"lente"') !== false, 'la maqueta aporta el tipo de lente por cámara');
+
+/* --- v3: autoubicación de cámaras --- */
+exige(is_file($root . '/sql/2026-12-10-plano3d-autocalib.sql'), 'existe la migración de autoubicación');
+$sqlAuto = leer('sql/2026-12-10-plano3d-autocalib.sql');
+foreach (['plano3d_autocalib', 'plano3d_ajustes', 'lente', 'residuo_px', 'pose_auto'] as $t) {
+    exige(strpos($sqlAuto, $t) !== false, "migración de autoubicación incluye $t");
+}
+exige(is_file($root . '/motor/core/plano3d_autocalib.py'), 'existe el módulo de autoubicación');
+exige(is_file($root . '/motor/core/plano3d_pose.py'), 'existe el módulo de pose de cámara');
+exige(is_file($root . '/motor/core/plano3d_wireframe.py'), 'existe el alambre de la maqueta');
+exige(is_file($root . '/motor/capturar_frames.py'), 'existe la captura de fotogramas');
+$libAuto = leer('libs/lineas3d.php');
+foreach (['lineas3d_autocalib_crear', 'lineas3d_autocalib_listar', 'lineas3d_autocalib_obtener',
+          'lineas3d_autocalib_marcar', 'lineas3d_ajustes', 'lineas3d_lineas_snapshot'] as $fn) {
+    exige(strpos($libAuto, 'function ' . $fn) !== false, "librería expone $fn");
+}
+foreach (['l3da_analizar', 'l3da_aplicar', 'l3da_revertir', 'l3da_lanzar', 'l3da_apto_auto'] as $fn) {
+    exige(strpos($geoLib, 'function ' . $fn) !== false, "capa de autoubicación expone $fn");
+}
+foreach (['autocalib_lanzar', 'autocalib_estado', 'autocalib_aplicar', 'autocalib_descartar',
+          'autocalib_revertir', 'autocalib_ajustes', 'autocalib_img', 'autocalib_cancelar'] as $caso) {
+    exige(strpos($ajax, 'case "' . $caso . '"') !== false, "endpoint implementa $caso");
+}
+exige(is_file($root . '/admin/pages/config/plano3d/autocalib_run.php'), 'existe el ejecutor en segundo plano');
+exige(strpos(leer('admin/pages/config/plano3d/autocalib_run.php'), 'flock') !== false,
+    'el ejecutor usa lock (un trabajo por local)');
+$tabAuto = leer('admin/pages/config/tabs/tab_plano.php');
+exige(strpos($tabAuto, 'plano3dAutoLista') !== false, 'la pestaña Plano tiene el panel de autoubicación');
+exige(strpos($tabAuto, 'autocalib_lanzar') !== false, 'la pestaña lanza la autoubicación');
+foreach (['UI.autoAplicar', 'UI.autoDescartar', 'UI.autoRevertir', 'UI.autoCambiarModo'] as $fn) {
+    exige(strpos($tabAuto, $fn) !== false, "la pestaña expone $fn");
+}
+exige(strpos($tabAuto, 'aria-live') !== false, 'el progreso se anuncia a lectores de pantalla');
 
 /* --- Migración v2 --- */
 exige(is_file($root . '/sql/2026-12-09-plano3d-lineas-v2.sql'), 'existe la migración v2');
