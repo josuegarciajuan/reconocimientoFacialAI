@@ -1586,6 +1586,25 @@ class InferenceWorker:
         decision = None
         profile_only = False
 
+        # Pool de pendientes global por local (2026-12-10): si está activo, la
+        # observación transporta torso/silueta ANTES de decidir. Así una
+        # captura pendiente de otra cámara puede corroborar que es la misma
+        # persona (evidencia combinada). El torso ya se calculaba siempre más
+        # abajo para la admisión: aquí solo se adelanta, sin coste extra.
+        torso_desc = None
+        if bool(getattr(self.cfg, "pending_pool_cross_camera", True)) and \
+                bool(getattr(self.cfg, "stream_torso_enabled", True)):
+            torso_desc = StreamCascade.query_torso(img, face, self.cfg)
+            sil_desc = None
+            try:
+                from motor.core.zones import silhouette_descriptor
+                sil_desc = silhouette_descriptor(face)
+                sil_desc = sil_desc if getattr(sil_desc, "size", 0) else None
+            except Exception:  # noqa: BLE001
+                sil_desc = None
+            obs = dataclasses.replace(
+                obs, torso=torso_desc, sil=sil_desc)
+
         # A3 (2026-12-04): 3 hilos comparten este worker y el servicio de
         # identidad (sesiones/tracks) sin protección. Con dos frames de la
         # misma persona en paralelo se creaban DOS provisionales. La sección
@@ -1610,8 +1629,8 @@ class InferenceWorker:
 
             # C3 (2026-12-04): perfil/oblicua -> escalera (torso/atributos/
             # VLM/OpenAI). El pase NUNCA se descarta por ser perfil.
-            torso_desc = None
-            if bool(getattr(self.cfg, "stream_torso_enabled", True)):
+            if torso_desc is None and bool(getattr(
+                    self.cfg, "stream_torso_enabled", True)):
                 torso_desc = StreamCascade.query_torso(img, face, self.cfg)
             if (decision.action == PROVISIONAL and not decision.profile_only
                     and self.cascade is not None):

@@ -99,6 +99,42 @@ def test_torso_provider_compara_ropa():
     assert not cascade._torso_provider(None)("P1").available
 
 
+def test_torso_provider_motivo_ropa_caducada():
+    """Galería entera caducada por TTL -> `ropa_caducada` (no `sin_similitud`)."""
+    img = np.zeros((200, 200, 3), dtype=np.uint8)
+    img[100:180, 60:140] = (0, 0, 255)
+    desc = torso_descriptor(img, (60, 100, 140, 180))
+    store = FakeStore({"P1": [_e(0)]}, appearance={
+        "P1": {"desc": [desc], "ts": [1e12 - 40 * 86400], "src": ["x"]}})  # TTL 30d
+    cascade = StreamCascade(store, _cfg(), ruta=".", clock=lambda: 1e12)
+    layer = cascade._torso_provider(desc)("P1")
+    assert not layer.available and layer.reason == "ropa_caducada"
+
+
+def test_torso_provider_motivo_sin_similitud():
+    """Galería fresca pero descriptor sin parecido -> `sin_similitud`."""
+    query = np.concatenate([np.zeros(96, np.float32), np.ones(48, np.float32)])
+    other = np.zeros(144, np.float32)          # similitud exactamente 0
+    store = FakeStore({"P1": [_e(0)]}, appearance={
+        "P1": {"desc": [other], "ts": [1e12], "src": ["x"]}})
+    cascade = StreamCascade(store, _cfg(), ruta=".", clock=lambda: 1e12)
+    layer = cascade._torso_provider(query)("P1")
+    assert not layer.available and layer.reason == "sin_similitud"
+
+
+def test_torso_provider_motivo_torso_sin_senal():
+    """Hay parecido pero solo en ropa caducada, y lo fresco no se parece."""
+    query = np.concatenate([np.zeros(96, np.float32), np.ones(48, np.float32)])
+    expired = query.copy()                     # parecido 0.5 pero caducado
+    fresh_none = np.zeros(144, np.float32)    # fresco pero similitud 0
+    store = FakeStore({"P1": [_e(0)]}, appearance={
+        "P1": {"desc": [expired, fresh_none],
+               "ts": [1e12 - 40 * 86400, 1e12], "src": ["x", "y"]}})
+    cascade = StreamCascade(store, _cfg(), ruta=".", clock=lambda: 1e12)
+    layer = cascade._torso_provider(query)("P1")
+    assert not layer.available and layer.reason == "torso_sin_senal"
+
+
 def test_perfil_se_resuelve_con_torso_y_vlm_sin_descartar():
     """C3: una cara de perfil (score de cara por debajo del match) se asigna a
     la persona correcta si torso y VLM coinciden: el pase no se pierde."""

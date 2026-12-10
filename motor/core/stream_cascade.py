@@ -79,18 +79,29 @@ class StreamCascade:
             gal = self.store.person_appearance(cod)
             if not gal or not gal.get("desc"):
                 return LayerScore(available=False, reason="sin_galeria_cuerpo")
-            best = 0.0
-            conf = 0.0
+            best_s = best_f = 0.0
+            best_c = 0.0
+            max_sim = max_fresh = 0.0
             now = self.clock()
             for d, ts in zip(gal["desc"], gal.get("ts") or [0.0] * len(gal["desc"])):
                 s = appearance_similarity(query_desc, np.asarray(d, dtype=np.float32))
                 fr = freshness(float(ts or 0.0), now, cfg.torso_ttl_days)
-                if s * fr > best:
-                    best, conf = s, fr
-            if conf <= 0.0:
-                return LayerScore(available=False, reason="ropa_caducada")
-            conf = float(np.clip(conf, 0.0, 1.0))
-            return LayerScore(score=float(best), confidence=conf, available=True)
+                max_sim = max(max_sim, s)
+                max_fresh = max(max_fresh, fr)
+                if s * fr > best_c:
+                    best_c, best_s, best_f = s * fr, s, fr
+            if best_c <= 0.0:
+                # Distinguir POR QUÉ no hay señal. Antes todo caía en
+                # "ropa_caducada", pero tras arreglar la similitud (antes casi
+                # siempre 0) ese motivo engañoso también cubría el caso de una
+                # galería fresca que simplemente no se parece al query.
+                if max_fresh <= 0.0:
+                    return LayerScore(available=False, reason="ropa_caducada")
+                if max_sim <= 0.0:
+                    return LayerScore(available=False, reason="sin_similitud")
+                return LayerScore(available=False, reason="torso_sin_senal")
+            conf = float(np.clip(best_f, 0.0, 1.0))
+            return LayerScore(score=float(best_s), confidence=conf, available=True)
         return _f
 
     def _silueta_provider(self, query_sil):

@@ -668,6 +668,9 @@ class _CascadeCtx:
         if desc is None or desc.size == 0:
             return LayerScore(available=False, reason="sin_crop_cuerpo")
         gal = [Appearance(d, ts, s) for d, ts, s in zip(gallery["desc"], gallery["ts"], gallery.get("src", [""] * len(gallery["desc"])))]
+        # NOTA calibración: layer_score usa la similitud corregida (media L1 de
+        # la grilla). Los umbrales que consumen score*confidence se calibraron
+        # sobre la fórmula rota -> pendiente de validación offline.
         s, c, available = layer_score(desc, gal, ttl_days=self.cfg.torso_ttl_days)
         return LayerScore(score=s, confidence=c, available=available)
 
@@ -1610,6 +1613,8 @@ def process_body_once(ruta: str, local_id: str, camara_id: str, cfg: Config,
                 continue
             gallery = [Appearance(d, ts, s) for d, ts, s in
                        zip(gal["desc"], gal["ts"], gal.get("src", [""] * len(gal["desc"])))]
+            # Similitud corregida (media L1). El umbral de provisional de
+            # cuerpo (provisional_min_cos) queda pendiente de recalibrar offline.
             s, c, avail = layer_score(query_desc, gallery, ttl_days=cfg.torso_ttl_days)
             if avail and c > 0:
                 scores[cod] = LayerScore(score=s, confidence=c)

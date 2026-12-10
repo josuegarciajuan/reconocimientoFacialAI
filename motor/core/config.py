@@ -522,6 +522,45 @@ class Config:
     consolidate_runnerup: bool = False        # RF_CONSOLIDATE_RUNNERUP
     dup_runnerup_min_obs: int = 3             # RF_DUP_RUNNERUP_MIN_OBS
     dup_runnerup_min_cos: float = 0.17        # RF_DUP_RUNNERUP_MIN_COS
+    # Fusión por EVIDENCIA COMBINADA (Tarea 3, 2026-12-10): duplicados que el
+    # embedding facial NO separa (pares reales 0,14-0,27) pero que comparten
+    # otras señales. Regla conservadora: un par solo se fusiona si NO co-ocurre
+    # (`continuity.blocking_pairs`/`hard_blocking_pairs`) y suma >= 2 señales
+    # INDEPENDIENTES. Señales (cada una se cuenta como máximo una vez):
+    #   - coseno de centroide de cara en banda DÉBIL (no el umbral de match);
+    #   - silueta >= `combined_sil_min` (cruda: entre personas distintas llega a
+    #     0,97; por eso 0,90 y solo como corroboración, nunca sola);
+    #   - histograma de torso >= `combined_torso_min` con confianza fresca;
+    #   - "tercero persistente" del ledger, SOLO si `consolidate_runnerup` está
+    #     activo (medido: p25↔p45, personas DISTINTAS, es runner-up persistente;
+    #     por eso no cuenta por defecto).
+    # El torso es una señal DÉBIL (intra mediana 0,728 vs inter 0,566): nunca
+    # decide solo; 0,72 sobre el histograma y 2 señales mantienen pureza 0 en el
+    # eval offline (tools/eval_merge.py). Además la cara en banda débil es ANCLA
+    # obligatoria por defecto (`combined_require_face`): se midió que silueta +
+    # torso solos fusionan personas distintas (p4↔p45: sil 0,96, torso 0,78).
+    combined_evidence: bool = True            # RF_COMBINED_EVIDENCE
+    combined_require_face: bool = True        # RF_COMBINED_REQUIRE_FACE
+    combined_face_band_min: float = 0.18      # RF_COMBINED_FACE_BAND_MIN
+    combined_sil_min: float = 0.90            # RF_COMBINED_SIL_MIN
+    combined_torso_min: float = 0.72          # RF_COMBINED_TORSO_MIN
+    combined_min_signals: int = 2             # RF_COMBINED_MIN_SIGNALS
+    # Frescura mínima de la observación de torso para contar como señal.
+    combined_torso_fresh_min: float = 0.50    # RF_COMBINED_TORSO_FRESH_MIN
+    # POOL DE PENDIENTES GLOBAL POR LOCAL (2026-12-10). Una captura de otra
+    # cámara aún sin clasificar (candidato o sesión abierta) se compara con la
+    # observación nueva; si el par reúne evidencia combinada se funden en UNA
+    # sola identidad (sin topología/posiciones fijas de cámaras). La única
+    # guarda espacial es "dos cuerpos a la vez en la MISMA cámara".
+    # OFF = comportamiento histórico (pendientes por cámara).
+    pending_pool_cross_camera: bool = True    # RF_PENDING_POOL_CROSS_CAMERA
+    # Señales mínimas (independientes) para unificar cross-cámara en caliente.
+    # Reutiliza `combined_face_band_min`, `combined_sil_min` y
+    # `combined_torso_min`; la cara sigue siendo ancla si `combined_require_face`.
+    pending_pool_min_signals: int = 2         # RF_PENDING_POOL_MIN_SIGNALS
+    # Simultaneidad para la guarda "dos cuerpos a la vez" cuando la `key` no
+    # trae event_id+frame_idx (capturas a <= este Δt en la misma cámara).
+    pending_pool_same_frame_dt_s: float = 0.05  # RF_PENDING_POOL_SAME_FRAME_DT_S
     # Una provisional con < `pending_min_poses` poses no se confirma como nueva
     # hasta este plazo (30 min). Antes, 4 intentos a 60 s la daban por definitiva
     # con poses=1 y el corte de pista ya no se podía fusionar (spec 36).
@@ -549,6 +588,9 @@ class Config:
     # generaba una identidad vacía (incidente 2026-09-28). Activar con
     # RF_PROVISIONAL_BACKS=1 cuando la revisión esté en marcha.
     provisional_backs: bool = False
+    # NOTA calibración: se aplica sobre s*c de la capa de torso; la similitud se
+    # corrigió (media L1) y este umbral queda pendiente de revalidar offline
+    # (tools/eval_torso.py). No cambiar a ciegas.
     provisional_min_cos: float = 0.55   # parecido de torso para reconciliar un provisional
 
     # --- anti-fragmentación: freno de creación de identidades ---
@@ -797,6 +839,11 @@ class Config:
     stream_torso_admit: bool = False          # RF_STREAM_TORSO_ADMIT
     # Umbral mínimo de acuerdo de torso para confirmar un candidato en la
     # escalera de perfil (apoyo, nunca autoridad de cara).
+    # NOTA calibración: la similitud de torso estaba rota (caía a 0 por el
+    # término de rejilla) y estos valores se fijaron sobre esa fórmula. Con la
+    # fórmula corregida (media L1, ver core/appearance.py) la escala cambia;
+    # quedan PENDIENTES de revalidación offline con tools/eval_torso.py.
+    # No se cambian a ciegas.
     stream_torso_confirm: float = 0.62        # RF_STREAM_TORSO_CONFIRM
     stream_torso_min_conf: float = 0.50       # RF_STREAM_TORSO_MIN_CONF
     # Sesión de pista con >= N observaciones oblicuas coherentes y torso: puede
@@ -838,6 +885,10 @@ class Config:
     c_w_level: float = 0.40             # nivel absoluto del coseno
 
     # --- torso/ropa (F1, L1b) ---
+    # NOTA calibración: TTL independiente de la fórmula de similitud, pero el
+    # producto similitud*frescura que usan los consumidores cambió de escala al
+    # arreglar appearance_similarity. Revalidar offline (tools/eval_torso.py)
+    # antes de ajustar umbrales derivados.
     torso_ttl_days: float = 30.0        # frescura: 1.0 hoy -> 0.0 tras N días
     torso_w_face: float = 2.5           # ancho del crop de torso en veces el ancho de la cara
     torso_h_face: float = 2.0           # alto del crop de torso (desde la barbilla) en veces la cara
@@ -1097,6 +1148,28 @@ class Config:
             ruta, "RF_DUP_RUNNERUP_MIN_OBS", cfg.dup_runnerup_min_obs)
         cfg.dup_runnerup_min_cos = get_float(
             ruta, "RF_DUP_RUNNERUP_MIN_COS", cfg.dup_runnerup_min_cos)
+        # Fusión por evidencia combinada (Tarea 3): 2+ señales, sin coocurrencia.
+        cfg.combined_evidence = get_bool(
+            ruta, "RF_COMBINED_EVIDENCE", cfg.combined_evidence)
+        cfg.combined_require_face = get_bool(
+            ruta, "RF_COMBINED_REQUIRE_FACE", cfg.combined_require_face)
+        cfg.combined_face_band_min = get_float(
+            ruta, "RF_COMBINED_FACE_BAND_MIN", cfg.combined_face_band_min)
+        cfg.combined_sil_min = get_float(
+            ruta, "RF_COMBINED_SIL_MIN", cfg.combined_sil_min)
+        cfg.combined_torso_min = get_float(
+            ruta, "RF_COMBINED_TORSO_MIN", cfg.combined_torso_min)
+        cfg.combined_min_signals = get_int(
+            ruta, "RF_COMBINED_MIN_SIGNALS", cfg.combined_min_signals)
+        cfg.combined_torso_fresh_min = get_float(
+            ruta, "RF_COMBINED_TORSO_FRESH_MIN", cfg.combined_torso_fresh_min)
+        cfg.pending_pool_cross_camera = get_bool(
+            ruta, "RF_PENDING_POOL_CROSS_CAMERA", cfg.pending_pool_cross_camera)
+        cfg.pending_pool_min_signals = get_int(
+            ruta, "RF_PENDING_POOL_MIN_SIGNALS", cfg.pending_pool_min_signals)
+        cfg.pending_pool_same_frame_dt_s = get_float(
+            ruta, "RF_PENDING_POOL_SAME_FRAME_DT_S",
+            cfg.pending_pool_same_frame_dt_s)
         cfg.pending_tentative_s = get_float(
             ruta, "RF_PENDING_TENTATIVE_S", cfg.pending_tentative_s)
         cfg.pending_confirm_min_obs = get_int(

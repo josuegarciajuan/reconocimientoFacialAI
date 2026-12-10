@@ -24,6 +24,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import shutil
@@ -38,6 +39,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from motor.core.config import Config                    # noqa: E402
 from motor.core.store import FaceStore                  # noqa: E402
 from motor.core.matching import best_cosine_robust      # noqa: E402
+from motor.core import combined_evidence as ce          # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +428,182 @@ def _solo_vivas(members, estados: dict[str, str], absorbed: set[str]
     return out
 
 
+def _is_real_identity(store: FaceStore, ruta: str | None,
+                      local_id: str | None, cod: str,
+                      estados: dict[str, str]) -> bool:
+    """¿`cod` es una identidad REAL o un fantasma de la evidencia/cola?
+
+    Un código fantasma (p. ej. `wDFwJzte...`) aparece en el ledger de evidencia
+    o en la cola de pendientes pero NO tiene galería ni fila viva en BD: es un
+    código que ya se fusionó (o que nunca existió) y que, al re-proponerse,
+    producía un bucle de "FUSIONADA (0 encodings)" cada barrido.
+
+    Regla:
+      - con ficha en el store (aunque no tenga encodings: provisional de cuerpo
+        con apariencia) -> real;
+      - ficha sin galería ni ficha en store pero con EVIDENCIA -> real solo si
+        existe fila viva en BD (`tentativa`/`confirmada`/...); sin BD disponible
+        (`estados` vacío) se mantiene el comportamiento histórico y se acepta
+        (degradación segura);
+      - sin ficha, sin evidencia y sin fila viva -> fantasma.
+    """
+    if store.person(cod) is not None:
+        return True
+    if estados:
+        estado = estados.get(cod)
+        return bool(estado) and estado != "fusionada"
+    return bool(_evidence_rows(ruta, local_id, cod))
+
+
+def _face_centroid(store: FaceStore, cfg: Config, ruta: str | None,
+                   local_id: str | None, cod: str) -> np.ndarray | None:
+    """Centroide L2-normalizado de galería ∪ evidencia (o None)."""
+    enc = _encodings_for(store, cfg, ruta, local_id, cod)
+    if enc is None or not len(enc):
+        return None
+    c = np.asarray(enc, dtype=np.float32).mean(axis=0)
+    n = float(np.linalg.norm(c))
+    return c / n if n > 1e-12 else None
+
+
+def _silhouette_best(store: FaceStore, a: str, b: str,
+                     obs_max: int = 4) -> float | None:
+    """Mejor similitud de silueta entre las observaciones de `a` y `b`.
+
+    `None` si alguna ficha no tiene silueta. Es una señal CRUDA (no calibrada):
+    entre personas distintas alcanza 0,97, así que el umbral es alto y solo
+    corrobora; nunca decide sola. `obs_max` acota el coste (4x4 comparaciones
+    por par) en galerías con decenas de observaciones.
+    """
+    sa = store.person_sils(a) or []
+    sb = store.person_sils(b) or []
+    sa = [np.asarray(s, dtype=np.float32) for s in sa if s is not None]
+    sb = [np.asarray(s, dtype=np.float32) for s in sb if s is not None]
+    if not sa or not sb:
+        return None
+    from motor.core.zones import silhouette_sim  # noqa: E402
+    best = 0.0
+    for x in sa[-max(1, obs_max):]:
+        for y in sb[-max(1, obs_max):]:
+            best = max(best, float(silhouette_sim(x, y)))
+    return best
+
+
+def _torso_hist_best(store: FaceStore, a: str, b: str,
+                     fresh_min: float = 0.5,
+                     now: float | None = None,
+                     ttl_days: float = 30.0,
+                     obs_max: int = 4) -> float | None:
+    """Mejor intersección de histograma HSV del torso entre `a` y `b`.
+
+    Solo considera observaciones con frescura >= `fresh_min` (una prenda
+    caducada no debe corroborar). `None` si no hay descriptores válidos.
+    `obs_max` acota el coste (la historieta de una ficha puede tener decenas de
+    descriptores; comparar todos contra todos no aporta y encarece el barrido).
+    """
+    from motor.core.appearance import _hist_intersection, freshness  # noqa: E402
+
+    def _descs(cod: str):
+        gal = store.person_appearance(cod) or {}
+        out = []
+        for d, ts in zip(gal.get("desc") or [], gal.get("ts") or []):
+            arr = np.asarray(d, dtype=np.float32).ravel()
+            if arr.size != 144 or not np.any(arr):
+                continue
+            if freshness(float(ts or 0.0), now, ttl_days) < fresh_min:
+                continue
+            out.append(arr)
+        return out[-max(1, obs_max):]
+
+    da, db = _descs(a), _descs(b)
+    if not da or not db:
+        return None
+    best = 0.0
+    for x in da:
+        for y in db:
+            best = max(best, float(_hist_intersection(x[:96], y[:96])))
+    return best
+
+
+def _combined_pair_signals(store: FaceStore, cfg: Config, ruta: str | None,
+                           local_id: str | None, a: str, b: str,
+                           runner_pairs: set[frozenset],
+                           cents: dict[str, np.ndarray | None]) -> dict:
+    """Señales independientes que corroboran que (a, b) son la misma persona.
+
+    Devuelve `{nombre: valor}` solo con las señales que superan su umbral. El
+    llamador exige `combined_min_signals` (2 por defecto). Un par con UNA sola
+    señal NUNCA se fusiona: es la diferencia entre "parecido" y "evidencia".
+
+    ANCLA DE CARA (`combined_require_face`, por defecto SÍ): medido en
+    producción, silueta+torso solos fusionan personas distintas (p4↔p45:
+    sil 0,96 + torso 0,78 sin ser la misma persona). La apariencia y la forma
+    NO son identidad; solo corroboran una cara en banda débil. Por eso, si no
+    hay señal de cara, el par no es candidato combinado (las fichas sin cara
+    siguen teniendo las vías de continuidad/runner-up).
+    """
+    signals: dict[str, float] = {}
+
+    face = None
+    ca, cb = cents.get(a), cents.get(b)
+    if ca is not None and cb is not None:
+        face = float(ca @ cb)
+
+    # Ancla de cara: sin señal de cara el par no es candidato combinado. Se
+    # comprueba ANTES de calcular silueta/torso para no encarecer el barrido.
+    if not ce.qualify_signals({ce.FACE: face}, cfg):
+        return {}
+
+    raw: dict[str, float | None] = {ce.FACE: face}
+    raw[ce.SIL] = _silhouette_best(store, a, b)
+    raw[ce.TORSO] = _torso_hist_best(
+        store, a, b,
+        fresh_min=float(getattr(cfg, "combined_torso_fresh_min", 0.50)),
+        ttl_days=float(getattr(cfg, "torso_ttl_days", 30.0)))
+    signals = ce.qualify_signals(raw, cfg)
+
+    # "Tercero persistente": solo si el flag existente está activo. Medido en
+    # producción: p25↔p45 (personas DISTINTAS) es un runner-up persistente, así
+    # que por defecto NO es señal independiente.
+    if bool(getattr(cfg, "consolidate_runnerup", False)) \
+            and frozenset((a, b)) in runner_pairs:
+        signals["runnerup"] = 1.0
+
+    return signals
+
+
+def _complete_link_groups(cands: dict[frozenset, dict]) -> list[list[str]]:
+    """Agrupa pares candidatos exigiendo ENLACE COMPLETO.
+
+    Un grupo solo se forma si TODOS los pares internos están en `cands` (la
+    regla combinada se cumple par a par). Así no se arrastran personas
+    distintas por transitividad (a~b, b~c, a!~c). Devuelve grupos únicos.
+    """
+    groups: list[set[str]] = []
+    for pair in cands:
+        members = set(pair)
+        placed = False
+        for g in groups:
+            new = g | members
+            if all(frozenset((x, y)) in cands
+                   for x, y in itertools.combinations(new, 2)):
+                g.update(members)
+                placed = True
+                break
+        if not placed:
+            groups.append(set(members))
+    unique: list[list[str]] = []
+    seen: set[frozenset] = set()
+    for g in groups:
+        key = frozenset(g)
+        if len(g) < 2 or key in seen:
+            continue
+        seen.add(key)
+        unique.append(sorted(g))
+    unique.sort(key=len, reverse=True)
+    return unique
+
+
 def _evidence_passes(ruta: str | None, local_id: str | None, cod: str) -> int:
     """Nº de pases registrados para la ficha en el ledger de identidad."""
     return len(_evidence_rows(ruta, local_id, cod))
@@ -687,6 +865,9 @@ def _choose_by_appearance(store: FaceStore, cfg: Config, cod: str,
             continue
         gallery = [Appearance(d, ts, s) for d, ts, s in
                    zip(og["desc"], og["ts"], og.get("src", [""] * len(og["desc"])))]
+        # Similitud corregida (media L1 de la grilla). `provisional_min_cos`
+        # se calibró sobre la fórmula antigua (caía a 0): NO se ajusta a ciegas;
+        # validar la separación intra/inter con tools/eval_torso.py.
         s, c, avail = layer_score(q, gallery, ttl_days=cfg.torso_ttl_days)
         if avail and c > 0 and s * c > best_sc:
             best_sc = s * c
@@ -716,7 +897,9 @@ def _distinct_poses(store: FaceStore, cod: str,
 # ---------------------------------------------------------------------------
 
 def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
-                log=print, op: str = "merge") -> bool:
+                log=print, op: str = "merge",
+                details: dict | None = None,
+                estados: dict[str, str] | None = None) -> bool:
     """Fusiona `src` en `dst` con snapshot reversible + journal (una unidad).
 
     Orden (spec 41): snapshot -> BD -> galería -> evidencia -> carpetas.
@@ -724,7 +907,28 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
     inexistente, error de permisos) no deje el store cambiado y la BD sin
     actualizar. Si algo falla después del snapshot, `restore_person` devuelve la
     fuente a la galería y el journal conserva la copia exacta.
+
+    Guarda defensiva (Tarea 3): si `src` no existe (sin persona en el store y
+    sin filas de evidencia) NO se fusiona, no se crea un destino fantasma y no
+    se registra "FUSIONADA" (era el log engañoso del bucle wDFw...). Igual si el
+    destino no existe ni tiene evidencia: no se inventa una identidad.
+    `details` se anexa al journal (p. ej. las señales de `merge_combined`).
     """
+    src_person = store.person(src)
+    if src_person is None and not _evidence_rows(ruta, local_id, src):
+        log(f"[consolidar] skip {src}->{dst}: origen inexistente "
+            f"(sin galería, sin evidencia y sin fila en el store)")
+        return False
+    if store.person(dst) is None and not _evidence_rows(ruta, local_id, dst):
+        log(f"[consolidar] skip {src}->{dst}: destino inexistente "
+            f"(no se crea una identidad vacía)")
+        return False
+    if store.person(dst) is None and estados:
+        estado_dst = estados.get(dst)
+        if not estado_dst or estado_dst == "fusionada":
+            log(f"[consolidar] skip {src}->{dst}: destino sin galería y sin "
+                f"fila viva en BD (fantasma)")
+            return False
     try:
         from motor.core.backup import new_backup_dir  # noqa: E402
         out_dir = new_backup_dir(ruta, "consolidar")
@@ -743,13 +947,15 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
         merged = store.merge_undoable(dst, src)
         moved_ev = _merge_evidence(ruta, local_id, src, dst)
         _merge_folders(ruta, local_id, src, dst)
+        entry = {"ts": time.time(), "op": op, "src": src, "dst": dst,
+                 "encodings_moved": merged.get("encodings_moved", 0),
+                 "evidence_moved": moved_ev,
+                 "bd": bd_status,
+                 "snapshot": "face_enc_v2.bak"}
+        if details:
+            entry["details"] = details
         with open(os.path.join(out_dir, "journal.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "ts": time.time(), "op": op, "src": src, "dst": dst,
-                "encodings_moved": merged.get("encodings_moved", 0),
-                "evidence_moved": moved_ev,
-                "bd": bd_status,
-                "snapshot": "face_enc_v2.bak"}) + "\n")
+            fh.write(json.dumps(entry) + "\n")
         log(f"[consolidar] {src} FUSIONADA en {dst} "
             f"({merged.get('encodings_moved', 0)} encodings, "
             f"{moved_ev} pases de evidencia)")
@@ -763,7 +969,7 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                  log=print, apply: bool = True) -> int:
     """Barrido de grupos de duplicados ya existentes en la galería (A2/spec 36).
 
-    Tres fuentes de evidencia, todas reversibles por flag:
+    CUATRO fuentes de evidencia, todas reversibles por flag:
 
     1. `dup_groups` (coseno de centroides >= `identity_dup_group_cos`): copias
        que la consolidación por nacimiento no ve porque con 3+ copias el margen
@@ -775,26 +981,40 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
        ve (centroides 0,19-0,33 < 0,35). `RF_CONSOLIDATE_CONTINUITY`.
     3. "Segundo persistente" (apagado por defecto): >= 3 pases de `a` cuyo
        `second_person == b` con `second >= 0,17`. `RF_CONSOLIDATE_RUNNERUP`.
+    4. EVIDENCIA COMBINADA (Tarea 3, `RF_COMBINED_EVIDENCE`): pares que la cara
+       no separa (0,14-0,27) pero que suman >= `combined_min_signals` señales
+       independientes (cara en banda débil, silueta, torso, runner-up) y NO están
+       bloqueados. Enlace COMPLETO y destino `canonical_member`.
 
     La guarda de bloqueo pasa a `continuity.blocking_pairs`: solo bloquea pares
     en la MISMA cámara, <= ventana y en posiciones DISTINTAS (dos cuerpos a la
     vez). Un corte de pista nunca se bloquea. El destino es `canonical_member`.
+    Para `merge_combined` el bloqueo NO se levanta por continuidad: un par que
+    co-ocurre NUNCA se fusiona (la evidencia combinada es más débil que la
+    contradicción física).
     Devuelve el nº de fusiones (o propuestas si `apply=False`).
     """
     from motor.core import continuity  # noqa: E402
-    from motor.core.matching import canonical_member, dup_groups  # noqa: E402
+    from motor.core.matching import canonical_member  # noqa: E402
 
     do_groups = bool(getattr(cfg, "consolidation_groups", True))
     do_cont = bool(getattr(cfg, "consolidate_continuity", True))
     do_runner = bool(getattr(cfg, "consolidate_runnerup", False))
-    if not (do_groups or do_cont or do_runner):
+    do_combined = bool(getattr(cfg, "combined_evidence", True))
+    if not (do_groups or do_cont or do_runner or do_combined):
         return 0
 
-    # Identidades válidas para fusionar: galería ∪ evidencia (spec 41).
-    known_codes = set(_identity_codes(store, ruta, local_id))
+    estados = _person_estados(ruta)
+    # Identidades válidas para fusionar: galería ∪ evidencia (spec 41), SIN
+    # fantasmas (códigos sin galería, sin fila viva en BD y solo evidencia ya
+    # movida). Esos códigos realimentaban el bucle de "FUSIONADA (0 encodings)".
+    known_codes = {
+        c for c in _identity_codes(store, ruta, local_id)
+        if _is_real_identity(store, ruta, local_id, c, estados)
+    }
 
     rows: list[dict] = []
-    if do_cont or do_runner:
+    if do_cont or do_runner or do_combined:
         try:
             rows = _read_passes(ruta, local_id)
         except Exception:  # noqa: BLE001 — sin ledger no hay continuidad
@@ -803,10 +1023,18 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         blocked = continuity.blocking_pairs(rows, cfg) if rows else set()
     except Exception:  # noqa: BLE001
         blocked = set()
+    try:
+        hard_blocked = continuity.hard_blocking_pairs(rows, cfg) if rows else set()
+    except Exception:  # noqa: BLE001
+        hard_blocked = set()
+    # Bloqueo que NINGUNA fuente levanta (coocurrencia demostrable). La
+    # evidencia combinada exige además cero bloqueo blando.
+    never_blocked = blocked | hard_blocked
 
     # (miembros, operación). Si un grupo llega por varias vías se fusiona una
     # sola vez, conservando la etiqueta más específica para el journal.
     jobs: list[tuple[list[str], str]] = []
+    combined_details: dict[frozenset, dict] = {}
     cont_pairs: set[frozenset] = set()
     if do_groups:
         try:
@@ -832,20 +1060,46 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                 jobs.append((group, "merge_runnerup"))
         except Exception as exc:  # noqa: BLE001
             log(f"[consolidar] runner-up no evaluado: {exc}")
+    if do_combined and len(known_codes) >= 2:
+        try:
+            min_signals = max(2, int(getattr(cfg, "combined_min_signals", 2)))
+            runner_pairs = (_runnerup_pairs(rows, cfg)
+                            if bool(getattr(cfg, "consolidate_runnerup", False))
+                            else set())
+            codes = sorted(known_codes)
+            cents = {c: _face_centroid(store, cfg, ruta, local_id, c)
+                     for c in codes}
+            cands: dict[frozenset, dict] = {}
+            for i, a in enumerate(codes):
+                for b in codes[i + 1:]:
+                    pair = frozenset((a, b))
+                    if pair in never_blocked:
+                        continue
+                    signals = _combined_pair_signals(
+                        store, cfg, ruta, local_id, a, b, runner_pairs, cents)
+                    if len(signals) >= min_signals:
+                        cands[pair] = signals
+            for group in _complete_link_groups(cands):
+                jobs.append((list(group), "merge_combined"))
+                for i, a in enumerate(group):
+                    for b in group[i + 1:]:
+                        sig = cands.get(frozenset((a, b)))
+                        if sig:
+                            combined_details.setdefault(
+                                frozenset((a, b)), {"signals": sig})
+        except Exception as exc:  # noqa: BLE001
+            log(f"[consolidar] evidencia combinada no evaluada: {exc}")
 
     # Spec 41: la continuidad levanta bloqueos BLANDOS, nunca el duro de
     # "dos caras en el mismo fotograma".
-    try:
-        hard_blocked = continuity.hard_blocking_pairs(rows, cfg)
-    except Exception:  # noqa: BLE001
-        hard_blocked = set()
     blocked = (blocked - hard_blocked) - cont_pairs
     blocked |= hard_blocked
 
-    # Prioridad: continuidad/runner-up por delante del grupo genérico.
-    priority = {"merge_continuity": 0, "merge_runnerup": 1, "merge_group": 2}
+    # Prioridad: continuidad/runner-up por delante del grupo genérico; la
+    # evidencia combinada (más débil) va después de las fuentes biométricas.
+    priority = {"merge_continuity": 0, "merge_runnerup": 1,
+                "merge_combined": 2, "merge_group": 3}
     jobs.sort(key=lambda j: priority.get(j[1], 9))
-    estados = _person_estados(ruta)
     absorbed: set[str] = set()
     seen: set[frozenset] = set()
     ops = 0
@@ -866,7 +1120,12 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                 continue
             if other in absorbed:
                 continue
-            if frozenset((canon, other)) in blocked:
+            pair = frozenset((canon, other))
+            # La evidencia combinada NO levanta bloqueos: si el par co-ocurre
+            # (blando o duro) no se fusiona jamás.
+            pair_blocked = pair in (never_blocked if op == "merge_combined"
+                                    else blocked)
+            if pair_blocked:
                 log(f"[consolidar] {op}: {other} co-ocurre con {canon} "
                     f"(personas distintas), no se fusiona")
                 continue
@@ -874,8 +1133,9 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                 log(f"[consolidar] {op}: se fusionaría {other} -> {canon}")
                 ops += 1
                 continue
+            details = combined_details.get(pair) if op == "merge_combined" else None
             if _merge_pair(ruta, local_id, store, other, canon, log=log,
-                           op=op):
+                           op=op, details=details, estados=estados):
                 ops += 1
                 absorbed.add(other)
                 if estados:
@@ -915,6 +1175,24 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     if not entries:
         return 0
     now = time.time()
+    estados = _person_estados(ruta)
+    # Tarea 3: un código fantasma (solo evidencia ya movida / sin galería y sin
+    # fila viva en BD) no es una identidad. Se descarta de la cola para cortar el
+    # bucle de "FUSIONADA (0 encodings)" que re-proponía el mismo código cada
+    # barrido. Una ficha real SIN galería pero CON evidencia y fila viva en BD
+    # (o con la BD no disponible) se conserva.
+    real_entries = []
+    for e in entries:
+        cod = str(e.get("cod") or "")
+        if cod and _is_real_identity(store, ruta, local_id, cod, estados):
+            real_entries.append(e)
+        else:
+            log(f"[consolidar] descartada de la cola: {cod} no es una "
+                f"identidad real (sin galería, sin fila viva)")
+    entries = real_entries
+    if not entries:
+        _write_queue(ruta, local_id, [])
+        return 0
     pending_cods = {e["cod"] for e in entries}
     from motor.core import continuity  # noqa: E402
     try:
@@ -942,7 +1220,6 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     # el total no cambia y la ficha no se reevaluaba (spec 41).
     evidence_n = f"{len(rows)}+{_evidence_signature(ruta, local_id)}"
     done = 0
-    estados = _person_estados(ruta)
     absorbed: set[str] = set()
     for e in entries:
         cod = e["cod"]
@@ -1036,27 +1313,20 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         # Nunca fusionar HACIA una identidad ya absorbida en esta pasada.
         if dst == cod or dst in absorbed or (estados and estados.get(dst) == "fusionada"):
             continue
-        from motor.core.backup import new_backup_dir  # noqa: E402
-        out_dir = new_backup_dir(ruta, "consolidar")
-        store.save_snapshot_bytes(os.path.join(out_dir, "face_enc_v2.bak"))
-        merged = store.merge_undoable(dst, cod)
-        _merge_folders(ruta, local_id, cod, dst)
-        _merge_bd(ruta, cod, dst)
-        absorbed.add(cod)
-        if estados:
-            estados[cod] = "fusionada"
-        with open(os.path.join(out_dir, "journal.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "ts": time.time(), "op": "merge_nacido",
-                "src": cod, "dst": dst,
-                "encodings_moved": merged.get("encodings_moved", 0),
-                "snapshot": "face_enc_v2.bak"}) + "\n")
-        log(f"[consolidar] {cod} FUSIONADA en {dst} "
-            f"({merged.get('encodings_moved', 0)} encodings)")
-        done += 1
+        # Una única vía de fusión (Tarea 3): `_merge_pair` mueve galería,
+        # EVIDENCIA, carpetas y BD, con snapshot + journal. Antes esta rama NO
+        # movía la evidencia: el código seguía en el ledger, volvía a entrar en
+        # `_identity_codes` y la cola lo re-proponía cada barrido (bucle wDFw).
+        if _merge_pair(ruta, local_id, store, cod, dst, log=log,
+                       op="merge_nacido", estados=estados):
+            absorbed.add(cod)
+            if estados:
+                estados[cod] = "fusionada"
+            done += 1
     # guardar cola (entradas listas ya procesadas se eliminan en la escritura)
     remaining = []
-    known = set(_identity_codes(store, ruta, local_id))
+    known = {c for c in _identity_codes(store, ruta, local_id)
+             if _is_real_identity(store, ruta, local_id, c, estados)}
     for e in entries:
         cod = e["cod"]
         # Una ficha solo desaparece de la cola si NO existe en la galería ni en

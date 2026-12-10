@@ -3,10 +3,15 @@
 Descriptor del crop de torso:
   - histograma HSV normalizado (H 32 bins, S 32, V 32) -> 96 dims
   - layout de color en grilla 4x4 (medias H/S/V por celda) -> 48 dims
-  total 144 dims (L2-normalizado).
+  total 144 dims (histograma sum-normalizado; cada bloque conserva su escala).
 
 Similitud (0..1):
-  0.5 * intersección de histogramas  +  0.5 * (1 - L1 normalizado de la grilla)
+  0.5 * intersección de histogramas  +  0.5 * (1 - media de |Δ| de la grilla)
+
+  La grilla son 48 dims (4x4 celdas x H/S/V, cada una en 0..1). El término de
+  rejilla usa la MEDIA de las diferencias absolutas (L1/48), no la suma: la
+  suma supera 2 con facilidad (hasta 48) y hacía el término muy negativo, que
+  el recorte final dejaba en 0. Con la media el término queda en 0..1.
 
 Confianza de instancia:
   c_torso = visibilidad (1 si hay crop válido) * frescura TTL
@@ -64,7 +69,8 @@ def torso_descriptor(img: np.ndarray, bbox: tuple[int, int, int, int]) -> np.nda
     # NOTA: NO se L2-normaliza el vector completo: la normalización conjunta
     # aplastaba el histograma (suma 1) frente a la grilla y dejaba la similitud
     # dominada solo por el layout. Cada bloque mantiene su propia escala, que es
-    # la que usa appearance_similarity (intersección para hist, L1 para grid).
+    # la que usa appearance_similarity (intersección para hist, media L1 de la
+    # grilla: L1/48).
     return np.concatenate([hist, grid]).astype(np.float32)
 
 
@@ -82,7 +88,15 @@ def _hist_intersection(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def appearance_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    """Similitud 0..1 entre dos descriptores de torso."""
+    """Similitud 0..1 entre dos descriptores de torso (144-d).
+
+    - Histograma HSV (96 dims): intersección suavizada, en 0..1.
+    - Grilla 4x4 de color (48 dims, cada una en 0..1): media de las diferencias
+      absolutas, ``1 - mean(|Δ|)``. Se usa la MEDIA (no la suma) porque la suma
+      L1 de 48 dims en 0..1 llega a 48: con ``1 - L1/2`` el término se volvía
+      negativo para casi cualquier par real y el recorte final lo dejaba en 0,
+      anulando la capa. La media mantiene el término en 0..1 y discrimina.
+    """
     if a is None or b is None or a.size == 0 or b.size == 0:
         return 0.0
     if a.shape != b.shape:
@@ -90,7 +104,8 @@ def appearance_similarity(a: np.ndarray, b: np.ndarray) -> float:
     hist_a, grid_a = a[:96], a[96:]
     hist_b, grid_b = b[:96], b[96:]
     sim_hist = _hist_intersection(hist_a, hist_b)          # 0..1
-    sim_grid = 1.0 - float(np.abs(grid_a - grid_b).sum()) / 2.0   # 0..1
+    # media de las diferencias absolutas por dimensión (L1/48), no la suma
+    sim_grid = 1.0 - float(np.abs(grid_a - grid_b).mean())  # 0..1
     return float(np.clip(0.5 * sim_hist + 0.5 * sim_grid, 0.0, 1.0))
 
 
@@ -120,10 +135,14 @@ def layer_score(query_desc: np.ndarray,
     for g in gallery:
         s = appearance_similarity(query_desc, g.desc)
         f = freshness(g.ts, now, ttl_days)
-        # la confianza combina similitud y frescura de ESA coincidencia
-        c = s * f
-        if c > best_s * best_f or (s > best_s and f >= best_f):
-            if s * f > best_s * best_f:
-                best_s, best_f = s, f
+        # la confianza combina similitud y frescura de ESA coincidencia; se
+        # queda la observación con mayor producto (una similitud alta pero
+        # caducada no debe tapar una coincidencia reciente).
+        if s * f > best_s * best_f:
+            best_s, best_f = s, f
     c = best_s * best_f
+    # NOTA calibración: la similitud ya no está rota (antes casi todo par caía
+    # a 0). Los umbrales de los consumidores (stream_torso_confirm/min_conf,
+    # provisional_min_cos, etc.) se fijaron sobre la fórmula antigua y quedan
+    # pendientes de revalidación offline con tools/eval_torso.py.
     return float(best_s), float(c), True
