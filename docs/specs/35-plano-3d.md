@@ -285,3 +285,10 @@ Resumen de la precedencia al proyectar una línea:
 4. proyección con la pose declarada en la maqueta.
 
 Y en todos los casos, después, la capa C (encaje a muros y vanos de puerta).
+
+---
+
+## Trayectos y reproductor 3D (2026-12-10)
+
+Las rutas de personas se pueden dibujar como trayectos sobre la maqueta y reproducir
+con un monigote 3D. Ver **[45 · Trayectos y reproductor 3D](45-trayectos-3d.md)**.

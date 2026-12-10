@@ -57,6 +57,9 @@ const Player = {
     baseCache: null,     // off-screen: plano + cámaras + líneas + camino (estático)
 };
 
+/* Vista del player: '2d' (canvas) o '3d' (maqueta). */
+let vistaPlayer = "2d";
+
 /* ------------------------------------------------------------------ */
 /* Utilidades                                                          */
 /* ------------------------------------------------------------------ */
@@ -317,6 +320,11 @@ function PlayerRender() {
     if (moviendo) Player.fase += 0.35 * Math.max(1, Player.velocidad / 10);
     Player.ultPos = p;
     PlayerDibujarMonigote(ctx, p.x, p.y, moviendo);
+    // Sincroniza el reproductor 3D (si la vista 3D está activa).
+    window.__rfT = Player.tReal;
+    if (vistaPlayer === "3d" && window.RF3D && window.RF3D.activo && window.RF3D.activo()) {
+        window.RF3D.setT(Player.tReal);
+    }
 }
 
 function PlayerStep(ts) {
@@ -375,6 +383,22 @@ function PlayerPausar() {
 function PlayerToggle() {
     if (Player.jugando) PlayerPausar();
     else PlayerPlay();
+}
+
+/* Conmutador de vista 2D/3D del camino. */
+function PlayerVista(v) {
+    vistaPlayer = (v === "3d") ? "3d" : "2d";
+    const w2 = document.getElementById("camino2dWrap");
+    const w3 = document.getElementById("camino3dWrap");
+    if (w2) w2.classList.toggle("hidden", vistaPlayer !== "2d");
+    if (w3) w3.classList.toggle("hidden", vistaPlayer !== "3d");
+    const b2 = document.getElementById("caminoVista2d");
+    const b3 = document.getElementById("caminoVista3d");
+    if (b2) { b2.classList.toggle("bg-theme-1", vistaPlayer === "2d"); b2.classList.toggle("bg-theme-2", vistaPlayer !== "2d"); }
+    if (b3) { b3.classList.toggle("bg-theme-1", vistaPlayer === "3d"); b3.classList.toggle("bg-theme-2", vistaPlayer !== "3d"); }
+    if (vistaPlayer === "3d" && window.RF3D && window.RF3D.mostrar && Player.ruta) {
+        window.RF3D.mostrar(Player.ruta);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -509,6 +533,9 @@ function abrirCamino(inicioId, recargarAvatar) {
             PlayerRenderPasos();
             PlayerActualizarUI();
             PlayerRender();
+            if (vistaPlayer === "3d" && window.RF3D && window.RF3D.mostrar && Player.ruta) {
+                window.RF3D.mostrar(Player.ruta);
+            }
             if (recargarAvatar) PlayerPlay();
         })
         .catch(function (err) {
@@ -539,4 +566,64 @@ document.addEventListener("DOMContentLoaded", function () {
         }
     }
 });
+</script>
+
+<!-- Reproductor 3D del camino (maqueta three.js). Carga diferida al pulsar «3D». -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "./files/three/three.module.js",
+    "three/addons/": "./files/three/addons/"
+  }
+}
+</script>
+<script type="module">
+import { crearVisor } from './pages/config/plano3d/viewer.js';
+import { crearReproductorRuta } from './pages/config/plano3d/reproductor_ruta.js';
+
+const RF = { visor: null, rep: null, maqueta: null, montado: false };
+
+async function asegurar() {
+  if (RF.montado) return true;
+  const cont = document.getElementById('camino3dWrap');
+  const msg = document.getElementById('camino3dMsg');
+  if (!cont) return false;
+  try {
+    const r = await fetch('acciones_ajax.php?a=5', { cache: 'no-store', credentials: 'same-origin' });
+    const d = await r.json();
+    if (!d || !d.ok || !d.maqueta) {
+      if (msg) msg.textContent = 'Este local no tiene maqueta 3D (usa el plano 2D).';
+      return false;
+    }
+    RF.maqueta = d.maqueta;
+    cont.innerHTML = '';
+    RF.visor = crearVisor(cont, d.maqueta, {});
+    RF.rep = crearReproductorRuta(RF.visor);
+    RF.montado = true;
+    if (msg) msg.textContent = '';
+    return true;
+  } catch (e) {
+    if (msg) msg.textContent = 'No se pudo cargar la maqueta 3D: ' + e.message;
+    return false;
+  }
+}
+
+window.RF3D = {
+  activo: () => !!(RF.rep && RF.rep.activo && RF.rep.activo()),
+  setT: (t) => { if (RF.rep) RF.rep.setT(t); },
+  async mostrar(ruta) {
+    const msg = document.getElementById('camino3dMsg');
+    const okM = await asegurar();
+    if (!okM || !ruta) return;
+    if (!ruta.ruta3d || !ruta.ruta3d.camino || !ruta.ruta3d.camino.length) {
+      if (msg) msg.textContent = 'Esta ruta no tiene datos 3D (falta maqueta o trayectos).';
+      return;
+    }
+    RF.rep.cargar(ruta.ruta3d, ruta.avatar || null);
+    RF.rep.enfocar();
+    const t = (typeof window.__rfT === 'number') ? window.__rfT : RF.rep.t;
+    RF.rep.setT(t);
+    if (msg) msg.textContent = (ruta.ruta3d.sin_trazar ? ('Tramos sin trazar: ' + ruta.ruta3d.sin_trazar) : '');
+  },
+};
 </script>

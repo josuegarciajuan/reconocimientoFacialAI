@@ -10,10 +10,12 @@
 require_once __DIR__ . "/../../../config/rutas.php";
 require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/rutas.php";
+require_once __DIR__ . "/../../../libs/rutas3d.php";
 require_once __DIR__ . "/../../../libs/trayectoria.php";
 require_once __DIR__ . "/../../../libs/lineas_plano.php";
 require_once __DIR__ . "/../../../libs/avatars.php";
 require_once __DIR__ . "/../../../libs/planos.php";
+require_once __DIR__ . "/../../../libs/plano3d.php";
 
 @session_start();
 $local_id = (int)($_SESSION["local_id"] ?? 0);
@@ -42,6 +44,8 @@ switch ($_GET["a"]) {
             echo json_encode(["ok" => false, "error" => "ruta no encontrada"]);
             break;
         }
+        // Ruta en la maqueta 3D (metros): complemento, no sustituye a la 2D.
+        $ruta = rutas3d_adjuntar($local_id, $ruta);
         // Avatar del monigote (URL o "" -> fallback a círculo).
         $ruta["avatar"] = rutas_avatar_url((int)$ruta["persona_id"]);
         // Líneas del plano (con su línea de cámara vinculada) para el mapa.
@@ -54,8 +58,16 @@ switch ($_GET["a"]) {
         echo json_encode($json, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
 
-    case "4": // regenerar avatar (JSON POST {persona_id})
+    case "5": // maqueta 3D del local (para el reproductor 3D)
         header("Content-Type: application/json; charset=utf-8");
+        $maqueta = plano3d_cargar($local_id);
+        echo json_encode([
+            "ok" => (bool)$maqueta,
+            "maqueta" => $maqueta,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+
+    case "4": // regenerar avatar (JSON POST {persona_id})        header("Content-Type: application/json; charset=utf-8");
         $body = json_decode((string)file_get_contents("php://input"), true);
         $persona_id = (int)($body["persona_id"] ?? 0);
         if ($persona_id <= 0) {

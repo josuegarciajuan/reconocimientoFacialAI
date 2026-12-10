@@ -38,3 +38,11 @@ cámaras, dibujándolo sobre el plano con nodos intermedios y calculando tiempos
 - [ ] Tiempo total correcto (fecha_fin última − fecha_ini primera).
 - [ ] Sin errores SQL con/sin cámaras puerta/salida.
 - [ ] Nodos intermedios usados cuando existen; recta con aviso si no.
+
+---
+
+## Trayectos en 3D (2026-12-10)
+
+La ruta también se puede dibujar y reproducir sobre la maqueta 3D (trayectos en
+metros, monigote y reproductor). Ver **[45 · Trayectos y reproductor 3D](45-trayectos-3d.md)**.
+El motor 2D de este documento se mantiene intacto: la ruta 3D es un complemento.

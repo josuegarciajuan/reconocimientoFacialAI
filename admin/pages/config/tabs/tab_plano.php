@@ -128,6 +128,36 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                 intermedios para personalizar el trazado (pasillos); Shift+clic sobre un punto lo elimina.
             </p>
         </div>
+
+        <div class="form-section">
+            <div class="form-section__title">
+                <span class="form-section__emoji" aria-hidden="true">🛤️</span>
+                Trayectos (3D)
+            </div>
+            <div class="flex flex-wrap gap-2">
+                <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.toggleTrayectos()">🛤️ Ver trayectos</button>
+                <button type="button" class="button button--sm text-white bg-theme-1 shadow-md" onclick="Plano3DUI.editarTrayectos()">✏️ Dibujar trayecto</button>
+                <button type="button" class="button button--sm text-white bg-theme-6 shadow-md hidden" id="plano3dTraySalir"
+                        onclick="Plano3DUI.salirEdicionTrayectos()">Salir</button>
+            </div>
+            <label class="field-label mt-2" for="plano3dTrayPlanta">Planta para dibujar</label>
+            <select id="plano3dTrayPlanta" class="input border w-full"></select>
+            <p class="text-xs text-gray-500 dark:text-gray-600 mt-1">
+                Haz clic en dos nodos (cámaras o líneas) para unirlos con un trayecto. Con «✏️» sobre un
+                trayecto de la lista puedes arrastrar sus puntos intermedios.
+            </p>
+            <div id="plano3dTrayLista" class="text-xs text-gray-600 dark:text-gray-500 mt-2 space-y-1"></div>
+            <div class="mt-3 border-t pt-2" style="border-color:rgba(148,163,184,.3)">
+                <p class="text-xs text-gray-500 dark:text-gray-600">Migración desde el plano 2D (no destructiva)</p>
+                <div class="flex flex-wrap gap-2 mt-1">
+                    <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.migrarPreview()">👁 Previsualizar</button>
+                    <button type="button" class="button button--sm text-white bg-theme-1 shadow-md" onclick="Plano3DUI.migrarAplicar()">⬇ Aplicar</button>
+                    <button type="button" class="button button--sm text-white bg-theme-6 shadow-md" onclick="Plano3DUI.migrarBorrar()">🗑 Borrar migrados</button>
+                </div>
+                <p id="plano3dMigrarMsg" class="text-xs text-gray-500 dark:text-gray-600 mt-1"></p>
+            </div>
+            <p id="plano3dCobertura" class="text-xs text-gray-500 dark:text-gray-600 mt-2"></p>
+        </div>
     </div>
 
     <!-- ================= Columna central: maqueta 3D / lienzo 2D ================= -->
@@ -165,6 +195,8 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                                 aria-expanded="false" aria-controls="plano3dAuto"
                                 onclick="Plano3DUI.toggleAuto()">🧭 Autoubicar cámaras</button>
                         <button type="button" class="button button--sm text-white bg-theme-2 shadow-md" onclick="Plano3DUI.verTodas()">Todas</button>
+                        <button type="button" id="plano3dTrayBarraBtn" class="button button--sm text-white bg-theme-2 shadow-md"
+                                aria-pressed="false" onclick="Plano3DUI.toggleTrayectos()">🛤️ Trayectos</button>
                         <?php if ($plano_activo_rel !== ""): ?>
                         <a class="button button--sm text-white bg-theme-2 shadow-md"
                            href="<?= htmlspecialchars($plano_activo_rel . "?v=" . $plano_activo_mtime); ?>"
@@ -1203,6 +1235,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     maqueta = d.maqueta || null;
     if (maqueta) {
       document.getElementById('plano3dJson').value = JSON.stringify(maqueta, null, 2);
+      traPoblarPlantas();
     }
     if (VISTA_INICIAL === '3d') {
       mostrarVista('3d');
@@ -1215,4 +1248,283 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.error(e);
   }
 });
+
+/* ================= Trayectos (senderos en metros) ================= */
+const TRAYECTOS_AJAX = 'pages/config/plano3d/trayectos_ajax.php';
+const Tra = { cargado: false, activo: false, datos: null, editando: false };
+
+function traFetch(accion, body) {
+  const opts = { cache: 'no-store', credentials: 'same-origin' };
+  if (body !== undefined) {
+    opts.method = 'POST';
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = JSON.stringify(body);
+  }
+  return fetch(TRAYECTOS_AJAX + '?a=' + encodeURIComponent(accion), opts).then((r) => r.json());
+}
+
+function traPoblarPlantas() {
+  const sel = document.getElementById('plano3dTrayPlanta');
+  if (!sel) return;
+  const actual = sel.value;
+  sel.innerHTML = '';
+  ((maqueta && maqueta.plantas) || []).forEach((p) => {
+    const o = document.createElement('option');
+    o.value = String(p.id);
+    o.textContent = (p.nombre || ('Planta ' + p.id)) + ' (cota ' + p.cota + ')';
+    sel.appendChild(o);
+  });
+  if (actual) sel.value = actual;
+}
+
+function traPlantaSel() {
+  const sel = document.getElementById('plano3dTrayPlanta');
+  if (!sel || sel.value === '') return null;
+  return Number(sel.value);
+}
+
+function traCargar() {
+  return traFetch('listar').then((d) => {
+    if (!d || !d.ok) throw new Error((d && d.error) || 'no se pudo listar');
+    Tra.datos = d;
+    Tra.cargado = true;
+    traPoblarPlantas();
+    if (visor) {
+      visor.fijarTrayectos(d.senderos || [], d.nodos || []);
+      visor.mostrarTrayectos(Tra.activo || Tra.editando);
+    }
+    traPintarLista();
+    traCobertura();
+    return d;
+  });
+}
+
+function traPintarLista() {
+  const cont = document.getElementById('plano3dTrayLista');
+  if (!cont) return;
+  cont.innerHTML = '';
+  const d = Tra.datos;
+  if (!d || !d.ok) { cont.textContent = 'Sin datos de trayectos.'; return; }
+  if (!d.tiene_maqueta) {
+    const p = document.createElement('p');
+    p.className = 'text-gray-500 dark:text-gray-600';
+    p.textContent = 'Este local no tiene maqueta 3D: los trayectos solo se pueden ver/editar en 2D.';
+    cont.appendChild(p);
+    return;
+  }
+  if (!(d.senderos || []).length) {
+    const p = document.createElement('p');
+    p.className = 'text-gray-500 dark:text-gray-600';
+    p.textContent = 'No hay trayectos dibujados. Usa «✏️ Dibujar trayecto».';
+    cont.appendChild(p);
+    return;
+  }
+  (d.senderos || []).forEach((s) => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center gap-1 flex-wrap border-b py-1';
+    row.style.borderColor = 'rgba(148,163,184,.2)';
+    const nom = document.createElement('span');
+    nom.className = 'mr-auto';
+    const long = (s.puntos_m || []).length;
+    nom.textContent = '#' + s.id + ' ' + (s.nombre || (s.nodo_a + ' → ' + s.nodo_b))
+      + ' · ' + long + ' pts';
+    row.appendChild(nom);
+    const bPts = document.createElement('button');
+    bPts.type = 'button';
+    bPts.className = 'button button--sm text-white bg-theme-1';
+    bPts.textContent = '✏️';
+    bPts.title = 'Editar puntos intermedios';
+    bPts.onclick = () => UI.editarPuntoSendero(s.id);
+    const bAdd = document.createElement('button');
+    bAdd.type = 'button';
+    bAdd.className = 'button button--sm text-white bg-theme-2';
+    bAdd.textContent = '＋';
+    bAdd.title = 'Insertar un punto intermedio';
+    bAdd.onclick = () => UI.insertarPuntoSendero(s.id);
+    const bInv = document.createElement('button');
+    bInv.type = 'button';
+    bInv.className = 'button button--sm text-white bg-theme-2';
+    bInv.textContent = '⇄';
+    bInv.title = 'Invertir el sentido';
+    bInv.onclick = () => traFetch('invertir', { id: s.id }).then(traCargar).catch(() => {});
+    const bDel = document.createElement('button');
+    bDel.type = 'button';
+    bDel.className = 'button button--sm text-white bg-theme-6';
+    bDel.textContent = '🗑';
+    bDel.title = 'Borrar el trayecto';
+    bDel.onclick = () => {
+      if (!confirm('¿Borrar el trayecto #' + s.id + '?')) return;
+      traFetch('borrar', { id: s.id }).then(traCargar).catch(() => {});
+    };
+    row.appendChild(bPts);
+    row.appendChild(bAdd);
+    row.appendChild(bInv);
+    row.appendChild(bDel);
+    cont.appendChild(row);
+  });
+}
+
+function traCobertura() {
+  const el = document.getElementById('plano3dCobertura');
+  if (!el) return;
+  traFetch('cobertura').then((d) => {
+    if (!d || !d.ok) return;
+    const sin = (d.sin_camino || []).length;
+    const aisl = (d.aislados || []).length;
+    el.textContent = (!sin && !aisl)
+      ? 'Cobertura: todos los nodos están conectados.'
+      : 'Cobertura: ' + sin + ' par(es) sin camino · ' + aisl + ' nodo(s) aislado(s).';
+  }).catch(() => {});
+}
+
+function traPayload(s, puntos) {
+  return {
+    id: s.id,
+    origen_tipo: s.origen_tipo, origen_id: s.origen_id,
+    destino_tipo: s.destino_tipo, destino_id: s.destino_id,
+    estilo: s.estilo, nombre: s.nombre,
+    puntos: (puntos || []).map((p) => ({
+      x: p.x, z: p.z,
+      planta_id: (p.planta_id !== undefined && p.planta_id !== null) ? p.planta_id : null,
+    })),
+  };
+}
+
+function traNodoDe(key) {
+  return ((Tra.datos && Tra.datos.nodos) || []).find((n) => String(n.key) === String(key)) || null;
+}
+
+function traIniciarEditor(pid) {
+  if (!visor) return;
+  Tra.editando = true;
+  visor.mostrarTrayectos(true);
+  visor.iniciarEditorTrayectos(pid, {
+    onNodo: (k) => { if (typeof rfToast === 'function') rfToast('Nodo: ' + k, 'ok'); },
+    onCrear: (a, b) => {
+      const [ta, ia] = String(a).split(':');
+      const [tb, ib] = String(b).split(':');
+      traFetch('guardar', {
+        origen_tipo: ta, origen_id: Number(ia),
+        destino_tipo: tb, destino_id: Number(ib),
+        estilo: 'recto', nombre: '', puntos: [],
+      }).then((d) => {
+        if (d && d.ok) {
+          if (typeof rfToast === 'function') rfToast('Trayecto creado', 'ok');
+          traCargar().then(() => traIniciarEditor(pid));
+        } else if (typeof rfToast === 'function') {
+          rfToast((d && d.error) || 'No se pudo crear', 'err');
+        }
+      }).catch(() => {});
+    },
+  });
+  const btn = document.getElementById('plano3dTraySalir');
+  if (btn) btn.classList.remove('hidden');
+}
+
+UI.toggleTrayectos = async function () {
+  if (!visor) { if (typeof montarVisor === 'function') montarVisor(); if (!visor) return; }
+  Tra.activo = !Tra.activo;
+  const btn = document.getElementById('plano3dTrayBarraBtn');
+  if (btn) {
+    btn.textContent = Tra.activo ? '🛤️ Ocultar' : '🛤️ Trayectos';
+    btn.setAttribute('aria-pressed', Tra.activo ? 'true' : 'false');
+  }
+  if (Tra.activo && !Tra.cargado) {
+    try { await traCargar(); } catch (e) { console.error('Trayectos:', e); }
+  }
+  if (visor) visor.mostrarTrayectos(Tra.activo || Tra.editando);
+  if (!Tra.activo) UI.salirEdicionTrayectos();
+};
+
+UI.editarTrayectos = function () {
+  if (!visor) { if (typeof montarVisor === 'function') montarVisor(); if (!visor) return; }
+  const pid = traPlantaSel() !== null ? traPlantaSel() : (((maqueta && maqueta.plantas) || [])[0] || {}).id;
+  if (pid === undefined) { alert('Este local no tiene maqueta 3D.'); return; }
+  if (!Tra.cargado) {
+    traCargar().then(() => traIniciarEditor(pid)).catch((e) => alert('No se pudieron cargar los trayectos: ' + e.message));
+  } else {
+    traIniciarEditor(pid);
+  }
+};
+
+UI.salirEdicionTrayectos = function () {
+  Tra.editando = false;
+  if (visor) { visor.finalizarEditorTrayectos(); visor.finalizarPuntosTrayecto(); }
+  const btn = document.getElementById('plano3dTraySalir');
+  if (btn) btn.classList.add('hidden');
+};
+
+UI.editarPuntoSendero = function (id) {
+  if (!Tra.cargado) { traCargar().then(() => UI.editarPuntoSendero(id)); return; }
+  const s = ((Tra.datos && Tra.datos.senderos) || []).find((x) => String(x.id) === String(id));
+  if (!s || !visor) return;
+  Tra.editando = true;
+  visor.mostrarTrayectos(true);
+  visor.editarPuntosTrayecto(id, {
+    onMover: (sid, idx, x, z) => {
+      const ss = ((Tra.datos && Tra.datos.senderos) || []).find((y) => String(y.id) === String(sid));
+      if (!ss) return;
+      const pts = (ss.puntos_m || []).map((p) => ({ ...p }));
+      if (!pts[idx]) return;
+      pts[idx].x = +x.toFixed(3);
+      pts[idx].z = +z.toFixed(3);
+      traFetch('guardar', traPayload(ss, pts)).then(() => traCargar()).catch(() => {});
+    },
+    onBorrarPunto: (sid, idx) => {
+      const ss = ((Tra.datos && Tra.datos.senderos) || []).find((y) => String(y.id) === String(sid));
+      if (!ss) return;
+      const pts = (ss.puntos_m || []).filter((_, i) => i !== idx);
+      traFetch('guardar', traPayload(ss, pts)).then(() => { UI.editarPuntoSendero(sid); }).catch(() => {});
+    },
+  });
+};
+
+UI.insertarPuntoSendero = function (id) {
+  if (!Tra.cargado) { traCargar().then(() => UI.insertarPuntoSendero(id)); return; }
+  const s = ((Tra.datos && Tra.datos.senderos) || []).find((x) => String(x.id) === String(id));
+  if (!s) return;
+  const a = traNodoDe(s.nodo_a);
+  const pts = (s.puntos_m || []).map((p) => ({ ...p }));
+  const ref = pts[0] || (a ? { x: a.x, z: a.z, planta_id: a.planta_id } : null);
+  const destino = traNodoDe(s.nodo_b);
+  if (!ref) return;
+  const otro = pts[0] ? (pts[1] || (destino ? { x: destino.x, z: destino.z, planta_id: destino.planta_id } : pts[0])) : (destino || ref);
+  const nuevo = {
+    x: +(((a ? a.x : ref.x) + (otro.x)) / 2).toFixed(3),
+    z: +(((a ? a.z : ref.z) + (otro.z)) / 2).toFixed(3),
+    planta_id: ref.planta_id !== undefined ? ref.planta_id : null,
+  };
+  pts.unshift(nuevo);
+  traFetch('guardar', traPayload(s, pts)).then(() => traCargar()).catch(() => {});
+};
+
+UI.migrarPreview = async function () {
+  const el = document.getElementById('plano3dMigrarMsg');
+  try {
+    const d = await traFetch('migrar_preview');
+    if (!d.ok) { if (el) el.textContent = d.error || 'No se pudo previsualizar.'; return; }
+    let txt = d.total + ' senderos · ' + d.migrables + ' migrables';
+    if ((d.avisos || []).length) txt += ' · ' + d.avisos.length + ' aviso(s): ' + d.avisos.slice(0, 3).join(' / ');
+    if (el) el.textContent = txt;
+  } catch (e) { if (el) el.textContent = 'Error: ' + e.message; }
+};
+
+UI.migrarAplicar = async function () {
+  const el = document.getElementById('plano3dMigrarMsg');
+  try {
+    const d = await traFetch('migrar_aplicar', {});
+    if (el) el.textContent = d.ok ? ('Migrados ' + d.senderos + ' senderos (' + d.puntos + ' puntos).') : (d.error || 'Error');
+    if (d.ok) { await traCargar(); }
+  } catch (e) { if (el) el.textContent = 'Error: ' + e.message; }
+};
+
+UI.migrarBorrar = async function () {
+  const el = document.getElementById('plano3dMigrarMsg');
+  if (!confirm('¿Deshacer la migración de los trayectos migrados? El dibujo 2D NO se pierde.')) return;
+  try {
+    const d = await traFetch('migrar_borrar', {});
+    if (el) el.textContent = d.ok ? ('Deshechos ' + d.senderos + ' senderos migrados.') : (d.error || 'Error');
+    if (d.ok) await traCargar();
+  } catch (e) { if (el) el.textContent = 'Error: ' + e.message; }
+};
 </script>

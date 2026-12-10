@@ -779,6 +779,163 @@ export function crearVisor(contenedor, maqueta, opciones) {
     capaLineas.add(edicion.g);
   }
 
+  /* ================= Capa de trayectos (senderos en metros) ================= */
+  const COLOR_TRAYECTO = 0x9a6bff;
+  const capaTrayectos = new THREE.Group();
+  capaTrayectos.name = 'trayectos3d';
+  capaTrayectos.visible = false;
+  raiz.add(capaTrayectos);
+  const capaNodosTra = new THREE.Group();
+  capaNodosTra.name = 'trayectosNodos';
+  capaNodosTra.visible = false;
+  raiz.add(capaNodosTra);
+  let trayectosDatos = new Map();   // id -> sendero
+  let nodosTraDatos = new Map();    // key -> nodo
+  const trayectosPorId = new Map(); // id -> group
+
+  function cotaDePlanta(pid) {
+    const p = (maqueta.plantas || []).find((x) => String(x.id) === String(pid));
+    return p ? (Number(p.cota) || 0) : 0;
+  }
+  function cotaDeNodo(n) {
+    if (!n) return 0;
+    return (n.cota !== undefined && n.cota !== null) ? Number(n.cota) : cotaDePlanta(n.planta_id);
+  }
+  function nodoDe(key) { return nodosTraDatos.get(String(key)) || null; }
+  function puntosMundoSendero(s) {
+    const a = nodoDe(s.nodo_a);
+    const b = nodoDe(s.nodo_b);
+    const pts = [];
+    if (a) pts.push({ x: +a.x, z: +a.z, cota: cotaDeNodo(a) });
+    (s.puntos_m || []).forEach((p) => {
+      pts.push({
+        x: +p.x, z: +p.z,
+        cota: (p.cota !== undefined && p.cota !== null) ? +p.cota : cotaDePlanta(p.planta_id),
+      });
+    });
+    if (b) pts.push({ x: +b.x, z: +b.z, cota: cotaDeNodo(b) });
+    return pts;
+  }
+  function montarTrayectoVisual(s) {
+    const g = new THREE.Group();
+    const pts = puntosMundoSendero(s);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const A = pts[i], B = pts[i + 1];
+      const dx = B.x - A.x, dz = B.z - A.z;
+      const largo = Math.hypot(dx, dz);
+      if (largo < 1e-3) continue;
+      const y = (A.cota + B.cota) / 2;
+      const seg = new THREE.Mesh(
+        new THREE.BoxGeometry(largo, 0.05, 0.14),
+        new THREE.MeshBasicMaterial({ color: COLOR_TRAYECTO })
+      );
+      seg.position.set((A.x + B.x) / 2, y + 0.07, (A.z + B.z) / 2);
+      seg.rotation.y = -Math.atan2(dz, dx);
+      seg.userData.senderoId = s.id;
+      seg.userData.segIdx = i;
+      g.add(seg);
+    }
+    g.userData.senderoId = s.id;
+    return g;
+  }
+  function montarNodoVisual(key, n) {
+    const g = new THREE.Group();
+    const cota = cotaDeNodo(n);
+    const color = n.tipo === 'camara' ? 0xd22829 : 0x2596be;
+    const esf = new THREE.Mesh(
+      new THREE.SphereGeometry(0.2, 16, 12),
+      new THREE.MeshBasicMaterial({ color })
+    );
+    esf.position.set(+n.x, cota + 0.14, +n.z);
+    esf.userData.trayectoNodo = key;
+    g.add(esf);
+    const el = document.createElement('div');
+    el.className = 'p3d-cam-label';
+    el.textContent = n.nombre || key;
+    const et = new CSS2DObject(el);
+    et.position.set(+n.x, cota + 0.55, +n.z);
+    g.add(et);
+    g.userData.trayectoNodo = key;
+    return g;
+  }
+
+  /* Estado del editor de trayectos. */
+  let tEdit = null;   // {plantaId, cota, onCrear, onNodo, onPunto, down}
+  let tSel = null;    // key del primer nodo seleccionado
+  let tPuntos = null; // {senderoId, handles:[{mesh,idx}], onMover, onBorrarPunto}
+
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    if (tEdit) { tEdit.down = { x: e.clientX, y: e.clientY }; }
+  });
+  renderer.domElement.addEventListener('pointerup', (e) => {
+    if (!tEdit || !tEdit.down) return;
+    const movido = Math.hypot(e.clientX - tEdit.down.x, e.clientY - tEdit.down.y);
+    tEdit.down = null;
+    if (movido > 6) return;
+    ratonNormalizado(e);
+    raycaster.setFromCamera(raton, cam);
+    const hits = raycaster.intersectObjects(capaNodosTra.children, true);
+    let key = null;
+    for (const h of hits) {
+      if (h.object && h.object.userData && h.object.userData.trayectoNodo) { key = h.object.userData.trayectoNodo; break; }
+    }
+    if (key) {
+      if (!tSel) {
+        tSel = key;
+        if (tEdit.onNodo) tEdit.onNodo(key);
+      } else if (String(key) !== String(tSel)) {
+        const a = tSel; tSel = null;
+        if (tEdit.onCrear) tEdit.onCrear(a, key);
+      }
+      pintar();
+      return;
+    }
+    const p = puntoEnSuelo(e, tEdit.cota);
+    if (p && tEdit.onPunto) tEdit.onPunto({ x: p.x, z: p.z });
+  });
+
+  function quitarPuntosEdit() {
+    if (!tPuntos) return;
+    (tPuntos.handles || []).forEach((h) => { quitarGrupo(h.mesh); });
+    tPuntos = null;
+    pintar();
+  }
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    if (!tPuntos) return;
+    ratonNormalizado(e);
+    raycaster.setFromCamera(raton, cam);
+    const objs = (tPuntos.handles || []).map((h) => h.mesh);
+    const hits = raycaster.intersectObjects(objs, false);
+    if (!hits.length) return;
+    if (e.shiftKey) {
+      const idx = hits[0].object.userData.puntoIdx;
+      if (tPuntos.onBorrarPunto) tPuntos.onBorrarPunto(tPuntos.senderoId, idx);
+      return;
+    }
+    tPuntos.arrastre = hits[0].object.userData.puntoIdx;
+    tPuntos.moverHandle = hits[0].object;
+    controles.enabled = false;
+    renderer.domElement.setPointerCapture?.(e.pointerId);
+  });
+  renderer.domElement.addEventListener('pointermove', (e) => {
+    if (!tPuntos || tPuntos.arrastre === undefined || tPuntos.arrastre === null) return;
+    const s = trayectosDatos.get(String(tPuntos.senderoId));
+    const cota = s ? (puntosMundoSendero(s)[tPuntos.arrastre + 1] || {}).cota || 0 : 0;
+    const p = puntoEnSuelo(e, cota);
+    if (!p) return;
+    tPuntos.moverHandle.position.set(p.x, cota + 0.14, p.z);
+    pintar();
+  });
+  renderer.domElement.addEventListener('pointerup', () => {
+    if (!tPuntos || tPuntos.arrastre === undefined || tPuntos.arrastre === null) return;
+    const idx = tPuntos.arrastre;
+    const h = tPuntos.moverHandle;
+    tPuntos.arrastre = null;
+    tPuntos.moverHandle = null;
+    controles.enabled = true;
+    if (h && tPuntos.onMover) tPuntos.onMover(tPuntos.senderoId, idx, h.position.x, h.position.z);
+  });
+
   pintar();
 
   return {
@@ -973,6 +1130,105 @@ export function crearVisor(contenedor, maqueta, opciones) {
     marcando() { return marcado !== null; },
     /** Sale del modo edición sin guardar. */
     finalizarEdicion() { quitarEdicion(); pintar(); },
+
+    /* ---------------- Trayectos (senderos en metros) ---------------- */
+    /** Redibuja la capa de trayectos y sus nodos editables. */
+    fijarTrayectos(senderos, nodos) {
+      quitarPuntosEdit();
+      [...capaTrayectos.children].forEach((c) => eliminarLineaGroup(c));
+      [...capaNodosTra.children].forEach((c) => eliminarLineaGroup(c));
+      trayectosPorId.clear();
+      trayectosDatos = new Map((senderos || []).map((s) => [String(s.id), s]));
+      nodosTraDatos = new Map((nodos || []).map((n) => [String(n.key), n]));
+      (senderos || []).forEach((s) => {
+        const g = montarTrayectoVisual(s);
+        capaTrayectos.add(g);
+        trayectosPorId.set(String(s.id), g);
+      });
+      (nodos || []).forEach((n) => {
+        capaNodosTra.add(montarNodoVisual(String(n.key), n));
+      });
+      pintar();
+    },
+    /** Muestra u oculta la capa de trayectos. */
+    mostrarTrayectos(visible) {
+      const v = !!visible;
+      capaTrayectos.visible = v;
+      capaNodosTra.visible = v && !!tEdit;
+      if (!v) { tEdit = null; tSel = null; quitarPuntosEdit(); }
+      pintar();
+    },
+    /** ¿Está visible la capa de trayectos? */
+    trayectosVisibles() { return capaTrayectos.visible; },
+    /** Entra en el editor cenital de trayectos: clic en dos nodos para unirlos. */
+    iniciarEditorTrayectos(plantaId, opciones) {
+      const o = opciones || {};
+      const p = (maqueta.plantas || []).find((x) => String(x.id) === String(plantaId))
+        || (maqueta.plantas || [])[0] || {};
+      const pid = p.id !== undefined ? p.id : plantaId;
+      if (grupos[pid]) {
+        Object.keys(grupos).forEach((k) => { grupos[k].visible = String(k) === String(pid); });
+      }
+      const cota = Number(p.cota) || 0;
+      const c = p.contorno || [];
+      let mx = cx, mz = cz;
+      if (c.length) {
+        mx = c.reduce((a, v) => a + v[0], 0) / c.length;
+        mz = c.reduce((a, v) => a + v[1], 0) / c.length;
+      }
+      const altura = Math.max(9, tam * 0.85);
+      controles.target.set(mx - cx, cota, mz - cz);
+      cam.position.set(mx - cx, cota + altura, mz - cz + 0.01);
+      controles.update();
+      capaTrayectos.visible = true;
+      capaNodosTra.visible = true;
+      tSel = null;
+      tEdit = {
+        plantaId: pid, cota,
+        onCrear: o.onCrear || null,
+        onNodo: o.onNodo || null,
+        onPunto: o.onPunto || null,
+        down: null,
+      };
+      pintar();
+      return true;
+    },
+    /** Sale del editor de trayectos. */
+    finalizarEditorTrayectos() {
+      tEdit = null;
+      tSel = null;
+      capaNodosTra.visible = false;
+      Object.keys(grupos).forEach((k) => { grupos[k].visible = true; });
+      pintar();
+    },
+    /** Muestra tiradores arrastrables en los puntos intermedios de un sendero. */
+    editarPuntosTrayecto(senderoId, callbacks) {
+      quitarPuntosEdit();
+      const s = trayectosDatos.get(String(senderoId));
+      if (!s) return false;
+      const pts = puntosMundoSendero(s);
+      const handles = [];
+      for (let i = 1; i < pts.length - 1; i++) {
+        const P = pts[i];
+        const m = new THREE.Mesh(
+          new THREE.SphereGeometry(0.22, 14, 10),
+          new THREE.MeshBasicMaterial({ color: 0xffffff })
+        );
+        m.position.set(P.x, P.cota + 0.14, P.z);
+        m.userData.puntoIdx = i - 1;
+        capaTrayectos.add(m);
+        handles.push({ mesh: m, idx: i - 1 });
+      }
+      tPuntos = {
+        senderoId: senderoId, handles,
+        onMover: callbacks && callbacks.onMover,
+        onBorrarPunto: callbacks && callbacks.onBorrarPunto,
+        arrastre: null, moverHandle: null,
+      };
+      pintar();
+      return true;
+    },
+    finalizarPuntosTrayecto() { quitarPuntosEdit(); },
 
     /** Vista actual del visor, serializable (posición, objetivo y zoom). */
     vistaActual() {      return {

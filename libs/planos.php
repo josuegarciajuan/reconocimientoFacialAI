@@ -25,9 +25,15 @@ function plano_activo($local_id)
     return "subida";
 }
 
-/** Directorio absoluto donde se guardan los planos. */
+/** Directorio absoluto donde se guardan los planos.
+ *  Permite override por entorno (RF_PLANOS_DIR) para tests aislados; en
+ *  producción no se define y se usa la ruta del proyecto. */
 function plano_dir()
 {
+    $env = getenv("RF_PLANOS_DIR");
+    if (is_string($env) && $env !== "") {
+        return rtrim($env, "/") . "/";
+    }
     return rtrim(defined("RUTA_PROYECTO") ? RUTA_PROYECTO : dirname(__DIR__) . "/", "/") . "/admin/pages/config/planos/";
 }
 
