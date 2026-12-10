@@ -139,6 +139,7 @@ if (is_readable($diagBirthPath)) {
                     "decision" => $dec,
                     "motivo" => (string)($diagRow["reason"] ?? ""),
                     "persona" => (string)($diagRow["person"] ?? ""),
+                    "parecido" => (string)($diagRow["posible_duplicado_de"] ?? ""),
                 ];
             }
         }
