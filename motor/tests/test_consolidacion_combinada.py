@@ -147,7 +147,7 @@ def test_fusiona_con_silueta_y_cara_en_banda(tmp_path):
         "A": {"enc": [a], "sil": [va]},
         "B": {"enc": [b], "sil": [vb]},
     })
-    cfg = _cfg()
+    cfg = _cfg(combined_use_sil=True)   # silueta desactivada por defecto
     ops = sweep_groups(str(tmp_path), "1", cfg, store, log=lambda *a: None)
     assert ops == 1
     assert store.person("B") is None
@@ -319,3 +319,19 @@ def test_sweep_no_propone_fantasma_como_miembro(tmp_path, monkeypatch):
     assert sweep_groups(str(tmp_path), "1", cfg, store,
                         log=lambda *a: None) == 0
     assert store.person("A") is not None
+
+
+def test_silueta_degenerada_no_fusiona_por_defecto(tmp_path):
+    """Regresión 2026-12-10: la silueta real da ~0,99 entre personas distintas.
+    Con el default (`combined_use_sil=False`) una cara en banda débil + silueta
+    casi perfecta NO basta para fusionar: haría falta el torso u otra señal."""
+    a, b = _face(0.18)                     # banda débil (antiguo umbral)
+    va, vb = _sil(0.001)                   # silueta ~0,999, como en producción
+    store = _store(tmp_path, {
+        "A": {"enc": [a], "sil": [va]},
+        "B": {"enc": [b], "sil": [vb]},
+    })
+    cfg = _cfg()                           # combined_use_sil = False
+    assert sweep_groups(str(tmp_path), "1", cfg, store,
+                        log=lambda *a: None) == 0
+    assert store.person("A") is not None and store.person("B") is not None

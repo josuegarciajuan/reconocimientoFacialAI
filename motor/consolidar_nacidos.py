@@ -555,7 +555,11 @@ def _combined_pair_signals(store: FaceStore, cfg: Config, ruta: str | None,
         return {}
 
     raw: dict[str, float | None] = {ce.FACE: face}
-    raw[ce.SIL] = _silhouette_best(store, a, b)
+    # Silueta desactivada por defecto (degenerada en producción: todos los
+    # pares distintos >= 0,975). Solo si se reemplaza por un descriptor que
+    # discrimine y se valida con tools/eval_merge.py.
+    if bool(getattr(cfg, "combined_use_sil", False)):
+        raw[ce.SIL] = _silhouette_best(store, a, b)
     raw[ce.TORSO] = _torso_hist_best(
         store, a, b,
         fresh_min=float(getattr(cfg, "combined_torso_fresh_min", 0.50)),

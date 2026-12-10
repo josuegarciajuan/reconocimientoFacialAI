@@ -188,7 +188,10 @@ def observation_signals(a, b, cfg: Any, *, include_appearance: bool = True) -> d
     """
     raw: dict[str, float | None] = {FACE: face_cosine(a, b)}
     if include_appearance:
-        raw[SIL] = _best_sil(a, b)
+        # La silueta es degenerada en producción (todos los pares distintos
+        # >= 0,975): queda desactivada salvo `combined_use_sil` explícito.
+        if bool(getattr(cfg, "combined_use_sil", False)):
+            raw[SIL] = _best_sil(a, b)
         raw[TORSO] = _best_torso(a, b)
     return raw
 
