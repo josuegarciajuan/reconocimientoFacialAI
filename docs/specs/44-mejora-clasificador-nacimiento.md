@@ -61,10 +61,15 @@ duplicados.
 - `motor/core/metric_projection.py` + `tools/metric_learn/train.py`:
   proyección lineal auto-supervisada (`RF_PROJECTION=off|shadow|active`). Sin
   modelo entrenado, `active` degrada al embedding crudo.
-- `motor/core/symmetry.py` + `tools/symmetry_eval.py`: simetría de perfil
-  (`RF_SYMMETRY=off`). El evaluador compara AUC crudo vs simétrico sobre pares
-  etiquetados; solo recomienda `aux` si mejora. Tras el reset no hay pares de
-  imágenes con los que medirlo, así que queda `off`.
+- `motor/core/symmetry.py`: simetría de perfil conectada a la CONSULTA del
+  stream. Solo actúa con pose de perfil (`pi`/`pd`): `shadow` registra y
+  `aux` mezcla `0,75·crudo + 0,25·simétrico`. Nunca escribe galería ni crea
+  identidad. Default `off`.
+- `tools/symmetry_eval.py` + `tools/symmetry_pairs_auto.py`: el segundo
+  construye pares etiquetados desde la galería real (personas con ≥2 fotos como
+  positivos, personas distintas como negativos) y ejecuta la evaluación
+  (AUC crudo vs simétrico). Cuando el volumen lo permita hay que correrlo y
+  pasar a `aux` solo si mejora.
 - `motor/core/vlm_offline.py` + `tools/vlm_merge_pending.py`: VLM solo para la
   cola de fusiones (`RF_VLM_OFFLINE_MERGE=0`); la herramienta está lista, pero
   sin Ollama accesible no se ha medido y permanece apagada.
