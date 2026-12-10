@@ -265,3 +265,23 @@ Tests: `motor/tests/test_plano3d_lente.py` (nuevo), casos de encaje en
 
 Lo siguiente (fase A del plan) es la autoubicación de cámaras por render y
 comparación contra el directo.
+
+## Autoubicación de cámaras (2026-12-10)
+
+La v3 (lentes + aspecto + encaje) ordenó las líneas, pero el problema de fondo
+era la **pose** de algunas cámaras: proyectaban suelo que no existe («fuera del
+contorno»). Eso lo resuelve la autocalibración contra el directo: alambre de la
+maqueta vs. bordes reales, con puntos de fuga como semilla, Nelder-Mead acotado
+y detección de lente; vista previa con tarjeta por cámara y modos
+`revisar|auto|avisar`.
+
+Ver **[41 · Autoubicación de cámaras del plano 3D](41-autoubicacion-camaras-3d.md)**.
+
+Resumen de la precedencia al proyectar una línea:
+
+1. homografía manual (`calibrada`);
+2. pose autoubicada aplicada (`pose_auto`);
+3. ancla del plano 2D;
+4. proyección con la pose declarada en la maqueta.
+
+Y en todos los casos, después, la capa C (encaje a muros y vanos de puerta).

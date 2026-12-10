@@ -17,6 +17,17 @@
  *   a=recalibrar (JSON POST)      → {linea_id} borra geometría; {camara} borra
  *                                    calibración+referencia y vuelve a pendiente
  *
+ *   --- v3: autoubicación de cámaras contra el directo ---
+ *   a=autocalib_lanzar   (JSON POST) → {camaras:[...]} (vacío = todas)
+ *   a=autocalib_estado               → progreso, borradores y ajustes del local
+ *   a=autocalib_cancelar (POST)      → marca de cancelación cooperativa
+ *   a=autocalib_borradores           → borradores pendientes y aplicadas
+ *   a=autocalib_img&id&tipo          → JPEG de previsualización (actual|propuesta)
+ *   a=autocalib_aplicar  (JSON POST) → {borrador_id} aplica pose y recalcula
+ *   a=autocalib_descartar(JSON POST) → {borrador_id}
+ *   a=autocalib_revertir (JSON POST) → {camara} vuelve a la calibración previa
+ *   a=autocalib_ajustes  (GET/POST)  → modo revisar|auto|avisar y umbrales
+ *
  * Seguridad: toda operación se acota al `local_id` de la sesión; cámaras y
  * líneas ajenas responden 404. Nunca se expone la URL RTSP.
  */
@@ -27,6 +38,7 @@ require_once __DIR__ . "/../../../../libs/db.php";
 require_once __DIR__ . "/../../../../libs/plano3d.php";
 require_once __DIR__ . "/../../../../libs/snapshots.php";
 require_once __DIR__ . "/../../../../libs/lineas3d.php";
+require_once __DIR__ . "/../../../../libs/lineas3d_geo.php";
 
 header("Content-Type: application/json; charset=utf-8");
 header("Cache-Control: no-store");
@@ -40,172 +52,6 @@ if ($local <= 0 || empty($_SESSION["user"])) {
 if (!lineas3d_tablas_ok()) {
     echo json_encode(["ok" => false, "error" => "Falta aplicar la migración 2026-12-09-plano3d-lineas.sql."]);
     exit;
-}
-
-/** Ejecuta un módulo Python y devuelve el JSON decodificado (o null). */
-function l3d_run_py(string $script, array $payload, int $timeout = 40): ?array
-{
-    $py = defined("RUTA_PYTHON") ? RUTA_PYTHON : "python3";
-    $abs = rtrim(RUTA_PROYECTO, "/") . "/" . ltrim($script, "/");
-    if (!is_file($abs)) {
-        return null;
-    }
-    $tmp = tempnam(sys_get_temp_dir(), "rf_l3d_");
-    if ($tmp === false) {
-        return null;
-    }
-    @file_put_contents($tmp, json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-    $cmd = "timeout " . (int)$timeout . " " . escapeshellarg($py) . " " . escapeshellarg($abs)
-        . " < " . escapeshellarg($tmp) . " 2>/dev/null";
-    $out = [];
-    $rc = 1;
-    @exec($cmd, $out, $rc);
-    @unlink($tmp);
-    $raw = trim(implode("\n", $out));
-    if ($raw === "") {
-        return null;
-    }
-    $data = json_decode($raw, true);
-    return is_array($data) ? $data : null;
-}
-
-/** Captura SÍNCRONA de un snapshot fresco (dofoto.py con timeout). */
-function l3d_capturar_fresco(array $cam): bool
-{
-    $id = (int)$cam["id"];
-    $url = (string)($cam["url_conexion"] ?? "");
-    if ($id <= 0 || $url === "" || !defined("RUTA_PYTHON")) {
-        return false;
-    }
-    $abs = snapshot_abs($id);
-    $py = RUTA_PYTHON;
-    $dofoto = rtrim(RUTA_PROYECTO, "/") . "/motor/dofoto.py";
-    if (!is_file($dofoto)) {
-        return false;
-    }
-    $cmd = "timeout 12 " . escapeshellarg($py) . " " . escapeshellarg($dofoto)
-        . " " . escapeshellarg((string)$id) . " " . escapeshellarg($url)
-        . " " . escapeshellarg(rtrim(RUTA_PROYECTO, "/")) . " 640 2>/dev/null";
-    @exec($cmd);
-    clearstatcache(true, $abs);
-    return is_file($abs) && filemtime($abs) > 0;
-}
-
-/**
- * Aspecto real (ancho/alto) del último fotograma de una cámara.
- *
- * El lienzo del trazador es 4:3, pero las cámaras no: sin este dato el FOV
- * vertical se deriva mal y las líneas se van al suelo antes o después de
- * tiempo. Si no hay imagen se devuelve 0 y el módulo usa el lienzo.
- */
-function l3d_aspecto_camara(int $cid): float
-{
-    static $cache = [];
-    if (array_key_exists($cid, $cache)) {
-        return $cache[$cid];
-    }
-    $cache[$cid] = 0.0;
-    if (!function_exists("snapshot_abs")) {
-        return 0.0;
-    }
-    $ruta = snapshot_abs($cid);
-    if (!is_file($ruta)) {
-        return 0.0;
-    }
-    $dim = @getimagesize($ruta);
-    if (!is_array($dim) || (int)$dim[1] <= 0) {
-        return 0.0;
-    }
-    $aspecto = (float)$dim[0] / (float)$dim[1];
-    $cache[$cid] = ($aspecto > 0.05 && $aspecto < 20.0) ? $aspecto : 0.0;
-    return $cache[$cid];
-}
-
-/** Cámaras de la maqueta listas para el módulo de geometría. */
-function l3d_camaras_py(?array $maqueta): array
-{
-    $out = [];
-    foreach (lineas3d_camaras_maqueta($maqueta) as $cid => $c) {
-        $asp = l3d_aspecto_camara((int)$cid);
-        $fila = $c + ["id" => $cid];
-        if ($asp > 0.05) {
-            $fila["aspecto"] = $asp;
-        }
-        $out[(string)$cid] = $fila;
-    }
-    return $out;
-}
-
-/**
- * Opciones del encaje a muros/puertas, tomadas de la petición.
- * `?snap=0` lo desactiva; `?snap_tol=0.5` y `?snap_angulo=10` lo ajustan.
- */
-function l3d_snap_opciones(): array
-{
-    $opts = ["activo" => true, "tol" => 0.35, "angulo" => 8.0];
-    if (isset($_GET["snap"]) && (string)$_GET["snap"] === "0") {
-        $opts["activo"] = false;
-    }
-    if (isset($_GET["snap_tol"]) && is_numeric($_GET["snap_tol"])) {
-        $opts["tol"] = max(0.05, min(3.0, (float)$_GET["snap_tol"]));
-    }
-    if (isset($_GET["snap_angulo"]) && is_numeric($_GET["snap_angulo"])) {
-        $opts["angulo"] = max(0.0, min(45.0, (float)$_GET["snap_angulo"]));
-    }
-    return $opts;
-}
-
-/** Calibraciones listas para el módulo de geometría (incluye homografía). */
-function l3d_calib_py(array $calib): array
-{
-    $out = [];
-    foreach ($calib as $cid => $c) {
-        $out[(string)$cid] = [
-            "pitch"      => (float)($c["pitch"] ?? 0),
-            "fov_h"      => (float)($c["fov_h"] ?? 68),
-            "fov_v"      => (float)($c["fov_v"] ?? 43),
-            "roll"       => (float)($c["roll"] ?? 0),
-            "homografia" => $c["homografia"] ?? null,
-            // v3: modelo de lente (columnas opcionales; si no existen, defaults).
-            "lente"      => (string)($c["lente"] ?? ""),
-            "k1"         => (float)($c["k1"] ?? 0),
-            "k2"         => (float)($c["k2"] ?? 0),
-        ];
-    }
-    return $out;
-}
-
-/**
- * Recalcula la geometría 3D de un conjunto de líneas y la guarda.
- * @param array $lineas filas de lineas3d_datos_local()
- * @return int nº de líneas guardadas
- */
-function l3d_recalcular(int $local, array $lineas, ?array $maqueta, array $calib): int
-{
-    if (!$lineas || $maqueta === null) {
-        return 0;
-    }
-    $res = l3d_run_py("motor/core/plano3d_geometry.py", [
-        "maqueta" => $maqueta,
-        "camaras" => l3d_camaras_py($maqueta),
-        "calib"   => l3d_calib_py($calib),
-        "lineas"  => array_values($lineas),
-        "snap"    => l3d_snap_opciones(),
-    ], 60);
-    if (!$res || empty($res["lineas"])) {
-        return 0;
-    }
-    $n = 0;
-    foreach ($res["lineas"] as $p) {
-        if (!empty($p["omitida"]) || empty($p["linea_id"])) {
-            continue;
-        }
-        $r = lineas3d_guardar_linea($local, (int)$p["linea_id"], $p);
-        if (!empty($r["ok"])) {
-            $n++;
-        }
-    }
-    return $n;
 }
 
 /** Construye el payload común del visor. */
@@ -241,6 +87,13 @@ function l3d_payload(int $local): array
         "lineas"   => $lineas,
         "resumen"  => lineas3d_resumen($lineas),
         "algoritmo_version" => LINEAS3D_ALGORITMO_VERSION,
+        "autocalib" => [
+            "disponible" => lineas3d_autocalib_ok(),
+            "ajustes"    => lineas3d_ajustes($local),
+            "borradores" => lineas3d_autocalib_listar($local, ["borrador"]),
+            "aplicadas"  => lineas3d_autocalib_listar($local, ["aplicada", "auto"]),
+            "estado"     => l3da_en_marcha($local)["estado"],
+        ],
     ];
 }
 
@@ -429,15 +282,65 @@ switch ($accion) {
         $drift = $ver["drift_px"] ?? null;
         $deriva = ($ver && ($ver["metodo"] ?? "") === "orb" && $drift !== null && $conf < 0.62);
 
+        /* v3: reencaje de la pose autoubicada. Si la cámara se ha movido, el
+           alambre de la maqueta deja de encajar aunque el encuadre no cambie. */
+        $reencaje = null;
+        $pose_fiable = false;
+        if (lineas3d_autocalib_ok()) {
+            $cal = DB::selectOne(
+                "SELECT * FROM plano3d_camara_calib WHERE camara_id = ? AND local_id = ?",
+                [$cid, $local]
+            );
+            if ($cal && !empty($cal["pose_auto"])) {
+                $maqueta_v = plano3d_cargar($local, $errs);
+                $planta_v = l3da_planta_de($maqueta_v, $cid);
+                $cam_map = lineas3d_camaras_maqueta($maqueta_v);
+                $cm = $cam_map[$cid] ?? null;
+                if ($cm) {
+                    $pose_v = [
+                        "x" => (float)($cal["cam_x"] ?? $cm["x"]),
+                        "z" => (float)($cal["cam_z"] ?? $cm["z"]),
+                        "alto" => (float)($cal["cam_alto"] ?? $cm["alto"]),
+                        "rumbo" => (float)($cal["cam_rumbo"] ?? $cm["rumbo"]),
+                        "pitch" => (float)($cal["pitch"] ?? 0),
+                        "roll" => (float)($cal["roll"] ?? 0),
+                        "fov" => (float)($cal["fov_h"] ?? $cm["fov"]),
+                        "fov_v" => (float)($cal["fov_v"] ?? 0),
+                        "lente" => (string)($cal["lente"] ?? "rectilinea"),
+                        "k1" => (float)($cal["k1"] ?? 0),
+                        "k2" => (float)($cal["k2"] ?? 0),
+                        "aspecto" => (float)($cal["aspecto"] ?? 0),
+                    ];
+                    $reencaje = l3d_run_py("motor/core/plano3d_autocalib.py", [
+                        "accion" => "evaluar",
+                        "pose"   => $pose_v,
+                        "planta" => $planta_v,
+                        "cota"   => (float)($planta_v["cota"] ?? 0),
+                        "frames" => [$snap],
+                    ], 40);
+                    $ref_px = (float)($cal["residuo_px"] ?? 0);
+                    if ($reencaje && !empty($reencaje["ok"])) {
+                        $limite = max(8.0, $ref_px > 0 ? $ref_px * 2.2 : 10.0);
+                        $pose_fiable = (float)$reencaje["residuo_px"] <= $limite;
+                        if (!$pose_fiable) {
+                            $deriva = true;
+                        }
+                    }
+                }
+            }
+        }
+
         /* La verificación de directo SOLO ajusta el estado de líneas cuya
-           geometría ya era fiable (plano2d/calibrada/manual). Nunca asciende
-           una geometría automática dudosa ni reescribe su confianza. */
+           geometría es fiable: plano2d/calibrada/manual o una pose
+           autoubicada que sigue encajando. Nunca asciende una geometría
+           automática dudosa ni reescribe su confianza. */
         $lineas_cam = DB::select("SELECT * FROM plano3d_lineas WHERE camara_id = ? AND local_id = ?", [$cid, $local]);
         $actualizadas = [];
         foreach ($lineas_cam as $pl) {
             $origen = (string)$pl["origen"];
             $estado = (string)$pl["estado"];
-            if ($origen === "auto" || $estado === "pendiente") {
+            $auto_fiable = ($origen === "auto" && $pose_fiable && $estado !== "pendiente");
+            if (($origen === "auto" && !$auto_fiable) || $estado === "pendiente") {
                 continue;
             }
             $nuevo = $deriva ? "deriva" : "verificada";
@@ -454,6 +357,8 @@ switch ($accion) {
             "estado" => $deriva ? "deriva" : "ok",
             "metodo" => $ver["metodo"] ?? "none",
             "fresca" => $fresca,
+            "reencaje" => $reencaje,
+            "pose_fiable" => $pose_fiable,
             "lineas" => $actualizadas,
         ], JSON_UNESCAPED_UNICODE);
         break;
@@ -511,6 +416,153 @@ switch ($accion) {
         }
         http_response_code(400);
         echo json_encode(["ok" => false, "error" => "Indica linea_id o camara."]);
+        break;
+    }
+
+    /* ---------------- Autoubicación de cámaras (v3) ---------------- */
+
+    case "autocalib_lanzar": {
+        $body = json_decode((string)file_get_contents("php://input"), true) ?: [];
+        $cams = $body["camaras"] ?? [];
+        if (!is_array($cams)) {
+            $cams = [];
+        }
+        $r = l3da_lanzar($local, array_map("intval", $cams));
+        echo json_encode($r, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "autocalib_estado": {
+        $st = l3da_en_marcha($local);
+        echo json_encode([
+            "ok"        => true,
+            "disponible" => lineas3d_autocalib_ok(),
+            "estado"    => $st["estado"],
+            "vivo"      => (bool)$st["vivo"],
+            "pid"       => (int)$st["pid"],
+            "actual"    => (int)$st["actual"],
+            "mensaje"   => (string)$st["mensaje"],
+            "inicio"    => (int)$st["inicio"],
+            "fin"       => (int)$st["fin"],
+            "camaras"   => $st["camaras"] ?? [],
+            "borradores" => lineas3d_autocalib_listar($local, ["borrador"]),
+            "aplicadas" => lineas3d_autocalib_listar($local, ["aplicada", "auto", "revertida"]),
+            "ajustes"   => lineas3d_ajustes($local),
+            "resumen"   => lineas3d_resumen(lineas3d_datos_local($local)),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "autocalib_cancelar": {
+        $st = l3da_estado_leer($local);
+        $st["cancelar"] = true;
+        l3da_estado_escribir($local, $st);
+        echo json_encode(["ok" => true], JSON_UNESCAPED_UNICODE);
+        break;
+    }
+
+    case "autocalib_borradores": {
+        echo json_encode([
+            "ok"      => true,
+            "listado" => lineas3d_autocalib_listar($local, ["borrador"]),
+            "aplicadas" => lineas3d_autocalib_listar($local, ["aplicada", "auto"]),
+            "ajustes" => lineas3d_ajustes($local),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "autocalib_img": {
+        $bid = (int)($_GET["id"] ?? 0);
+        $tipo = (string)($_GET["tipo"] ?? "propuesta");
+        $b = lineas3d_autocalib_obtener($local, $bid);
+        if (!$b || empty($b["imagenes"][$tipo])) {
+            http_response_code(404);
+            header("Content-Type: text/plain; charset=utf-8");
+            echo "sin imagen";
+            break;
+        }
+        $nombre = basename((string)$b["imagenes"][$tipo]);
+        $ruta = l3da_dir() . $nombre;
+        if (!is_file($ruta)) {
+            http_response_code(404);
+            header("Content-Type: text/plain; charset=utf-8");
+            echo "sin imagen";
+            break;
+        }
+        header("Content-Type: image/jpeg");
+        header("Cache-Control: private, max-age=120");
+        header("Content-Length: " . (string)filesize($ruta));
+        readfile($ruta);
+        break;
+    }
+
+    case "autocalib_aplicar": {
+        $body = json_decode((string)file_get_contents("php://input"), true) ?: [];
+        $bid = (int)($body["borrador_id"] ?? 0);
+        $usuario = (string)($_SESSION["user"] ?? "");
+        $r = l3da_aplicar($local, $bid, $usuario);
+        if (empty($r["ok"])) {
+            http_response_code(400);
+            echo json_encode($r, JSON_UNESCAPED_UNICODE);
+            break;
+        }
+        $payload = l3d_payload($local);
+        $payload["recalculadas"] = (int)($r["recalculadas"] ?? 0);
+        $payload["borradores"] = lineas3d_autocalib_listar($local, ["borrador"]);
+        $payload["aplicadas"] = lineas3d_autocalib_listar($local, ["aplicada", "auto"]);
+        echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "autocalib_descartar": {
+        $body = json_decode((string)file_get_contents("php://input"), true) ?: [];
+        $bid = (int)($body["borrador_id"] ?? 0);
+        $b = lineas3d_autocalib_obtener($local, $bid);
+        if (!$b) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Borrador no encontrado."], JSON_UNESCAPED_UNICODE);
+            break;
+        }
+        if (is_array($b["imagenes"] ?? null)) {
+            foreach ($b["imagenes"] as $nombre) {
+                @unlink(l3da_dir() . basename((string)$nombre));
+            }
+        }
+        $ok = lineas3d_autocalib_marcar($local, $bid, "descartada", (string)($_SESSION["user"] ?? ""));
+        echo json_encode(["ok" => $ok, "borradores" => lineas3d_autocalib_listar($local, ["borrador"])],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "autocalib_revertir": {
+        $body = json_decode((string)file_get_contents("php://input"), true) ?: [];
+        $cid = (int)($body["camara"] ?? 0);
+        $r = l3da_revertir($local, $cid, (string)($_SESSION["user"] ?? ""));
+        if (empty($r["ok"])) {
+            http_response_code(400);
+            echo json_encode($r, JSON_UNESCAPED_UNICODE);
+            break;
+        }
+        $payload = l3d_payload($local);
+        $payload["recalculadas"] = (int)($r["recalculadas"] ?? 0);
+        $payload["aplicadas"] = lineas3d_autocalib_listar($local, ["aplicada", "auto"]);
+        echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        break;
+    }
+
+    case "autocalib_ajustes": {
+        if (($_SERVER["REQUEST_METHOD"] ?? "GET") === "POST") {
+            $body = json_decode((string)file_get_contents("php://input"), true) ?: [];
+            $ok = lineas3d_ajustes_guardar($local, [
+                "modo" => (string)($body["modo"] ?? "revisar"),
+                "umbrales" => is_array($body["umbrales"] ?? null) ? $body["umbrales"] : [],
+            ]);
+            echo json_encode(["ok" => $ok, "ajustes" => lineas3d_ajustes($local)],
+                JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            break;
+        }
+        echo json_encode(["ok" => true, "ajustes" => lineas3d_ajustes($local)],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
     }
 
