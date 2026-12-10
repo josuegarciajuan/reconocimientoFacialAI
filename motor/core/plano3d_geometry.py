@@ -638,6 +638,143 @@ def encajar_a_geometria(puntos: list[list[float]], planta: dict | None,
     return resultado, info
 
 
+
+# --------------------------------------------------------------------------
+# Calibración manual contra la maqueta 3D (pares imagen <-> mundo)
+# --------------------------------------------------------------------------
+
+def _hull_area(pts: list[tuple[float, float]]) -> float:
+    """Área del cierre convexo (monotone chain). 0 si hay <3 puntos."""
+    ps = sorted(set((round(p[0], 6), round(p[1], 6)) for p in pts))
+    if len(ps) < 3:
+        return 0.0
+
+    def cruce(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    inferior = []
+    for p in ps:
+        while len(inferior) >= 2 and cruce(inferior[-2], inferior[-1], p) <= 0:
+            inferior.pop()
+        inferior.append(p)
+    superior = []
+    for p in reversed(ps):
+        while len(superior) >= 2 and cruce(superior[-2], superior[-1], p) <= 0:
+            superior.pop()
+        superior.append(p)
+    casco = inferior[:-1] + superior[:-1]
+    area = 0.0
+    for i in range(len(casco)):
+        j = (i + 1) % len(casco)
+        area += casco[i][0] * casco[j][1] - casco[j][0] * casco[i][1]
+    return abs(area) / 2.0
+
+
+def _residuos_pares(h9: list[float], puntos: list[dict]) -> list[float]:
+    out = []
+    for p in puntos:
+        img = p.get("img") or [0, 0]
+        wd = p.get("world") or [0, 0]
+        pu, pv = apply_homography(h9, _num(wd[0]), _num(wd[1]))
+        out.append(round(math.hypot(pu - _num(img[0]), pv - _num(img[1])), 2))
+    return out
+
+
+def vista_previa_calibracion(puntos: list[dict], lineas: list[dict] | None = None,
+                             canvas: tuple[float, float] = (CANVAS_W, CANVAS_H)) -> dict:
+    """Homografía provisional con pares imagen<->mundo y control de calidad.
+
+    No guarda nada: la usa el panel para enseñar residuos, advertir de puntos
+    mal repartidos y dibujar las líneas de esa cámara ya reproyectadas.
+    """
+    puntos = [p for p in (puntos or []) if isinstance(p, dict)]
+    validos = []
+    for p in puntos:
+        img = p.get("img") or []
+        wd = p.get("world") or []
+        if len(img) >= 2 and len(wd) >= 2:
+            validos.append(p)
+    if len(validos) < 4:
+        return {"ok": False, "error": "Se necesitan al menos 4 pares de puntos.",
+                "n": len(validos), "residuos": [], "advertencias": [
+                    "Faltan pares: con menos de 4 no se puede calibrar."]}
+
+    res = calibrar_homografia(validos)
+    if res is None:
+        return {"ok": False, "error": "No se pudo resolver la homografía (puntos degenerados).",
+                "n": len(validos), "residuos": [], "advertencias": [
+                    "Los puntos están casi en línea o repetidos."]}
+    h9 = res["h"]
+    residuos = _residuos_pares(h9, validos)
+
+    # Par que más empeora el ajuste (leave-one-out).
+    atipico = None
+    mejor_mejora = 0.0
+    if len(validos) >= 5:
+        base = sum(residuos) / len(residuos)
+        for i in range(len(validos)):
+            resto = validos[:i] + validos[i + 1:]
+            r2 = calibrar_homografia(resto)
+            if r2 is None:
+                continue
+            e2 = sum(_residuos_pares(r2["h"], resto)) / len(resto)
+            if base - e2 > mejor_mejora:
+                mejor_mejora = base - e2
+                atipico = i
+                if mejor_mejora >= base * 0.5:
+                    break
+
+    w, h = canvas
+    pts_img = [(_num((p.get("img") or [0, 0])[0]), _num((p.get("img") or [0, 0])[1]))
+               for p in validos]
+    xs = [p[0] for p in pts_img] or [0.0]
+    ys = [p[1] for p in pts_img] or [0.0]
+    ancho_rel = (max(xs) - min(xs)) / max(1.0, w)
+    alto_rel = (max(ys) - min(ys)) / max(1.0, h)
+    area_rel = _hull_area(pts_img) / max(1.0, w * h)
+
+    advertencias = []
+    if ancho_rel < 0.15 or alto_rel < 0.15:
+        advertencias.append(
+            "Los puntos están agrupados: repártelos por buena parte del encuadre "
+            "o la calibración solo será fiable en esa zona.")
+    if area_rel < 0.04:
+        advertencias.append(
+            "Los puntos ocupan muy poca superficie de la imagen (área "
+            f"{round(area_rel * 100, 1)} %); busca esquinas y jambas en extremos opuestos.")
+    if res["error"] > 20.0:
+        advertencias.append(
+            "Error de reproyección alto (" + str(round(res["error"], 1)) + " px): "
+            "algún par está mal colocado.")
+    if atipico is not None:
+        advertencias.append(
+            "El par " + str(atipico + 1) + " parece desviado; revísalo.")
+
+    salida_lineas = []
+    hi = res["hi"]
+    for l in lineas or []:
+        if not isinstance(l, dict):
+            continue
+        a = imagen_a_suelo(hi, _num(l.get("img_x1")), _num(l.get("img_y1")))
+        b = imagen_a_suelo(hi, _num(l.get("img_x2")), _num(l.get("img_y2")))
+        if a and b:
+            salida_lineas.append({"linea_id": int(l.get("linea_id") or 0),
+                                  "a": [round(a[0], 3), round(a[1], 3)],
+                                  "b": [round(b[0], 3), round(b[1], 3)]})
+    return {
+        "ok": True,
+        "error_px": round(res["error"], 2),
+        "residuos": residuos,
+        "atipico": atipico,
+        "n": len(validos),
+        "advertencias": advertencias,
+        "dispersion": {"ancho": round(ancho_rel, 3), "alto": round(alto_rel, 3),
+                       "area": round(area_rel, 3)},
+        "h": h9,
+        "lineas": salida_lineas,
+    }
+
+
 # --------------------------------------------------------------------------
 # Propuesta de línea
 # --------------------------------------------------------------------------
@@ -847,6 +984,14 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": "se esperaba un objeto JSON"}))
         return 2
     try:
+        if payload.get("accion") == "calibrar_vista_previa":
+            res = vista_previa_calibracion(
+                payload.get("puntos") or [],
+                payload.get("lineas") or [],
+                (CANVAS_W, CANVAS_H),
+            )
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 4
         if payload.get("accion") == "calibrar":
             puntos = payload.get("puntos") or []
             # Si los pares vienen del croquis 2D, se convierten a metros.

@@ -137,6 +137,41 @@ foreach (['UI.autoAplicar', 'UI.autoDescartar', 'UI.autoRevertir', 'UI.autoCambi
 }
 exige(strpos($tabAuto, 'aria-live') !== false, 'el progreso se anuncia a lectores de pantalla');
 
+/* --- Calibración manual contra el 3D --- */
+exige(is_file($root . '/sql/2026-12-11-plano3d-calib-puntos.sql'), 'existe la migración de pares de calibración');
+exige(strpos(leer('sql/2026-12-11-plano3d-calib-puntos.sql'), 'puntos') !== false,
+    'la migración de pares añade la columna puntos');
+foreach (['case "frame"', 'case "calibrar_vista_previa"', 'case "calibrar_sugerir"',
+          'case "calibrar_resolver"'] as $caso) {
+    exige(strpos($ajax, $caso) !== false, "endpoint implementa $caso");
+}
+exige(strpos($geoLib, 'function l3da_frame_para_calibrar') !== false,
+    'la capa php sirve un fotograma para calibrar');
+exige(strpos($geoLib, 'X-Frame-Origen') === false && strpos($ajax, 'X-Frame-Origen') !== false,
+    'el endpoint informa del origen del fotograma');
+exige(strpos($ajax, 'filesize($ruta)') !== false, 'el fotograma se sirve como JPEG');
+exige(is_file($root . '/motor/core/plano3d_puntos.py'), 'existe el ajuste de pose por puntos');
+exige(is_file($root . '/motor/tests/test_plano3d_puntos.py'), 'existe el test del ajuste por puntos');
+exige(is_file($root . '/admin/pages/config/plano3d/snap.js'), 'existe el imán de puntos (snap.js)');
+exige(is_file($root . '/admin/pages/config/plano3d/calibrar.js'), 'existe el calibrador 3D (calibrar.js)');
+exige(is_file($root . '/tests/js/plano3d_snap.test.mjs'), 'existe el test del imán');
+$snapJs = leer('admin/pages/config/plano3d/snap.js');
+exige(strpos($snapJs, 'export function candidatosDePlanta') !== false, 'el imán expone candidatosDePlanta');
+exige(strpos($snapJs, 'export function pinchar') !== false, 'el imán expone pinchar');
+$calJs = leer('admin/pages/config/plano3d/calibrar.js');
+foreach (['calibrar_vista_previa', 'calibrar_sugerir', 'calibrar_resolver', "a=frame"] as $t) {
+    exige(strpos($calJs, $t) !== false, "el calibrador usa $t");
+}
+exige(strpos($calJs, 'aria-live') !== false, 'el calibrador anuncia el paso a lectores de pantalla');
+exige(strpos($calJs, 'descartado') !== false, 'el calibrador permite descartar puntos');
+$viewerJs = leer('admin/pages/config/plano3d/viewer.js');
+foreach (['iniciarMarcado', 'ponerPin', 'quitarPines', 'mostrarFantasma', 'finalizarMarcado'] as $fn) {
+    exige(strpos($viewerJs, $fn) !== false, "el visor expone $fn");
+}
+exige(strpos($tabAuto, 'calibradorDe') !== false, 'la pestaña usa el calibrador 3D');
+exige(strpos($tabAuto, 'plano3dCalib') !== false, 'la pestaña tiene el contenedor del calibrador');
+exige(strpos($tabAuto, 'calibPlanCanvas') === false, 'el canvas del plano 2D ya no se usa para calibrar');
+
 /* --- Migración v2 --- */
 exige(is_file($root . '/sql/2026-12-09-plano3d-lineas-v2.sql'), 'existe la migración v2');
 exige(strpos(leer('sql/2026-12-09-plano3d-lineas-v2.sql'), 'homografia') !== false, 'migración v2 añade homografía');
