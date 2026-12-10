@@ -199,3 +199,33 @@ Tras las primeras pruebas reales se corrigieron fallos de fondo:
 - **Interfaz**: mostrar/ocultar reutiliza la capa (no recalcula); se añaden botones
   «Recalcular» y «Calibrar cámara». Las líneas y etiquetas son **negras** (etiqueta con
   texto blanco), y al ocultar se retiran también las etiquetas DOM (fin de duplicados).
+
+## Corrección de la cámara Laura (2026-12-10)
+
+La maqueta del local 1 tenía la cámara **Laura** (id 18) desfasada respecto al croquis:
+estaba pegada a la pared norte (x 12,55 / z 0,32, `plano_px` [1328,58]) cuando su marcador
+(6) está en la **esquina sureste del recinto de administración (SD)**, justo debajo del de
+Oscar (8). El plano 2D de la BD sí la tenía bien (722,203 sobre el lienzo 750×562).
+
+Posición corregida en `plano3d_1.json`:
+
+| Campo | Antes | Ahora |
+|---|---|---|
+| `x` / `z` | 12,55 / 0,32 | 15,15 / 3,30 |
+| `plano_px` | [1328,58] | [1444,406] |
+| `rumbo` | 165 | 190 (mira al oeste, a la oficina abierta) |
+| `num` | 11 (duplicaba «Puerta») | 6 |
+
+Notas:
+
+- Es un **cambio de dato, no de código**: la librería, el generador y el visor ya estaban
+  bien. Se aplicó con `plano3d_cargar()` + `plano3d_guardar()` como `www-data`, así que la
+  validación y la copia en `historial/` se hicieron por el camino normal.
+- Se borró la fila de `plano3d_camara_calib` de la cámara 18: su pose cacheada era la
+  vieja y `preparar` no la regenera sola (ya tenía `algoritmo_version` actual). Se
+  recreará por defecto la próxima vez que se abra «Ver líneas».
+- `plano_px` se cambia junto con la posición porque el ajuste afín croquis→metros usa los
+  pares `plano_px` ↔ `(x,z)` de **todas** las cámaras.
+- Queda pendiente de revisar, si se acomete, el desajuste equivalente de **Oscar** (21):
+  su marcador está en la pared norte del SD y la maqueta lo pone en z 1,71 con
+  `plano_px` [1440,200].
