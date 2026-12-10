@@ -107,3 +107,27 @@ Si `RF_COMBINED_EVIDENCE=OFF`, el pool cross-cámara queda OFF.
 - Riesgo conocido: la silueta es la señal más frágil (el par distinto p25↔p45
   queda a 0,897, a 0,003 del umbral 0,90). Con más lotes, medir con
   `tools/eval_merge.py` y subir `RF_COMBINED_SIL_MIN` si hace falta margen.
+
+## F. Enriquecimiento de galería al fusionar (2026-12-10, 2ª iteración)
+
+Antes, fusionar dos fichas movía la galería y el ledger de evidencia, pero los
+encodings que solo vivían en la evidencia **no** entraban en `face_enc_v2`: la
+ficha superviviente no ganaba ni un rasgo facial (Josué 33/34 y Kenia 37
+fusionaron con 0 encodings movidos) y el centroide no aprendía poses nuevas.
+
+Ahora `_merge_pair` llama a `_enrich_gallery_from_evidence` **antes** de mover la
+evidencia: cada embedding de la fuente se evalúa con las reglas de admisión del
+stream y, si pasa, se añade a la galería del destino con su pose y procedencia.
+
+- Admisión (paridad con `should_admit`, con lo que guarda la evidencia):
+  lado mínimo (`identity_gallery_min_side`, o `identity_match_min_side` si el pase
+  fue un match seguro), frontalidad (`|yaw|`/`|pitch|` dentro de los límites de
+  match) y deduplicación (`identity_dup_cosine` contra lo guardado y lo aceptado).
+- La nitidez no se reevalúa: la evidencia no guarda el Laplaciano. Diferencia
+  consciente, documentada.
+- Tope `identity_max_encodings`: la galería nunca supera ese tamaño por esta vía.
+- El journal del backup anota `gallery_added`; el log dice
+  `(+N a galería desde evidencia)`.
+
+Herramienta: `tools/enrich_gallery.py` admite la evidencia de fichas ya fusionadas
+antes de este cambio (`--cod`, `--group` o `--all`; dry-run salvo `--apply`).
