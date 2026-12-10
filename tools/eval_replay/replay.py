@@ -198,9 +198,13 @@ def run(rows: list[dict], policy: str, cfgdir: str | None = None,
                 g = birth_gate(observations=[_obs(r)], rep=_obs(r), cfg=cfg,
                                age_s=0.0, path="normal")
                 if not g.allow:
+                    # La puerta retrasa el alta, no la borra: para medir el
+                    # resto de métricas la fila sigue en la galería del replay
+                    # (el snapshot no puede simular la resolución de pendientes).
                     birth_skipped += 1
                     pending_first.setdefault(F, now[0])
                     by_path["birth_pending"] += 1
+                    store.g.setdefault(F, []).append(r)
                     latencies.append(time.perf_counter() - t0)
                     continue
             if ideal_exists:
@@ -258,8 +262,8 @@ class _Obs:
         self.ts = float(r.get("ts") or 0.0)
         self.key = ""
         self.camera_id = ""
-        self.yaw = 0.0
-        self.pitch = 0.0
+        self.yaw = float(r.get("yaw") or 0.0)
+        self.pitch = float(r.get("pitch") or 0.0)
         self.emb_norm = None
         self.sharpness_norm = None
         self.torso = r.get("torso")

@@ -227,13 +227,16 @@ def audit_path(ruta: str, local_id: int | str = 1) -> str:
 
 def audit_birth(ruta: str, local_id: int | str, *, camera_id: str,
                 path: str, decision: str, reason: str, checks: dict,
-                person: str | None = None, flags: dict | None = None) -> None:
+                person: str | None = None, flags: dict | None = None,
+                extra: dict | None = None) -> None:
     """Registra un nacimiento/intento. Best-effort: nunca lanza."""
     try:
         entry = {"ts": time.time(), "camera_id": str(camera_id or ""),
                  "path": path, "decision": decision, "reason": reason,
                  "person": person, "checks": checks,
                  "flags": flags or {}}
+        if extra:
+            entry.update(extra)
         p = audit_path(ruta, local_id)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "a", encoding="utf-8") as fh:

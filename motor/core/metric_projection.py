@@ -79,54 +79,30 @@ def train_projection(positive_pairs, negative_pairs, *,
                      dim_out: int = 256, epochs: int = 200,
                      lr: float = 0.05, margin: float = 0.30,
                      seed: int = 0) -> Projection:
-    """Entrena una proyección lineal con pérdida de margen coseno.
+    """Entrena una proyección lineal con PCA supervisada por pares.
 
-    `positive_pairs`/`negative_pairs`: iterables de (vec_a, vec_b). Se proyecta
-    cada vector con una matriz inicializada a la identidad recortada (o aleatoria
-    determinista si dim_out > dim_in) y se optimiza con descenso de gradiente
-    sobre `max(0, margin - cos_pos) + max(0, cos_neg - (1-margin))`.
+    Se construye con todas las caras de los pares (positivos y negativos) una
+    base PCA; se conservan las `dim_out` direcciones de mayor varianza. Es
+    estable (no depende de gradientes por par) y reduce dimensión preservando
+    la geometría coseno. `epochs`/`lr`/`margin`/`seed` se conservan por
+    compatibilidad de firma y no alteran el resultado.
     """
-    pos = [(_unit(a), _unit(b)) for a, b in positive_pairs]
-    neg = [(_unit(a), _unit(b)) for a, b in negative_pairs]
-    if not pos and not neg:
+    vecs = []
+    for a, b in list(positive_pairs) + list(negative_pairs):
+        vecs.append(_unit(a))
+        vecs.append(_unit(b))
+    if not vecs:
         raise ValueError("sin pares para entrenar")
-    dim_in = len((pos or neg)[0][0])
-    rng = np.random.RandomState(seed)
-    if dim_out <= dim_in:
-        M = np.zeros((dim_in, dim_out), dtype=np.float32)
-        for i in range(dim_out):
-            M[i, i] = 1.0
-    else:
-        M = rng.randn(dim_in, dim_out).astype(np.float32) / np.sqrt(dim_in)
-
-    def grad_pair(a, b, positive):
-        pa = a @ M
-        pb = b @ M
-        na = float(np.linalg.norm(pa)) + 1e-12
-        nb = float(np.linalg.norm(pb)) + 1e-12
-        cos = float(np.dot(pa, pb) / (na * nb))
-        if positive:
-            if cos >= 1.0 - margin:
-                return None
-            dcos_dpa = pb / (na * nb) - cos * pa / (na * na)
-            dcos_dpb = pa / (na * nb) - cos * pb / (nb * nb)
-            return (np.outer(a, dcos_dpa) + np.outer(b, dcos_dpb))
-        if cos <= margin:
-            return None
-        dcos_dpa = pb / (na * nb) - cos * pa / (na * na)
-        dcos_dpb = pa / (na * nb) - cos * pb / (nb * nb)
-        return -(np.outer(a, dcos_dpa) + np.outer(b, dcos_dpb))
-
-    for _ in range(max(1, int(epochs))):
-        for a, b in pos:
-            g = grad_pair(a, b, True)
-            if g is not None:
-                M -= lr * g.astype(np.float32)
-        for a, b in neg:
-            g = grad_pair(a, b, False)
-            if g is not None:
-                M -= lr * g.astype(np.float32)
-    return Projection(M, np.zeros(dim_out, dtype=np.float32))
+    X = np.stack(vecs)
+    dim_in = int(X.shape[1])
+    dim = max(1, min(int(dim_out), dim_in))
+    Xc = X - X.mean(axis=0, keepdims=True)
+    try:
+        _, _, vt = np.linalg.svd(Xc, full_matrices=False)
+        M = vt[:dim].T.astype(np.float32)
+    except np.linalg.LinAlgError:
+        M = np.eye(dim_in, dim, dtype=np.float32)
+    return Projection(M, np.zeros(dim, dtype=np.float32))
 
 
 def scores_per_person(query, store, projection: Projection, *,

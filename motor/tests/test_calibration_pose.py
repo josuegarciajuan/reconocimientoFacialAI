@@ -47,3 +47,27 @@ def test_grupos_aware():
     rows = [{"camera": "1"}, {"camera": "2"}, {"camera": "1"}]
     groups = split_group_aware(rows, "camera")
     assert sorted(len(g) for g in groups) == [1, 2]
+
+
+def test_servicio_carga_modelo_y_devuelve_probabilidad(tmp_path):
+    """`RF_POSE_CALIB=active` + modelo => probabilidad calculada (no None)."""
+    from types import SimpleNamespace
+    from motor.core.config import Config
+    from motor.core.identity_service import AutonomousIdentityService, Observation
+    import numpy as np
+    from motor.core.store import FaceStore
+
+    X, y = _rows()
+    model = PoseCalibrator().fit(X, y, epochs=200, lr=0.3)
+    mp = tmp_path / "pose.json"
+    model.save(str(mp))
+    store = FaceStore(str(tmp_path / "motor/bbdd_reconocimiento/1/face_enc_v2"))
+    cfg = Config()
+    cfg.pose_calib = "active"
+    cfg.pose_calib_model = str(mp)
+    svc = AutonomousIdentityService(store, cfg, clock=lambda: 0.0)
+    obs = Observation(embedding=np.ones(4, dtype=np.float32), sharpness=90.0,
+                      det_score=0.9, face_side=90.0, yaw=10.0, pose="f")
+    res = SimpleNamespace(best_score=0.55, verdict="match")
+    proba = svc._shadow_pose_calib(obs, res, "19")
+    assert proba is not None and 0.0 <= proba <= 1.0
