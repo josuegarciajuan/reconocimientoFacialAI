@@ -1150,11 +1150,11 @@ export function crearVisor(contenedor, maqueta, opciones) {
       });
       pintar();
     },
-    /** Muestra u oculta la capa de trayectos. */
+    /** Muestra u oculta la capa de trayectos (y sus nodos para poder dibujar). */
     mostrarTrayectos(visible) {
       const v = !!visible;
       capaTrayectos.visible = v;
-      capaNodosTra.visible = v && !!tEdit;
+      capaNodosTra.visible = v;
       if (!v) { tEdit = null; tSel = null; quitarPuntosEdit(); }
       pintar();
     },

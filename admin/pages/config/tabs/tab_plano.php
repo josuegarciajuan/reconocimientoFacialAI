@@ -146,6 +146,7 @@ $vista_def = (isset($_GET["vista"]) && $_GET["vista"] === "2d") ? "2d" : ($p3d_e
                 Haz clic en dos nodos (cámaras o líneas) para unirlos con un trayecto. Con «✏️» sobre un
                 trayecto de la lista puedes arrastrar sus puntos intermedios.
             </p>
+            <p id="plano3dTrayEstado" class="text-xs text-gray-500 dark:text-gray-600 mt-1"></p>
             <div id="plano3dTrayLista" class="text-xs text-gray-600 dark:text-gray-500 mt-2 space-y-1"></div>
             <div class="mt-3 border-t pt-2" style="border-color:rgba(148,163,184,.3)">
                 <p class="text-xs text-gray-500 dark:text-gray-600">Migración desde el plano 2D (no destructiva)</p>
@@ -1377,6 +1378,11 @@ function traCobertura() {
   }).catch(() => {});
 }
 
+function traEstado(msg) {
+  const el = document.getElementById('plano3dTrayEstado');
+  if (el) el.textContent = msg || '';
+}
+
 function traPayload(s, puntos) {
   return {
     id: s.id,
@@ -1422,7 +1428,9 @@ function traIniciarEditor(pid) {
 }
 
 UI.toggleTrayectos = async function () {
-  if (!visor) { if (typeof montarVisor === 'function') montarVisor(); if (!visor) return; }
+  if (typeof mostrarVista === 'function') mostrarVista('3d');
+  if (!visor) { if (typeof montarVisor === 'function') montarVisor(); }
+  if (!visor) { traEstado('Este local no tiene maqueta 3D; los trayectos solo se ven en 2D.'); return; }
   Tra.activo = !Tra.activo;
   const btn = document.getElementById('plano3dTrayBarraBtn');
   if (btn) {
@@ -1430,20 +1438,38 @@ UI.toggleTrayectos = async function () {
     btn.setAttribute('aria-pressed', Tra.activo ? 'true' : 'false');
   }
   if (Tra.activo && !Tra.cargado) {
-    try { await traCargar(); } catch (e) { console.error('Trayectos:', e); }
+    try { await traCargar(); } catch (e) { traEstado('No se pudieron cargar los trayectos: ' + e.message); }
   }
   if (visor) visor.mostrarTrayectos(Tra.activo || Tra.editando);
-  if (!Tra.activo) UI.salirEdicionTrayectos();
+  if (Tra.activo) {
+    const n = ((Tra.datos && Tra.datos.senderos) || []).length;
+    const nodos = ((Tra.datos && Tra.datos.nodos) || []).length;
+    traEstado(n
+      ? (n + ' trayecto(s) · ' + nodos + ' nodo(s).')
+      : ('0 trayectos dibujados · ' + nodos + ' nodo(s) visibles. Pulsa «✏️ Dibujar trayecto» y haz clic en dos nodos.'));
+  } else {
+    traEstado('');
+    UI.salirEdicionTrayectos();
+  }
 };
 
 UI.editarTrayectos = function () {
-  if (!visor) { if (typeof montarVisor === 'function') montarVisor(); if (!visor) return; }
+  if (typeof mostrarVista === 'function') mostrarVista('3d');
+  if (!visor) { if (typeof montarVisor === 'function') montarVisor(); }
+  if (!visor) { traEstado('Este local no tiene maqueta 3D; no se pueden dibujar trayectos.'); return; }
   const pid = traPlantaSel() !== null ? traPlantaSel() : (((maqueta && maqueta.plantas) || [])[0] || {}).id;
-  if (pid === undefined) { alert('Este local no tiene maqueta 3D.'); return; }
-  if (!Tra.cargado) {
-    traCargar().then(() => traIniciarEditor(pid)).catch((e) => alert('No se pudieron cargar los trayectos: ' + e.message));
-  } else {
+  if (pid === undefined || pid === null) { alert('Este local no tiene maqueta 3D.'); return; }
+  Tra.activo = true;
+  const iniciar = () => {
     traIniciarEditor(pid);
+    traEstado('Modo dibujo: haz clic en un nodo y luego en otro para crear el trayecto.');
+    const b = document.getElementById('plano3dTrayBarraBtn');
+    if (b) { b.textContent = '🛤️ Ocultar'; b.setAttribute('aria-pressed', 'true'); }
+  };
+  if (!Tra.cargado) {
+    traCargar().then(iniciar).catch((e) => traEstado('No se pudieron cargar los trayectos: ' + e.message));
+  } else {
+    iniciar();
   }
 };
 
