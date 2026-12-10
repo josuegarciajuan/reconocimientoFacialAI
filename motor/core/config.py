@@ -522,6 +522,31 @@ class Config:
     consolidate_runnerup: bool = False        # RF_CONSOLIDATE_RUNNERUP
     dup_runnerup_min_obs: int = 3             # RF_DUP_RUNNERUP_MIN_OBS
     dup_runnerup_min_cos: float = 0.17        # RF_DUP_RUNNERUP_MIN_COS
+    # Fusión por EVIDENCIA COMBINADA (Tarea 3, 2026-12-10): duplicados que el
+    # embedding facial NO separa (pares reales 0,14-0,27) pero que comparten
+    # otras señales. Regla conservadora: un par solo se fusiona si NO co-ocurre
+    # (`continuity.blocking_pairs`/`hard_blocking_pairs`) y suma >= 2 señales
+    # INDEPENDIENTES. Señales (cada una se cuenta como máximo una vez):
+    #   - coseno de centroide de cara en banda DÉBIL (no el umbral de match);
+    #   - silueta >= `combined_sil_min` (cruda: entre personas distintas llega a
+    #     0,97; por eso 0,90 y solo como corroboración, nunca sola);
+    #   - histograma de torso >= `combined_torso_min` con confianza fresca;
+    #   - "tercero persistente" del ledger, SOLO si `consolidate_runnerup` está
+    #     activo (medido: p25↔p45, personas DISTINTAS, es runner-up persistente;
+    #     por eso no cuenta por defecto).
+    # El torso es una señal DÉBIL (intra mediana 0,728 vs inter 0,566): nunca
+    # decide solo; 0,72 sobre el histograma y 2 señales mantienen pureza 0 en el
+    # eval offline (tools/eval_merge.py). Además la cara en banda débil es ANCLA
+    # obligatoria por defecto (`combined_require_face`): se midió que silueta +
+    # torso solos fusionan personas distintas (p4↔p45: sil 0,96, torso 0,78).
+    combined_evidence: bool = True            # RF_COMBINED_EVIDENCE
+    combined_require_face: bool = True        # RF_COMBINED_REQUIRE_FACE
+    combined_face_band_min: float = 0.18      # RF_COMBINED_FACE_BAND_MIN
+    combined_sil_min: float = 0.90            # RF_COMBINED_SIL_MIN
+    combined_torso_min: float = 0.72          # RF_COMBINED_TORSO_MIN
+    combined_min_signals: int = 2             # RF_COMBINED_MIN_SIGNALS
+    # Frescura mínima de la observación de torso para contar como señal.
+    combined_torso_fresh_min: float = 0.50    # RF_COMBINED_TORSO_FRESH_MIN
     # Una provisional con < `pending_min_poses` poses no se confirma como nueva
     # hasta este plazo (30 min). Antes, 4 intentos a 60 s la daban por definitiva
     # con poses=1 y el corte de pista ya no se podía fusionar (spec 36).
@@ -1109,6 +1134,21 @@ class Config:
             ruta, "RF_DUP_RUNNERUP_MIN_OBS", cfg.dup_runnerup_min_obs)
         cfg.dup_runnerup_min_cos = get_float(
             ruta, "RF_DUP_RUNNERUP_MIN_COS", cfg.dup_runnerup_min_cos)
+        # Fusión por evidencia combinada (Tarea 3): 2+ señales, sin coocurrencia.
+        cfg.combined_evidence = get_bool(
+            ruta, "RF_COMBINED_EVIDENCE", cfg.combined_evidence)
+        cfg.combined_require_face = get_bool(
+            ruta, "RF_COMBINED_REQUIRE_FACE", cfg.combined_require_face)
+        cfg.combined_face_band_min = get_float(
+            ruta, "RF_COMBINED_FACE_BAND_MIN", cfg.combined_face_band_min)
+        cfg.combined_sil_min = get_float(
+            ruta, "RF_COMBINED_SIL_MIN", cfg.combined_sil_min)
+        cfg.combined_torso_min = get_float(
+            ruta, "RF_COMBINED_TORSO_MIN", cfg.combined_torso_min)
+        cfg.combined_min_signals = get_int(
+            ruta, "RF_COMBINED_MIN_SIGNALS", cfg.combined_min_signals)
+        cfg.combined_torso_fresh_min = get_float(
+            ruta, "RF_COMBINED_TORSO_FRESH_MIN", cfg.combined_torso_fresh_min)
         cfg.pending_tentative_s = get_float(
             ruta, "RF_PENDING_TENTATIVE_S", cfg.pending_tentative_s)
         cfg.pending_confirm_min_obs = get_int(
