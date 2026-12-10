@@ -229,3 +229,39 @@ Notas:
 - Queda pendiente de revisar, si se acomete, el desajuste equivalente de **Oscar** (21):
   su marcador está en la pared norte del SD y la maqueta lo pone en z 1,71 con
   `plano_px` [1440,200].
+
+## v3 — lentes, aspecto real y encaje al local (2026-12-10)
+
+Las líneas seguían saliendo «desordenadas» en el plano por tres motivos
+concretos, no por la posición de las cámaras:
+
+1. **El lienzo del trazador es 4:3 (750×562) pero las cámaras no.** El FOV
+   vertical se derivaba con `562/750` fijo, así que el rayo caía antes o
+   después de lo que toca. Ahora `preparar` calcula el FOV vertical con el
+   aspecto **real** de un fotograma (`getimagesize` del snapshot; si no hay
+   imagen, se mantiene 4:3). El módulo Python acepta además `cam.aspecto`.
+2. **Solo existía lente rectilínea.** Nuevo `motor/core/plano3d_lente.py` con
+   `rectilinea`, `gran_angular` (k1, k2), `ojo_de_pez` y `equisolida`. La
+   cámara de la maqueta puede fijar `lente`, `k1` y `k2`; por defecto
+   rectilínea, que reproduce exactamente el cálculo anterior. La conversión
+   píxel→rayo está invertida (`angulos_a_pixel`) y testeada en ida y vuelta.
+3. **Cada extremo caía donde caía.** Nueva **capa C**: `encajar_a_geometria()`
+   ajusta la línea a la geometría del local:
+   - si atraviesa un vano de puerta, la línea se ancla al vano completo;
+   - si sus extremos caen en el mismo muro, se alinea sobre el muro;
+   - si caen en muros distintos casi paralelos, se gira a la dirección media;
+   - si solo cae un extremo, solo ese se mueve;
+   - se simplifica la polilínea (Douglas–Peucker) y se guarda el original en
+     `puntos_originales` con el motivo en `snap`/`motivo`.
+   Se puede desactivar o ajustar por petición: `?snap=0`,
+   `?snap_tol=0.5`, `?snap_angulo=10`. Nunca toca líneas `manual`.
+
+`ALGORITMO_VERSION` pasa a **3**, así que «Ver líneas» recalcula lo antiguo
+(salvo `manual`) y refresca el FOV vertical de cada cámara.
+
+Tests: `motor/tests/test_plano3d_lente.py` (nuevo), casos de encaje en
+`motor/tests/test_plano3d_geometry.py`, y guardas estáticas en
+`tests/plano3d_lineas_contrato_test.php`.
+
+Lo siguiente (fase A del plan) es la autoubicación de cámaras por render y
+comparación contra el directo.

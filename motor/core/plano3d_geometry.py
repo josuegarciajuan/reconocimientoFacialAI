@@ -30,9 +30,14 @@ import math
 import sys
 from typing import Any
 
+try:  # paquete (tests: motor.core.plano3d_geometry)
+    from . import plano3d_lente as lente
+except ImportError:  # ejecución directa como CLI (sys.path[0] = motor/core)
+    import plano3d_lente as lente  # type: ignore
+
 CANVAS_W = 750.0
 CANVAS_H = 562.0
-ALGORITMO_VERSION = 2
+ALGORITMO_VERSION = 3
 
 
 def _num(v: Any, default: float = 0.0) -> float:
@@ -178,7 +183,17 @@ def estimate_pitch(cam: dict, cota: float) -> float:
 
 
 def fov_vertical(fov_h: float, canvas: tuple[float, float] = (CANVAS_W, CANVAS_H)) -> float:
-    return math.degrees(2.0 * math.atan(math.tan(math.radians(fov_h) / 2.0) * canvas[1] / canvas[0]))
+    """FOV vertical para un lienzo/aspecto dados (compatibilidad con la v2)."""
+    return lente.fov_vertical(fov_h, lente.aspecto_de(canvas))
+
+
+def aspecto_de_camara(cam: dict | None, canvas: tuple[float, float]) -> float:
+    """Aspecto del fotograma real de la cámara (o del lienzo si no se conoce)."""
+    cam = cam or {}
+    asp = _num(cam.get("aspecto"), 0.0)
+    if asp > 0.05:
+        return asp
+    return lente.aspecto_de(canvas)
 
 
 def _cam_dir(yaw_deg: float, az: float, el: float) -> tuple[float, float, float]:
@@ -205,6 +220,11 @@ def pixel_to_floor(
     """Proyecta un píxel del lienzo al punto del suelo que ve la cámara.
 
     Devuelve (x, z, confianza). El origen del rayo está a `cota + alto`.
+
+    El píxel se normaliza por el lienzo del trazador y se convierte a ángulos
+    con el modelo de lente de la cámara (`plano3d_lente`). Si `fov_v` viene
+    informado se usa como escala vertical explícita (comportamiento histórico);
+    si no, se deriva del FOV horizontal y del aspecto real del fotograma.
     """
     W, H = canvas
     ox = _num(cam.get("x"))
@@ -213,13 +233,16 @@ def pixel_to_floor(
     yaw = _num(cam.get("rumbo"))
     alcance = max(1.0, _num(cam.get("alcance"), 8.0))
 
-    u = (_num(px_x) / max(1.0, W)) - 0.5
-    v = (_num(px_y) / max(1.0, H)) - 0.5
+    u = _num(px_x) / max(1.0, W)
+    v = _num(px_y) / max(1.0, H)
 
-    half_h = math.radians(max(10.0, min(170.0, fov_h))) / 2.0
-    half_v = math.radians(max(10.0, min(170.0, fov_v))) / 2.0
-    az = math.atan(u * 2.0 * math.tan(half_h))
-    el = -math.radians(pitch_deg) - math.atan(v * 2.0 * math.tan(half_v))
+    aspecto = _aspecto_para_rayo(cam, fov_h, fov_v, canvas)
+    tipo = lente.normaliza_lente(cam.get("lente"))
+    k1 = _num(cam.get("k1"))
+    k2 = _num(cam.get("k2"))
+
+    az, el_rel = lente.pixel_a_angulos(u, v, fov_h, aspecto, tipo, k1, k2)
+    el = -math.radians(pitch_deg) + el_rel
 
     dx, dy, dz = _cam_dir(yaw, az, el)
 
@@ -232,6 +255,17 @@ def pixel_to_floor(
     if horiz < 1e-6:
         return (ox, oz, 0.15)
     return (ox + (dx / horiz) * alcance, oz + (dz / horiz) * alcance, 0.25)
+
+
+def _aspecto_para_rayo(cam: dict, fov_h: float, fov_v: float,
+                       canvas: tuple[float, float]) -> float:
+    """Aspecto coherente con `fov_h`/`fov_v` (o con el fotograma real)."""
+    if fov_v and _num(fov_v) > 5.0:
+        th = math.tan(math.radians(max(10.0, min(170.0, _num(fov_h, 68.0)))) / 2.0)
+        tv = math.tan(math.radians(max(10.0, min(170.0, _num(fov_v)))) / 2.0)
+        if tv > 1e-6:
+            return th / tv
+    return aspecto_de_camara(cam, canvas)
 
 
 # --------------------------------------------------------------------------
@@ -343,6 +377,268 @@ def recortar_a_planta(puntos: list[list[float]], contorno: list[list[float]],
 
 
 # --------------------------------------------------------------------------
+# Encaje a la geometría del local (muros, puertas, contorno)
+# --------------------------------------------------------------------------
+
+SNAP_TOL_DEFECTO = 0.35     # metros
+SNAP_ANGULO_DEFECTO = 8.0   # grados
+SNAP_LARGO_MIN = 0.20       # metros
+DP_EPS = 0.05
+
+
+def segmentos_de_planta(planta: dict | None) -> list[dict]:
+    """Segmentos «encajables» de una planta: muros, vanos de puerta y contorno."""
+    planta = planta or {}
+    segs: list[dict] = []
+    for m in planta.get("muros") or []:
+        segs.append({
+            "ax": _num(m.get("x1")), "az": _num(m.get("z1")),
+            "bx": _num(m.get("x2")), "bz": _num(m.get("z2")),
+            "tipo": "muro", "peso": 1.0,
+        })
+    for p in planta.get("puertas") or []:
+        x, z = _num(p.get("x")), _num(p.get("z"))
+        ancho = max(0.4, _num(p.get("ancho"), 0.9))
+        if str(p.get("eje") or "x").lower() == "z":
+            a, b = (x, z - ancho / 2.0), (x, z + ancho / 2.0)
+        else:
+            a, b = (x - ancho / 2.0, z), (x + ancho / 2.0, z)
+        segs.append({"ax": a[0], "az": a[1], "bx": b[0], "bz": b[1],
+                     "tipo": "puerta", "peso": 1.2})
+    contorno = planta.get("contorno") or []
+    for i in range(len(contorno)):
+        j = (i + 1) % len(contorno)
+        if i == 0 and j == 0:
+            continue
+        segs.append({
+            "ax": _num(contorno[i][0]), "az": _num(contorno[i][1]),
+            "bx": _num(contorno[j][0]), "bz": _num(contorno[j][1]),
+            "tipo": "contorno", "peso": 0.9,
+        })
+    # Descarta segmentos nulos.
+    out = []
+    for s in segs:
+        if math.hypot(s["bx"] - s["ax"], s["bz"] - s["az"]) > 1e-6:
+            out.append(s)
+    return out
+
+
+def _proyectar_en_segmento(px: float, pz: float, s: dict) -> dict | None:
+    """Punto del segmento más cercano a (px,pz) y su distancia."""
+    vx, vz = s["bx"] - s["ax"], s["bz"] - s["az"]
+    largo2 = vx * vx + vz * vz
+    if largo2 <= 1e-12:
+        return None
+    t = ((px - s["ax"]) * vx + (pz - s["az"]) * vz) / largo2
+    tc = max(0.0, min(1.0, t))
+    qx, qz = s["ax"] + vx * tc, s["az"] + vz * tc
+    return {"x": qx, "z": qz, "d": math.hypot(px - qx, pz - qz),
+            "t": tc, "seg": s}
+
+
+def _cruce_de_vano(a: list[float], b: list[float], s: dict,
+                   tol: float) -> tuple[list[float], list[float]] | None:
+    """¿La línea A→B atraviesa el vano `s`? Devuelve los extremos del vano."""
+    vx, vz = s["bx"] - s["ax"], s["bz"] - s["az"]
+    largo = math.hypot(vx, vz)
+    if largo < 1e-6:
+        return None
+    ux, uz = vx / largo, vz / largo
+
+    def t_y_dist(p: list[float]) -> tuple[float, float]:
+        dx, dz = p[0] - s["ax"], p[1] - s["az"]
+        t = (dx * ux + dz * uz) / largo
+        perp = abs(dx * uz - dz * ux)
+        return t, perp
+
+    ta, da = t_y_dist(a)
+    tb, db = t_y_dist(b)
+    if max(da, db) > max(tol * 1.2, 0.20):
+        return None
+    tmin, tmax = min(ta, tb), max(ta, tb)
+    # Cubre la mayor parte del vano (permite que la línea sobresalga un poco).
+    if tmin > 0.10 or tmax < 0.90:
+        return None
+    extremo_a = [s["ax"], s["az"]]
+    extremo_b = [s["bx"], s["bz"]]
+    return (extremo_a, extremo_b) if ta <= tb else (extremo_b, extremo_a)
+
+
+def _encajar_punto(px: float, pz: float, segs: list[dict], tol: float) -> dict | None:
+    """Segmento más cercano dentro de `tol`.
+
+    Prioriza el vano de puerta: si una puerta está casi tan cerca como el
+    muro (margen `PREF_PUERTA`), se elige la puerta. Así una línea dibujada en
+    una puerta se ancla al vano y no a la pared entera.
+    """
+    PREF_PUERTA = 0.15
+    mejor = None
+    for s in segs:
+        r = _proyectar_en_segmento(px, pz, s)
+        if r is None or r["d"] > tol:
+            continue
+        if mejor is None or r["d"] < mejor["d"]:
+            mejor = r
+    if mejor is not None and mejor["seg"]["tipo"] != "puerta":
+        for s in segs:
+            if s["tipo"] != "puerta":
+                continue
+            r = _proyectar_en_segmento(px, pz, s)
+            if r is not None and r["d"] <= mejor["d"] + PREF_PUERTA:
+                mejor = r
+                break
+    if mejor is not None:
+        mejor["score"] = mejor["d"] / max(0.2, _num(mejor["seg"].get("peso"), 1.0))
+    return mejor
+
+
+def _simplificar(puntos: list[list[float]], eps: float = DP_EPS) -> list[list[float]]:
+    """Douglas–Peucker iterativo para dejar una polilínea limpia."""
+    if len(puntos) <= 2:
+        return puntos
+    keep = [False] * len(puntos)
+    keep[0] = keep[-1] = True
+    pila = [(0, len(puntos) - 1)]
+    while pila:
+        i, j = pila.pop()
+        ax, az = puntos[i]
+        bx, bz = puntos[j]
+        vx, vz = bx - ax, bz - az
+        n2 = vx * vx + vz * vz
+        dmax, idx = -1.0, -1
+        for k in range(i + 1, j):
+            px, pz = puntos[k]
+            if n2 <= 1e-12:
+                d = math.hypot(px - ax, pz - az)
+            else:
+                t = max(0.0, min(1.0, ((px - ax) * vx + (pz - az) * vz) / n2))
+                d = math.hypot(px - (ax + vx * t), pz - (az + vz * t))
+            if d > dmax:
+                dmax, idx = d, k
+        if dmax > eps and idx > 0:
+            keep[idx] = True
+            pila.append((i, idx))
+            pila.append((idx, j))
+    return [p for p, k in zip(puntos, keep) if k]
+
+
+def encajar_a_geometria(puntos: list[list[float]], planta: dict | None,
+                        tol: float = SNAP_TOL_DEFECTO,
+                        ang_max: float = SNAP_ANGULO_DEFECTO) -> tuple[list[list[float]], dict]:
+    """Ajusta los extremos de la línea a muros/vanos del local.
+
+    Reglas (de más a menos específica):
+
+    1. Si los DOS extremos caen en el MISMO segmento, la línea se acorta/estira
+       sobre ese segmento: queda exactamente en el muro o sobre el vano.
+    2. Si caen en dos segmentos distintos, cada extremo se proyecta al suyo.
+    3. Si solo cae uno, solo ese se mueve.
+
+    Devuelve (puntos_encajados, info).
+    """
+    info = {"aplicado": False, "motivo": "sin encaje", "tol": round(tol, 3)}
+    if not puntos or len(puntos) < 2:
+        return puntos, info
+    segs = segmentos_de_planta(planta)
+    if not segs:
+        info["motivo"] = "la planta no tiene muros ni puertas"
+        return puntos, info
+
+    a = [_num(puntos[0][0]), _num(puntos[0][1])]
+    b = [_num(puntos[-1][0]), _num(puntos[-1][1])]
+    medio = [[_num(p[0]), _num(p[1])] for p in puntos[1:-1]]
+
+    # Regla 0: si la línea atraviesa un vano de puerta (sus dos extremos están
+    # cerca de la recta del vano y su proyección cubre el ancho), se ancla al
+    # vano completo. Es el encaje más fiable y el que más «orden» aporta.
+    for s in segs:
+        if s["tipo"] != "puerta":
+            continue
+        span = _cruce_de_vano(a, b, s, tol)
+        if span is not None:
+            resultado = [[round(span[0][0], 3), round(span[0][1], 3)]]
+            resultado += [[round(p[0], 3), round(p[1], 3)] for p in medio]
+            resultado.append([round(span[1][0], 3), round(span[1][1], 3)])
+            info.update({"aplicado": True, "motivo": "cubre el vano de la puerta",
+                         "segmentos": len(segs), "tipo": "puerta"})
+            return _simplificar(resultado), info
+
+    ea = _encajar_punto(a[0], a[1], segs, tol)
+    eb = _encajar_punto(b[0], b[1], segs, tol)
+
+    nuevo_a, nuevo_b = list(a), list(b)
+    tipos: list[str] = []
+
+    if ea and eb and ea["seg"] is eb["seg"]:
+        seg = ea["seg"]
+        largo = math.hypot(seg["bx"] - seg["ax"], seg["bz"] - seg["az"])
+        t1, t2 = ea["t"], eb["t"]
+        if abs(t1 - t2) * largo < SNAP_LARGO_MIN:
+            # Los dos extremos caen casi en el mismo punto del segmento.
+            info["motivo"] = "encaje degenerado; se conserva la línea"
+            return puntos, info
+        p1 = [seg["ax"] + (seg["bx"] - seg["ax"]) * t1,
+              seg["az"] + (seg["bz"] - seg["az"]) * t1]
+        p2 = [seg["ax"] + (seg["bx"] - seg["ax"]) * t2,
+              seg["az"] + (seg["bz"] - seg["az"]) * t2]
+        if seg["tipo"] == "puerta" and min(t1, t2) <= 0.02 and max(t1, t2) >= 0.98:
+            # La línea cubre el vano de puerta completo: encaje perfecto.
+            nuevo_a, nuevo_b = [seg["ax"], seg["az"]], [seg["bx"], seg["bz"]]
+            info["motivo"] = "cubre el vano de la puerta"
+        else:
+            nuevo_a, nuevo_b = p1, p2
+            info["motivo"] = ("alineada sobre la puerta" if seg["tipo"] == "puerta"
+                              else "alineada sobre el muro")
+        tipos.append(seg["tipo"])
+    else:
+        if ea:
+            nuevo_a = [ea["x"], ea["z"]]
+            tipos.append(ea["seg"]["tipo"])
+        if eb:
+            nuevo_b = [eb["x"], eb["z"]]
+            tipos.append(eb["seg"]["tipo"])
+        if ea and eb:
+            info["motivo"] = "extremos encajados en muros"
+        elif ea or eb:
+            info["motivo"] = "un extremo encajado"
+
+    if not tipos:
+        return puntos, info
+
+    # Alineación angular: si los segmentos de apoyo son casi paralelos entre sí
+    # y a la línea, se gira esta hasta la dirección media (evita el «casi sí»).
+    if ea and eb and ea["seg"] is not eb["seg"]:
+        d1 = math.atan2(ea["seg"]["bz"] - ea["seg"]["az"], ea["seg"]["bx"] - ea["seg"]["ax"])
+        d2 = math.atan2(eb["seg"]["bz"] - eb["seg"]["az"], eb["seg"]["bx"] - eb["seg"]["ax"])
+        diff = abs(((d1 - d2 + math.pi / 2) % math.pi) - math.pi / 2)
+        ang = math.atan2(nuevo_b[1] - nuevo_a[1], nuevo_b[0] - nuevo_a[0])
+        desvio = ((ang - (d1 + d2) / 2.0 + math.pi / 2) % math.pi) - math.pi / 2
+        if math.degrees(diff) <= ang_max and abs(math.degrees(desvio)) <= ang_max:
+            ref = (d1 + d2) / 2.0
+            largo = math.hypot(nuevo_b[0] - nuevo_a[0], nuevo_b[1] - nuevo_a[1])
+            cx = (nuevo_a[0] + nuevo_b[0]) / 2.0
+            cz = (nuevo_a[1] + nuevo_b[1]) / 2.0
+            ux, uz = math.cos(ref), math.sin(ref)
+            signo = 1.0 if math.cos(ang - ref) >= 0 else -1.0
+            nuevo_a = [cx - signo * ux * largo / 2.0, cz - signo * uz * largo / 2.0]
+            nuevo_b = [cx + signo * ux * largo / 2.0, cz + signo * uz * largo / 2.0]
+            info["motivo"] += " y alineada"
+
+    if math.hypot(nuevo_b[0] - nuevo_a[0], nuevo_b[1] - nuevo_a[1]) < SNAP_LARGO_MIN:
+        info["motivo"] = "encaje degenerado; se conserva la línea"
+        return puntos, info
+
+    resultado = [[round(nuevo_a[0], 3), round(nuevo_a[1], 3)]]
+    for p in medio:
+        resultado.append([round(p[0], 3), round(p[1], 3)])
+    resultado.append([round(nuevo_b[0], 3), round(nuevo_b[1], 3)])
+    resultado = _simplificar(resultado)
+    info["aplicado"] = True
+    info["segmentos"] = len(segs)
+    return resultado, info
+
+
+# --------------------------------------------------------------------------
 # Propuesta de línea
 # --------------------------------------------------------------------------
 
@@ -372,8 +668,11 @@ def _resultado(linea_id: int, puntos: list[list[float]], cota: float, conf: floa
     }
 
 
-def _finalizar(lid: int, raw: list[list[float]], contorno, huecos, cota: float,
-               conf: float, estado: str, origen: str, planta_id: int, motivo: str) -> dict:
+def _finalizar(lid: int, raw: list[list[float]], planta: dict, cota: float,
+               conf: float, estado: str, origen: str, planta_id: int, motivo: str,
+               alto: float = 2.0, snap: dict | None = None) -> dict:
+    contorno = (planta or {}).get("contorno") or []
+    huecos = (planta or {}).get("huecos") or []
     rec = recortar_a_planta(raw, contorno, huecos)
     if len(rec) < 2:
         # Fuera del contorno: se conserva la propuesta pero marcada para revisar.
@@ -381,16 +680,41 @@ def _finalizar(lid: int, raw: list[list[float]], contorno, huecos, cota: float,
         conf = max(0.15, conf * 0.5)
         estado = "pendiente"
         motivo += " (fuera del contorno; revisar)"
-    return _resultado(lid, rec, cota, conf, estado, origen, planta_id, motivo)
+
+    # Capa C: encaje a muros y vanos de puerta.
+    snap = snap or {}
+    info_snap: dict = {"aplicado": False, "motivo": "encaje desactivado"}
+    originales = None
+    if snap.get("activo", True):
+        encajados, info_snap = encajar_a_geometria(
+            rec, planta,
+            _num(snap.get("tol"), SNAP_TOL_DEFECTO),
+            _num(snap.get("angulo"), SNAP_ANGULO_DEFECTO),
+        )
+        if info_snap.get("aplicado"):
+            originales = [list(p) for p in rec]
+            rec = encajados
+            motivo += " · " + str(info_snap.get("motivo") or "encajada")
+
+    res = _resultado(lid, rec, cota, conf, estado, origen, planta_id, motivo, alto)
+    if "omitida" in res:
+        return res
+    res["snap"] = info_snap
+    if originales:
+        res["puntos_originales"] = originales
+    return res
 
 
 def proponer_linea(linea: dict, cam: dict | None, calib: dict | None, cota: float,
                    plan_affine: dict | None, planta: dict, plano2d: dict | None,
-                   canvas: tuple[float, float] = (CANVAS_W, CANVAS_H)) -> dict:
+                   canvas: tuple[float, float] = (CANVAS_W, CANVAS_H),
+                   snap: dict | None = None) -> dict:
     lid = int(linea.get("linea_id") or 0)
     planta_id = int((cam or {}).get("planta_id") or planta.get("id") or 0)
-    contorno = planta.get("contorno") or []
-    huecos = planta.get("huecos") or []
+
+    def cerrar(puntos, conf, estado, origen, motivo):
+        return _finalizar(lid, puntos, planta, cota, conf, estado, origen,
+                          planta_id, motivo, snap=snap)
 
     # 1) Homografía de cámara (si está calibrada): imagen -> suelo, lo más fiable.
     calib = calib or {}
@@ -409,8 +733,8 @@ def proponer_linea(linea: dict, cam: dict | None, calib: dict | None, cota: floa
         a = imagen_a_suelo(hi, _num(linea.get("img_x1")), _num(linea.get("img_y1")))
         b = imagen_a_suelo(hi, _num(linea.get("img_x2")), _num(linea.get("img_y2")))
         if a and b:
-            return _finalizar(lid, [list(a), list(b)], contorno, huecos, cota,
-                              0.9, "verificada", "calibrada", planta_id, "homografía de cámara")
+            return cerrar([list(a), list(b)], 0.9, "verificada", "calibrada",
+                          "homografía de cámara")
 
     # 2) Ancla del plano 2D (escala lienzo->croquis + afinidad).
     tiene_plano = all(linea.get(k) is not None for k in
@@ -421,28 +745,41 @@ def proponer_linea(linea: dict, cam: dict | None, calib: dict | None, cota: floa
         sx, sy = canvas_to_plan_scale(plano2d)
         ax, az = apply_plan_affine(af, _num(linea.get("plano_x1")) * sx, _num(linea.get("plano_y1")) * sy)
         bx, bz = apply_plan_affine(af, _num(linea.get("plano_x2")) * sx, _num(linea.get("plano_y2")) * sy)
-        return _finalizar(lid, [[ax, az], [bx, bz]], contorno, huecos, cota,
-                          0.8, "sin_verificar", "plano2d", planta_id,
-                          "anclada al plano 2D (escala corregida)")
+        return cerrar([[ax, az], [bx, bz]], 0.8, "sin_verificar", "plano2d",
+                      "anclada al plano 2D (escala corregida)")
 
     # 3) Proyección por cámara.
     if not cam:
         return {"linea_id": lid, "omitida": True, "motivo": "cámara sin posición en la maqueta"}
 
+    # Modelo de lente y pose: la calibración manda sobre la maqueta.
+    cam_eff = dict(cam)
+    for k in ("lente", "k1", "k2", "aspecto"):
+        v = calib.get(k)
+        if v not in (None, ""):
+            cam_eff[k] = v
+
     fov_h = _num(calib.get("fov_h"), _num(cam.get("fov"), 68.0))
     fov_v = _num(calib.get("fov_v"), 0.0)
     if fov_v <= 5.0:
-        fov_v = fov_vertical(fov_h, canvas)
-    pitch = _num(calib.get("pitch"), estimate_pitch(cam, cota))
+        fov_v = lente.fov_vertical(fov_h, aspecto_de_camara(cam_eff, canvas))
+    pitch = _num(calib.get("pitch"), estimate_pitch(cam_eff, cota))
+    if calib.get("rumbo") not in (None, ""):
+        cam_eff["rumbo"] = _num(calib.get("rumbo"))
+    for k in ("cam_x", "cam_z", "cam_alto"):
+        if calib.get(k) not in (None, "") and calib.get("pose_auto"):
+            cam_eff[{"cam_x": "x", "cam_z": "z", "cam_alto": "alto"}[k]] = _num(calib.get(k))
 
-    a = pixel_to_floor(cam, _num(linea.get("img_x1")), _num(linea.get("img_y1")),
+    a = pixel_to_floor(cam_eff, _num(linea.get("img_x1")), _num(linea.get("img_y1")),
                        pitch, fov_h, fov_v, cota, canvas)
-    b = pixel_to_floor(cam, _num(linea.get("img_x2")), _num(linea.get("img_y2")),
+    b = pixel_to_floor(cam_eff, _num(linea.get("img_x2")), _num(linea.get("img_y2")),
                        pitch, fov_h, fov_v, cota, canvas)
     conf = max(0.15, min(a[2], b[2]))
     estado = "pendiente" if conf < 0.6 else "sin_verificar"
-    return _finalizar(lid, [[a[0], a[1]], [b[0], b[1]]], contorno, huecos, cota,
-                      conf, estado, "auto", planta_id, "proyección geométrica por cámara")
+    motivo = "proyección geométrica por cámara"
+    if lente.normaliza_lente(cam_eff.get("lente")) != "rectilinea":
+        motivo += f" (lente {lente.normaliza_lente(cam_eff.get('lente'))})"
+    return cerrar([[a[0], a[1]], [b[0], b[1]]], conf, estado, "auto", motivo)
 
 
 def _camara_de(linea: dict, camaras: dict) -> dict | None:
@@ -459,6 +796,7 @@ def procesar(payload: dict) -> dict:
     lineas = payload.get("lineas") or []
     plantas = maqueta.get("plantas") or []
     plano2d = maqueta.get("plano2d") or {}
+    snap = payload.get("snap") if isinstance(payload.get("snap"), dict) else {}
 
     pairs = []
     for cid, cam in camaras.items():
@@ -477,7 +815,8 @@ def procesar(payload: dict) -> dict:
         cal = calib.get(cid) or calib.get(int(cid) if cid.isdigit() else cid) or {}
         planta = _planta_de(cam, plantas)
         cota = _num(planta.get("cota"), 0.0)
-        out.append(proponer_linea(linea, cam, cal, cota, plan_affine, planta, plano2d))
+        out.append(proponer_linea(linea, cam, cal, cota, plan_affine, planta, plano2d,
+                                  snap=snap))
     return {"lineas": out, "plan_affine": plan_affine, "algoritmo_version": ALGORITMO_VERSION}
 
 

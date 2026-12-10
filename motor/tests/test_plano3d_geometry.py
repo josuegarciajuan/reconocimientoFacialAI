@@ -143,3 +143,113 @@ def test_procesar_estructura():
     res = geo.procesar(payload)
     assert "lineas" in res and len(res["lineas"]) == 1
     assert res["algoritmo_version"] == geo.ALGORITMO_VERSION
+
+
+# --------------------------------------------------------------------------
+# v3 — lente, aspecto real y capa de encaje (muros / puertas)
+# --------------------------------------------------------------------------
+
+def _planta_con_muro_y_puerta():
+    return {
+        "id": 1, "cota": 0,
+        "contorno": [[0, 0], [20, 0], [20, 12], [0, 12]],
+        "muros": [{"x1": 0, "z1": 6, "x2": 20, "z2": 6, "alto": 2.7, "grosor": 0.14}],
+        "puertas": [{"x": 10, "z": 6, "ancho": 1.0, "eje": "x"}],
+    }
+
+
+def test_pixel_to_floor_borde_inferior_mas_cerca():
+    cam = {"x": 10.0, "z": 0.0, "alto": 2.5, "rumbo": 90.0, "alcance": 8}
+    abajo = geo.pixel_to_floor(cam, geo.CANVAS_W / 2, geo.CANVAS_H, 20, 70, 0, 0.0)
+    medio = geo.pixel_to_floor(cam, geo.CANVAS_W / 2, geo.CANVAS_H / 2, 20, 70, 0, 0.0)
+    # El borde inferior de la imagen cae más cerca de la cámara que el centro.
+    assert abs(abajo[1]) < abs(medio[1])
+    # Y el centro mira en la dirección del rumbo (+z).
+    assert medio[1] > abajo[1] > 0
+
+
+def test_pixel_to_floor_aspecto_real_cambia_el_vertical():
+    cam = {"x": 10.0, "z": 0.0, "alto": 2.5, "rumbo": 90.0, "alcance": 8}
+    # Píxel por debajo del centro: el rayo sí corta el suelo.
+    cuatro_tres = geo.pixel_to_floor(cam, 100, 520, 20, 70, 0, 0.0)
+    panoramico = geo.pixel_to_floor(dict(cam, aspecto=16 / 9), 100, 520, 20, 70, 0, 0.0)
+    assert abs(cuatro_tres[1] - panoramico[1]) > 0.05
+
+
+def test_encajar_linea_que_cubre_la_puerta():
+    planta = _planta_con_muro_y_puerta()
+    # Línea casi en el vano (10,6) con ancho 1.0 en eje x.
+    puntos = [[9.25, 6.18], [10.75, 5.9]]
+    out, info = geo.encajar_a_geometria(puntos, planta, tol=0.35)
+    assert info["aplicado"] is True
+    xs = sorted([out[0][0], out[-1][0]])
+    assert abs(xs[0] - 9.5) < 1e-6 and abs(xs[1] - 10.5) < 1e-6
+    for p in out:
+        assert abs(p[1] - 6.0) < 1e-6
+
+
+def test_encajar_linea_sobre_muro():
+    planta = _planta_con_muro_y_puerta()
+    puntos = [[2.0, 6.12], [5.0, 5.87]]
+    out, info = geo.encajar_a_geometria(puntos, planta, tol=0.35)
+    assert info["aplicado"] is True
+    for p in out:
+        assert abs(p[1] - 6.0) < 1e-6
+    assert abs(out[0][0] - 2.0) < 1e-6 and abs(out[-1][0] - 5.0) < 1e-6
+
+
+def test_encajar_un_solo_extremo():
+    planta = _planta_con_muro_y_puerta()
+    puntos = [[1.0, 6.2], [8.0, 4.0]]   # el B está a 2 m del muro
+    out, info = geo.encajar_a_geometria(puntos, planta, tol=0.35)
+    assert info["aplicado"] is True
+    assert abs(out[0][1] - 6.0) < 1e-6
+    assert abs(out[-1][1] - 4.0) < 1e-6 and abs(out[-1][0] - 8.0) < 1e-6
+
+
+def test_encajar_fuera_de_tolerancia_no_cambia():
+    planta = _planta_con_muro_y_puerta()
+    puntos = [[1.0, 4.0], [8.0, 4.0]]
+    out, info = geo.encajar_a_geometria(puntos, planta, tol=0.35)
+    assert info["aplicado"] is False
+    assert out == puntos
+
+
+def test_encajar_planta_sin_geometria():
+    out, info = geo.encajar_a_geometria([[1, 1], [2, 2]], {"contorno": []}, tol=1.0)
+    assert info["aplicado"] is False
+    assert out == [[1, 1], [2, 2]]
+
+
+def test_procesar_aplica_encaje_y_version():
+    payload = {
+        "snap": {"activo": True, "tol": 0.5},
+        "maqueta": {"plano2d": {"ancho": 1500, "alto": 1124},
+                    "plantas": [_planta_con_muro_y_puerta()]},
+        "camaras": {"1": {"planta_id": 1, "cota": 0, "x": 10.0, "z": 0.0, "alto": 2.5,
+                          "rumbo": 90, "fov": 70, "alcance": 8, "plano_px": [0, 0]}},
+        "calib": {},
+        "lineas": [{"linea_id": 1, "camara_id": 1,
+                    "img_x1": 369, "img_y1": 400, "img_x2": 381, "img_y2": 400}],
+    }
+    res = geo.procesar(payload)
+    assert res["algoritmo_version"] == 3
+    linea = res["lineas"][0]
+    assert "snap" in linea
+    # Con la pose por defecto la línea cae lejos del muro: no se fuerza nada.
+    if linea["snap"]["aplicado"]:
+        assert "puntos_originales" in linea
+
+
+def test_snap_desactivado():
+    payload = {
+        "snap": {"activo": False},
+        "maqueta": {"plantas": [_planta_con_muro_y_puerta()]},
+        "camaras": {"1": {"planta_id": 1, "cota": 0, "x": 10.0, "z": 0.0, "alto": 2.5,
+                          "rumbo": 90, "fov": 70, "alcance": 8}},
+        "calib": {},
+        "lineas": [{"linea_id": 1, "camara_id": 1,
+                    "img_x1": 369, "img_y1": 400, "img_x2": 381, "img_y2": 400}],
+    }
+    res = geo.procesar(payload)
+    assert res["lineas"][0]["snap"]["aplicado"] is False
