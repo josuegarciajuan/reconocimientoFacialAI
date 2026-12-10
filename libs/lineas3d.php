@@ -24,7 +24,7 @@ require_once __DIR__ . "/plano3d.php";
 
 /** Versión del algoritmo de geometría; cambia al rehacer los cálculos. */
 if (!defined("LINEAS3D_ALGORITMO_VERSION")) {
-    define("LINEAS3D_ALGORITMO_VERSION", 2);
+    define("LINEAS3D_ALGORITMO_VERSION", 3);
 }
 
 /** ¿Están creadas las tablas del plano 3D de líneas? (cacheada por petición). */
@@ -103,6 +103,7 @@ function lineas3d_maqueta_hash(?array $maqueta): string
                     "alto" => (float)($c["alto"] ?? 0),
                     "rumbo" => (float)($c["rumbo"] ?? 0),
                     "fov" => (float)($c["fov"] ?? 0),
+                    "lente" => (string)($c["lente"] ?? "rectilinea"),
                 ];
             }, (array)($pl["camaras"] ?? [])),
         ];
@@ -134,6 +135,11 @@ function lineas3d_camaras_maqueta(?array $maqueta): array
                 "alcance"   => (float)($c["alcance"] ?? 8.0),
                 "nombre"    => (string)($c["nombre"] ?? ""),
                 "num"       => (int)($c["num"] ?? 0),
+                // Modelo de lente (v3). Opcional en la maqueta; por defecto
+                // rectilínea, que es el comportamiento histórico.
+                "lente"     => (string)($c["lente"] ?? "rectilinea"),
+                "k1"        => (float)($c["k1"] ?? 0),
+                "k2"        => (float)($c["k2"] ?? 0),
             ];
         }
     }

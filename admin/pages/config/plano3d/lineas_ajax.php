@@ -91,14 +91,68 @@ function l3d_capturar_fresco(array $cam): bool
     return is_file($abs) && filemtime($abs) > 0;
 }
 
+/**
+ * Aspecto real (ancho/alto) del último fotograma de una cámara.
+ *
+ * El lienzo del trazador es 4:3, pero las cámaras no: sin este dato el FOV
+ * vertical se deriva mal y las líneas se van al suelo antes o después de
+ * tiempo. Si no hay imagen se devuelve 0 y el módulo usa el lienzo.
+ */
+function l3d_aspecto_camara(int $cid): float
+{
+    static $cache = [];
+    if (array_key_exists($cid, $cache)) {
+        return $cache[$cid];
+    }
+    $cache[$cid] = 0.0;
+    if (!function_exists("snapshot_abs")) {
+        return 0.0;
+    }
+    $ruta = snapshot_abs($cid);
+    if (!is_file($ruta)) {
+        return 0.0;
+    }
+    $dim = @getimagesize($ruta);
+    if (!is_array($dim) || (int)$dim[1] <= 0) {
+        return 0.0;
+    }
+    $aspecto = (float)$dim[0] / (float)$dim[1];
+    $cache[$cid] = ($aspecto > 0.05 && $aspecto < 20.0) ? $aspecto : 0.0;
+    return $cache[$cid];
+}
+
 /** Cámaras de la maqueta listas para el módulo de geometría. */
 function l3d_camaras_py(?array $maqueta): array
 {
     $out = [];
     foreach (lineas3d_camaras_maqueta($maqueta) as $cid => $c) {
-        $out[(string)$cid] = $c + ["id" => $cid];
+        $asp = l3d_aspecto_camara((int)$cid);
+        $fila = $c + ["id" => $cid];
+        if ($asp > 0.05) {
+            $fila["aspecto"] = $asp;
+        }
+        $out[(string)$cid] = $fila;
     }
     return $out;
+}
+
+/**
+ * Opciones del encaje a muros/puertas, tomadas de la petición.
+ * `?snap=0` lo desactiva; `?snap_tol=0.5` y `?snap_angulo=10` lo ajustan.
+ */
+function l3d_snap_opciones(): array
+{
+    $opts = ["activo" => true, "tol" => 0.35, "angulo" => 8.0];
+    if (isset($_GET["snap"]) && (string)$_GET["snap"] === "0") {
+        $opts["activo"] = false;
+    }
+    if (isset($_GET["snap_tol"]) && is_numeric($_GET["snap_tol"])) {
+        $opts["tol"] = max(0.05, min(3.0, (float)$_GET["snap_tol"]));
+    }
+    if (isset($_GET["snap_angulo"]) && is_numeric($_GET["snap_angulo"])) {
+        $opts["angulo"] = max(0.0, min(45.0, (float)$_GET["snap_angulo"]));
+    }
+    return $opts;
 }
 
 /** Calibraciones listas para el módulo de geometría (incluye homografía). */
@@ -110,7 +164,12 @@ function l3d_calib_py(array $calib): array
             "pitch"      => (float)($c["pitch"] ?? 0),
             "fov_h"      => (float)($c["fov_h"] ?? 68),
             "fov_v"      => (float)($c["fov_v"] ?? 43),
+            "roll"       => (float)($c["roll"] ?? 0),
             "homografia" => $c["homografia"] ?? null,
+            // v3: modelo de lente (columnas opcionales; si no existen, defaults).
+            "lente"      => (string)($c["lente"] ?? ""),
+            "k1"         => (float)($c["k1"] ?? 0),
+            "k2"         => (float)($c["k2"] ?? 0),
         ];
     }
     return $out;
@@ -131,6 +190,7 @@ function l3d_recalcular(int $local, array $lineas, ?array $maqueta, array $calib
         "camaras" => l3d_camaras_py($maqueta),
         "calib"   => l3d_calib_py($calib),
         "lineas"  => array_values($lineas),
+        "snap"    => l3d_snap_opciones(),
     ], 60);
     if (!$res || empty($res["lineas"])) {
         return 0;
@@ -237,7 +297,13 @@ switch ($accion) {
             }
             $mount = (float)$c["cota"] + (float)$c["alto"];
             $pitch = rad2deg(atan2(max(0.01, $mount - (float)$c["cota"]), max(1.0, (float)$c["alcance"])));
-            $fovv = rad2deg(2 * atan(tan(deg2rad((float)$c["fov"]) / 2) * 562 / 750));
+            // FOV vertical con el aspecto REAL del fotograma (no el 4:3 del
+            // lienzo): es lo que alinea la proyección con lo que ve la cámara.
+            $asp = l3d_aspecto_camara((int)$cid);
+            if ($asp <= 0.05) {
+                $asp = 750 / 562;
+            }
+            $fovv = rad2deg(2 * atan(tan(deg2rad((float)$c["fov"]) / 2) / $asp));
             lineas3d_calib_guardar($local, (int)$cid, [
                 "planta_id"    => $c["planta_id"],
                 "pitch"        => $pitch,

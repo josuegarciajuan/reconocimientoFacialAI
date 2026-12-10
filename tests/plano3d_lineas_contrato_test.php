@@ -87,6 +87,22 @@ exige(strpos($geo, 'ALGORITMO_VERSION') !== false, 'geometría versionada');
 exige(strpos($geo, 'calibrar_homografia') !== false, 'geometría resuelve homografía');
 exige(strpos($geo, 'cam_mount_height') !== false, 'geometría usa cota+alto');
 
+/* --- v3: lentes, aspecto real y encaje a muros/puertas --- */
+exige(is_file($root . '/motor/core/plano3d_lente.py'), 'existe el modelo de lente (plano3d_lente.py)');
+$lente = leer('motor/core/plano3d_lente.py');
+foreach (['rectilinea', 'gran_angular', 'ojo_de_pez', 'equisolida'] as $tip) {
+    exige(strpos($lente, $tip) !== false, "el modelo de lente soporta $tip");
+}
+exige(strpos($lente, 'def pixel_a_angulos') !== false, 'la lente convierte píxel -> ángulos');
+exige(strpos($lente, 'def angulos_a_pixel') !== false, 'la lente implementa la inversa');
+exige(strpos($geo, 'def encajar_a_geometria') !== false, 'geometría encaja a muros/puertas (capa C)');
+exige(strpos($geo, 'def segmentos_de_planta') !== false, 'geometría indexa muros y vanos');
+exige(strpos($geo, 'plano3d_lente') !== false, 'geometría usa el modelo de lente');
+exige(is_file($root . '/motor/tests/test_plano3d_lente.py'), 'existe el test de lentes');
+exige(strpos($ajax, 'l3d_aspecto_camara') !== false, 'endpoint usa el aspecto real del fotograma');
+exige(strpos($ajax, 'l3d_snap_opciones') !== false, 'endpoint permite ajustar o desactivar el encaje');
+exige(strpos($lib, '"lente"') !== false, 'la maqueta aporta el tipo de lente por cámara');
+
 /* --- Migración v2 --- */
 exige(is_file($root . '/sql/2026-12-09-plano3d-lineas-v2.sql'), 'existe la migración v2');
 exige(strpos(leer('sql/2026-12-09-plano3d-lineas-v2.sql'), 'homografia') !== false, 'migración v2 añade homografía');
