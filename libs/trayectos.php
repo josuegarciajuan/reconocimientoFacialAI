@@ -228,34 +228,18 @@ function trayectos_tramo_metros(array $grafo, string $keyA, string $keyB): array
         $cB = (float)($s["_cotaB"] ?? 0.0);
         $meta = $s["_puntos_meta"] ?? [];
         $n = count($meta);
-        // Extremos: nodo origen + puntos intermedios + nodo destino.
-        $origenKey = $s["origen_tipo"] === "camara"
-            ? trayectos_key_camara((int)$s["origen_id"])
-            : trayectos_key_linea((int)$s["origen_id"]);
-        $puntos = [];
-        if (isset($grafo["nodos"][$origenKey])) {
-            $o = $grafo["nodos"][$origenKey];
-            $puntos[] = ["x" => $o["x"], "z" => $o["z"], "cota" => $o["cota"], "planta_id" => $o["planta_id"]];
-        }
         foreach ($meta as $idx => $p) {
             $frac = $n > 0 ? ($idx + 1) / ($n + 1) : 0.5;
-            $puntos[] = [
+            $punto = [
                 "x" => $p["x"], "z" => $p["z"],
                 "cota" => round($cA + ($cB - $cA) * $frac, 3),
                 "planta_id" => $p["planta_id"],
             ];
-        }
-        // Nodo destino: se añadirá al siguiente sendero o al final; aquí no.
-        foreach ($puntos as $p) {
-            if ($prev === null || $prev["x"] !== $p["x"] || $prev["z"] !== $p["z"]) {
-                $out[] = $p;
-                $prev = $p;
+            if ($prev === null || $prev["x"] !== $punto["x"] || $prev["z"] !== $punto["z"]) {
+                $out[] = $punto;
+                $prev = $punto;
             }
         }
-    }
-    // Quitar el primer punto (nodo de origen) que ya es el evento de salida.
-    if (count($out) > 0) {
-        array_shift($out);
     }
     return $out;
 }

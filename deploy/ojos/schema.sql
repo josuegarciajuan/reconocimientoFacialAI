@@ -448,9 +448,15 @@ CREATE TABLE `senderos` (
   `destino_id` int NOT NULL,
   `estilo` enum('recto','ortogonal','curvo') NOT NULL DEFAULT 'recto',
   `nombre` varchar(255) DEFAULT NULL,
+  `origen` varchar(16) NOT NULL DEFAULT 'manual',
+  `lote_migracion` varchar(40) DEFAULT NULL,
+  `longitud_m` decimal(10,3) DEFAULT NULL,
+  `planta_ini` int DEFAULT NULL,
+  `planta_fin` int DEFAULT NULL,
   `created` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  KEY `idx_senderos_local` (`local_id`)
+  KEY `idx_senderos_local` (`local_id`),
+  KEY `idx_senderos_lote` (`lote_migracion`)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COMMENT='Aristas del grafo de senderos (nodos = cámaras sin líneas o líneas de plano)';
 /*!40101 SET character_set_client = @saved_cs_client */;
 DROP TABLE IF EXISTS `senderos_puntos`;
@@ -461,6 +467,9 @@ CREATE TABLE `senderos_puntos` (
   `sendero_id` int unsigned NOT NULL,
   `x` int NOT NULL,
   `y` int NOT NULL,
+  `x_m` decimal(10,3) DEFAULT NULL,
+  `z_m` decimal(10,3) DEFAULT NULL,
+  `planta_id` int DEFAULT NULL,
   `orden` int NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   KEY `idx_senderos_puntos_sendero` (`sendero_id`,`orden`)

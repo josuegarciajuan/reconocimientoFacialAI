@@ -138,9 +138,16 @@ $personas_opciones = DB::select(
             <a href="javascript:;" data-dismiss="modal" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>
         </div>
 
-        <div class="plan-wrap">
+        <div class="flex flex-wrap items-center gap-2 mb-2">
+            <button type="button" id="caminoVista2d" class="button button--sm text-white bg-theme-1" onclick="PlayerVista('2d')">🗺️ 2D</button>
+            <button type="button" id="caminoVista3d" class="button button--sm text-white bg-theme-2" onclick="PlayerVista('3d')">🧊 3D</button>
+            <span id="camino3dMsg" class="text-xs text-gray-500 dark:text-gray-600 ml-2"></span>
+        </div>
+
+        <div class="plan-wrap" id="camino2dWrap">
             <canvas id="canvasID" width="<?= CANVAS_WIDTH; ?>" height="<?= CANVAS_HEIGHT; ?>" style="border-style:solid;border-width:1px;border-color:var(--mordor-humo);"></canvas>
         </div>
+        <div id="camino3dWrap" class="hidden" style="height:460px;position:relative;border:1px solid var(--mordor-humo)"></div>
 
         <!-- ============ Controles del player ============ -->
         <div class="mt-4 flex flex-wrap items-center gap-3">
