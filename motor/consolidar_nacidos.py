@@ -687,6 +687,9 @@ def _choose_by_appearance(store: FaceStore, cfg: Config, cod: str,
             continue
         gallery = [Appearance(d, ts, s) for d, ts, s in
                    zip(og["desc"], og["ts"], og.get("src", [""] * len(og["desc"])))]
+        # Similitud corregida (media L1 de la grilla). `provisional_min_cos`
+        # se calibró sobre la fórmula antigua (caía a 0): NO se ajusta a ciegas;
+        # validar la separación intra/inter con tools/eval_torso.py.
         s, c, avail = layer_score(q, gallery, ttl_days=cfg.torso_ttl_days)
         if avail and c > 0 and s * c > best_sc:
             best_sc = s * c

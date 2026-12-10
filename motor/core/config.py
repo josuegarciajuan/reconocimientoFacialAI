@@ -549,6 +549,9 @@ class Config:
     # generaba una identidad vacía (incidente 2026-09-28). Activar con
     # RF_PROVISIONAL_BACKS=1 cuando la revisión esté en marcha.
     provisional_backs: bool = False
+    # NOTA calibración: se aplica sobre s*c de la capa de torso; la similitud se
+    # corrigió (media L1) y este umbral queda pendiente de revalidar offline
+    # (tools/eval_torso.py). No cambiar a ciegas.
     provisional_min_cos: float = 0.55   # parecido de torso para reconciliar un provisional
 
     # --- anti-fragmentación: freno de creación de identidades ---
@@ -797,6 +800,11 @@ class Config:
     stream_torso_admit: bool = False          # RF_STREAM_TORSO_ADMIT
     # Umbral mínimo de acuerdo de torso para confirmar un candidato en la
     # escalera de perfil (apoyo, nunca autoridad de cara).
+    # NOTA calibración: la similitud de torso estaba rota (caía a 0 por el
+    # término de rejilla) y estos valores se fijaron sobre esa fórmula. Con la
+    # fórmula corregida (media L1, ver core/appearance.py) la escala cambia;
+    # quedan PENDIENTES de revalidación offline con tools/eval_torso.py.
+    # No se cambian a ciegas.
     stream_torso_confirm: float = 0.62        # RF_STREAM_TORSO_CONFIRM
     stream_torso_min_conf: float = 0.50       # RF_STREAM_TORSO_MIN_CONF
     # Sesión de pista con >= N observaciones oblicuas coherentes y torso: puede
@@ -838,6 +846,10 @@ class Config:
     c_w_level: float = 0.40             # nivel absoluto del coseno
 
     # --- torso/ropa (F1, L1b) ---
+    # NOTA calibración: TTL independiente de la fórmula de similitud, pero el
+    # producto similitud*frescura que usan los consumidores cambió de escala al
+    # arreglar appearance_similarity. Revalidar offline (tools/eval_torso.py)
+    # antes de ajustar umbrales derivados.
     torso_ttl_days: float = 30.0        # frescura: 1.0 hoy -> 0.0 tras N días
     torso_w_face: float = 2.5           # ancho del crop de torso en veces el ancho de la cara
     torso_h_face: float = 2.0           # alto del crop de torso (desde la barbilla) en veces la cara
