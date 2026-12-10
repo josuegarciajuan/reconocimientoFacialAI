@@ -228,7 +228,8 @@ class EvidenceStore:
             bbox: Any = None, side: float = 0.0, pose: str | None = None,
             yaw: float = 0.0, pitch: float = 0.0, score: float = 0.0,
             second: float = 0.0, second_person: str | None = None,
-            embedding: Any = None, kind: str = "pass") -> bool:
+            embedding: Any = None, kind: str = "pass",
+            torso: Any = None, sil: Any = None) -> bool:
         """Añade un pase. Devuelve True si se guardó (False si se degradó)."""
         person = str(person or "").strip()
         if not person:
@@ -250,6 +251,16 @@ class EvidenceStore:
                 "emb": encode_emb(embedding),
                 "kind": ("birth" if str(kind) == "birth" else "pass"),
             }
+            # F2.2.5: torso y silueta también al ledger (no solo a la galería),
+            # para que la evidencia combinada sobreviva a reinicios.
+            if torso is not None:
+                text = encode_emb(torso)
+                if text:
+                    entry["torso"] = text
+            if sil is not None:
+                text = encode_emb(sil)
+                if text:
+                    entry["sil"] = text
             with self._lock:
                 entries = self._data.setdefault(person, [])
                 entries.append(entry)
@@ -389,4 +400,7 @@ def _read_file(path: str) -> dict[str, list[dict]]:
 def _decode_entry(entry: dict) -> dict:
     out = dict(entry)
     out["embedding"] = decode_emb(out.pop("emb", ""))
+    for name in ("torso", "sil"):
+        if name in out:
+            out[name] = decode_emb(out.pop(name, ""))
     return out

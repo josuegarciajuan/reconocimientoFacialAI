@@ -130,13 +130,12 @@ def test_fusion_silueta_desactivada_no_confirma_gris():
     assert "silueta" not in res.layer_scores
 
 
-def test_fusion_silueta_activada_si_confirma_gris():
-    """Contraste: con confirm habilitada, la misma silueta confirma -> "match"."""
+def test_fusion_silueta_ya_no_confirma_aunque_confirm_este_on():
+    """2026-12-10: la silueta nunca confirma una decisión de identidad."""
     cfg = Config(torso_enabled=False, vlm_enabled=False, openai_enabled=False,
                  silueta_enabled=True, silueta_confirm_enabled=True)
     res = decide_situational(
         {"A": 0.50, "B": 0.10}, _silueta_fuerte(), cfg,
         LayerScore(score=0.50, confidence=0.80),
         situation=Situation(pose="pi", sharpness=80.0))
-    assert res.verdict == "match"
-    assert res.person == "A"
+    assert res.verdict == "uncertain"

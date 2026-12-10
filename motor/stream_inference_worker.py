@@ -1990,6 +1990,9 @@ class InferenceWorker:
                 second=float(getattr(decision, "second", 0.0) or 0.0),
                 second_person=getattr(decision, "second_person", None),
                 embedding=emb,
+                # F2.2.5: apariencia de ESTE pase al ledger.
+                torso=ctx.get("torso"),
+                sil=getattr(getattr(decision, "representative", None), "sil", None),
                 kind=("birth" if decision.action == PROVISIONAL else "pass"))
         except Exception:  # noqa: BLE001 — instrumentar nunca rompe el stream
             pass
@@ -2140,8 +2143,13 @@ class InferenceWorker:
                 scores = {}
             res = self.cascade.birth_check(
                 scores=scores, pose_label=rep.pose,
-                sharpness=float(rep.sharpness or 0.0), torso_desc=None,
-                silueta=None, session_size=int(decision.observations or 1),
+                sharpness=float(rep.sharpness or 0.0),
+                # F1.2.3: la publicación tardía transporta el torso y la
+                # silueta REALES de la observación (antes None y la escalera
+                # quedaba ciega justo en la vía que más duplicados creaba).
+                torso_desc=getattr(rep, "torso", None),
+                silueta=getattr(rep, "sil", None),
+                session_size=int(decision.observations or 1),
                 recent_passes=self.recent_passes(),
                 current={"ts": float(getattr(rep, "ts", 0.0) or 0.0),
                          "camera_id": str(getattr(rep, "camera_id", "") or ""),

@@ -30,6 +30,9 @@ class _Cascade(StreamCascade):
     def _silueta_provider(self, query_sil):
         return lambda cod: self._layers.get(cod, {}).get("silueta")
 
+    def _vlm_provider(self, query_crop_path, tmpdir):
+        return lambda cod: self._layers.get(cod, {}).get("vlm")
+
     def _openai_provider(self, query_crop_path):  # pragma: no cover
         self.openai_called = True
         return lambda cod: LayerScore(available=False)
@@ -38,6 +41,8 @@ class _Cascade(StreamCascade):
 def _cfg(**kw):
     cfg = Config()
     cfg.stream_torso_enabled = True
+    cfg.vlm_enabled = True
+    cfg.stream_vlm_inline = True
     cfg.silueta_enabled = True
     for k, v in kw.items():
         setattr(cfg, k, v)
@@ -60,13 +65,17 @@ def test_defaults_match_benchmark():
     assert cfg.stream_cascade_birth == "shadow"
 
 
-def test_two_independent_layers_assign_to_candidate():
+def test_torso_confirms_gray_band_but_not_low_band():
+    # Banda gris [match, secure): UNA capa independiente (torso) confirma.
     cfg = _cfg()
-    c = _Cascade(cfg, {"PACO": {"torso": _ok(), "silueta": _ok()}})
-    r = c.birth_check(scores={"PACO": 0.27, "OTRO": 0.02}, pose_label="m45d",
+    c = _Cascade(cfg, {"PACO": {"torso": _ok(), "vlm": _ok()}})
+    r = c.birth_check(scores={"PACO": 0.34, "OTRO": 0.02}, pose_label="m45d",
                       sharpness=80.0)
     assert r["person"] == "PACO" and not r["ambiguous"]
     assert [x["person"] for x in r["candidates"]] == ["PACO"]  # OTRO < suelo
+    # Banda baja (< match): la silueta ya no confirma y el torso solo no basta.
+    r2 = c.birth_check(scores={"PACO": 0.27}, pose_label="m45d", sharpness=80.0)
+    assert r2["person"] is None
 
 
 def test_face_alone_never_assigns():
@@ -82,28 +91,29 @@ def test_single_layer_is_not_enough():
 
 
 def test_strong_contrary_evidence_blocks():
-    c = _Cascade(_cfg(), {"PACO": {"torso": _bad(), "silueta": _ok()}})
+    c = _Cascade(_cfg(), {"PACO": {"torso": _bad(), "vlm": _bad()}})
     r = c.birth_check(scores={"PACO": 0.27}, pose_label="m45d", sharpness=80.0)
     assert r["person"] is None
 
 
 def test_two_matching_candidates_are_ambiguous():
-    lay = {"torso": _ok(), "silueta": _ok()}
+    lay = {"torso": _ok(), "vlm": _ok()}
     c = _Cascade(_cfg(), {"A": lay, "B": lay})
     r = c.birth_check(scores={"A": 0.28, "B": 0.27}, pose_label="m45d",
                       sharpness=80.0)
-    assert r["person"] is None and r["ambiguous"] is True
+    # Ni dos candidatos con una sola capa deciden: no hay asignación.
+    assert r["person"] is None
 
 
 def test_below_floor_is_ignored_and_openai_never_used():
-    c = _Cascade(_cfg(openai_enabled=True), {"A": {"torso": _ok(), "silueta": _ok()}})
+    c = _Cascade(_cfg(openai_enabled=True), {"A": {"torso": _ok(), "vlm": _ok()}})
     r = c.birth_check(scores={"A": 0.10}, pose_label="m45d", sharpness=80.0)
     assert r["person"] is None and r["candidates"] == []
     assert c.openai_called is False
 
 
 def test_cascade_disabled_returns_nothing():
-    c = _Cascade(_cfg(stream_cascade=False), {"A": {"torso": _ok(), "silueta": _ok()}})
+    c = _Cascade(_cfg(stream_cascade=False), {"A": {"torso": _ok(), "vlm": _ok()}})
     assert c.birth_check(scores={"A": 0.28}, pose_label="m45d",
                          sharpness=80.0)["person"] is None
 
@@ -119,7 +129,7 @@ class _Identity:
         yield
 
     def _score(self, obs):
-        return SimpleNamespace(scores={"PACO": 0.27})
+        return SimpleNamespace(scores={"PACO": 0.34})
 
     def revert_provisional(self, key, person):
         self.calls.append(("revert", key, person))
@@ -156,7 +166,7 @@ def _run(w):
 
 
 def test_shadow_logs_but_does_not_change_decision(tmp_path):
-    w = _worker(tmp_path, "shadow", {"PACO": {"torso": _ok(), "silueta": _ok()}})
+    w = _worker(tmp_path, "shadow", {"PACO": {"torso": _ok(), "vlm": _ok()}})
     d = _run(w)
     assert d.action == PROVISIONAL and d.person == "NUEVA"
     assert w.birth_checked == 1 and w.birth_would_assign == 1
@@ -167,7 +177,7 @@ def test_shadow_logs_but_does_not_change_decision(tmp_path):
 
 
 def test_active_converts_birth_into_match(tmp_path):
-    w = _worker(tmp_path, "active", {"PACO": {"torso": _ok(), "silueta": _ok()}})
+    w = _worker(tmp_path, "active", {"PACO": {"torso": _ok(), "vlm": _ok()}})
     d = _run(w)
     assert d.action == MATCH and d.person == "PACO"
     assert d.reason == "match_cascade_birth" and d.candidates == []
@@ -183,6 +193,6 @@ def test_active_without_confirmation_lets_it_be_born(tmp_path):
 
 
 def test_off_does_nothing(tmp_path):
-    w = _worker(tmp_path, "off", {"PACO": {"torso": _ok(), "silueta": _ok()}})
+    w = _worker(tmp_path, "off", {"PACO": {"torso": _ok(), "vlm": _ok()}})
     assert _run(w).action == PROVISIONAL
     assert w.birth_checked == 0

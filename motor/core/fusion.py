@@ -113,15 +113,12 @@ def _weights(cfg: Config) -> dict[str, float]:
 def _escalation(plan, cfg: Config, ctx: CascadeContext) -> list[str]:
     """Orden barato->caro de las capas de apoyo para la zona gris.
 
-    SOLO capas con EVIDENCIA INDEPENDIENTE: silueta geométrica, torso/ropa y
-    LLMs. Se excluye `zonas` (legacy): su score re-reporta s_face (la misma
-    capa de cara), así que no puede corroborar ni vetar sin ser circular.
+    SOLO capas con EVIDENCIA INDEPENDIENTE: torso/ropa y LLMs. Se excluyen
+    `zonas` (legacy: re-reporta s_face) y `silueta` (2026-12-10: la silueta no
+    confirma ni vota; como máximo puede vetar una fusión automática, nunca una
+    decisión de identidad).
     """
-    order = list(plan.support)
-    # Fase 2: nunca reintroducir silueta como evidencia si su confirmación está
-    # desactivada (defensa: el router ya no la pone en support/co_authority).
-    if not cfg.silueta_confirm_enabled:
-        order = [n for n in order if n != "silueta"]
+    order = [n for n in list(plan.support) if n != "silueta"]
     for name in ("torso", "vlm", "openai"):
         if name in order:
             continue
@@ -234,20 +231,23 @@ def decide_situational(face_scores: dict[str, float],
 
     # --- 2) BANDA [match_threshold, secure_threshold) ---
     if s1 >= cfg.match_threshold:
-        # co-autoridad (silueta en perfil/ángulos): con confianza suficiente,
-        # bloquea a uncertain o confirma; sin señal fiable, se sigue escalando.
+        # co-autoridad: desde 2026-12-10 la ÚNICA co-autoridad permitida es la
+        # silueta y SOLO puede bloquear a "uncertain"; NUNCA confirmar un match.
+        # Se registra para auditoría aunque no vote.
         for name in plan.co_authority:
             ls = ctx.layer(name, top)
             if ls is None:
                 continue
             layers[name] = ls                      # registrar también si no available
-            if not ls.available:
+            if not ls.available or name != "silueta":
                 continue
             if ls.confidence < cfg.min_layer_conf:
                 continue                     # silueta de baja fiabilidad: neutra
-            if ls.score < cfg.silueta_min_score:
-                return _result("uncertain", top, s1, s2, face_scores, layers, cands)
-            return _result("match", top, s1, s2, face_scores, layers, cands)
+            if (cfg.silueta_mode == "veto_merge"
+                    and ls.score < cfg.silueta_veto):
+                # Evidencia contraria: NO confirma ni desmiente la identidad
+                # (la silueta no decide); la zona gris sigue a corroboración.
+                continue
 
         # CORROBORACIÓN barato->caro: cada capa veta/confirma/es neutra.
         # La IA (vlm+openai) se consulta en grupo: cualquiera con acuerdo fuerte
@@ -313,6 +313,11 @@ def decide_situational(face_scores: dict[str, float],
             if ls is None:
                 continue
             layers[name] = ls                      # registrar también si no available
+            if name == "silueta":
+                # 2026-12-10: la silueta NUNCA cuenta como acuerdo positivo en
+                # la banda baja (se midió que entre personas distintas da 0,9+).
+                # Se registra y no participa en la decisión.
+                continue
             if not ls.available:
                 if name in ("vlm", "openai"):
                     ia_consultado = True
@@ -340,13 +345,6 @@ def decide_situational(face_scores: dict[str, float],
                 # M4: dos candidatos "parecidos" sin margen robusto -> uncertain
                 return _result("uncertain", top, s1, s2, face_scores, layers, cands)
             return _result("match", top, s1, s2, face_scores, layers, cands)
-        silueta_valida = any(
-            name == "silueta" and ls.available and ls.score >= cfg.silueta_min_score
-            and ls.confidence >= cfg.min_layer_conf
-            for name, ls in layers.items()
-        )
-        if silueta_valida and apoyo_positivo:
-            return _result("review", top, s1, s2, face_scores, layers, cands)
     return _result("new", None, s1, s2, face_scores, layers, cands)
 
 

@@ -24,9 +24,11 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import base64
 import itertools
 import json
 import os
+import pickle
 import shutil
 import sys
 import time
@@ -1057,12 +1059,22 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
         _cfg = cfg if cfg is not None else Config()
         gallery_added = _enrich_gallery_from_evidence(
             _cfg, store, _evidence_rows(ruta, local_id, src), dst, log=log)
+        # F1.2.2: la fusión debe poder deshacer TAMBIÉN la evidencia copiada.
+        # Se guarda la copia exacta de las filas de evidencia de `src` en el
+        # journal (además de `src_person` de `merge_undoable`).
+        src_evidence = [dict(r) for r in _evidence_rows(ruta, local_id, src)]
         moved_ev = _merge_evidence(ruta, local_id, src, dst)
         _merge_folders(ruta, local_id, src, dst)
         entry = {"ts": time.time(), "op": op, "src": src, "dst": dst,
                  "encodings_moved": merged.get("encodings_moved", 0),
                  "gallery_added": gallery_added,
                  "evidence_moved": moved_ev,
+                 # pickled+base64 para que el journal siga siendo JSON y el
+                 # rollback pueda re-inyectar la persona exacta.
+                 "src_person": (base64.b64encode(pickle.dumps(
+                     merged.get("src_person"))).decode("ascii")
+                     if merged.get("src_person") is not None else None),
+                 "src_evidence": src_evidence,
                  "bd": bd_status,
                  "snapshot": "face_enc_v2.bak"}
         if details:
@@ -1077,6 +1089,81 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
     except Exception as exc:  # noqa: BLE001 — una fusión fallida no rompe el barrido
         log(f"[consolidar] fallo fusionando {src}->{dst}: {exc}")
         return False
+
+
+def undo_merge_entry(ruta: str, local_id: str, store: FaceStore,
+                     entry: dict, log=print) -> bool:
+    """Deshace una fusión desde su entrada de journal (galería + evidencia).
+
+    Restaura la persona fuente (`src_person`) en la galería y re-etiqueta/
+    devuelve sus pases de evidencia (`src_evidence`). No borra los encodings
+    que `_enrich_gallery_from_evidence` pudo copiar al destino: para eso está
+    el snapshot completo `face_enc_v2.bak` del mismo directorio de backup.
+    """
+    try:
+        src = str(entry.get("src") or "")
+        if not src:
+            return False
+        person = entry.get("src_person")
+        if isinstance(person, str) and person:
+            person = pickle.loads(base64.b64decode(person))
+        if person is not None:
+            store.restore_person(src, person)
+        rows = entry.get("src_evidence") or []
+        if rows:
+            _restore_evidence(ruta, local_id, src, rows)
+        log(f"[consolidar] undo {src}: galería={person is not None} "
+            f"evidencia={len(rows)}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[consolidar] fallo deshaciendo {entry.get('src')}: {exc}")
+        return False
+
+
+def _restore_evidence(ruta: str, local_id: str, src: str,
+                      rows: list[dict]) -> int:
+    """Reinserta filas de evidencia de `src` (dedup por `_entry_key`)."""
+    path = _evidence_path(str(ruta), str(local_id))
+    if not os.path.isfile(path):
+        return 0
+    try:
+        from filelock import FileLock  # noqa: E402
+    except Exception:  # noqa: BLE001
+        FileLock = None  # type: ignore[assignment]
+    try:
+        ctx = (FileLock(path + ".lock", timeout=10) if FileLock
+               else _null_context())
+        with ctx:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            persons = data.get("persons") if isinstance(data, dict) else None
+            if not isinstance(persons, dict):
+                return 0
+            target = persons.setdefault(src, [])
+            try:
+                from motor.core.identity_evidence import _entry_key  # noqa
+                seen = {_entry_key(r) for r in target}
+            except Exception:  # noqa: BLE001
+                seen = set()
+            added = 0
+            for row in rows:
+                try:
+                    key = _entry_key(row)
+                except Exception:  # noqa: BLE001
+                    key = None
+                if key is not None and key in seen:
+                    continue
+                target.append(row)
+                if key is not None:
+                    seen.add(key)
+                added += 1
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, path)
+            return added
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
@@ -1115,6 +1202,11 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     do_cont = bool(getattr(cfg, "consolidate_continuity", True))
     do_runner = bool(getattr(cfg, "consolidate_runnerup", False))
     do_combined = bool(getattr(cfg, "combined_evidence", True))
+    # F1.2.2/F3.2.2: `RF_COMBINED_MODE=off` desactiva la fusión combinada;
+    # `deferred` (default) la mantiene SOLO en el barrido periódico (ya es
+    # diferida), nunca en el camino caliente.
+    if str(getattr(cfg, "combined_mode", "deferred") or "deferred").lower() == "off":
+        do_combined = False
     if not (do_groups or do_cont or do_runner or do_combined):
         return 0
 
@@ -1191,8 +1283,26 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                         continue
                     signals = _combined_pair_signals(
                         store, cfg, ruta, local_id, a, b, runner_pairs, cents)
-                    if len(signals) >= min_signals:
-                        cands[pair] = signals
+                    # F1.2.2: guardas de la fusión diferida.
+                    face = float(signals.get(ce.FACE, 0.0))
+                    if face < float(getattr(cfg, "combined_face_min", 0.30)):
+                        continue
+                    if ce.SIL in signals and not bool(getattr(
+                            cfg, "combined_use_sil", False)):
+                        signals = {k: v for k, v in signals.items() if k != ce.SIL}
+                    independent = [k for k in signals
+                                   if k in (ce.TORSO, ce.RUNNERUP)]
+                    if not independent:
+                        continue
+                    if len(signals) < min_signals:
+                        continue
+                    try:
+                        from motor.core.merge_queue import incompatibility
+                        if incompatibility(store, a, b, cfg):
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                    cands[pair] = signals
             for group in _complete_link_groups(cands):
                 jobs.append((list(group), "merge_combined"))
                 for i, a in enumerate(group):
