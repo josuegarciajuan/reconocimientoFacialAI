@@ -93,3 +93,73 @@ def test_gate_off_permite():
     r2 = birth_gate(observations=[o2], rep=o2,
                     cfg=_cfg(birth_gate=False), age_s=0.0)
     assert r2.decision == ALLOW
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-11 — calidad con UNA sola observación (fichas duplicadas 4 y 21).
+# ---------------------------------------------------------------------------
+
+def _with_grad(o, grad):
+    import dataclasses
+    return dataclasses.replace(o, gradient=grad)
+
+
+def test_una_observacion_borrosa_queda_pending():
+    o = _with_grad(_obs(), 32.3)      # ficha 4 real (medido)
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=0.5)
+    assert r.decision == PENDING
+    assert r.reason == "calidad_insuficiente_una_obs"
+    assert r.checks["calidad_una_obs"] is False
+
+
+def test_una_observacion_nitida_nace():
+    o = _with_grad(_obs(), 51.7)      # nacimiento correcto más flojo medido
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=0.5)
+    assert r.decision == ALLOW
+
+
+def test_dos_observaciones_borrosas_nacen():
+    """La regla es SOLO para evidencia aislada: con dos pases no se difiere."""
+    a = _with_grad(_obs(), 30.0)
+    b = _with_grad(_obs(), 31.0)
+    r = birth_gate(observations=[a, b], rep=a, cfg=_cfg(), age_s=2.0)
+    assert r.decision == ALLOW
+
+
+def test_sin_gradiente_no_cambia_nada():
+    """Compatibilidad: llamadores que no miden gradiente no se ven afectados."""
+    o = _obs()
+    assert getattr(o, "gradient", None) is None
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=0.5)
+    assert r.decision == ALLOW
+
+
+def test_flag_cero_desactiva_la_regla():
+    o = _with_grad(_obs(), 10.0)
+    r = birth_gate(observations=[o], rep=o,
+                   cfg=_cfg(birth_min_quality_grad=0.0), age_s=0.5)
+    assert r.decision == ALLOW
+
+
+def test_borrosa_con_tope_difiere_a_tentativa():
+    o = _with_grad(_obs(), 38.3)
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=901.0)
+    assert r.decision == TENTATIVE
+    assert r.tentative is True
+
+
+def test_perfil_aislado_no_usa_la_regla_de_gradiente():
+    """El camino perfil_only ya exige evidencia sostenida: la regla no aplica."""
+    obs = [_with_grad(_obs(yaw=65.0, pose="pi"), 20.0),
+           _with_grad(_obs(yaw=70.0, pose="pi"), 20.0),
+           _with_grad(_obs(yaw=60.0, pose="pd"), 20.0)]
+    r = birth_gate(observations=obs, rep=obs[0], cfg=_cfg(), age_s=4.0,
+                   path="profile_only", profile_only=True)
+    assert r.decision == ALLOW
+
+
+def test_auditoria_incluye_diagnostico_de_calidad():
+    o = _with_grad(_obs(), 32.3)
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=0.5)
+    assert r.checks["grad"] == 32.3
+    assert "nitidez" in r.checks and "lado" in r.checks

@@ -56,6 +56,8 @@ CALIB_CAMARA_TIPOS: dict[str, type] = {
     "identity_min_det_score": float,
     "identity_min_emb_norm": float,
     "identity_admit_min_score": float,
+    # Calidad de nacimiento con una sola observación (gradiente normalizado)
+    "birth_min_quality_grad": float,
     # Pistas / sesiones (fps y flujo de gente de esa cámara)
     "identity_track_iou": float,
     "identity_track_center_dist": float,
@@ -92,6 +94,7 @@ CALIB_CAMARA_RANGOS: dict[str, tuple[float, float]] = {
     "identity_min_det_score": (0.05, 0.99),
     "identity_min_emb_norm": (0.0, 30.0),
     "identity_admit_min_score": (0.05, 1.0),
+    "birth_min_quality_grad": (0.0, 500.0),
     "identity_track_iou": (0.0, 1.0),
     "identity_track_center_dist": (0.0, 3.0),
     "identity_track_max_age_s": (0.0, 60.0),
@@ -912,6 +915,17 @@ class Config:
     birth_torso_support: bool = True          # RF_BIRTH_TORSO_SUPPORT
     birth_sil_veto: bool = False              # RF_BIRTH_SIL_VETO
     birth_audit: bool = True                  # RF_BIRTH_AUDIT
+    # Calidad mínima (energía de gradiente normalizada) para que una ÚNICA
+    # observación baste para nacer. Con una sola foto, y por debajo de este
+    # umbral, el nacimiento queda `pending` hasta reunir una observación mejor
+    # (o hasta el tope `birth_max_defer_s`, que nace `tentative`). 0 = off.
+    # Calibrado sobre la captura 2026-12-10/11 (misma densidad que la
+    # evidencia a 1280 px, n=1.292 caras publicadas): las fichas duplicadas 4 y
+    # 21 dieron 32,3 (p11) y 37,4 (p29); el nacimiento con una sola observación
+    # que quedó bien, más flojo, 51,7 (p83). La mediana de lo publicado es 42,6.
+    # 44 cae en el hueco medido (37,4 → 51,7) con ~7 puntos por cada lado.
+    # 0 = off.
+    birth_min_quality_grad: float = 44.0      # RF_BIRTH_MIN_QUALITY_GRAD
 
     # Banco de plantillas galería ∪ evidencia (read-only para puntuar).
     template_bank: str = "evidence"           # RF_TEMPLATE_BANK
@@ -1523,6 +1537,8 @@ class Config:
         cfg.birth_sil_veto = get_bool(
             ruta, "RF_BIRTH_SIL_VETO", cfg.birth_sil_veto)
         cfg.birth_audit = get_bool(ruta, "RF_BIRTH_AUDIT", cfg.birth_audit)
+        cfg.birth_min_quality_grad = get_float(
+            ruta, "RF_BIRTH_MIN_QUALITY_GRAD", cfg.birth_min_quality_grad)
 
         _tb = str(get(ruta, "RF_TEMPLATE_BANK", cfg.template_bank) or "evidence").strip().lower()
         cfg.template_bank = _tb if _tb in ("evidence", "off") else "evidence"
