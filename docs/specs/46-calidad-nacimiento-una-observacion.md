@@ -79,6 +79,20 @@ cambia ninguno** de los 8 restantes.
 > sube; si se escapan duplicados, se baja. Es un flag por cámara
 > (`CALIB_CAMARA_TIPOS`), sin redeploy de código.
 
+## Qué pasa con un pase que no se repite
+
+La regla hace que un nacimiento con una sola foto mala quede `pending`. Al
+cerrar la sesión, la vía tardía ya existente (`identity_late_birth_policy`) hace
+lo de siempre con un `pending`: **la evidencia se guarda como candidato** y se
+publica cuando esa persona reaparezca. Si no reaparece, el candidato caduca
+(`identity_candidate_ttl_s`, 900 s) y **no se crea ficha**.
+
+Ese es exactamente el caso de la ficha 4: una única estancia de 1 segundo con
+una foto sin señal de identidad (coseno 0,23 con su propia persona). Antes se
+creaba un fantasma que no podía casar con nadie y que jamás se fusionaría; ahora
+no se crea. Si una persona solo aparece una vez y desenfocada, su cara no aporta
+identidad, pero **cualquier otra captura suya sí la registra**.
+
 ## Qué NO se hizo
 
 - **No se usa restauración generativa (GFPGAN/SR) para decidir identidad.** Un
@@ -89,6 +103,10 @@ cambia ninguno** de los 8 restantes.
   una sola observación. Las caras que ya se clasifican bien no cambian.
 - **No se mide todavía la tasa de pérdidas** (caras que pasan y no se capturan):
   requiere registro por pista y una ventana de grabación independiente.
+- **No se publica como `tentative` una foto única de mala calidad que no se
+  repite.** Se descarta la ficha y se conserva como candidato. Si se prefiere lo
+  contrario (registrar el pase aun con foto mala y confiar en la fusión), es un
+  cambio pequeño en `_late_decision`, pero reintroduce el duplicado de la ficha 4.
 
 ## Pruebas
 
