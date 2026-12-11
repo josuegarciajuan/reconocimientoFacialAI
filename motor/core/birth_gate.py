@@ -150,6 +150,20 @@ def birth_gate(*, observations, rep,
     track_s = max(0.0, float(age_s))
     checks.update({"obs": n_obs, "poses": poses, "frontal": frontal,
                    "track_s": round(track_s, 2)})
+    # Diagnóstico de calidad (2026-12-11): se audita SIEMPRE para poder
+    # recalibrar `birth_min_quality_grad` con datos nuevos sin volver a medir
+    # a mano. No cambia ninguna decisión por sí mismo.
+    try:
+        checks["nitidez"] = round(float(rep.sharpness), 1)
+    except (TypeError, ValueError):
+        pass
+    if getattr(rep, "sharpness_norm", None) is not None:
+        checks["nitidez_norm"] = round(float(rep.sharpness_norm), 1)
+    grad = getattr(rep, "gradient", None)
+    if grad is not None:
+        checks["grad"] = round(float(grad), 1)
+    checks["lado"] = round(float(getattr(rep, "face_side", 0.0) or 0.0), 1)
+    checks["det_score"] = round(float(getattr(rep, "det_score", 0.0) or 0.0), 3)
 
     # 5/6) Continuidad y contradicción las resuelve el llamador; un candidato
     # con cara buena incompatible JAMÁS se fusiona ni se usa para nacer.
@@ -172,6 +186,24 @@ def birth_gate(*, observations, rep,
     elif require_frontal and frontal == 0:
         pose_ok = (n_obs >= min_obs and poses >= min_poses
                    and track_s >= min_track)
+
+    # 3b) Calidad con UNA SOLA observación (2026-12-11). Medido en la captura
+    #     del 2026-12-10/11: de 9 nacimientos por la vía normal con `obs=1`,
+    #     5 acabaron duplicados (fichas 4 y 21, y 11/13/22 que se fusionaron
+    #     solas). En 4 y 21 la puerta dio `allow` porque el Laplaciano en bruto
+    #     se infla con los bloques de compresión HEVC y no había ninguna otra
+    #     evidencia que esperar. Con una única foto mala NO se crea identidad:
+    #     queda `pending` hasta que llegue una observación mejor; si no llega,
+    #     el tope `birth_max_defer_s` la hace nacer `tentative` (auto-fusionable),
+    #     así que nadie se pierde.
+    low_quality_single = False
+    min_grad = float(getattr(cfg, "birth_min_quality_grad", 0.0) or 0.0)
+    if (min_grad > 0.0 and n_obs == 1 and not profile_only
+            and grad is not None and float(grad) < min_grad):
+        low_quality_single = True
+        checks["calidad_una_obs"] = False
+        if pose_ok:
+            pose_ok = False
     checks["pose_ok"] = pose_ok
 
     # 4) Torso: apoyo, nunca suficiente solo.
@@ -214,8 +246,11 @@ def birth_gate(*, observations, rep,
         return BirthGateResult(TENTATIVE, "tope_diferido", checks, age_s=age_s,
                                pose_count=poses, frontal=frontal)
     checks["decision"] = PENDING
-    reason = ("pending_plazo_normal_cumplido" if track_s >= pending_s
-              else "evidencia_insuficiente")
+    if low_quality_single:
+        reason = "calidad_insuficiente_una_obs"
+    else:
+        reason = ("pending_plazo_normal_cumplido" if track_s >= pending_s
+                  else "evidencia_insuficiente")
     return BirthGateResult(PENDING, reason, checks, age_s=age_s,
                            pose_count=poses, frontal=frontal)
 
@@ -257,4 +292,5 @@ def current_flags(cfg) -> dict:
         "RF_BIRTH_USE_EVIDENCE": int(bool(getattr(cfg, "birth_use_evidence", True))),
         "RF_BIRTH_TORSO_SUPPORT": int(bool(getattr(cfg, "birth_torso_support", True))),
         "RF_BIRTH_SIL_VETO": int(bool(getattr(cfg, "birth_sil_veto", False))),
+        "RF_BIRTH_MIN_QUALITY_GRAD": float(getattr(cfg, "birth_min_quality_grad", 0.0)),
     }

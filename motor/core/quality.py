@@ -93,6 +93,60 @@ def face_sharpness_norm(img: np.ndarray, face: Face, pad: int = 0,
     return laplacian_variance(gray)
 
 
+def face_gradient_energy(img: np.ndarray, face: Face, pad: int = 0,
+                         ref_side: int = SHARPNESS_REF_SIDE,
+                         density_side: int = 1280) -> float:
+    """Energía de gradiente (Sobel) de la cara, comparable entre tamaños.
+
+    Por qué no basta el Laplaciano: sus valores en bruto dependen del tamaño del
+    recorte y, sobre todo, **se inflan con los bloques de compresión** del vídeo
+    (HEVC/H.265). Medido en la captura del 2026-12-10/11: la foto única de la
+    ficha 4 (cara agachada llena de bloques) daba el Laplaciano en bruto MÁS
+    ALTO que caras bien enfocadas, así que `identity_min_sharpness` (25 sobre
+    esa escala) no filtraba nada.
+
+    La magnitud de Sobel sobre el recorte normalizado a `ref_side` sí separa:
+    en la captura del 2026-12-10/11 (n=1.292 caras publicadas, mediana 42,6)
+    las dos fichas duplicadas cayeron en el percentil 11 y el 29, mientras el
+    nacimiento correcto con una sola observación más flojo quedó en el 83.
+
+    **Densidad fija**: antes de normalizar a `ref_side` el recorte se lleva a la
+    densidad de 1280 px de lado mayor (la misma de las evidencias guardadas) si
+    el fotograma es mayor. Sin esto el valor dependería de la resolución nativa
+    de la cámara (1920 vs 2688) y el mismo umbral serviría para unas cámaras y
+    no para otras. Con la corrección, un valor medido en la evidencia de disco
+    (1280) se compara directamente con el del stream en vivo.
+
+    Coste: dos `cv2.resize` + dos Sobel sobre un recorte pequeño (< 2 ms).
+    """
+    x1, y1, x2, y2 = (int(round(v)) for v in face.bbox)
+    h, w = img.shape[:2]
+    x1 = max(0, x1 - pad)
+    y1 = max(0, y1 - pad)
+    x2 = min(w, x2 + pad)
+    y2 = min(h, y2 + pad)
+    crop = img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    # Densidad de referencia: mismo detalle por cara que la evidencia a 1280 px.
+    max_side = max(h, w)
+    dens = float(density_side or 0)
+    if dens > 0 and max_side > dens:
+        factor = dens / float(max_side)
+        nh = max(1, int(round(gray.shape[0] * factor)))
+        nw = max(1, int(round(gray.shape[1] * factor)))
+        if nh < gray.shape[0] or nw < gray.shape[1]:
+            gray = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA)
+    side = max(1, int(ref_side))
+    if gray.shape[0] != side or gray.shape[1] != side:
+        interp = cv2.INTER_AREA if min(gray.shape[:2]) > side else cv2.INTER_LINEAR
+        gray = cv2.resize(gray, (side, side), interpolation=interp)
+    gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+    return float(np.mean(np.hypot(gx, gy)))
+
+
 def is_frontal(face: Face, yaw_tol: float = 35.0, pitch_tol: float = 25.0) -> bool:
     return abs(face.yaw) <= yaw_tol and abs(face.pitch) <= pitch_tol
 

@@ -182,6 +182,11 @@ class Observation:
     # Nitidez normalizada a un tamaño de referencia (`quality.face_sharpness_norm`).
     # None en los llamadores antiguos: se cae a `sharpness`.
     sharpness_norm: float | None = None
+    # Energía de gradiente normalizada (`quality.face_gradient_energy`, 2026-12-11).
+    # Mide detalle real y NO se infla con los bloques de compresión del vídeo;
+    # la puerta de nacimiento la usa para no crear identidad con una única
+    # observación de mala calidad. None = no medida (no se aplica).
+    gradient: float | None = None
     # Pose (2026-12-04): el stream no la propagaba. `pose` es la etiqueta de
     # quality.pose_label (f/m45i/pi/…); yaw/pitch en grados para la escalera.
     # Valores por defecto = cara frontal (compatibilidad con llamadores viejos).

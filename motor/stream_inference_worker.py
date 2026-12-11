@@ -1527,7 +1527,8 @@ class InferenceWorker:
         if embedding is None:
             return
         self.faces += 1
-        from motor.core.quality import face_sharpness, face_sharpness_norm, pose_label_from
+        from motor.core.quality import (face_gradient_energy, face_sharpness,
+                                        face_sharpness_norm, pose_label_from)
 
         bbox = getattr(face, "bbox", (0, 0, 0, 0))
         side = max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1]))
@@ -1541,6 +1542,16 @@ class InferenceWorker:
                 sharpness_norm = float(face_sharpness_norm(img, face))
             except Exception:  # noqa: BLE001 — degradar a la nitidez nativa
                 sharpness_norm = None
+        # Energía de gradiente (2026-12-11): el Laplaciano en bruto se infla con
+        # los bloques de compresión y no distingue una cara agachada y borrosa
+        # de una enfocada. Solo se calcula si la puerta de nacimiento la va a
+        # mirar (`birth_min_quality_grad > 0`): < 2 ms por cara.
+        gradient = None
+        if float(getattr(self.cfg, "birth_min_quality_grad", 0.0) or 0.0) > 0.0:
+            try:
+                gradient = float(face_gradient_energy(img, face))
+            except Exception:  # noqa: BLE001 — la calidad nunca rompe el flujo
+                gradient = None
 
         # B1 (2026-12-04): la pose SÍ se propaga. Antes Observation.pose=None y
         # el store guardaba [None]: una cara de perfil entraba como si fuera
@@ -1605,6 +1616,7 @@ class InferenceWorker:
             key=f"{candidate.event_id}:{candidate.frame_idx}:{idx}",
             camera_id=str(candidate.camera_id),
             sharpness_norm=sharpness_norm,
+            gradient=gradient,
             emb_norm=_emb_norm(face),
             bbox=list(bbox or []),
             frame_w=_frame_size(img)[0],
