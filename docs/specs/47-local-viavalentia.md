@@ -72,6 +72,19 @@ Descifra cada URL RTSP (`sodium_crypto_secretbox_open` con
 `local_id` resuelto por nombre. Idempotente: no duplica por `(local_id,
 descripcion)`. **Las URLs con credenciales nunca van a git, specs ni logs.**
 
+### Substream, no canal principal
+
+El NVR entrega el **canal principal** como HEVC 2688×1520 @25 fps. Decodificar
+15 de esos en paralelo satura la CPU y las cámaras caen en `read_timeout` /
+`lectura RTSP vacía`. La herramienta fuerza por defecto **substream**
+(`subtype=1`, HEVC 704×576 @25 fps), que el backend `isolated` del runner
+decodifica sin problemas. Se puede cambiar con `--subtype=N`. Confirmado: 15
+sesiones simultáneas de substream funcionan (15/15) y el canal principal solo
+aguanta unas pocas a resolución plena.
+
+Medido tras la puesta en marcha (mail): 15/15 cámaras en `state=streaming`,
+`health.state=ok`, ~24k frames leídos y ~38 fps de procesado sumados.
+
 ## Puesta en marcha
 
 ```bash
@@ -82,7 +95,9 @@ systemctl status rf-stream-viavalentia --no-pager -l | head
 
 Nota de recursos: `mail` tiene ~58 GB de RAM; `rf-stream` (oficina) usa ~7 GB.
 La segunda captura de inferencia añade otro proceso similar; a fecha de esta
-spec hay margen (≈46 GB libres).
+spec hay margen (≈46 GB libres). La CPU queda cargada (oficina en cores 2-7 +
+viavalentia en 8-9); salud `ok` en ambos, pero conviene vigilar `load average`
+y afinar `--max-fps`/`buffer-fps` si aparece lag.
 
 ## Verificación
 
