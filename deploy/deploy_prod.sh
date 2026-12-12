@@ -230,7 +230,7 @@ want '^motor/photo_worker\.py$' 'rf-photo'
 want '^motor/(pipeline_service|pipeline_dispatcher|pipeline_collector|pipeline_reconcile)\.py$' 'rf-pipeline'
 # Pipeline de stream: un cambio en sus módulos DEBE reiniciar rf-stream (si no,
 # el proceso sigue con el código viejo hasta el siguiente reinicio manual).
-want '^motor/(stream_runner|stream_inference_worker|stream_camera_worker|stream_service|local_publication_sink|evidence_clip_writer|consolidar_nacidos)\.py$' 'rf-stream'
+want '^motor/(stream_runner|stream_inference_worker|stream_camera_worker|stream_service|local_publication_sink|evidence_clip_writer|consolidar_nacidos)\.py$' 'rf-stream rf-stream-viavalentia'
 # Captura/métricas/aislamiento: sólo afectan al stream.
 want '^motor/(stream_capture_isolated|stream_capture_metrics)\.py$' 'rf-stream'
 want '^motor/core/(stream_capture|stream_health)\.py$' 'rf-stream'

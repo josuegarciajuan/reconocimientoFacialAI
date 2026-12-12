@@ -121,11 +121,19 @@ class CameraSpec:
         }
 
 
-def load_specs_from_casa(filtro: set[str] | None = None) -> list[CameraSpec]:
-    """Cámaras activas desde la BD local (solo en el host con PHP y BD)."""
+def load_specs_from_casa(filtro: set[str] | None = None,
+                        local: int | None = None) -> list[CameraSpec]:
+    """Cámaras activas desde la BD local (solo en el host con PHP y BD).
+
+    ``local`` filtra por ``local_id`` en la propia BD (multi-local, spec 47):
+    cada proceso de captura sirve a un único local.
+    """
+    cmd = ["php", os.path.join(PROYECTO, "ws.php"), "listado_camaras_bench"]
+    if local:
+        cmd.append(str(int(local)))
     try:
         r = subprocess.run(
-            ["php", os.path.join(PROYECTO, "ws.php"), "listado_camaras_bench"],
+            cmd,
             capture_output=True, text=True, timeout=30, cwd=PROYECTO,
         )
         data = json.loads(r.stdout.strip() or "[]")
@@ -137,6 +145,8 @@ def load_specs_from_casa(filtro: set[str] | None = None) -> list[CameraSpec]:
         if not spec.url.lower().startswith("rtsp://"):
             continue
         if filtro and spec.camera_id not in filtro:
+            continue
+        if local and spec.local_id != int(local):
             continue
         specs.append(spec)
     return specs
@@ -217,10 +227,29 @@ class StreamRunner:
         lines_provider: Callable[[str], Sequence] | None = None,
         crossing_persist: Callable | None = None,
         crossing_writer: CrossingWriter | None = None,
+        forced_local_id: int | None = None,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
         self.project_root = os.path.abspath(project_root or PROYECTO)
+        # Multi-local (spec 47): un proceso de captura sirve a UN solo local.
+        # La galería, la evidencia y los candidatos se derivan de `local`. Si
+        # llegan cámaras de locales distintos se aborta para no mezclar
+        # identidades entre locales (falso merge irrecuperable).
+        locales = {s.local_id for s in specs}
+        if forced_local_id is not None:
+            locales.discard(int(forced_local_id))
+            if locales:
+                raise RuntimeError(
+                    "cámaras de locales mezclados en un proceso local=%s: %s"
+                    % (forced_local_id, sorted(locales | {int(forced_local_id)})))
+            self._forced_local = int(forced_local_id)
+        elif len(locales) > 1:
+            raise RuntimeError(
+                "cámaras de varios locales (%s) sin --local: arranca un "
+                "proceso por local" % sorted(locales))
+        else:
+            self._forced_local = None
         # Cruces de línea: sin proveedor de líneas no se activa nada (tests y
         # hosts sin BD siguen funcionando igual que antes).
         self.lines_provider = lines_provider
@@ -528,7 +557,8 @@ class StreamRunner:
         from motor.local_publication_sink import PublicationSink
         from motor.stream_inference_worker import InferenceWorker, file_publisher
 
-        local = self.runtimes[0].spec.local_id if self.runtimes else 1
+        local = self._forced_local if self._forced_local is not None else (
+            self.runtimes[0].spec.local_id if self.runtimes else 1)
         cfg = Config.from_env(PROYECTO)
         # A2 (spec 34): `--det-low` explícito gana; si no, `RF_STREAM_DET_LOW`
         # del `.env` (default 640). El worker de inferencia recibe el valor ya
@@ -959,6 +989,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=MODES, default="shadow")
     ap.add_argument("--camaras", default=None, help="ids separados por coma")
     ap.add_argument("--specs-json", default=None, help="cámaras desde JSON (offline/tests)")
+    ap.add_argument("--local", type=int, default=None,
+                    help="local_id a capturar (multi-local: un proceso por local)")
+    ap.add_argument("--local-name", default=None,
+                    help="nombre del local a capturar (se resuelve a id vía BD)")
     ap.add_argument("--minutes", type=float, default=None)
     ap.add_argument("--resize", type=float, default=0.5)
     ap.add_argument("--spool-root", default=None)
@@ -1032,10 +1066,28 @@ def main(argv: list[str] | None = None) -> int:
         return _print_status(args.status_file)
 
     filtro = {c.strip() for c in args.camaras.split(",")} if args.camaras else None
+    # Multi-local (spec 47): resuelve el local a capturar. Un proceso sirve a un
+    # solo local; `--local-name` evita fijar el id numérico (dato) en la unit.
+    local = args.local
+    if local is None and args.local_name:
+        try:
+            r = subprocess.run(
+                ["php", os.path.join(PROYECTO, "ws.php"),
+                 "local_id_por_nombre", args.local_name],
+                capture_output=True, text=True, timeout=30, cwd=PROYECTO,
+            )
+            local = int((r.stdout or "0").strip() or 0) or None
+        except (subprocess.SubprocessError, OSError, ValueError):
+            local = None
+        if not local:
+            print(f"local no encontrado: {args.local_name}", file=sys.stderr)
+            return 2
     if args.specs_json:
         specs = load_specs_from_json(args.specs_json, filtro)
+        if local:
+            specs = [s for s in specs if s.local_id == int(local)]
     else:
-        specs = load_specs_from_casa(filtro)
+        specs = load_specs_from_casa(filtro, local=local)
     if not specs:
         print("sin cámaras disponibles", file=sys.stderr)
         return 2
@@ -1070,6 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
             selector_min_gap_ms=args.min_gap_ms,
             project_root=PROYECTO,
             lines_provider=lines_provider,
+            forced_local_id=local,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

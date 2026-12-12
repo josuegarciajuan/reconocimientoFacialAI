@@ -99,12 +99,18 @@ switch ($accion) {
         // devuelve id, nombre y URL RTSP de las cámaras activas. La URL lleva credenciales,
         // así que solo imprime a stdout del operador (igual que cualquier acción por CLI).
         // Mismo filtro que capturador.php: cámaras reales (sistema=0) encendidas.
-        $rows = DB::select(
-            "SELECT id, descripcion, url_conexion, local_id, fps, segundos_analizar,
+        // Filtro opcional por local (multi-local, spec 47): `php ws.php
+        // listado_camaras_bench <local_id>` aísla la captura de un solo local.
+        $local_filtro = (int) (arg(2) ?? 0);
+        $sql = "SELECT id, descripcion, url_conexion, local_id, fps, segundos_analizar,
                     porcentaje_mov, dontCare, sensibilidad, maximo_videos,
                     seg_antes, seg_despues, threshold, blur, dilate, redimesionframe
-             FROM camaras WHERE sistema = 0 AND encendida = 1 ORDER BY id"
-        );
+             FROM camaras WHERE sistema = 0 AND encendida = 1";
+        if ($local_filtro > 0) {
+            $rows = DB::select($sql . " AND local_id = ? ORDER BY id", [$local_filtro]);
+        } else {
+            $rows = DB::select($sql . " ORDER BY id");
+        }
         $out = [];
         foreach ($rows as $r) {
             $url = (string) $r["url_conexion"];
@@ -132,6 +138,17 @@ switch ($accion) {
             ];
         }
         echo json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        exit;
+
+    case "local_id_por_nombre":
+        // Resuelve el id numérico de un local por su nombre (multi-local, spec 47).
+        // Permite arrancar un servicio de captura por local sin fijar el id en
+        // la unit del sistema (el id es dato, no código). Sale 0 si no existe.
+        $nombre = (string) (arg(2) ?? "");
+        $row = $nombre !== ""
+            ? DB::selectOne("SELECT id FROM locales WHERE nombre = ? LIMIT 1", [$nombre])
+            : null;
+        echo (int) ($row["id"] ?? 0);
         exit;
 
     case "calib_camaras":
