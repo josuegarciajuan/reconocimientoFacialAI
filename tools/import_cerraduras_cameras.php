@@ -27,12 +27,16 @@ declare(strict_types=1);
  * hotel). No imprime ninguna URL: los valores solo viajan dentro del SQL.
  */
 
-$opts = getopt('', ['dry-run', 'cerraduras-env::', 'key::', 'host::', 'prefix::']);
+$opts = getopt('', ['dry-run', 'cerraduras-env::', 'key::', 'host::', 'prefix::', 'subtype::']);
 $dry = isset($opts['dry-run']);
 $cerrEnv = $opts['cerraduras-env'] ?? '/root/cerraduras/api/.env';
 $keyFile = $opts['key'] ?? '/etc/cerraduras/hotel-camera.key';
 $host = $opts['host'] ?? '80.28.208.122';
 $prefix = $opts['prefix'] ?? 'Hotel canal';
+// Substream por defecto (subtype=1): 704x576 HEVC. El canal principal
+// (subtype=0) es 2688x1520 HEVC @25fps y 15 decodificaciones simultáneas no
+// son viables en CPU. Ver docs/specs/47-local-viavalentia.md.
+$subtype = isset($opts['subtype']) ? (int) $opts['subtype'] : 1;
 
 function fail(string $m): void { fwrite(STDERR, "error: $m\n"); exit(1); }
 
@@ -95,6 +99,8 @@ foreach ($rows as $r) {
         && stripos(parse_url($url, PHP_URL_HOST) ?: '', $host) === false) {
         $skip++; continue;
     }
+    // Fuerza el subtype pedido (por defecto substream=1) sin tocar credenciales.
+    $url = preg_replace('/([?&]subtype=)\d+/i', '${1}' . $subtype, $url);
     $label = trim((string) $r['label']);
     $out[] = sprintf(
         "INSERT INTO camaras (local_id, descripcion, url_conexion, url_desdeserver, sistema, encendida, orden)\n"
