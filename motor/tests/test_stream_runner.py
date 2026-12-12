@@ -368,3 +368,31 @@ def test_estado_final_durante_parada_no_es_fallo_de_workers(tmp_path):
     hilo.join()
     workers = runner._inference_status()["workers"]
     assert workers["threads"] == 1 and workers["alive"] == 0
+
+
+def _spec_local(cam: str, local: int) -> CameraSpec:
+    return CameraSpec(local_id=local, camera_id=cam,
+                      url=f"rtsp://h/{cam}", url_publica=f"rtsp://h/{cam}")
+
+
+def test_runner_aborta_con_locales_mezclados(tmp_path):
+    """Spec 47: un proceso = un local. Cámaras de dos locales sin --local abortan."""
+    with pytest.raises(RuntimeError, match="varios locales"):
+        StreamRunner([_spec_local("1", 1), _spec_local("2", 2)],
+                     mode="shadow", spool_root=str(tmp_path))
+
+
+def test_runner_acepta_local_forzado(tmp_path):
+    """Con forced_local_id las cámaras del local pedido arrancan sin mezclar."""
+    runner = StreamRunner([_spec_local("1", 2), _spec_local("2", 2)],
+                          mode="shadow", spool_root=str(tmp_path),
+                          forced_local_id=2)
+    assert runner._forced_local == 2
+    assert len(runner.runtimes) == 2
+
+
+def test_runner_forzado_rechaza_camara_de_otro_local(tmp_path):
+    with pytest.raises(RuntimeError, match="locales mezclados"):
+        StreamRunner([_spec_local("1", 2), _spec_local("2", 1)],
+                     mode="shadow", spool_root=str(tmp_path),
+                     forced_local_id=2)

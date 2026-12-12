@@ -1,0 +1,33 @@
+[Unit]
+Description=RF Stream — captura y análisis del local viavalentia (multi-local, spec 47)
+After=network.target mysql.service
+Wants=mysql.service
+# Un proceso de captura por local. Este sirve SOLO al local `viavalentia`
+# (se resuelve por nombre, sin fijar el id numérico en la unit). El resto de
+# locales los cubre `rf-stream.service` (--local 1).
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/root/reconocimientoFacial
+# El `.env` puede fijar RF_STREAM_MODE=authority; si no, arranca en shadow.
+EnvironmentFile=-/root/reconocimientoFacial/.env
+Environment=PYTHONPATH=/root/reconocimientoFacial
+Environment=RF_STREAM_MODE=shadow
+# Topes de hilos (igual que rf-stream.service).
+Environment=RF_ORT_THREADS=2
+Environment=RF_CV_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --local-name viavalentia --status-file /root/reconocimientoFacial/motor/logs/stream_status_viavalentia.json
+Restart=always
+RestartSec=15
+User=root
+Nice=10
+# Cores 8-9: la captura de oficina queda en 2-7 (rf-stream.service).
+CPUAffinity=8-9
+
+[Install]
+WantedBy=multi-user.target
