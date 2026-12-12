@@ -1199,6 +1199,25 @@ input:focus-visible {
 }
 
 /* ============================================================
+   Capas de la barra superior (todas las anchuras)
+   .top-nav (menú principal) lleva position:relative + z-index:50
+   y va justo debajo de la top-bar en el flujo. Eso hacía que se
+   pintara ENCIMA del desplegable de cuenta y de las campanas,
+   de modo que los clics sobre "local" y "Cerrar sesión" caían en
+   el <ul> del menú y no hacían nada. La top-bar crea su propio
+   contexto de apilamiento por encima de .top-nav y sus
+   desplegables recuperan el z-index alto.
+   ============================================================ */
+.topbar-sticky {
+  position: relative;
+  z-index: 56;
+}
+
+.topbar-sticky .dropdown-box {
+  z-index: 60;
+}
+
+/* ============================================================
    Responsive (<768px): barra superior FIJA + drawer lateral
    ============================================================ */
 @media (max-width: 767px) {
