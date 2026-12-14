@@ -9,6 +9,7 @@
 
 require_once("config/rutas.php");
 require_once("libs/db.php");
+require_once("libs/fotos.php");
 require_once("libs/fechas.php");
 require_once("libs/vinculos.php");
 require_once("libs/photo_audit.php");
@@ -345,9 +346,12 @@ function procesa_foto($ruta, $elemento) {
         (int)CONFIG_VINCULO_MARGEN_SEGS
     );
 
+    // Instante REAL de captura (la ficha ordena por captured_at, no por id/created).
+    $captured_at = foto_captured_at_desde_nombre($elemento)
+        ?? ($datos["entrada"]["fecha_completa_consegs"] ?? null);
     $foto_id = DB::insert(
-        "INSERT INTO fotos (estancia_id, nombre_real_antesconversion, identificador_unico) VALUES (?, ?, ?)",
-        [$estancia_id, $elemento, $identificador_unico]
+        "INSERT INTO fotos (estancia_id, nombre_real_antesconversion, identificador_unico, captured_at) VALUES (?, ?, ?, ?)",
+        [$estancia_id, $elemento, $identificador_unico, $captured_at]
     );
     // Publica el crop antes de consumir el sidecar: si la publicación falla, se
     // descarta la fila recién creada y se reintenta en la siguiente pasada (así

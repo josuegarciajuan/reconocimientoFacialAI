@@ -619,6 +619,10 @@ function avist_ingestar(
         if ($identificador === "") {
             $identificador = avist_identificador_de_nombre($nombre);
         }
+        // Instante real de captura del sidecar (la ficha ordena por captured_at).
+        $captured_at = avist_dt($s["capture_ts"] ?? null)
+            ?? avist_dt($s["ts"] ?? null)
+            ?? $inicio;
         $foto = DB::selectOne(
             "SELECT id FROM fotos
              WHERE avistamiento_id = ?
@@ -628,11 +632,15 @@ function avist_ingestar(
         );
         if ($foto) {
             $foto_id = (int)$foto["id"];
+            DB::execute(
+                "UPDATE fotos SET captured_at = COALESCE(captured_at, ?) WHERE id = ?",
+                [$captured_at, $foto_id]
+            );
         } else {
             $foto_id = DB::insert(
-                "INSERT INTO fotos (estancia_id, avistamiento_id, nombre_real_antesconversion, identificador_unico)
-                 VALUES (?, ?, ?, ?)",
-                [$estancia_id, $avist_id, $nombre, $identificador]
+                "INSERT INTO fotos (estancia_id, avistamiento_id, nombre_real_antesconversion, identificador_unico, captured_at)
+                 VALUES (?, ?, ?, ?, ?)",
+                [$estancia_id, $avist_id, $nombre, $identificador, $captured_at]
             );
         }
         if ($estancia_id > 0) {

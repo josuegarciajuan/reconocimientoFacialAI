@@ -12,6 +12,38 @@
 require_once __DIR__ . "/db.php";
 require_once __DIR__ . "/photo_images.php";
 
+/**
+ * Instante real de captura (`Y-m-d H:i:s`) deducido del nombre del fichero.
+ *
+ * Mismo formato que interpreta `clasificadorV2.php::extrae_datos()`:
+ * `<cam>_<Y-m-d>_<H:M:S>_<segundos>_...jpg` (en pares unidos por `----` se
+ * toma el primero). Devuelve null si el nombre no trae una fecha válida.
+ */
+function foto_captured_at_desde_nombre(string $nombre): ?string
+{
+    $base = basename($nombre);
+    $base = str_replace([".jpg", ".avi"], "", $base);
+    if (strpos($base, "----") !== false) {
+        $partes = explode("----", $base);
+        $base = ($partes[0] ?? "") !== "" ? $partes[0] : (string)($partes[1] ?? "");
+    }
+    $aux = explode("_", $base);
+    if (count($aux) < 4) {
+        return null;
+    }
+    $fecha = trim((string)$aux[1]);
+    $hora = trim((string)explode(".", (string)$aux[2])[0]);
+    $segs = trim((string)explode(".", (string)$aux[3])[0]);
+    if ($fecha === "" || $hora === "" || !is_numeric($segs)) {
+        return null;
+    }
+    $ts = strtotime($fecha . " " . $hora);
+    if ($ts === false) {
+        return null;
+    }
+    return date("Y-m-d H:i:s", $ts + (int)$segs);
+}
+
 /** Ruta absoluta del fichero de una foto publicada. */
 function foto_path(int $foto_id): string
 {
