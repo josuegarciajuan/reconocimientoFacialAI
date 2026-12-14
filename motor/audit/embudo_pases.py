@@ -183,11 +183,15 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
         return cams.setdefault(str(cid), _camara_vacia())
 
     # 1) Eventos de movimiento y candidatos: estado del runner.
+    quiere_cam = ({c.strip() for c in str(camera).split(",") if c.strip()}
+                  if camera else set())
     for cam in status.get("cameras") or []:
         if not isinstance(cam, dict):
             continue
         cid = cam.get("camera_id")
         if cid is None:
+            continue
+        if quiere_cam and str(cid) not in quiere_cam:
             continue
         d = _cam(cid)
         try:
