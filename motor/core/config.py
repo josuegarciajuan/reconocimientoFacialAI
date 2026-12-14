@@ -837,6 +837,7 @@ class Config:
     # Con la cascada activa, una cara oblicua o de perfil se resuelve con
     # torso/atributos/VLM en vez de perderse, y solo el último escalón (OpenAI)
     # se reserva para decisiones irreversibles.
+    stream_publish_sin_rostro: bool = True    # RF_STREAM_PUBLISH_SIN_ROSTRO
     stream_cascade: bool = True               # RF_STREAM_CASCADE
     # Escalera ANTES de crear una persona (spec 34): con los 3 mejores
     # candidatos consulta torso/silueta/atributos y solo asigna con >= 2
@@ -1405,6 +1406,8 @@ class Config:
         cfg.identity_evidence_admission = get_bool(
             ruta, "RF_IDENTITY_EVIDENCE_ADMISSION", cfg.identity_evidence_admission)
         # Cascada en el stream (2026-12-04).
+        cfg.stream_publish_sin_rostro = get_bool(
+            ruta, "RF_STREAM_PUBLISH_SIN_ROSTRO", cfg.stream_publish_sin_rostro)
         cfg.stream_cascade = get_bool(
             ruta, "RF_STREAM_CASCADE", cfg.stream_cascade)
         _cb = str(get(ruta, "RF_STREAM_CASCADE_BIRTH", cfg.stream_cascade_birth)

@@ -346,9 +346,17 @@ descartadas y 5.506 candidatos reemplazados desde el 12-12):
   uno de OTRO evento (contador `dropped_protected`). El mismo evento sí puede
   reemplazar su propio frame antiguo por uno más reciente.
 
-Pendiente de esta línea: persistir avistamientos `sin_rostro` para todo evento
-(la estructura PHP ya existe; falta el emisor y el spool durable) y el piloto
-RTSP por cámara.
+- **Evidencia de pases sin identidad resuelta** (`sin_rostro`): cuando la
+  decisión es DISCARD o DEFER, el worker publica el recorte + frame como
+  avistamiento `sin_rostro` (person null) en
+  `motor/caras/<local>/<cam>/sin_rostro/`, con sidecar y clave de pista
+  (`generation:session_key`). Si la identidad se resuelve después, la misma
+  clave actualiza el MISMO avistamiento a `asignado` en vez de duplicarlo.
+  La clave del sink es `sin_rostro:<session_key>` (una publicación por pista).
+  Desactivable con `RF_STREAM_PUBLISH_SIN_ROSTRO=0`.
+
+Pendiente de esta línea: visibilidad de `sin_rostro` en el panel, emisión para
+eventos sin ninguna cara detectada, piloto RTSP por cámara y prueba presencial.
 
 ### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
 Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,
