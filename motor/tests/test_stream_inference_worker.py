@@ -570,3 +570,61 @@ def test_drain_pending_pasa_nacimiento_tardio_por_la_escalera(tmp_path):
     log = tmp_path / "motor" / "stream_published" / "cascade_birth_1.jsonl"
     row = json.loads(log.read_text().strip().splitlines()[-1])
     assert row["late"] is True and row["born"] == "NUEVA1"
+
+
+def test_drain_pending_publica_frame_completo_en_photo_evidence(tmp_path):
+    """Una foto nacida de sesión diferida debe llevar su frame completo."""
+    from motor.core.identity_service import Observation
+    from motor.stream_inference_worker import file_publisher
+
+    pub = file_publisher(str(tmp_path))
+
+    class _PubSink:
+        def __init__(self):
+            self.calls = []
+
+        def apply(self, d):
+            self.calls.append(d)
+            pub(d)
+            return "applied"
+
+    sink = _PubSink()
+    w, _broker, _sup = _worker(tmp_path, faces=[], sink=sink)
+    w.cascade = None
+    w._enqueue_consolidation = lambda p: None
+    rep = Observation(embedding=_unit([1, 0, 0, 0]), sharpness=120.0,
+                      det_score=0.88, face_side=52.0, pose="f", ts=123.0,
+                      key="evt:d0:0", camera_id="17", crop=b"crop-tardio",
+                      frame=b"frame-completo-tardio",
+                      bbox=[10.0, 20.0, 30.0, 40.0])
+    w.identity.pending.append(_late_provisional(rep))
+    w._drain_pending()
+
+    assert len(sink.calls) == 1
+    call = sink.calls[0]
+    assert call["frame"] == b"frame-completo-tardio"
+    foto_id = call["foto_id"]
+    ev = tmp_path / "motor" / "photo_evidence" / "1" / "17" / f"{foto_id}.jpg"
+    assert ev.read_bytes() == b"frame-completo-tardio"
+    album = (tmp_path / "motor" / "caras" / "1" / "17" / "NUEVA1")
+    assert list(album.glob("*.jpg"))
+    assert not list((tmp_path / "motor" / "photo_evidence").rglob(".*.tmp"))
+
+
+def test_file_publisher_fallo_de_evidencia_no_rompe_album(tmp_path, monkeypatch):
+    """Si falla el frame, la foto se publica igual y queda contado/logueado."""
+    import motor.stream_inference_worker as wmod
+    from motor.local_publication_sink import PublicationSink
+
+    monkeypatch.setattr(wmod, "_write_evidence", lambda *a, **k: False)
+    pub = file_publisher(str(tmp_path))
+    sink = PublicationSink(str(tmp_path / "ledger.jsonl"), pub, "g1")
+    status = sink.apply({
+        "key": "evt:1", "generation": "g1", "person": "P1",
+        "camera_id": "17", "local_id": 1, "ts": 1796221484.0,
+        "foto_id": "fidfail", "crop": b"crop", "frame": b"frame"})
+    assert status == PublicationSink.STATUS_APPLIED
+    album = tmp_path / "motor" / "caras" / "1" / "17" / "P1"
+    assert list(album.glob("*.jpg"))
+    assert pub.evidence_stats()["failed"] == 1
+    assert sink.stats()["evidence"]["failed"] == 1

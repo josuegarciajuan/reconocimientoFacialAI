@@ -16,6 +16,8 @@ Cubre:
 """
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from motor.core.combined_evidence import same_frame_distinct_bodies
@@ -257,9 +259,10 @@ def test_persistencia_ida_y_vuelta_del_pool_por_local():
     svc = _service()
     a, _ = _face_pair(0.25)
     cand = _seed_candidate(svc, a, torso=_torso())
-    cand.observations[0] = _obs(
-        a, camera_id="14", key="evt14:0:0", bbox=[1, 2, 30, 40],
-        sharpness=26.0, torso=_torso())
+    cand.observations[0] = dataclasses.replace(
+        _obs(a, camera_id="14", key="evt14:0:0", bbox=[1, 2, 30, 40],
+             sharpness=26.0, torso=_torso()),
+        frame=b"frame-pesado-no-persistir")
 
     data = svc.candidates_to_dict()
     assert data["version"] == 2
@@ -268,6 +271,9 @@ def test_persistencia_ida_y_vuelta_del_pool_por_local():
     assert entry["local_id"] == 1 and entry["camera_id"] == "14"
     assert entry["observations"][0]["torso"] is not None
     assert entry["observations"][0]["bbox"] == [1.0, 2.0, 30.0, 40.0]
+    # Los frames pesados no se serializan en candidatos.
+    assert "frame" not in entry["observations"][0]
+    assert "crop" not in entry["observations"][0]
 
     other = _service()
     assert other.load_candidates(data) == 1
@@ -277,6 +283,7 @@ def test_persistencia_ida_y_vuelta_del_pool_por_local():
     assert cand.camera_id == "14"
     assert cand.observations[0].torso is not None
     assert cand.observations[0].bbox == [1.0, 2.0, 30.0, 40.0]
+    assert cand.observations[0].frame is None
 
 
 def test_carga_de_estado_v1_por_camara_no_pierde_candidatos():
