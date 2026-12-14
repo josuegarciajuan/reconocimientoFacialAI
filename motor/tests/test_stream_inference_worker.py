@@ -104,6 +104,9 @@ class FakeFace:
 
 def _cfg(**kw):
     cfg = Config()
+    # Estos tests validan la lógica de identidad: sin la evidencia extra
+    # `sin_rostro` en el sink (tiene su propio test).
+    cfg.stream_publish_sin_rostro = False
     cfg.identity_min_sharpness = 0.0     # los tests usan imágenes sintéticas
     cfg.identity_min_face_side = 10.0
     cfg.identity_min_det_score = 0.5

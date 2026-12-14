@@ -418,6 +418,9 @@ def build_sidecar(d: dict) -> dict:
     verdict = str(d.get("verdict") or "")
     tentativa = bool(d.get("tentativa")) or verdict in (
         "provisional", "late_new_tentative")
+    # Pase sin identidad resuelta (descarte/defer): la evidencia se conserva
+    # como avistamiento `sin_rostro`, nunca inventando una persona (spec 37).
+    sin_rostro = bool(d.get("sin_rostro")) or not person
     generation = str(d.get("generation") or "")
     session_key = str(d.get("session_key") or "") or str(d.get("key") or "")
     clave = f"{generation}:{session_key}" if generation and session_key else ""
@@ -440,8 +443,9 @@ def build_sidecar(d: dict) -> dict:
         "mejor_faceness": d.get("faceness"),
         "pose_mejor": d.get("pose"),
         "calidad": d.get("calidad"),
-        "estado": "tentativo" if tentativa else "asignado",
-        "person": person or None,
+        "estado": "sin_rostro" if sin_rostro else (
+            "tentativo" if tentativa else "asignado"),
+        "person": None if sin_rostro else (person or None),
         "verdict": verdict or None,
         "reason": d.get("reason"),
         "score": d.get("score"),
@@ -488,7 +492,12 @@ def file_publisher(root: str):
     evidence_counts = {"written": 0, "failed": 0, "no_frame": 0, "no_crop": 0}
 
     def publish(d: dict) -> None:
+        sin_rostro = bool(d.get("sin_rostro")) or not d.get("person")
         person = str(d.get("person") or "")
+        if sin_rostro:
+            # Pase sin identidad resuelta: carpeta estable; manda el sidecar
+            # (estado sin_rostro, person null). No se crea una persona.
+            person = "sin_rostro"
         cam = str(d.get("camera_id") or "")
         local = str(d.get("local_id") or 1)
         crop = d.get("crop") or b""
@@ -502,7 +511,9 @@ def file_publisher(root: str):
         name = album_filename(cam, float(d.get("ts") or time.time()), foto_id)
         target = os.path.join(out_dir, name)
         # 1) Sidecar con la clave de idempotencia y el estado del avistamiento.
-        _write_sidecar(target + ".json", build_sidecar({**d, "foto_id": foto_id}))
+        _write_sidecar(target + ".json", build_sidecar({
+            **d, "foto_id": foto_id, "sin_rostro": sin_rostro,
+            "person": None if sin_rostro else person}))
         # 2) Evidencia nativa ANTES que el álbum: clasificadorV2.php la mueve a
         #    admin/fotos_originales/<fotos.id>.jpg al ingerir la foto.
         frame = d.get("frame") or b""
@@ -1733,13 +1744,19 @@ class InferenceWorker:
                 else:
                     self.deferred += 1
                     self._stash_media(session_key, obs.key, img, face, bbox)
+                    self._publish_sin_rostro(candidate, img, face, bbox,
+                                              decision, session_key, obs)
                     return
             elif decision.action == DISCARD:
                 self.discarded += 1
+                self._publish_sin_rostro(candidate, img, face, bbox,
+                                          decision, session_key, obs)
                 return
             elif decision.action == DEFER:
                 self.deferred += 1
                 self._stash_media(session_key, obs.key, img, face, bbox)
+                self._publish_sin_rostro(candidate, img, face, bbox,
+                                          decision, session_key, obs)
                 return
 
             # El filtro de objetos confirmados se evalúa en `_apply_decision`
@@ -1866,6 +1883,52 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
 
+    def _publish_sin_rostro(self, candidate, img, face, bbox, decision,
+                            session_key, obs) -> str:
+        """Registra la evidencia de un pase SIN identidad resuelta.
+
+        Se llama cuando la decisión es DISCARD/DEFER: antes esa cara se perdía
+        por completo y no aparecía en ningún sitio (spec 34). El pase se escribe
+        como avistamiento `sin_rostro` (person null) con la clave de la pista,
+        de modo que si más tarde se resuelve la identidad, la ingesta actualiza
+        el MISMO avistamiento en vez de duplicarlo.
+        """
+        if not bool(getattr(self.cfg, "stream_publish_sin_rostro", True)):
+            return "disabled"
+        if self.sink is None or not session_key:
+            return "no_sink"
+        key = f"sin_rostro:{session_key}"
+        try:
+            if hasattr(self.sink, "is_applied") and self.sink.is_applied(key):
+                return "duplicate"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            crop = self.encode(self._display_crop(img, face, bbox))
+            frame_ev = evidence_jpeg(img, self.cfg)
+        except Exception:  # noqa: BLE001 — la evidencia nunca rompe el flujo
+            return "encode_error"
+        if not crop:
+            return "no_crop"
+        ts = float(getattr(candidate, "frame_ts", None) or self.clock())
+        return self._apply_decision(decision, {
+            "sin_rostro": True, "crop": crop, "frame": frame_ev,
+            "event_id": candidate.event_id,
+            "camera_id": candidate.camera_id,
+            "local_id": candidate.local_id,
+            "ts": ts, "bbox": bbox,
+            "frame_idx": int(getattr(candidate, "frame_idx", 0) or 0),
+            "side": float(getattr(obs, "face_side", 0.0) or 0.0),
+            "pose": getattr(obs, "pose", None),
+            "yaw": float(getattr(obs, "yaw", 0.0) or 0.0),
+            "pitch": float(getattr(obs, "pitch", 0.0) or 0.0),
+            "det_score": float(getattr(obs, "det_score", 0.0) or 0.0),
+            "session_key": session_key, "rep_key": key,
+            "sharpness": float(getattr(obs, "sharpness", 0.0) or 0.0),
+            "face_bbox": None, "body_track_key": None, "body_bbox": None,
+            "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
+        })
+
     def _apply_decision(self, decision, ctx: dict) -> str:
         """Publica una decisión (inmediata o tardía) y aplica la admisión.
 
@@ -1873,8 +1936,9 @@ class InferenceWorker:
         tardía usa la key de la observación representante de la sesión.
         """
         self._ensure_runtime_attrs()
+        sin_rostro = bool(ctx.get("sin_rostro"))
         person = decision.person
-        if not person:
+        if not person and not sin_rostro:
             return "noop"
 
         # Spec 41: filtro de OBJETOS confirmados. Va aquí (y no solo en el
@@ -1882,7 +1946,7 @@ class InferenceWorker:
         # decisión TARDÍA de sesión: comprobarlo en `_handle` dejaba pasar
         # justo el caso que queremos evitar. Solo afecta a NACIMIENTOS
         # (PROVISIONAL): un match a una identidad existente se publica igual.
-        if (decision.action == PROVISIONAL
+        if (not sin_rostro and decision.action == PROVISIONAL
                 and bool(getattr(self.cfg, "object_registry_suppress", True))):
             obj = self._match_object(
                 str(ctx.get("camera_id") or ""), ctx.get("bbox"),
@@ -1920,7 +1984,8 @@ class InferenceWorker:
                 "local_id": ctx.get("local_id"),
                 "verdict": decision.action,
                 "reason": decision.reason,
-                "person": person,
+                "sin_rostro": sin_rostro,
+                "person": None if sin_rostro else person,
                 "score": float(decision.score or 0.0),
                 "second": float(decision.second or 0.0),
                 # Spec 36: el 2º mejor CON identidad, para poder medir y
@@ -1956,11 +2021,17 @@ class InferenceWorker:
             })
         self._prof_t1("publish", t_pub)
         if status != "applied":
-            if decision.action == PROVISIONAL and ctx.get("session_key"):
+            if (not sin_rostro and decision.action == PROVISIONAL
+                    and ctx.get("session_key")):
                 try:
                     self.identity.revert_provisional(ctx["session_key"], person)
                 except Exception:  # noqa: BLE001
                     pass
+            return status
+
+        # Avistamiento sin identidad: la evidencia ya está publicada. No se
+        # admite en galería, no se toca la sesión ni se cuentan matches.
+        if sin_rostro:
             return status
 
         if cam_pub and ts_pub > 0.0:
