@@ -326,6 +326,30 @@ persistencia de candidatos) y `test_escalate_crop.py` / `test_profile.py` de F2b
 - Al morir una pista se llama `identity.close()`; `_expire` en temporizador propio; volcado
   de sesiones y candidatos al parar el servicio.
 
+### F0-bis / F3-bis — Medición por ventana, ráfaga inicial y pase protegido (2026-12-14)
+
+Tres correcciones acotadas a partir de la medición en `mail` (3.715 caras
+descartadas y 5.506 candidatos reemplazados desde el 12-12):
+
+- **Auditorías con ventana coherente**: `motor/audit/ventana.py` parsea
+  `--since`/`--until` (epoch, `-6h`, `hoy`, ISO) y `embudo_pases`,
+  `oraculo_pases` y `medir_captura` aceptan además `--generation` y `--camera`.
+  Antes se mezclaba el ledger de varias generaciones/días y el recall podía
+  superar 1. Los registros legados sin `ts` se conservan (no se pueden filtrar).
+- **Ráfaga inicial por evento**: `SelectorConfig.burst_ms` (por defecto
+  `RF_STREAM_BURST_MS=0,500,1200,2500` en el runner) permite inferir los
+  primeros 4 candidatos de un evento dentro de `min_gap_ms` (8000 ms en prod).
+  Solo levanta el tope de ritmo; siguen aplicándose cubo y calidad. Apagar con
+  `RF_STREAM_BURST_MS=off`.
+- **El único candidato de un pase no se reemplaza**: en `CandidateBroker`, un
+  candidato que es el único pendiente de su evento no puede ser reemplazado por
+  uno de OTRO evento (contador `dropped_protected`). El mismo evento sí puede
+  reemplazar su propio frame antiguo por uno más reciente.
+
+Pendiente de esta línea: persistir avistamientos `sin_rostro` para todo evento
+(la estructura PHP ya existe; falta el emisor y el spool durable) y el piloto
+RTSP por cámara.
+
 ### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
 Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,
 `restricciones_identidad`; columnas `personas.estado`/`fusionada_en`/`posible_duplicado_de`,

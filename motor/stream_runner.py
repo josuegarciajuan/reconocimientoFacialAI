@@ -161,6 +161,30 @@ def load_specs_from_json(path: str, filtro: set[str] | None = None) -> list[Came
     return [s for s in specs if not filtro or s.camera_id in filtro]
 
 
+def parse_burst_ms(text) -> tuple[int, ...]:
+    """Convierte `RF_STREAM_BURST_MS` ("0,500,1200,2500") en tupla ordenada.
+
+    Acepta vacío, `0`, `off` o `none` como ráfaga apagada. Ignora valores no
+    numéricos o negativos y ordena de menor a mayor para que un `.env`
+    desordenado no rompa la semántica (tiempos mínimos crecientes).
+    """
+    raw = str(text or "").strip().lower()
+    if raw in ("", "0", "off", "none", "false"):
+        return ()
+    out: list[int] = []
+    for arg in raw.replace(";", ",").split(","):
+        arg = arg.strip()
+        if not arg:
+            continue
+        try:
+            value = int(float(arg))
+        except ValueError:
+            continue
+        if value >= 0:
+            out.append(value)
+    return tuple(sorted(set(out)))
+
+
 def legacy_running() -> bool:
     """True si hay procesos legacy del motor que podrían escribir a la vez."""
     patrones = ("guarda_movimientosV3.py", "procesa_video.py", "clasificador.py")
@@ -223,6 +247,7 @@ class StreamRunner:
         max_event_s: float = 180.0,
         shed_above: int = 150,
         selector_min_gap_ms: int = 2000,
+        selector_burst_ms: Sequence[int] | None = None,
         project_root: str | None = None,
         lines_provider: Callable[[str], Sequence] | None = None,
         crossing_persist: Callable | None = None,
@@ -306,6 +331,10 @@ class StreamRunner:
         # cola acotada por cámara + caducidad por edad del fotograma.
         self.shed_above = int(shed_above)
         self.selector_min_gap_ms = int(selector_min_gap_ms)
+        # Ráfaga inicial por evento (spec 34): valores en ms relativos al inicio
+        # del evento. `None` conserva el comportamiento histórico (sin ráfaga).
+        self.selector_burst_ms = tuple(
+            int(v) for v in (selector_burst_ms or ()) if int(v) >= 0)
         # Frescura: un candidato que ya no representa el presente no se infiere.
         self.broker_max_per_camera = max(1, int(broker_max_per_camera))
         self.max_frame_age_s = max(0.0, float(max_frame_age_s))
@@ -389,7 +418,8 @@ class StreamRunner:
             max_bytes=self.buffer_max_mb * 1024 * 1024,
         )
         selector = CandidateSelector(SelectorConfig(
-            min_gap_ms=self.selector_min_gap_ms))
+            min_gap_ms=self.selector_min_gap_ms,
+            burst_ms=self.selector_burst_ms))
         motion = MotionDetector(MotionConfig(
             segundos_analizar=spec.segundos_analizar,
             porcentaje_mov=spec.porcentaje_mov,
@@ -1058,6 +1088,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-gap-ms", type=int,
                     default=_gi(None, "RF_STREAM_MIN_GAP_MS", 2000),
                     help="ritmo máximo por cámara entre candidatos (0 = sin tope)")
+    ap.add_argument("--burst-ms", default=_env_str(
+                    "RF_STREAM_BURST_MS", "0,500,1200,2500"),
+                    help="ráfaga inicial por evento: tiempos mínimos en ms desde "
+                         "el inicio para los primeros candidatos (solo levanta "
+                         "--min-gap-ms). Vacío, 0 u off = sin ráfaga")
     ap.add_argument("--no-crossings", action="store_true",
                     help="no detectar cruces de línea (ahorra CPU; solo captura)")
     args = ap.parse_args(argv)
@@ -1120,6 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
             broker_max_per_camera=args.broker_per_cam,
             max_frame_age_s=args.max_frame_age,
             selector_min_gap_ms=args.min_gap_ms,
+            selector_burst_ms=parse_burst_ms(args.burst_ms),
             project_root=PROYECTO,
             lines_provider=lines_provider,
             forced_local_id=local,

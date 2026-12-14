@@ -34,6 +34,12 @@ class SelectorConfig:
     # cámara, saturando la inferencia. El runner lo activa a 2000 ms (cobertura
     # de sobra para reconocer a quien pasa); 0 = sin tope (comportamiento puro).
     min_gap_ms: int = 0
+    # Ráfaga inicial por evento (spec 34, cero pérdidas): tiempos mínimos en ms
+    # desde el inicio del evento para los primeros N candidatos. Solo levanta el
+    # tope `min_gap_ms`; las reglas de cubo/calidad siguen aplicándose. Sin esto
+    # un pase corto podía depender de un único fotograma: si salía borroso o de
+    # espaldas, los siguientes no se inferían hasta 8 s después. Vacío = apagado.
+    burst_ms: tuple[int, ...] = ()
 
 
 @dataclasses.dataclass(slots=True)
@@ -78,6 +84,7 @@ class CandidateSelector:
         self._seq = 0
         self._face_found = False
         self._last_emitted_bucket: int | None = None
+        self._emitted = 0
         self._buckets: dict[int, _Bucket] = {}
         self._candidates: list[FrameCandidate] = []
 
@@ -124,7 +131,15 @@ class CandidateSelector:
         if emit and self._buckets and self.config.min_gap_ms > 0:
             gap_ms = (ts - self._last_ts) * 1000.0
             if gap_ms < float(self.config.min_gap_ms):
-                emit = False
+                # Ráfaga inicial (spec 34): los primeros N candidatos del evento
+                # pueden salir antes si ya se cumplió su tiempo de ráfaga. Solo
+                # se levanta el tope de ritmo; el cubo y la calidad ya han
+                # decidido que este fotograma merece inferencia.
+                burst = tuple(int(v) for v in (self.config.burst_ms or ()))
+                elapsed_ms = (ts - self._started_at) * 1000.0
+                if not (self._emitted < len(burst)
+                        and elapsed_ms >= float(burst[self._emitted])):
+                    emit = False
 
         if emit and self._face_found and self._last_emitted_bucket is not None:
             stride = max(1, int(self.config.post_face_stride))
@@ -147,6 +162,7 @@ class CandidateSelector:
 
         b.best_quality = max(b.best_quality, quality)
         b.emitted += 1
+        self._emitted += 1
         self._last_emitted_bucket = bucket
         self._last_ts = max(self._last_ts, ts)
 

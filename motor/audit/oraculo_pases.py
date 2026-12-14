@@ -42,6 +42,8 @@ import statistics
 import sys
 import types
 
+from motor.audit import ventana as _v
+
 VERDICTOS_PUBLICADOS = ("match", "provisional", "reinforce")
 CLAVES_RUTAS_FRAMES = ("frame_paths", "frames_paths", "frame_files", "frame_imgs")
 
@@ -204,8 +206,15 @@ def comparar(pases: list[dict], publicados: set[str]) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def cargar_sidecars(ruta: str, local_id: str) -> list[dict]:
-    """Sidecars de clip con cámara y ruta de origen normalizadas."""
+def cargar_sidecars(ruta: str, local_id: str, *, since=None, until=None,
+                    generation: str | None = None,
+                    camera: str | None = None) -> list[dict]:
+    """Sidecars de clip con cámara y ruta de origen normalizadas.
+
+    Filtros opcionales coherentes con `embudo_pases` (misma ventana/generación).
+    """
+    t0 = _v.parse_instante(since)
+    t1 = _v.parse_instante(until)
     patron = os.path.join(ruta, "motor", "stream_clips", str(local_id), "*", "*.json")
     out: list[dict] = []
     for path in glob.glob(patron):
@@ -222,12 +231,23 @@ def cargar_sidecars(ruta: str, local_id: str) -> list[dict]:
         meta = dict(meta)
         meta["_camera"] = str(cam)
         meta["_path"] = path
+        if not _v.coincide_generacion(meta, generation):
+            continue
+        if not _v.coincide_camara(meta, camera):
+            continue
+        if not _v.en_ventana(_v.ts_de(meta, "created", "ts", "frame_ts",
+                                      "started_at"), t0, t1):
+            continue
         out.append(meta)
     return out
 
 
-def cargar_publicados(ruta: str, local_id: str) -> set[str]:
-    """``event_id`` del ledger con verdict publicado."""
+def cargar_publicados(ruta: str, local_id: str, *, since=None, until=None,
+                      generation: str | None = None,
+                      camera: str | None = None) -> set[str]:
+    """``event_id`` del ledger con verdict publicado (con filtros opcionales)."""
+    t0 = _v.parse_instante(since)
+    t1 = _v.parse_instante(until)
     path = os.path.join(ruta, "motor", "stream_published", f"{local_id}.jsonl")
     vistos: set[str] = set()
     try:
@@ -239,6 +259,13 @@ def cargar_publicados(ruta: str, local_id: str) -> set[str]:
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if not _v.coincide_generacion(rec, generation):
+                    continue
+                if not _v.coincide_camara(rec, camera):
+                    continue
+                if not _v.en_ventana(_v.ts_de(rec, "ts", "captured_at",
+                                              "frame_ts"), t0, t1):
                     continue
                 if rec.get("verdict") in VERDICTOS_PUBLICADOS:
                     ev = str(rec.get("event_id") or "")
@@ -358,10 +385,14 @@ def _resumen_camara(pases: list[dict], publicados: set[str]) -> dict:
 
 
 def construir_reporte(ruta: str, local_id: str, *, analyze_fn=None,
-                      max_gap_s: float = 1.5, iou_min: float = 0.3) -> dict:
+                      max_gap_s: float = 1.5, iou_min: float = 0.3,
+                      since=None, until=None, generation: str | None = None,
+                      camera: str | None = None) -> dict:
     """Ejecuta el oráculo y devuelve el informe completo (dict)."""
-    metas = cargar_sidecars(ruta, local_id)
-    publicados = cargar_publicados(ruta, local_id)
+    metas = cargar_sidecars(ruta, local_id, since=since, until=until,
+                            generation=generation, camera=camera)
+    publicados = cargar_publicados(ruta, local_id, since=since, until=until,
+                                   generation=generation, camera=camera)
     detecciones: list[dict] = []
     pases_sidecar: list[dict] = []
     clips = len(metas)
@@ -479,8 +510,16 @@ def main(argv=None) -> int:
                     help="hueco temporal máximo entre frames del mismo pase")
     ap.add_argument("--iou-min", type=float, default=0.3,
                     help="IoU mínimo para continuar un pase")
+    ap.add_argument("--since", default=None,
+                    help="inicio de la ventana (ISO, epoch, -6h, hoy)")
+    ap.add_argument("--until", default=None,
+                    help="fin de la ventana (ISO, epoch; vacío = ahora)")
+    ap.add_argument("--generation", default=None,
+                    help="filtra clips/publicados por generación del runner")
+    ap.add_argument("--camera", default=None,
+                    help="filtra por cámara (una o varias separadas por coma)")
     ap.add_argument("--json", action="store_true", help="salida JSON")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_normalizar_since(argv))
 
     analyze_fn = None
     if args.analyze == "auto" and not args.dummy:
@@ -492,12 +531,39 @@ def main(argv=None) -> int:
         analyze_fn = dummy_analyze
 
     rep = construir_reporte(args.ruta, args.local_id, analyze_fn=analyze_fn,
-                            max_gap_s=args.max_gap_s, iou_min=args.iou_min)
+                            max_gap_s=args.max_gap_s, iou_min=args.iou_min,
+                            since=args.since, until=args.until,
+                            generation=args.generation, camera=args.camera)
+    rep["ventana"] = {
+        "since": _v.parse_instante(args.since),
+        "until": _v.parse_instante(args.until),
+        "generation": args.generation,
+        "camera": args.camera,
+    }
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=1))
     else:
         imprimir(rep)
     return 0
+
+
+def _normalizar_since(argv: list[str] | None) -> list[str]:
+    """Convierte `--since -6h` en `--since=-6h` (argparse lo toma por opción)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    for i, arg in enumerate(args[:-1]):
+        if arg not in ("--since", "--until"):
+            continue
+        valor = args[i + 1]
+        try:
+            float(valor)
+            continue
+        except ValueError:
+            pass
+        if valor.startswith("-"):
+            args[i] = arg + "=" + valor
+            del args[i + 1]
+            break
+    return args
 
 
 if __name__ == "__main__":

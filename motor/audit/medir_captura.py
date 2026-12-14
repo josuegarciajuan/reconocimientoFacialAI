@@ -33,6 +33,8 @@ import statistics
 import subprocess
 import sys
 
+from motor.audit import ventana as _v
+
 UNIDAD = "rf-stream"
 
 #: Patrones del decoder y etiqueta de salida. La comparación no distingue
@@ -63,8 +65,12 @@ def cargar_status(ruta: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def cargar_ledger(ruta: str, local_id: str) -> list[dict]:
-    """Ledger de publicaciones (ignora líneas corruptas)."""
+def cargar_ledger(ruta: str, local_id: str, *, since=None, until=None,
+                  generation: str | None = None,
+                  camera: str | None = None) -> list[dict]:
+    """Ledger de publicaciones (ignora líneas corruptas), con filtros opcionales."""
+    t0 = _v.parse_instante(since)
+    t1 = _v.parse_instante(until)
     path = os.path.join(ruta, "motor", "stream_published", f"{local_id}.jsonl")
     out: list[dict] = []
     try:
@@ -77,8 +83,16 @@ def cargar_ledger(ruta: str, local_id: str) -> list[dict]:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(rec, dict):
-                    out.append(rec)
+                if not isinstance(rec, dict):
+                    continue
+                if not _v.coincide_generacion(rec, generation):
+                    continue
+                if not _v.coincide_camara(rec, camera):
+                    continue
+                if not _v.en_ventana(_v.ts_de(rec, "ts", "captured_at",
+                                              "frame_ts"), t0, t1):
+                    continue
+                out.append(rec)
     except OSError:
         pass
     return out
@@ -215,15 +229,21 @@ def estadisticas_publicadas(ledger: list[dict]) -> dict:
 
 
 def construir_reporte(ruta: str, local_id: str, since: str, *,
-                      lineas_journal: list[str] | None = None) -> dict:
+                      lineas_journal: list[str] | None = None,
+                      until=None, generation: str | None = None,
+                      camera: str | None = None) -> dict:
     """Informe completo. Si ``lineas_journal`` es None, consulta journalctl."""
     status = cargar_status(ruta)
     if lineas_journal is None:
         lineas_journal = leer_journal(since)
-    ledger = cargar_ledger(ruta, local_id)
+    ledger = cargar_ledger(ruta, local_id, since=since, until=until,
+                           generation=generation, camera=camera)
     return {
         "local_id": str(local_id),
         "since": since,
+        "until": until,
+        "generation": generation,
+        "camera": camera,
         "elapsed_s": status.get("elapsed_s"),
         "camaras": fps_por_camara(status),
         "decoder": contar_errores_decoder(lineas_journal),
@@ -290,8 +310,8 @@ def _normalizar_since(argv: list[str] | None) -> list[str]:
     esto la forma natural de pasar la ventana relativa fallaría.
     """
     args = list(sys.argv[1:] if argv is None else argv)
-    for i, token in enumerate(args[:-1]):
-        if token == "--since":
+    for i, arg in enumerate(args[:-1]):
+        if arg == "--since":
             args[i] = "--since=" + args[i + 1]
             del args[i + 1]
             break
@@ -304,11 +324,19 @@ def main(argv=None) -> int:
     ap.add_argument("--ruta", default=".", help="raíz del proyecto (default '.')")
     ap.add_argument("--local-id", default="1", help="instancia local (default 1)")
     ap.add_argument("--since", default="-6h",
-                    help="ventana del journal (default '-6h')")
+                    help="ventana del journal y del ledger (default '-6h')")
+    ap.add_argument("--until", default=None,
+                    help="fin de la ventana del ledger (ISO, epoch; vacío = ahora)")
+    ap.add_argument("--generation", default=None,
+                    help="filtra las publicaciones por generación del runner")
+    ap.add_argument("--camera", default=None,
+                    help="filtra las publicaciones por cámara (coma)")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     args = ap.parse_args(_normalizar_since(argv))
 
-    rep = construir_reporte(args.ruta, args.local_id, args.since)
+    rep = construir_reporte(args.ruta, args.local_id, args.since,
+                            until=args.until, generation=args.generation,
+                            camera=args.camera)
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=1))
     else:

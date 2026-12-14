@@ -70,6 +70,43 @@ def test_newest_wins_for_same_camera():
     assert b.pop().candidate_id == "new"
 
 
+def _cand_ev(cid: str, ev: str, priority: int = int(CandidatePriority.POSSIBLE_NEW_PERSON),
+             cam: str = "17") -> FrameCandidate:
+    return FrameCandidate(
+        candidate_id=cid, event_id=ev, local_id=1, camera_id=cam,
+        frame_idx=0, frame_ts=NOW, bucket_idx=0, priority=priority)
+
+
+def test_sole_candidate_of_other_event_is_not_evicted():
+    """Otro pase distinto no puede vaciar de frames el único pase pendiente."""
+    b = _broker(max_per_camera=2)
+    assert b.submit(_cand_ev("a1", "evtA")) == SubmitResult.ACCEPTED
+    assert b.submit(_cand_ev("b1", "evtB")) == SubmitResult.ACCEPTED
+    # Llega C: A y B son únicos de su evento -> no se evicta ninguno.
+    assert b.submit(_cand_ev("c1", "evtC")) == SubmitResult.DROPPED
+    st = b.stats()
+    assert st["dropped_protected"] == 1
+    assert st["dropped_replaced"] == 0
+    assert b.pending() == 2
+
+
+def test_same_event_can_still_replace_its_own_oldest():
+    b = _broker(max_per_camera=2)
+    assert b.submit(_cand_ev("a1", "evtA")) == SubmitResult.ACCEPTED
+    assert b.submit(_cand_ev("b1", "evtB")) == SubmitResult.ACCEPTED
+    # Mismo evento que A: la evidencia del pase A sigue viva (frame más nuevo).
+    assert b.submit(_cand_ev("a2", "evtA")) == SubmitResult.ACCEPTED
+    assert b.pending() == 2
+    ids = []
+    while True:
+        c = b.pop()
+        if c is None:
+            break
+        ids.append(c.candidate_id)
+        b.complete(c)
+    assert sorted(ids) == ["a2", "b1"]
+
+
 def test_less_urgent_candidate_never_evicts_more_urgent_one():
     evicted: list[str] = []
     b = _broker(max_per_camera=1, on_evict=lambda c, r: evicted.append(c.candidate_id))
