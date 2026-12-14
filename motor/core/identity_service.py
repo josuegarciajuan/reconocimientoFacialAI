@@ -102,6 +102,67 @@ def _as_array(value):
     return arr if arr.size else None
 
 
+def _normalize_frames(observations: list) -> None:
+    """Deja como máximo UN frame en la lista, en la mejor observación.
+
+    Regla de memoria: un frame completo pesa cientos de KB y una sesión puede
+    acumular decenas de observaciones. Si por cualquier vía (fusión de pool,
+    carga, adjuntos) llega más de uno, se conserva el de la observación con
+    mayor `quality_rank`.
+    """
+    holders = [i for i, o in enumerate(observations)
+               if getattr(o, "frame", None)]
+    if len(holders) <= 1:
+        return
+    keep = max(holders, key=lambda i: observations[i].quality_rank())
+    for i in holders:
+        if i != keep:
+            observations[i] = dataclasses.replace(observations[i], frame=None)
+
+
+def _best_frame(observations: list):
+    """Frame de la observación con frame de mayor calidad, o None."""
+    holders = [o for o in observations if getattr(o, "frame", None)]
+    if not holders:
+        return None
+    return max(holders, key=lambda o: o.quality_rank()).frame
+
+
+def _attach_observation_media(observations: list, obs_key: str,
+                              crop, frame) -> bool:
+    """Adjunta crop/frame a la observación `obs_key`; True si la encontró.
+
+    El frame solo se instala si no hay otro mejor en la misma lista (se
+    conserva UN frame por sesión/candidato y sigue a la mejor observación).
+    """
+    idx = None
+    for i, o in enumerate(observations):
+        if o.key == obs_key:
+            idx = i
+            break
+    if idx is None:
+        return False
+    current = observations[idx]
+    if crop:
+        current = dataclasses.replace(current, crop=crop)
+        observations[idx] = current
+    if frame:
+        others = [i for i in range(len(observations))
+                  if i != idx and getattr(observations[i], "frame", None)]
+        if others:
+            best_other = max(observations[i].quality_rank() for i in others)
+            if best_other >= current.quality_rank():
+                # Ya hay un frame de una observación igual o mejor: este se
+                # descarta (no se acumulan frames).
+                observations[idx] = dataclasses.replace(current, frame=None)
+                return True
+            for i in others:
+                observations[i] = dataclasses.replace(
+                    observations[i], frame=None)
+        observations[idx] = dataclasses.replace(current, frame=frame)
+    return True
+
+
 def _second_person_of(scores: dict | None, person: str | None) -> str | None:
     """Argmax de `scores` excluyendo `person` (spec 36).
 
@@ -196,6 +257,12 @@ class Observation:
     # para poder PUBLICAR al resolver una sesión tardía: ninguna cara
     # utilizable se pierde por caducar la pista.
     crop: object = None
+    # JPEG del FRAME COMPLETO (evidencia "Foto completa", ADR-0003, 2026-12-14).
+    # Igual que `crop`, vive solo en memoria para que la publicación TARDÍA
+    # escriba `photo_evidence/<local>/<cam>/<foto_id>.jpg`. Se conserva como
+    # máximo UN frame por sesión, asociado a la mejor observación según
+    # `quality_rank`; nunca se persiste en candidatos (pesa demasiado).
+    frame: object = None
     # Norma del embedding sin normalizar (docs/specs/33). None = desconocida
     # (llamadores antiguos): la puerta de faceness no se aplica.
     emb_norm: float | None = None
@@ -405,6 +472,7 @@ class _Session:
         if obs.crop:
             self.crops.append(obs.crop)
             self.crops = self.crops[-8:]
+        _normalize_frames(self.observations)
         return True
 
     def add_evidence(self, obs: Observation, *, cos: float = 0.0) -> None:
@@ -420,12 +488,17 @@ class _Session:
         if obs.crop:
             self.crops.append(obs.crop)
             self.crops = self.crops[-8:]
+        _normalize_frames(self.observations)
 
     def best_crops(self, n: int = 3) -> list:
         """Recortes de las n mejores observaciones (por calidad)."""
         obs = sorted(self.observations, key=lambda o: o.quality_rank(), reverse=True)
         out = [o.crop for o in obs if o.crop][:max(1, int(n))]
         return out
+
+    def best_frame(self):
+        """Único frame completo conservado por la sesión, o None."""
+        return _best_frame(self.observations)
 
     def best_embeddings(self, n: int = 3) -> list:
         obs = sorted(self.observations, key=lambda o: o.quality_rank(), reverse=True)
@@ -536,6 +609,7 @@ class _Candidate:
         if obs.crop:
             self.crops.append(obs.crop)
             self.crops = self.crops[-8:]
+        _normalize_frames(self.observations)
         return True
 
     def add_evidence(self, obs: Observation) -> None:
@@ -545,6 +619,7 @@ class _Candidate:
         if obs.crop:
             self.crops.append(obs.crop)
             self.crops = self.crops[-8:]
+        _normalize_frames(self.observations)
 
     def centroid(self) -> np.ndarray | None:
         if not self.observations:
@@ -1265,6 +1340,7 @@ class AutonomousIdentityService:
         current = self._new_session(key, int(local_id), camera_id, obs, now)
         for o in foreign.observations:
             current.add_evidence(o)
+        _normalize_frames(current.observations)
         current.created = min(float(foreign.created), float(current.created))
         current.last = max(float(foreign.last), float(current.last))
         self._remove_session(foreign_key, foreign)
@@ -1335,10 +1411,12 @@ class AutonomousIdentityService:
         best = cand.best_candidates(int(getattr(self.cfg,
                                                 "identity_session_crops", 3)))
         if rep is not None:
-            crops = [o.crop for o in sorted(
+            ordered = sorted(
                 cand.observations, key=lambda o: o.quality_rank(), reverse=True)
-                if o.crop]
-            rep = dataclasses.replace(rep, crop=crops[0] if crops else rep.crop)
+            crops = [o.crop for o in ordered if o.crop]
+            rep = dataclasses.replace(
+                rep, crop=crops[0] if crops else rep.crop,
+                frame=rep.frame or _best_frame(cand.observations))
         return IdentityDecision(
             PROVISIONAL,
             "candidate_confirmed_tentative" if gate.tentative else "candidate_confirmed",
@@ -1400,18 +1478,37 @@ class AutonomousIdentityService:
 
     # -- resolución tardía ----------------------------------------------
 
-    def attach_crop(self, session_key: str, obs_key: str, crop) -> None:
-        """Guarda el JPEG del recorte en la observación de la sesión."""
-        if not crop:
+    def attach_media(self, session_key: str, obs_key: str,
+                     crop=None, frame=None) -> None:
+        """Guarda crop y/o frame completo en la observación de la sesión.
+
+        El frame completo se conserva como máximo uno por sesión (ver
+        `_attach_observation_media`): si ya hay uno de una observación mejor,
+        el nuevo se descarta. También busca en candidatos pendientes para no
+        perder la evidencia cuando la observación ya salió de la sesión.
+        """
+        if not crop and not frame:
             return
         for s in self._sessions.get(session_key, []):
-            for i, o in enumerate(s.observations):
-                if o.key == obs_key:
-                    s.observations[i] = dataclasses.replace(o, crop=crop)
-                    if crop not in s.crops:
-                        s.crops.append(crop)
-                        s.crops = s.crops[-8:]
+            if _attach_observation_media(s.observations, obs_key, crop, frame):
+                if crop and crop not in s.crops:
+                    s.crops.append(crop)
+                    s.crops = s.crops[-8:]
+                return
+        for bucket in self._candidates.values():
+            for cand in bucket:
+                if _attach_observation_media(
+                        cand.observations, obs_key, crop, frame):
+                    if crop and crop not in cand.crops:
+                        cand.crops.append(crop)
+                        cand.crops = cand.crops[-8:]
                     return
+
+    def attach_crop(self, session_key: str, obs_key: str, crop) -> None:
+        """Compatibilidad: adjunta solo el recorte a la observación."""
+        if not crop:
+            return
+        self.attach_media(session_key, obs_key, crop=crop, frame=None)
 
     def take_pending(self) -> list[IdentityDecision]:
         out = self.pending
@@ -1472,8 +1569,10 @@ class AutonomousIdentityService:
         if float(rep.face_side) < float(getattr(
                 cfg, "identity_session_resolve_min_side", 24.0)):
             return None, False
-        rep = dataclasses.replace(rep, crop=session.best_crops(1)[0]
-                                  if session.best_crops(1) else rep.crop)
+        rep = dataclasses.replace(
+            rep,
+            crop=session.best_crops(1)[0] if session.best_crops(1) else rep.crop,
+            frame=rep.frame or session.best_frame())
         session.person = None if session.person is None else session.person
         res = self._score_centroid(cent)
         th, margin = self._thresholds()
@@ -1923,7 +2022,10 @@ class AutonomousIdentityService:
     # -- persistencia de candidatos -------------------------------------
 
     def candidates_to_dict(self) -> dict:
-        """Serializa el pool de candidatos (sin recortes: pesan).
+        """Serializa el pool de candidatos (sin recortes ni frames: pesan).
+
+        Los campos se enumeran explícitamente: `crop` y `frame` de las
+        observaciones son bytes JPEG en memoria y NUNCA se persisten.
 
         Formato v2: lista plana con `local_id`/`camera_id` en cada entrada (el
         pool en memoria está indexado por local). El v1 tenía exactamente la

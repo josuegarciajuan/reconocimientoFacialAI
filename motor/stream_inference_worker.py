@@ -19,6 +19,7 @@ import collections
 import copy
 import dataclasses
 import json
+import logging
 import os
 import statistics
 import sys
@@ -50,6 +51,8 @@ PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Listas paralelas por encoding que el store mantiene alineadas (store._FACE_KEYS).
 _FACE_LIST_KEYS = ("encodings", "quality", "poses", "added_at", "sources", "sil")
+
+logger = logging.getLogger(__name__)
 
 
 def iou(a, b) -> float:
@@ -341,18 +344,28 @@ def _write_evidence(root: str, local: str, cam: str, foto_id: str, frame: bytes)
 
     Ruta: motor/photo_evidence/<local>/<cam>/<foto_id>.jpg (contrato de
     libs/photo_images.php). Nunca lanza: si falla, la foto se publica igual y
-    la ingesta lo traza como "frame original no publicado".
+    el publicador lo registra (log + contador) para trazarlo. Reintenta una vez
+    y limpia el temporal en cualquier fallo.
     """
-    try:
-        ev_dir = os.path.join(root, "motor", "photo_evidence", local, cam)
-        os.makedirs(ev_dir, exist_ok=True)
-        tmp = os.path.join(ev_dir, "." + foto_id + ".tmp")
-        with open(tmp, "wb") as fh:
-            fh.write(frame)
-        os.replace(tmp, os.path.join(ev_dir, foto_id + ".jpg"))
-        return True
-    except OSError:
-        return False
+    ev_dir = os.path.join(root, "motor", "photo_evidence", local, cam)
+    tmp = os.path.join(ev_dir, "." + foto_id + ".tmp")
+    target = os.path.join(ev_dir, foto_id + ".jpg")
+    for attempt in range(2):
+        try:
+            os.makedirs(ev_dir, exist_ok=True)
+            with open(tmp, "wb") as fh:
+                fh.write(frame)
+            os.replace(tmp, target)
+            return True
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            if attempt == 0:
+                continue
+    return False
 
 
 def _associate_body_track(face_bbox, img_shape, body_tracks):
@@ -470,12 +483,18 @@ def file_publisher(root: str):
     y se perdería el avistamiento (y el estado tentativo).
     """
 
+    # Contadores de evidencia (se exponen vía `publish.evidence_stats()` y
+    # PublicationSink.stats()["evidence"]).
+    evidence_counts = {"written": 0, "failed": 0, "no_frame": 0, "no_crop": 0}
+
     def publish(d: dict) -> None:
         person = str(d.get("person") or "")
         cam = str(d.get("camera_id") or "")
         local = str(d.get("local_id") or 1)
         crop = d.get("crop") or b""
         if not person or not cam or not crop:
+            if not crop:
+                evidence_counts["no_crop"] += 1
             raise RuntimeError("publicación incompleta (persona/cámara/foto)")
         out_dir = os.path.join(root, "motor", "caras", local, cam, person)
         os.makedirs(out_dir, exist_ok=True)
@@ -488,13 +507,31 @@ def file_publisher(root: str):
         #    admin/fotos_originales/<fotos.id>.jpg al ingerir la foto.
         frame = d.get("frame") or b""
         if frame:
-            _write_evidence(root, local, cam, foto_id, frame)
+            if _write_evidence(root, local, cam, foto_id, frame):
+                evidence_counts["written"] += 1
+            else:
+                evidence_counts["failed"] += 1
+                logger.warning(
+                    "evidencia: no se pudo escribir el frame completo "
+                    "(local=%s cam=%s foto_id=%s); la foto se publica igual",
+                    local, cam, foto_id)
+        else:
+            evidence_counts["no_frame"] += 1
         # 3) JPEG final (lo único que dispara la ingesta).
         tmp = os.path.join(out_dir, "." + name + ".tmp")
-        with open(tmp, "wb") as fh:
-            fh.write(crop)
-        os.replace(tmp, target)
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(crop)
+            os.replace(tmp, target)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
+    publish.evidence_stats = lambda: dict(evidence_counts)
     return publish
 
 
@@ -1695,14 +1732,14 @@ class InferenceWorker:
                         person=resolved)
                 else:
                     self.deferred += 1
-                    self._stash_crop(session_key, obs.key, img, face, bbox)
+                    self._stash_media(session_key, obs.key, img, face, bbox)
                     return
             elif decision.action == DISCARD:
                 self.discarded += 1
                 return
             elif decision.action == DEFER:
                 self.deferred += 1
-                self._stash_crop(session_key, obs.key, img, face, bbox)
+                self._stash_media(session_key, obs.key, img, face, bbox)
                 return
 
             # El filtro de objetos confirmados se evalúa en `_apply_decision`
@@ -2141,7 +2178,8 @@ class InferenceWorker:
             except (IndexError, ValueError):
                 frame_idx = 0
             self._apply_decision(d, {
-                "crop": rep.crop, "event_id": event_id,
+                "crop": rep.crop, "frame": getattr(rep, "frame", None) or b"",
+                "event_id": event_id,
                 "camera_id": rep.camera_id, "local_id": self.local_id,
                 "ts": rep.ts, "bbox": list(getattr(rep, "bbox", None) or []),
                 "frame_idx": frame_idx,
@@ -2220,14 +2258,26 @@ class InferenceWorker:
             person=target, score=float(res.get("score") or 0.0), candidates=[],
             admission_score=0.0, admission_source="", admission_verified=False)
 
-    def _stash_crop(self, session_key, obs_key, img, face, bbox) -> None:
-        """Guarda el JPEG del recorte en la sesión (para publicar al caducar)."""
+    def _stash_media(self, session_key, obs_key, img, face, bbox) -> None:
+        """Guarda recorte Y frame completo en la sesión (para publicar al caducar).
+
+        Sin el frame, las fotos nacidas de sesiones diferidas/caducadas quedaban
+        sin `photo_evidence/<local>/<cam>/<foto_id>.jpg` y el panel mostraba
+        "Sin foto completa". `evidence_jpeg` respeta `save_original_frame`.
+        """
         try:
-            self.identity.attach_crop(
-                session_key, obs_key,
-                self.encode(self._display_crop(img, face, bbox)))
+            crop = self.encode(self._display_crop(img, face, bbox))
+        except Exception:  # noqa: BLE001
+            return
+        frame = evidence_jpeg(img, self.cfg)
+        try:
+            self.identity.attach_media(session_key, obs_key, crop, frame)
         except Exception:  # noqa: BLE001
             pass
+
+    def _stash_crop(self, session_key, obs_key, img, face, bbox) -> None:
+        """Compatibilidad: guarda solo el recorte (misma ruta que `_stash_media`)."""
+        self._stash_media(session_key, obs_key, img, face, bbox)
 
     def _resolve_profile(self, obs, decision, face, img, bbox, torso_desc=None):
         """Escalera para una observación de perfil: devuelve persona o None.
@@ -2446,5 +2496,11 @@ class InferenceWorker:
                          if getattr(self, "evidence", None) is not None else {}),
             "recent_passes": len(getattr(self, "_recent_passes", ()) or ()),
             "pending": self.broker.pending(),
+            # Contadores del sink (incluye `evidence` si el publicador los
+            # expone: frames escritos/fallidos).
+            "publication": (
+                self.sink.stats()
+                if self.sink is not None
+                and callable(getattr(self.sink, "stats", None)) else {}),
             "identity": self.identity.stats(),
         }

@@ -155,7 +155,7 @@ class PublicationSink:
         return str(key) in self._seen
 
     def stats(self) -> dict:
-        return {
+        out = {
             "generation": self.generation,
             "applied": self.applied,
             "duplicates": self.duplicates,
@@ -163,3 +163,12 @@ class PublicationSink:
             "errors": self.errors,
             "keys": len(self._seen),
         }
+        # Contadores del publicador (p. ej. evidencia escrita/fallida), si los
+        # expone. No se inventan dependencias: el sink solo los reenvía.
+        ev = getattr(self.publisher, "evidence_stats", None)
+        if callable(ev):
+            try:
+                out["evidence"] = ev()
+            except Exception:  # noqa: BLE001 — stats nunca rompe el sink
+                pass
+        return out

@@ -104,8 +104,9 @@ def _cfg(**kw):
     return cfg
 
 
-def _obs(emb, *, side=120.0, ts=1000.0, key="k", crop=None, yaw=0.0):
-    return Observation(embedding=emb, sharpness=200.0, det_score=0.95,
+def _obs(emb, *, side=120.0, ts=1000.0, key="k", crop=None, yaw=0.0,
+         sharpness=200.0):
+    return Observation(embedding=emb, sharpness=sharpness, det_score=0.95,
                        face_side=side, ts=ts, key=key, camera_id="16",
                        crop=crop, yaw=yaw)
 
@@ -116,7 +117,7 @@ def _obs(emb, *, side=120.0, ts=1000.0, key="k", crop=None, yaw=0.0):
 
 def test_sesion_caducada_se_resuelve_y_se_publica():
     """Una pista que caduca sin confirmar NO se tira: queda en `pending` y el
-    worker la publica con su mejor recorte."""
+    worker la publica con su mejor recorte y el frame completo."""
     clock = Clock()
     cfg = _cfg(identity_session_ttl_s=1.0, identity_session_min_obs=2,
                identity_late_birth_policy="always")
@@ -125,7 +126,7 @@ def test_sesion_caducada_se_resuelve_y_se_publica():
                                     code_factory=lambda: "LATE1")
     svc.decide(_obs(_e(3), ts=clock.t, key="evt:1:0"), local_id=1,
                camera_id="16", session_key="1:16:1")
-    svc.attach_crop("1:16:1", "evt:1:0", b"jpeg")
+    svc.attach_media("1:16:1", "evt:1:0", b"jpeg", b"frame-completo")
     clock.advance(10)
     svc.decide(_obs(_e(5), ts=clock.t, key="evt:2:0"), local_id=1,
                camera_id="17", session_key="1:17:1")
@@ -133,6 +134,7 @@ def test_sesion_caducada_se_resuelve_y_se_publica():
     assert len(pend) == 1
     assert pend[0].action == PROVISIONAL and pend[0].reason == "late_new"
     assert pend[0].representative.crop == b"jpeg"
+    assert pend[0].representative.frame == b"frame-completo"
 
     sink = FakeSink()
     w = InferenceWorker.__new__(InferenceWorker)
@@ -158,6 +160,61 @@ def test_sesion_caducada_se_resuelve_y_se_publica():
     assert sink.calls[0]["verdict"] == "provisional"
     # la admisión de alta usa los mejores embeddings de la sesión
     assert "LATE1" in store.persons()
+
+
+def test_sesion_conserva_un_solo_frame_en_la_mejor_observacion():
+    """Un frame pesado por sesión: el mejor según `quality_rank` manda."""
+    clock = Clock()
+    cfg = _cfg(identity_session_ttl_s=100.0, identity_session_min_obs=10,
+               identity_pose_gate=False, identity_late_birth_policy="always")
+    svc = AutonomousIdentityService(FakeStore({}), cfg, clock=clock,
+                                    code_factory=lambda: "X")
+    base = _e(3)
+    svc.decide(_obs(base, key="k1", ts=clock.t, sharpness=100.0),
+               local_id=1, camera_id="16", session_key="1:16:1")
+    svc.attach_media("1:16:1", "k1", b"c1", b"f1")
+    clock.advance(1)
+    svc.decide(_obs(base, key="k2", ts=clock.t, sharpness=300.0),
+               local_id=1, camera_id="16", session_key="1:16:1")
+    svc.attach_media("1:16:1", "k2", b"c2", b"f2")
+    clock.advance(1)
+    svc.decide(_obs(base, key="k3", ts=clock.t, sharpness=50.0),
+               local_id=1, camera_id="16", session_key="1:16:1")
+    svc.attach_media("1:16:1", "k3", b"c3", b"f3")
+
+    session = svc._sessions["1:16:1"][0]
+    by_key = {o.key: o for o in session.observations}
+    assert [o.key for o in session.observations if o.frame] == ["k2"]
+    assert by_key["k2"].frame == b"f2"
+    assert by_key["k1"].crop == b"c1" and by_key["k3"].crop == b"c3"
+    assert session.best_frame() == b"f2"
+
+    # Al caducar, la decisión tardía transporta el frame de la mejor.
+    clock.advance(200)
+    svc.tick()
+    pend = svc.take_pending()
+    assert pend and pend[0].representative.frame == b"f2"
+    assert pend[0].representative.crop == b"c2"
+
+
+def test_stash_media_con_save_original_frame_false_no_guarda_frame():
+    clock = Clock()
+    cfg = _cfg(identity_session_ttl_s=100.0, identity_session_min_obs=10,
+               save_original_frame=False, busto_enabled=False)
+    svc = AutonomousIdentityService(FakeStore({}), cfg, clock=clock,
+                                    code_factory=lambda: "X")
+    svc.decide(_obs(_e(3), key="evt:1:0"), local_id=1, camera_id="16",
+               session_key="1:16:1")
+    w = InferenceWorker.__new__(InferenceWorker)
+    w.cfg = cfg
+    w.identity = svc
+    w.encode = lambda _img: b"crop-bytes"
+    w.crop = lambda img, _face: img
+    img = np.zeros((20, 20, 3), dtype=np.uint8)
+    w._stash_media("1:16:1", "evt:1:0", img, None, [0, 0, 10, 10])
+    obs = svc._sessions["1:16:1"][0].observations[0]
+    assert obs.crop == b"crop-bytes"
+    assert not obs.frame
 
 
 def test_sesion_tardia_con_match_publica_match_no_persona_nueva():
