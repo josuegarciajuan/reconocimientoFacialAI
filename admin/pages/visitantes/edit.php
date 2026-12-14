@@ -115,34 +115,30 @@ foreach ($camaras as $c) {
     $cam_nombre[(int)$c["id"]] = camara_label((string)$c["descripcion"]);
 }
 
-/* Todas las fotos de la persona en una sola consulta (evita N+1 por estancia). */
-$fotos_por_estancia = [];
-if ($estancias) {
-    $eids = array_map(static fn($e) => (int)$e["id"], $estancias);
-    $in = implode(",", array_fill(0, count($eids), "?"));
-    $fotos_rows = DB::select(
-        "SELECT id, estancia_id, original_width, original_height, processed_width, processed_height,
-                original_face_width, original_face_height, quality_label, sr_applied,
-                display_upscaled
-         FROM fotos WHERE estancia_id IN ($in) ORDER BY id ASC",
-        $eids
-    );
-    foreach ($fotos_rows as $f) {
-        $fotos_por_estancia[(int)$f["estancia_id"]][] = $f;
-    }
-}
-foreach ($estancias as $e) {
-    $fotos = $fotos_por_estancia[(int)$e["id"]] ?? [];
-    if ($fotos) {
-        $cam_id_e = (int)$e["camara_id"];
-        $galeria[] = [
-            "fecha_ini" => $e["fecha_ini"],
-            "fecha_fin" => $e["fecha_fin"],
-            "camara_id" => $cam_id_e,
-            "camara"    => $cam_nombre[$cam_id_e] ?? ("Cámara " . $cam_id_e),
-            "fotos"     => $fotos,
-        ];
-    }
+/* Todas las fotos de la persona en UNA sola consulta, ya ordenadas de más
+ * reciente a más antigua por el instante REAL de captura (`captured_at`, con
+ * respaldo en `estancias.fecha_ini` para filas antiguas sin backfill) y, a
+ * igualdad de instante, por id descendente (orden estable). */
+$fotos_persona_ordenadas = DB::select(
+    "SELECT f.id, f.estancia_id, f.captured_at, f.original_width, f.original_height,
+            f.processed_width, f.processed_height, f.original_face_width, f.original_face_height,
+            f.quality_label, f.sr_applied, f.display_upscaled,
+            e.fecha_ini, e.fecha_fin, e.camara_id, c.descripcion AS camara_descripcion
+     FROM fotos f
+     JOIN estancias e ON e.id = f.estancia_id
+     JOIN camaras c ON c.id = e.camara_id
+     WHERE e.persona_id = ? AND c.local_id = ?
+     ORDER BY COALESCE(f.captured_at, e.fecha_ini) DESC, f.id DESC",
+    [$persona_id, $local_id]
+);
+foreach ($fotos_persona_ordenadas as $f) {
+    $cam_id_e = (int)$f["camara_id"];
+    $galeria[] = [
+        "fecha"     => (string)($f["captured_at"] ?? $f["fecha_ini"]),
+        "camara_id" => $cam_id_e,
+        "camara"    => $cam_nombre[$cam_id_e] ?? camara_label((string)($f["camara_descripcion"] ?? "")),
+        "foto"      => $f,
+    ];
 }
 
 // vídeos de movimiento vinculados a la persona (vía estancias.video_id)
@@ -266,11 +262,10 @@ if ($estancias) {
                     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
                     <?php
                     foreach ($galeria as $g) {
-                        $primera = true;
-                        foreach ($g["fotos"] as $foto) {
-                            $fid = (int)$foto["id"];
-                            $fecha = $primera ? $g["fecha_ini"] : $g["fecha_fin"];
-                            $primera = false;
+                        $foto = $g["foto"];
+                        // $fecha es el instante real de captura de ESTA foto
+                        $fid = (int)$foto["id"];
+                        $fecha = $g["fecha"];
                             $img = foto_url((int)$fid);
                             $original_img = foto_original_url((int)$fid);
                             if ($img === "") { continue; } // fila sin fichero (foto no publicada)
@@ -332,7 +327,6 @@ if ($estancias) {
                             </details>
                         </div>
                     <?php
-                        }
                     }
                     ?>
                     </div>

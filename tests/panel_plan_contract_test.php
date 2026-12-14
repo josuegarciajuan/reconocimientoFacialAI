@@ -67,7 +67,8 @@ $edit = leer('admin/pages/visitantes/edit.php');
 exige(strpos($edit, '$persona["local_id"]') !== false, 'ficha valida el local de la persona');
 exige(strpos($edit, 'c.local_id = ?') !== false, 'ficha acota consultas al local');
 exige(strpos($edit, 'WHERE e.persona_id = ? AND c.local_id = ?') !== false, 'estancias acotadas al local');
-exige(strpos($edit, 'fotos_por_estancia') !== false, 'fotos se cargan en una sola consulta');
+exige(strpos($edit, 'fotos_persona_ordenadas') !== false, 'fotos se cargan en una sola consulta');
+exige(strpos($edit, 'ORDER BY COALESCE(f.captured_at, e.fecha_ini) DESC, f.id DESC') !== false, 'ficha ordena caras de más reciente a más antigua');
 
 /* --- Backfill: las cuatro fuentes prometidas --- */
 $bf = leer('tools/backfill_frames.php');

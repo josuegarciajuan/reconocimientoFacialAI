@@ -327,8 +327,10 @@ CREATE TABLE `fotos` (
   `quality_label` varchar(16) DEFAULT NULL,
   `sr_applied` tinyint(1) NOT NULL DEFAULT '0',
   `display_upscaled` tinyint(1) NOT NULL DEFAULT '0',
+  `captured_at` datetime(3) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_fotos_estancia` (`estancia_id`),
+  KEY `idx_fotos_estancia_captured` (`estancia_id`,`captured_at`),
   KEY `idx_fotos_nombre` (`nombre_real_antesconversion`(191))
 ) ENGINE=InnoDB AUTO_INCREMENT=1034 DEFAULT CHARSET=latin1;
 /*!40101 SET character_set_client = @saved_cs_client */;

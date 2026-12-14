@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS fotos(
   display_upscaled tinyint(1) NOT NULL DEFAULT 0,
   avistamiento_id int(11) DEFAULT NULL,
   es_portada tinyint(1) NOT NULL DEFAULT 0,
+  captured_at datetime(3) DEFAULT NULL,
   created timestamp DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   KEY idx_fotos_avist (avistamiento_id)
