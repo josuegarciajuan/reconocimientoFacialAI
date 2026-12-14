@@ -92,8 +92,10 @@ fca_ok(
 $sql = (string)file_get_contents($root . '/sql/2026-12-14-fotos-captured-at.sql');
 fca_ok(strpos($sql, "column_name = 'captured_at'") !== false, 'migración idempotente añade la columna');
 fca_ok(strpos($sql, 'idx_fotos_estancia_captured') !== false, 'migración crea el índice de orden');
-fca_ok(strpos($sql, 'a.ts_ini') !== false, 'migración rellena desde avistamientos');
+fca_ok(strpos($sql, 'UPDATE') === false, 'migración no inventa fechas: el backfill decide por prioridad');
 
-fca_ok(is_file($root . '/tools/backfill_fotos_captured_at.php'), 'existe el CLI de backfill');
+$tool = (string)file_get_contents($root . '/tools/backfill_fotos_captured_at.php');
+fca_ok(strpos($tool, 'foto_captured_at_desde_nombre') !== false, 'backfill prioriza el nombre del fichero');
+fca_ok(strpos($tool, 'a.ts_ini') !== false && strpos($tool, 'e.fecha_ini') !== false, 'backfill tiene respaldos avistamiento y estancia');
 
 echo "fotos_captured_at_test.php: OK\n";

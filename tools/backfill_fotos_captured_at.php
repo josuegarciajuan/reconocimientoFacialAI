@@ -2,21 +2,21 @@
 declare(strict_types=1);
 
 /*
- * backfill_fotos_captured_at.php — rellena `fotos.captured_at` histórico.
+ * backfill_fotos_captured_at.php — rellena/corrige `fotos.captured_at`.
  *
  * Contexto: la migración `sql/2026-12-14-fotos-captured-at.sql` añade
- * `fotos.captured_at` (instante real de captura, distinto de `created`) y
- * rellena solo las fotos con avistamiento (sidecar F4 -> `avistamientos.ts_ini`).
- * Este CLI completa el resto, sin inventar fechas, en este orden:
+ * `fotos.captured_at` (instante real de captura, distinto de `created`).
+ * Este CLI completa el histórico, sin inventar fechas, con esta prioridad:
  *
  *   1. nombre del fichero (`fotos.nombre_real_antesconversion`), con el mismo
- *      formato que interpreta `clasificadorV2.php::extrae_datos()`;
- *   2. `avistamientos.ts_ini` si quedara algún hueco;
- *   3. `estancias.fecha_ini` como último respaldo (la estancia es la ventana
- *      de presencia donde el clasificador detectó la cara).
+ *      formato que interpreta `clasificadorV2.php::extrae_datos()`: es el
+ *      instante exacto del frame, aunque varias fotos compartan pase;
+ *   2. si el nombre no tiene fecha válida, se respeta `captured_at` existente;
+ *   3. `avistamientos.ts_ini` (inicio del pase) si sigue NULL;
+ *   4. `estancias.fecha_ini` como último respaldo.
  *
  * Garantías:
- *   - idempotente: solo toca filas con `captured_at IS NULL`;
+ *   - idempotente y convergente: solo escribe si el valor cambia;
  *   - `--dry-run` por defecto; escribir requiere `--apply`;
  *   - por lotes (`--batch=N`) y con `--limit=N` opcional.
  *
@@ -45,17 +45,17 @@ $aplicar = (bool)$opts["apply"];
 $batch = (int)$opts["batch"];
 $limit = (int)$opts["limit"];
 
-$stats = ["nombre" => 0, "avistamiento" => 0, "estancia" => 0, "sin_fecha" => 0];
+$stats = ["nombre" => 0, "avistamiento" => 0, "estancia" => 0, "ya_ok" => 0, "sin_fecha" => 0];
 $ultimo_id = 0;
 $total = 0;
 
 while (true) {
     $rows = DB::select(
-        "SELECT f.id, f.nombre_real_antesconversion, e.fecha_ini, a.ts_ini
+        "SELECT f.id, f.nombre_real_antesconversion, f.captured_at, e.fecha_ini, a.ts_ini
          FROM fotos f
          LEFT JOIN estancias e ON e.id = f.estancia_id
          LEFT JOIN avistamientos a ON a.id = f.avistamiento_id
-         WHERE f.captured_at IS NULL AND f.id > ?
+         WHERE f.id > ?
          ORDER BY f.id ASC
          LIMIT " . $batch,
         [$ultimo_id]
@@ -68,26 +68,39 @@ while (true) {
         $ultimo_id = $id;
         $total++;
 
-        $captured = foto_captured_at_desde_nombre((string)($r["nombre_real_antesconversion"] ?? ""));
-        $fuente = "nombre";
-        if ($captured === null && ($r["ts_ini"] ?? null) !== null && (string)$r["ts_ini"] !== "") {
+        $actual = ($r["captured_at"] ?? null) !== null ? (string)$r["captured_at"] : null;
+        $parsed = foto_captured_at_desde_nombre((string)($r["nombre_real_antesconversion"] ?? ""));
+
+        $captured = null;
+        $fuente = "";
+        if ($parsed !== null) {
+            $captured = $parsed;
+            $fuente = "nombre";
+        } elseif ($actual !== null && $actual !== "") {
+            $stats["ya_ok"]++;
+            continue;
+        } elseif (($r["ts_ini"] ?? null) !== null && (string)$r["ts_ini"] !== "") {
             $captured = (string)$r["ts_ini"];
             $fuente = "avistamiento";
-        }
-        if ($captured === null && ($r["fecha_ini"] ?? null) !== null && (string)$r["fecha_ini"] !== "") {
+        } elseif (($r["fecha_ini"] ?? null) !== null && (string)$r["fecha_ini"] !== "") {
             $captured = (string)$r["fecha_ini"];
             $fuente = "estancia";
         }
+
         if ($captured === null) {
             $stats["sin_fecha"]++;
             continue;
         }
+
+        // Compara solo hasta segundos: el nombre no lleva fracción y la columna sí.
+        if ($actual !== null && substr($actual, 0, 19) === substr($captured, 0, 19)) {
+            $stats["ya_ok"]++;
+            continue;
+        }
+
         $stats[$fuente]++;
         if ($aplicar) {
-            DB::execute(
-                "UPDATE fotos SET captured_at = ? WHERE id = ? AND captured_at IS NULL",
-                [$captured, $id]
-            );
+            DB::execute("UPDATE fotos SET captured_at = ? WHERE id = ?", [$captured, $id]);
         }
     }
     fwrite(STDOUT, "lote hasta id {$ultimo_id} (procesadas {$total})\n");
@@ -97,11 +110,12 @@ while (true) {
 }
 
 fwrite(STDOUT, sprintf(
-    "%s: fotos revisadas=%d · nombre=%d · avistamiento=%d · estancia=%d · sin_fecha=%d\n",
+    "%s: fotos revisadas=%d · actualizadas(nombre=%d, avistamiento=%d, estancia=%d) · ya_ok=%d · sin_fecha=%d\n",
     $aplicar ? "APLICADO" : "DRY-RUN (usa --apply para escribir)",
     $total,
     $stats["nombre"],
     $stats["avistamiento"],
     $stats["estancia"],
+    $stats["ya_ok"],
     $stats["sin_fecha"]
 ));

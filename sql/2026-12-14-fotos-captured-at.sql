@@ -8,10 +8,9 @@
 -- IDEMPOTENTE (deploy_prod.sh / deploy_ojos.sh reejecutan la migración).
 -- Aditiva y no destructiva: no modifica columnas existentes.
 --
--- Backfill:
---   1. aquí se rellena desde `avistamientos.ts_ini` (sidecar F4), exacto;
---   2. `php tools/backfill_fotos_captured_at.php` completa el resto parseando
---      `nombre_real_antesconversion` y, si no hay fecha válida, `estancias.fecha_ini`.
+-- Backfill: `php tools/backfill_fotos_captured_at.php --apply` rellena el
+-- histórico en este orden: nombre del fichero (instante exacto del frame),
+-- `avistamientos.ts_ini` (inicio del pase) y `estancias.fecha_ini` (respaldo).
 
 DROP PROCEDURE IF EXISTS rf_fotos_captured_at;
 DELIMITER $$
@@ -33,10 +32,3 @@ END$$
 DELIMITER ;
 CALL rf_fotos_captured_at();
 DROP PROCEDURE IF EXISTS rf_fotos_captured_at;
-
--- 1) Sidecar F4: ts_ini del avistamiento es la captura exacta.
-UPDATE `fotos` f
-JOIN `avistamientos` a ON a.id = f.avistamiento_id
-SET f.captured_at = a.ts_ini
-WHERE f.captured_at IS NULL
-  AND a.ts_ini IS NOT NULL;
