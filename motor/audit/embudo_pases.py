@@ -41,6 +41,8 @@ import json
 import os
 import sys
 
+from motor.audit import ventana as _v
+
 ACCIONES = ("match", "provisional", "reinforce", "defer", "discard")
 VERDICTOS_PUBLICADOS = ("match", "provisional", "reinforce")
 
@@ -61,8 +63,16 @@ def cargar_status(ruta: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def cargar_ledger(ruta: str, local_id: str) -> list[dict]:
-    """Registros del ledger de publicaciones (ignora líneas corruptas)."""
+def cargar_ledger(ruta: str, local_id: str, *, since=None, until=None,
+                  generation: str | None = None,
+                  camera: str | None = None) -> list[dict]:
+    """Registros del ledger de publicaciones (ignora líneas corruptas).
+
+    `since`/`until` aceptan lo que entiende `motor.audit.ventana.py` (epoch
+    numérico, `-6h`, ISO, `hoy`...). Sin filtros se conserva todo (compatible).
+    """
+    t0 = _v.parse_instante(since)
+    t1 = _v.parse_instante(until)
     path = os.path.join(ruta, "motor", "stream_published", f"{local_id}.jsonl")
     out: list[dict] = []
     try:
@@ -75,15 +85,27 @@ def cargar_ledger(ruta: str, local_id: str) -> list[dict]:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(rec, dict):
-                    out.append(rec)
+                if not isinstance(rec, dict):
+                    continue
+                if not _v.coincide_generacion(rec, generation):
+                    continue
+                if not _v.coincide_camara(rec, camera):
+                    continue
+                if not _v.en_ventana(_v.ts_de(rec, "ts", "captured_at",
+                                              "frame_ts"), t0, t1):
+                    continue
+                out.append(rec)
     except OSError:
         pass
     return out
 
 
-def cargar_sidecars(ruta: str, local_id: str) -> list[dict]:
+def cargar_sidecars(ruta: str, local_id: str, *, since=None, until=None,
+                    generation: str | None = None,
+                    camera: str | None = None) -> list[dict]:
     """Sidecars de clip de la instancia, con la cámara normalizada a texto."""
+    t0 = _v.parse_instante(since)
+    t1 = _v.parse_instante(until)
     patron = os.path.join(ruta, "motor", "stream_clips", str(local_id), "*", "*.json")
     out: list[dict] = []
     for path in glob.glob(patron):
@@ -100,6 +122,13 @@ def cargar_sidecars(ruta: str, local_id: str) -> list[dict]:
         meta = dict(meta)
         meta["_camera"] = str(cam)
         meta["_path"] = path
+        if not _v.coincide_generacion(meta, generation):
+            continue
+        if not _v.coincide_camara(meta, camera):
+            continue
+        if not _v.en_ventana(_v.ts_de(meta, "created", "ts", "frame_ts",
+                                      "started_at"), t0, t1):
+            continue
         out.append(meta)
     return out
 
@@ -121,12 +150,33 @@ def _camara_vacia() -> dict:
 
 
 def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
-                     local_id: str) -> dict:
+                     local_id: str, *, generation: str | None = None,
+                     since=None, until=None,
+                     camera: str | None = None) -> dict:
     """Embudo por cámara + totales globales a partir de las tres fuentes.
 
     Devuelve un dict con ``global``, ``camaras`` (lista ordenada por cámara) y
     ``total``. Los conjuntos internos se convierten en conteos.
+
+    Los filtros (`generation`, `since`, `until`, `camera`) permiten pedir una
+    ventana coherente y evitan mezclar el ledger de varias generaciones/días.
+    El `status` es un único instantáneo: si se pide otra generación, sus
+    contadores no se usan.
     """
+    t0 = _v.parse_instante(since)
+    t1 = _v.parse_instante(until)
+    if generation and str(status.get("generation") or "") not in ("", str(generation)):
+        status = {}
+    ledger = [r for r in (ledger or [])
+              if _v.coincide_generacion(r, generation)
+              and _v.coincide_camara(r, camera)
+              and _v.en_ventana(_v.ts_de(r, "ts", "captured_at", "frame_ts"),
+                                t0, t1)]
+    sidecars = [m for m in (sidecars or [])
+                if _v.coincide_generacion(m, generation)
+                and _v.coincide_camara(m, camera)
+                and _v.en_ventana(_v.ts_de(m, "created", "ts", "frame_ts",
+                                            "started_at"), t0, t1)]
     cams: dict[str, dict] = {}
 
     def _cam(cid) -> dict:
@@ -229,7 +279,7 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
     glob = {
         "local_id": str(local_id),
         "modo": status.get("mode"),
-        "generacion": status.get("generation"),
+        "generacion": status.get("generation") or generation,
         "elapsed_s": status.get("elapsed_s"),
         "candidatos": dict(status.get("candidates") or {}),
         "eventos": dict(status.get("events") or {}),
@@ -324,13 +374,33 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ruta", default=".", help="raíz del proyecto (default '.')")
     ap.add_argument("--local-id", default="1", help="instancia local (default 1)")
+    ap.add_argument("--since", default=None,
+                    help="inicio de la ventana (ISO, epoch, -6h, hoy)")
+    ap.add_argument("--until", default=None,
+                    help="fin de la ventana (ISO, epoch; vacío = ahora)")
+    ap.add_argument("--generation", default=None,
+                    help="filtra ledger/clips por generación del runner")
+    ap.add_argument("--camera", default=None,
+                    help="filtra por cámara (una o varias separadas por coma)")
     ap.add_argument("--json", action="store_true", help="salida JSON")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_normalizar_since(argv))
 
     status = cargar_status(args.ruta)
-    ledger = cargar_ledger(args.ruta, args.local_id)
-    sidecars = cargar_sidecars(args.ruta, args.local_id)
-    rep = construir_embudo(status, ledger, sidecars, args.local_id)
+    ledger = cargar_ledger(args.ruta, args.local_id, since=args.since,
+                           until=args.until, generation=args.generation,
+                           camera=args.camera)
+    sidecars = cargar_sidecars(args.ruta, args.local_id, since=args.since,
+                               until=args.until, generation=args.generation,
+                               camera=args.camera)
+    rep = construir_embudo(status, ledger, sidecars, args.local_id,
+                           generation=args.generation, since=args.since,
+                           until=args.until, camera=args.camera)
+    rep["ventana"] = {
+        "since": _v.parse_instante(args.since),
+        "until": _v.parse_instante(args.until),
+        "generation": args.generation,
+        "camera": args.camera,
+    }
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=1))
     else:
@@ -339,6 +409,29 @@ def main(argv=None) -> int:
                   f"bajo {os.path.abspath(args.ruta)}", file=sys.stderr)
         imprimir(rep)
     return 0
+
+
+def _normalizar_since(argv: list[str] | None) -> list[str]:
+    """Convierte `--since -6h` en `--since=-6h` (argparse lo toma por opción)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    for i, arg in enumerate(args[:-1]):
+        if arg not in ("--since", "--until"):
+            continue
+        valor = args[i + 1]
+        if valor.startswith("-") and not _es_numero(valor):
+            args[i] = arg + "=" + valor
+            del args[i + 1]
+            break
+    return args
+
+
+def _es_numero(texto: str) -> bool:
+    """Epoch negativo (`-100`) no es una opción; `-6h` sí lo parece."""
+    try:
+        float(texto)
+        return True
+    except ValueError:
+        return False
 
 
 if __name__ == "__main__":

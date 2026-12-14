@@ -97,6 +97,8 @@ class CandidateBroker:
         self.dropped_replaced = 0
         # El candidato nuevo era menos importante que todo lo pendiente.
         self.dropped_worse = 0
+        # Rechazado para no vaciar de candidatos otro evento/pase pendiente.
+        self.dropped_protected = 0
         self.last_pop_wait_s = 0.0
 
     # -- frescura -------------------------------------------------------
@@ -154,14 +156,35 @@ class CandidateBroker:
         return out
 
     @staticmethod
-    def _victim(pool: list[_Queued], new: FrameCandidate) -> _Queued | None:
+    def _sole_of_other_event(pool: list[_Queued], item: _Queued,
+                             new: FrameCandidate) -> bool:
+        """¿Es el único candidato pendiente de su evento (y de otro evento)?
+
+        Un pase no puede quedarse sin ningún fotograma por culpa de la llegada
+        de otro pase distinto. Si el nuevo candidato pertenece al MISMO evento
+        sí se admite reemplazar al antiguo (la evidencia del pase sigue viva y
+        suele ser más reciente). Si el evento solo tiene este candidato y el
+        nuevo es de otro paso, se protege.
+        """
+        ev = str(item.candidate.event_id or "")
+        if not ev or ev == str(new.event_id or ""):
+            return False
+        return sum(1 for it in pool
+                   if str(it.candidate.event_id or "") == ev) <= 1
+
+    @classmethod
+    def _victim(cls, pool: list[_Queued],
+                new: FrameCandidate) -> _Queued | None:
         """Elige qué trabajo pendiente puede reemplazar al nuevo.
 
         Solo se reemplaza trabajo de igual o menor urgencia (`priority` mayor o
         igual) y siempre el más antiguo: un `ALARM`/`NEW_EVENT` pendiente nunca
-        cae por una simple mejora de calidad.
+        cae por una simple mejora de calidad. Tampoco cae el único candidato
+        pendiente de otro evento: eso perdería el pase entero.
         """
-        candidates = [it for it in pool if int(it.candidate.priority) >= int(new.priority)]
+        candidates = [it for it in pool
+                      if int(it.candidate.priority) >= int(new.priority)
+                      and not cls._sole_of_other_event(pool, it, new)]
         if not candidates:
             return None
         return min(candidates, key=lambda it: (it.submitted_at, it.seq))
@@ -190,9 +213,15 @@ class CandidateBroker:
                 if len(same_cam) >= self.max_per_camera:
                     victim = self._victim(same_cam, candidate)
                     if victim is None:
-                        # Lo pendiente es más urgente que el recién llegado: se
-                        # descarta el nuevo (el supervisor libera su fotograma).
-                        self.dropped_worse += 1
+                        # Lo pendiente es más urgente o es el único candidato de
+                        # otro evento: se descarta el nuevo (el supervisor libera
+                        # su fotograma).
+                        if any(self._sole_of_other_event(same_cam, it, candidate)
+                               and int(it.candidate.priority) >= int(candidate.priority)
+                               for it in same_cam):
+                            self.dropped_protected += 1
+                        else:
+                            self.dropped_worse += 1
                         result = SubmitResult.DROPPED
                     else:
                         self._remove_locked(victim)
@@ -368,6 +397,7 @@ class CandidateBroker:
             "dropped_stale": self.dropped_stale,
             "dropped_replaced": self.dropped_replaced,
             "dropped_worse": self.dropped_worse,
+            "dropped_protected": self.dropped_protected,
             "saturated": saturated,
             "oldest_pending_s": round(self.oldest_pending_age_s(), 2),
             "oldest_frame_age_s": round(self.oldest_frame_age_s(), 2),
