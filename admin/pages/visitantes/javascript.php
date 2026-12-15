@@ -35,17 +35,31 @@
         if (el) { el.textContent = checks.length + " foto(s) seleccionada(s)"; }
     }
 
+   // El filtro de presencias sin rostro recarga el listado al marcarlo/desmarcarlo.
+   if (!window.rfSinRostroBound) {
+       window.rfSinRostroBound = true;
+       document.addEventListener("change", function (e) {
+           if (e.target && e.target.id === "sin_rostro"
+               && typeof window.rfReloadDataTable === "function") {
+               window.rfReloadDataTable("visitantes");
+           }
+       });
+   }
+
    function buscar1(){
        var camara = document.getElementById("camara").value;
        var desde = document.getElementById("desde").value;
        var hasta = document.getElementById("hasta").value;
        var trabajador = document.getElementById("trabajador").checked ? 1 : 0;
+       var sinRostroEl = document.getElementById("sin_rostro");
+       var sinRostro = (sinRostroEl && sinRostroEl.checked) ? 1 : 0;
        var buscador = document.getElementById("buscador");
        var params = [
            "page=visitantes",
            "buscar=1",
            "camara=" + encodeURIComponent(camara),
-           "trabajador=" + trabajador
+           "trabajador=" + trabajador,
+           "sin_rostro=" + sinRostro
        ];
 
        // No enviar fechas vacías evita convertirlas accidentalmente en un rango.
