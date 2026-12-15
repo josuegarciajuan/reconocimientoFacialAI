@@ -309,3 +309,36 @@ def test_processed_fps_por_ventana():
         time.sleep(0.01)
     fps = w.processed_fps(60.0)
     assert fps is not None and fps > 0
+
+
+def test_early_motion_opens_event_without_waiting_threshold():
+    """Un solo fotograma con movimiento abre evento y emite candidato.
+
+    Antes el disparador esperaba a que la ventana acumulara `porcentaje_mov`
+    (en el hotel: 36 frames ≈ 4,5 s) y los pases cortos no llegaban al detector.
+    """
+    clock = Clock()
+    buf = StreamRingBuffer(max_seconds=60, max_bytes=10_000_000)
+    sel = CandidateSelector(SelectorConfig(bucket_ms=500))
+
+    class PulseMotion:
+        def process(self, frame):
+            return 1, False        # movimiento sí, porcentaje de ventana no
+
+        def hay_ahora(self):
+            return False
+
+    w = CameraWorker(
+        local_id=3, camera_id="40", buffer=buf, selector=sel,
+        on_candidate=lambda c: None, on_event_closed=lambda e: None,
+        motion_detector=PulseMotion(), encoder=lambda f: b"j" * 10,
+        resize=lambda f: f, clock=clock, early_motion_trigger=True)
+    out = w.process_frame("frame")
+    assert w.event_open and len(out) == 1
+
+    w2 = CameraWorker(
+        local_id=3, camera_id="40", buffer=buf, selector=sel,
+        on_candidate=lambda c: None, on_event_closed=lambda e: None,
+        motion_detector=PulseMotion(), encoder=lambda f: b"j" * 10,
+        resize=lambda f: f, clock=clock, early_motion_trigger=False)
+    assert w2.process_frame("frame") == [] and not w2.event_open

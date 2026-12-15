@@ -105,6 +105,7 @@ class CameraWorker:
         reconnect_attempts: int = 5,
         buffer_fps: float = 2.0,
         capture_factory: Callable | None = None,
+        early_motion_trigger: bool = True,
     ):
         self.local_id = int(local_id)
         self.camera_id = str(camera_id)
@@ -145,6 +146,11 @@ class CameraWorker:
         # 10 fps x 11 cámaras costaba varios núcleos: medido 2026-12-07. Los
         # fotogramas que sí son candidatos se codifican SIEMPRE (a su calidad).
         self.buffer_fps = max(0.0, float(buffer_fps or 0.0))
+        # Captura: abrir el evento en el PRIMER fotograma con movimiento, sin
+        # esperar a que la ventana de `porcentaje_mov` se llene. En cámaras
+        # altas/lejanas (hotel) el umbral antiguo exigía ~4,5 s continuos y
+        # los pases cortos desaparecían antes de llegar al detector facial.
+        self.early_motion_trigger = bool(early_motion_trigger)
         self._last_enc_ts = 0.0
 
         # Si se inyecta, `run()` usa un capturador con hilo propio
@@ -249,7 +255,11 @@ class CameraWorker:
             if not self.event_open:
                 self._open_event(ts)
 
-        if hay and not self.event_open:
+        # Disparo temprano: un fotograma con movimiento abre ya el evento.
+        # `hay` (porcentaje sobre la ventana) se conserva para la histeresis y
+        # para el cierre; no para retrasar la primera evidencia.
+        primera_evidencia = bool(hay or (self.early_motion_trigger and motion == 1))
+        if primera_evidencia and not self.event_open:
             self._open_event(ts)
 
         if (self.event_open and self.max_event_s > 0
@@ -261,7 +271,7 @@ class CameraWorker:
                 self._open_event(ts)
 
         if self.event_open:
-            if hay:
+            if hay or (self.early_motion_trigger and motion == 1):
                 self.last_motion_ts = ts
             candidate = self.selector.offer(
                 self.frame_idx,
