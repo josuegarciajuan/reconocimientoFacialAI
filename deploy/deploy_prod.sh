@@ -156,6 +156,14 @@ if printf '%s\n' "$CHANGED" | grep -qE '^deploy/(sudoers/|rf_power\.sh$|install_
     bash deploy/install_power_ctl.sh
 fi
 
+# Correcciones manuales de identidad (unir/mover/deshacer): wrapper + sudoers
+# para www-data (los datos de identidad son de root y el panel corre como www-data).
+if printf '%s\n' "$CHANGED" | grep -qE '^deploy/(sudoers/rf-identidad$|rf_identidad\.sh$|install_identity_ctl\.sh$)' \
+        || [ ! -f /etc/sudoers.d/rf-identidad ]; then
+    echo "[deploy] correcciones manuales de identidad -> instalando wrapper (sudoers)"
+    bash deploy/install_identity_ctl.sh
+fi
+
 # Dependencias Python.
 if printf '%s\n' "$CHANGED" | grep -qE '^motor/requirements\.txt$'; then
     echo "[deploy] requirements.txt cambiado -> pip install"

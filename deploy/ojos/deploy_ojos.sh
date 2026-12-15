@@ -68,6 +68,14 @@ if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/systemd/|deploy/install_service
     bash "$DIR/deploy/install_services.sh" >/dev/null
 fi
 
+# Correcciones manuales de identidad: wrapper + regla sudoers para www-data
+# (el panel corre como www-data y los datos de identidad son de root).
+if printf '%s\n' "$CHANGED" | grep -qE '^deploy/(sudoers/rf-identidad$|rf_identidad\.sh$|install_identity_ctl\.sh$)' \
+        || [ ! -f /etc/sudoers.d/rf-identidad ]; then
+    echo "[ojos] correcciones manuales de identidad -> instalando wrapper (sudoers)"
+    bash "$DIR/deploy/install_identity_ctl.sh" || echo "[ojos] AVISO: no se pudo instalar rf-identidad" >&2
+fi
+
 # Migraciones SQL nuevas (las históricas ya están en applied_sql.txt).
 set -a; . "$ENV_FILE"; set +a
 DB_NAME="${RF_DB_NAME:?}"

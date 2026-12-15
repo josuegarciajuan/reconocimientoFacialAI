@@ -30,6 +30,27 @@ foreach (['candidatos', 'preview_unir', 'unir', 'mover_fotos', 'deshacer'] as $c
 $exige(strpos($ajax, 'rf_im_cli') !== false, 'endpoint AJAX: invoca el CLI del núcleo');
 $exige(substr_count($ajax, 'rf_require_csrf();') >= 3, 'endpoint AJAX: exige CSRF en las acciones mutantes');
 $exige(strpos($ajax, 'identidad_manual.py') !== false, 'endpoint AJAX: usa motor/identidad_manual.py');
+$exige(strpos($ajax, 'deploy/rf_identidad.sh') !== false, 'endpoint AJAX: ejecuta por el wrapper root');
+$exige(strpos($ajax, 'sudo -n') !== false, 'endpoint AJAX: usa sudo -n (regla sudoers)');
+$exige(strpos($ajax, 'rf-identidad') !== false, 'endpoint AJAX: referencia la regla sudoers rf-identidad');
+
+$wrapper = $leer('deploy/rf_identidad.sh');
+$exige(strpos($wrapper, 'identidad_manual.py') !== false, 'wrapper: llama al CLI de identidad');
+$exige(strpos($wrapper, '"${PROYECTO}"') !== false || strpos($wrapper, '${PROYECTO}') !== false,
+    'wrapper: --ruta fija del proyecto');
+$exige(strpos($wrapper, 'unir|mover|deshacer|encodings') !== false,
+    'wrapper: solo permite subcomandos conocidos');
+$sudoers = $leer('deploy/sudoers/rf-identidad');
+$exige(strpos($sudoers, 'www-data ALL=(root) NOPASSWD:') !== false
+    && strpos($sudoers, '/deploy/rf_identidad.sh') !== false,
+    'sudoers: permite a www-data solo el wrapper');
+$inst = $leer('deploy/install_identity_ctl.sh');
+$exige(strpos($inst, '/etc/sudoers.d/rf-identidad') !== false, 'instalador: escribe la regla sudoers');
+$exige(strpos($inst, 'visudo -cf') !== false, 'instalador: valida la regla antes de instalarla');
+$exige(strpos($leer('deploy/deploy_prod.sh'), 'install_identity_ctl.sh') !== false,
+    'deploy_prod: instala el wrapper/sudoers');
+$exige(strpos($leer('deploy/ojos/deploy_ojos.sh'), 'install_identity_ctl.sh') !== false,
+    'deploy_ojos: instala el wrapper/sudoers');
 
 $acc = $leer('admin/pages/visitantes/acciones.php');
 $exige(strpos($acc, 'DELETE FROM personas') === false, 'acciones.php no borra personas');

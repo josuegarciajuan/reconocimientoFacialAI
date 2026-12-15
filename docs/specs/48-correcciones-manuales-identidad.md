@@ -123,6 +123,27 @@ Una operación solo puede deshacerse una vez (la entrada `undo` lo registra).
   `#rf-im-modal`, define `window.RF_IM` (CSRF, URL) y carga el JS.
 - `admin/files/sections.css`: estilos `.rf-im-*`.
 
+### Permisos en producción (panel como www-data)
+
+El panel (Apache/PHP) corre como `www-data`, pero los datos que toca el núcleo
+(`motor/backups`, `motor/bbdd_reconocimiento/*/face_enc_v2`,
+`motor/identity_evidence`, `motor/caras`, `motor/portraits`) son de `root`.
+Ejecutar `motor/identidad_manual.py` como `www-data` fallaba con `EACCES` al
+crear la copia de seguridad.
+
+Solución (mismo patrón que `rf_power.sh`):
+- `deploy/rf_identidad.sh`: wrapper root con subcomando whitelisted
+  (`unir|mover|deshacer|encodings`) y `--ruta` fija al proyecto (ignora
+  cualquier `--ruta` del llamador).
+- `deploy/sudoers/rf-identidad`: `www-data ALL=(root) NOPASSWD:` solo para ese
+  wrapper.
+- `deploy/install_identity_ctl.sh`: instala wrapper + regla (valida con
+  `visudo -cf` en temporal y prueba el acceso de www-data con `encodings`).
+- `deploy_prod.sh` y `deploy/ojos/deploy_ojos.sh` lo instalan cuando cambian
+  esos ficheros o falta `/etc/sudoers.d/rf-identidad`.
+- `acciones_ajax.php::rf_im_cli` usa `sudo -n deploy/rf_identidad.sh` si PHP no
+  corre como root (y el wrapper directo si ya es root).
+
 ### Retirado
 
 - `acciones.php`: handler GET `este/coneste` (borraba la persona y dejaba

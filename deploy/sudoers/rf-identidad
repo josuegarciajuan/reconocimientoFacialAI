@@ -1,0 +1,6 @@
+# Correcciones manuales de identidad del panel (unir personas / mover fotos /
+# deshacer). Permite a www-data ejecutar SOLO el wrapper deploy/rf_identidad.sh
+# como root: el wrapper valida el subcomando y motor/identidad_manual.py valida
+# ids, local, pertenencia de fotos y estancias. Sin acceso general a root.
+# Ver deploy/rf_identidad.sh y deploy/install_identity_ctl.sh.
+www-data ALL=(root) NOPASSWD: /root/reconocimientoFacial/deploy/rf_identidad.sh
