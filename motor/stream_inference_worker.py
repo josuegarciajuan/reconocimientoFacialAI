@@ -768,6 +768,10 @@ class InferenceWorker:
         self.birth_assigned = 0
         # C1/C3: escalera de decisión para perfiles/oblicuas.
         self.late_published = 0
+        # Fotos HQ del stream: frames de busto (crop + bbox local) acumulados
+        # por pista para la restauración multi-frame del worker único.
+        self._hq_frames: dict[str, list[tuple[float, object, list[float]]]] = {}
+        self.hq_queued = 0
         self.cascade = None
         if bool(getattr(cfg, "stream_cascade", True)):
             try:
@@ -848,6 +852,10 @@ class InferenceWorker:
             self._object_cache = {}
         if not hasattr(self, "objects_suppressed"):
             self.objects_suppressed = 0
+        if not hasattr(self, "_hq_frames"):
+            self._hq_frames = {}
+        if not hasattr(self, "hq_queued"):
+            self.hq_queued = 0
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -1520,6 +1528,86 @@ class InferenceWorker:
         tracks.append((tid, tuple(bbox), frame_idx, ts))
         return tid
 
+    def _remember_hq_frame(self, session_key, img, face, bbox) -> None:
+        """Acumula el mejor recorte de busto de la pista para la foto HQ.
+
+        Se guarda la imagen del busto (no el frame completo) y el bbox local que
+        espera `photo_worker`: un job con varios frames activa MF-SR y reduce
+        ruido/compresión antes de Real-ESRGAN/GFPGAN. Es best-effort: nunca
+        bloquea la publicación si OpenCV/superres no están disponibles.
+        """
+        try:
+            if not getattr(self.cfg, "stream_hq_enabled", True):
+                return
+            key = str(session_key or "")
+            if not key or img is None or bbox is None:
+                return
+            from motor.core.superres import _busto_crop
+            z, fb = _busto_crop(img, bbox, self.cfg)
+            if z is None or getattr(z, "size", 0) == 0:
+                return
+            side = max(abs(float(bbox[2]) - float(bbox[0])),
+                       abs(float(bbox[3]) - float(bbox[1])))
+            sharp = float(getattr(face, "det_score", 0.0) or 0.0)
+            # nitidez del recorte como criterio relativo (mismo dominio)
+            try:
+                import cv2
+                g = cv2.cvtColor(z, cv2.COLOR_BGR2GRAY)
+                sharp = float(cv2.Laplacian(g, cv2.CV_64F).var()) + sharp
+            except Exception:  # noqa: BLE001
+                pass
+            score = sharp * (max(1.0, side) ** 0.5)
+            keep = max(1, int(getattr(self.cfg, "stream_hq_frames", 4) or 4))
+            bucket = self._hq_frames.setdefault(key, [])
+            bucket.append((score, z.copy(), [float(v) for v in fb]))
+            bucket.sort(key=lambda t: -t[0])
+            del bucket[keep:]
+            if len(self._hq_frames) > 256:
+                # acotado: se descarta el más antiguo (dict conserva orden)
+                self._hq_frames.pop(next(iter(self._hq_frames)), None)
+        except Exception:  # noqa: BLE001 — la foto HQ nunca rompe la decisión
+            pass
+
+    def _queue_stream_hq(self, ctx: dict, person: str, foto_id: str) -> None:
+        """Encola la foto HQ del stream en `motor/photo_queue` (contrato rf-photo)."""
+        try:
+            if not getattr(self.cfg, "stream_hq_enabled", True):
+                return
+            if not person or not foto_id:
+                return
+            key = str(ctx.get("session_key") or "")
+            frames = self._hq_frames.pop(key, None) if key else None
+            if not frames:
+                return
+            import cv2
+            local = str(ctx.get("local_id") or 1)
+            cam = str(ctx.get("camera_id") or "")
+            if not cam:
+                return
+            root = self.review_root or PROYECTO
+            out_dir = os.path.join(root, "motor", "caras", local, cam, person)
+            out_path = os.path.join(
+                out_dir, album_filename(cam, float(ctx.get("ts") or time.time()),
+                                        foto_id))
+            qdir = os.path.join(root, "motor", "photo_queue", local, cam)
+            os.makedirs(qdir, exist_ok=True)
+            items = []
+            for i, (_score, z, fb) in enumerate(frames):
+                src_path = os.path.join(qdir, f"{foto_id}_f{i}.png")
+                if not cv2.imwrite(src_path, z, [cv2.IMWRITE_PNG_COMPRESSION, 3]):
+                    continue
+                items.append({"src": src_path, "bbox": [int(round(v)) for v in fb]})
+            if not items:
+                return
+            job = {"frames": items, "out": out_path, "ts": time.time()}
+            tmp = os.path.join(qdir, "." + foto_id + ".json.tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(job, fh)
+            os.replace(tmp, os.path.join(qdir, foto_id + ".json"))
+            self.hq_queued += 1
+        except Exception:  # noqa: BLE001 — HQ es diferible; nunca rompe el stream
+            pass
+
     def _display_crop(self, img, face, bbox):
         """Recorte de display: busto nativo si aporta más píxeles que el tight."""
         tight = self.crop(img, face)
@@ -1758,6 +1846,7 @@ class InferenceWorker:
             t0 = time.time()
             tid = self._track_for(camera_id, bbox, frame_idx, ts)
             session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
+            self._remember_hq_frame(session_key, img, face, bbox)
             t_decide = self._prof_t0()
             decision = self.identity.decide(
                 obs, local_id=int(candidate.local_id),
@@ -2176,6 +2265,12 @@ class InferenceWorker:
         if cam_pub and ts_pub > 0.0:
             self._last_publish_ts[cam_pub] = max(
                 self._last_publish_ts.get(cam_pub, 0.0), ts_pub)
+
+        # Foto HQ diferible: el stream alimenta ahora al worker único rf-photo
+        # (antes solo lo hacía el clasificador clásico y todas las fotos del
+        # stream quedaban sin SR/GFPGAN).
+        if decision.action in (MATCH, PROVISIONAL, REINFORCE) and person:
+            self._queue_stream_hq(ctx, person, foto_id)
 
         # Admisión: candidatos con SUS metadatos (pose/tamaño/calidad propios),
         # no vectores sueltos que heredaban los de la representante.
@@ -2692,6 +2787,7 @@ class InferenceWorker:
             # identidad (foto enmarcada). Debe ser > 0 en esa cámara y 0 en el
             # resto salvo que el objeto se mueva.
             "objects_suppressed": int(getattr(self, "objects_suppressed", 0)),
+            "hq_queued": int(getattr(self, "hq_queued", 0)),
             "birth_cascade": {
                 "mode": str(getattr(self.cfg, "stream_cascade_birth", "shadow")),
                 "checked": self.birth_checked,

@@ -52,9 +52,32 @@ VERDICTOS_PUBLICADOS = ("match", "provisional", "reinforce")
 # ---------------------------------------------------------------------------
 
 
-def cargar_status(ruta: str) -> dict:
+def _status_path(ruta: str, local_id: str = "1") -> str:
+    """Ruta del estado del runner para el local (sin mezclar oficina y hotel).
+
+    ``stream_status.json`` es el de la instancia principal (local 1); los
+    procesos multi-local nuevos escriben ``stream_status_viavalentia.json``
+    (o ``stream_status_<local>.json`` si se usa el id). Se elige el primer
+    fichero que exista para el local y se conserva ``stream_status.json`` como
+    fallback por compatibilidad con instalaciones de un solo local.
+    """
+    logs = os.path.join(ruta, "motor", "logs")
+    lid = str(local_id or "1")
+    candidatos = []
+    if lid != "1":
+        candidatos += [os.path.join(logs, f"stream_status_{lid}.json")]
+        if lid == "3":
+            candidatos.append(os.path.join(logs, "stream_status_viavalentia.json"))
+    candidatos.append(os.path.join(logs, "stream_status.json"))
+    for path in candidatos:
+        if os.path.exists(path):
+            return path
+    return candidatos[0]
+
+
+def cargar_status(ruta: str, local_id: str = "1") -> dict:
     """Estado del runner (``{}`` si no existe o está corrupto)."""
-    path = os.path.join(ruta, "motor", "logs", "stream_status.json")
+    path = _status_path(ruta, local_id)
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -386,10 +409,21 @@ def main(argv=None) -> int:
                     help="filtra ledger/clips por generación del runner")
     ap.add_argument("--camera", default=None,
                     help="filtra por cámara (una o varias separadas por coma)")
+    ap.add_argument("--status-file", default=None,
+                    help="fichero de estado del runner (por defecto se elige por local)")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     args = ap.parse_args(_normalizar_since(argv))
 
-    status = cargar_status(args.ruta)
+    if args.status_file:
+        try:
+            with open(args.status_file, encoding="utf-8") as fh:
+                status = json.load(fh)
+            if not isinstance(status, dict):
+                status = {}
+        except (OSError, json.JSONDecodeError):
+            status = {}
+    else:
+        status = cargar_status(args.ruta, args.local_id)
     ledger = cargar_ledger(args.ruta, args.local_id, since=args.since,
                            until=args.until, generation=args.generation,
                            camera=args.camera)

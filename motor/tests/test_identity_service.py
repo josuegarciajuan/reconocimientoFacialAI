@@ -356,3 +356,27 @@ def test_blocked_session_ready_is_false():
     assert d.action == MATCH and d.person == "P1"
     assert not any(s.person is None and s.ready(svc.cfg)
                    for s in svc._sessions.get(key, []))
+
+
+def test_small_face_kept_as_evidence_instead_of_discarded():
+    cfg = _cfg(identity_min_face_side=40.0, identity_keep_small_faces=True)
+    svc = _service(cfg=cfg)
+    d = svc.decide(_obs(_unit(1, 0, 0), side=28.0), local_id=1, camera_id="17")
+    assert d.action != DISCARD
+    assert svc.stats()["small_face_kept"] == 1
+
+
+def test_small_face_late_match_needs_consensus():
+    """Una sola cara pequeña no puede resolverse como late_match."""
+    store = FakeStore({"P1": [_unit(1, 0, 0)]})
+    cfg = _cfg(identity_min_face_side=16.0, identity_match_min_side=40.0,
+               identity_birth_min_side=24.0,
+               identity_small_face_consensus_obs=3,
+               identity_late_birth_policy="always")
+    svc = _service(store=store, cfg=cfg)
+    for _ in range(1):
+        svc.decide(_obs(_unit(1, 0, 0.01), side=30.0), local_id=1,
+                   camera_id="17", session_key="1:17:1")
+    # La sesión debe resolverse; con una sola observación pequeña no hay match.
+    out = svc.close("1:17")
+    assert not any(d.action == MATCH and d.reason == "late_match" for d in out)

@@ -219,3 +219,13 @@ def test_main_texto_incluye_tabla(tmp_path, capsys):
     assert "Embudo del stream" in out
     assert "Cámara" in out
     assert "shed(backpressure)=7" in out
+
+
+def test_status_file_por_local_no_mezcla_oficina_y_hotel(tmp_path):
+    from motor.audit import embudo_pases as ep
+    logs = tmp_path / "motor" / "logs"; logs.mkdir(parents=True)
+    import json
+    (logs / "stream_status.json").write_text(json.dumps({"local": 1}))
+    (logs / "stream_status_viavalentia.json").write_text(json.dumps({"local": 3}))
+    assert ep.cargar_status(str(tmp_path), "1").get("local") == 1
+    assert ep.cargar_status(str(tmp_path), "3").get("local") == 3
