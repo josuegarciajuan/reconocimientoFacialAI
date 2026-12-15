@@ -109,6 +109,24 @@
 
   /* ---------------- modal compartido ---------------- */
 
+  // Abre el modal Midone por el mismo mecanismo que usa el propio panel
+  // (delegación del bundle app.js sobre a[data-toggle="modal"]). No se usa
+  // `window.rfAbrirModal` porque ui-common.js define esa función pero NO la
+  // exporta a window (quedaba undefined y el modal nunca se mostraba).
+  function abrirModalMidone(id) {
+    var trigger = doc.getElementById(id + "-rfim-trigger");
+    if (!trigger) {
+      trigger = doc.createElement("a");
+      trigger.id = id + "-rfim-trigger";
+      trigger.href = "javascript:;";
+      trigger.setAttribute("data-toggle", "modal");
+      trigger.setAttribute("data-target", "#" + id);
+      trigger.style.display = "none";
+      doc.body.appendChild(trigger);
+    }
+    try { trigger.click(); } catch (e) {}
+  }
+
   function abrirModal(titulo, bodyHTML) {
     var m = doc.getElementById("rf-im-modal");
     if (!m) { return null; }
@@ -116,8 +134,8 @@
     if (t) { t.textContent = titulo; }
     var b = m.querySelector(".rf-im-body");
     if (b) { b.innerHTML = bodyHTML; }
-    if (m.className.indexOf("show") === -1 && typeof win.rfAbrirModal === "function") {
-      win.rfAbrirModal("rf-im-modal");
+    if (m.className.indexOf("show") === -1) {
+      abrirModalMidone("rf-im-modal");
     }
     return m;
   }
