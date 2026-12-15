@@ -685,6 +685,7 @@ class AutonomousIdentityService:
         self.defer_reasons: dict[str, int] = {}
         self.discarded = 0
         self.small_face_blocked = 0
+        self.small_face_kept = 0
         self.dup_group_matches = 0
         self.small_face_matched = 0
         self.profile_created = 0
@@ -873,9 +874,20 @@ class AutonomousIdentityService:
 
         reason = self.quality_reject(obs)
         if reason is not None:
-            self.discarded += 1
-            self.discard_reasons[reason] = self.discard_reasons.get(reason, 0) + 1
-            return IdentityDecision(DISCARD, reason, session_key=key)
+            # Las caras pequeñas NO se tiran: se conservan como evidencia de
+            # baja calidad para acumular consenso/pase. Solo el piso absoluto
+            # de resolubilidad (`identity_min_face_side`) sigue descartando.
+            keep_small = (reason == R_SMALL_FACE
+                          and bool(getattr(self.cfg, "identity_keep_small_faces",
+                                           True))
+                          and float(obs.face_side) >= float(getattr(
+                              self.cfg, "identity_hard_floor_side", 16.0)))
+            if not keep_small:
+                self.discarded += 1
+                self.discard_reasons[reason] = self.discard_reasons.get(
+                    reason, 0) + 1
+                return IdentityDecision(DISCARD, reason, session_key=key)
+            self.small_face_kept += 1
 
         # 1) ¿Existe ya una identidad con evidencia suficiente?
         #    Una cara demasiado pequeña (< identity_match_min_side) NUNCA hace
@@ -965,8 +977,14 @@ class AutonomousIdentityService:
             # 2026-12-04: la confirmación por nº de observaciones de la MISMA
             # pista perdía el 42% de los pases (la pista vive 3 s). Se publica
             # si el margen es claro; si no, la sesión se resolverá al caducar.
-            margin_ok = (float(result.best_score) - float(result.second_score)
-                         >= float(getattr(self.cfg, "identity_publish_margin", 0.10)))
+            # Anti-infiltración: en banda gris el margen amplio frente al 2º
+            # NO basta si solo hay un fotograma (era el camino de las caras
+            # de «mar» 3035/3040/3047 y de «paco de espaldas» 2906). Por
+            # defecto se exige confirmación de la MISMA pista en >=2 obs.
+            margin_ok = ((float(result.best_score) - float(result.second_score)
+                          >= float(getattr(self.cfg, "identity_publish_margin", 0.10)))
+                         and bool(getattr(self.cfg,
+                                          "identity_gray_margin_publish", False)))
             need = max(2, int(getattr(self.cfg, "identity_gray_min_obs", 2)))
             if margin_ok or session.gray_hits >= need:
                 self.matched += 1
@@ -1576,8 +1594,22 @@ class AutonomousIdentityService:
         session.person = None if session.person is None else session.person
         res = self._score_centroid(cent)
         th, margin = self._thresholds()
+        lowq = float(rep.face_side) < float(getattr(
+            cfg, "identity_match_min_side", 40.0))
+        consensus_ok = True
+        if lowq:
+            # Cara pequeña: un único pase (o pocas observaciones) no basta
+            # para asignar a una identidad. Se exige consenso de la pista y
+            # un score de consenso claro; si no, sigue como tentativa/candidato.
+            min_obs = max(2, int(getattr(
+                cfg, "identity_small_face_consensus_obs", 3)))
+            min_score = max(th, float(getattr(
+                cfg, "identity_small_face_consensus_threshold", 0.42)))
+            consensus_ok = (session.size >= min_obs
+                            and float(res.best_score) >= min_score)
         if (res.person and float(res.best_score) >= th
-                and float(res.best_score) - float(res.second_score) >= margin):
+                and float(res.best_score) - float(res.second_score) >= margin
+                and consensus_ok):
             self.matched += 1
             self.late_resolved += 1
             return IdentityDecision(
@@ -2143,6 +2175,7 @@ class AutonomousIdentityService:
             "deferred": self.deferred,
             "discarded": self.discarded,
             "small_face_blocked": self.small_face_blocked,
+            "small_face_kept": self.small_face_kept,
             "dup_group_matches": self.dup_group_matches,
             "small_face_matched": self.small_face_matched,
             "profile_created": self.profile_created,

@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -190,6 +191,9 @@ def main(argv=None) -> int:
     ap.add_argument("--segundos", type=float, default=15.0)
     ap.add_argument("--transport", choices=("tcp", "udp"), default="tcp")
     ap.add_argument("--decode-threads", type=int, default=1)
+    ap.add_argument("--profile", choices=("sub", "main"), default="sub",
+                    help="perfil RTSP a sondear: substream (defecto) o main "
+                         "(piloto de captura de alta resolución; nunca imprime URL)")
     modo = ap.add_mutually_exclusive_group()
     modo.add_argument("--metadata-only", action="store_true",
                       help="solo apertura + un frame (por defecto)")
@@ -207,6 +211,12 @@ def main(argv=None) -> int:
         if not url:
             print(f"error: cámara {args.cam} sin URL RTSP en la BD", file=sys.stderr)
             return 2
+        if args.profile == "main":
+            # Piloto de alta resolución: mismo host/credenciales, subtype=0.
+            if re.search(r"([?&]subtype=)\d+", url):
+                url = re.sub(r"([?&]subtype=)\d+", r"\g<1>0", url)
+            else:
+                url += ("&" if "?" in url else "?") + "subtype=0"
         if args.decode:
             res = sondear_decode(url, segundos=args.segundos,
                                  transport=args.transport,
@@ -215,6 +225,7 @@ def main(argv=None) -> int:
             res = sondear_metadata(url, transport=args.transport,
                                    n_threads=args.decode_threads)
         res["camera_id"] = str(args.cam)
+        res["profile"] = args.profile
     finally:
         _liberar(candado)
 

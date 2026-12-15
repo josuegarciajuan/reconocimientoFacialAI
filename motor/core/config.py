@@ -277,7 +277,7 @@ class Config:
     # OFF por defecto: se prefiere un ÚNICO frame nítido y cercano (selección por
     # nitidez x área) sobre la fusión de varios, que con alineación imperfecta
     # puede dar ligero desenfoque. Se mantiene como opt-in (RF_SR_MF_ENABLED=1).
-    sr_mf_enabled: bool = False
+    sr_mf_enabled: bool = True
     sr_mf_k: int = 8                # nº de crops a alinear/fusionar por cara
     sr_mf_min_face: int = 128       # solo fusionar si el lado mayor de la cara < esto
 
@@ -293,6 +293,15 @@ class Config:
     # Default 96 -> 48 (A, 2026-09-28): la foto del panel (HQ) debe recibir
     # GFPGAN también en caras pequeñas recuperadas por SR; el gate de 96 las
     # dejaba sin restaurar y el panel mostraba caras pixeladas.
+    # Stream → foto HQ: el stream encola frames (busto + bbox) al worker único
+    # rf-photo; el panel recibe la versión restaurada por el contrato *.hq.
+    stream_hq_enabled: bool = True            # RF_STREAM_HQ_ENABLED
+    stream_hq_frames: int = 4                 # RF_STREAM_HQ_FRAMES
+    # La restauración generativa (GFPGAN) no puede cambiar la identidad: si el
+    # embedding de la cara restaurada se aleja del original, se guarda sin
+    # restauración (solo SR).
+    photo_identity_check: bool = True         # RF_PHOTO_IDENTITY_CHECK
+    photo_identity_min_cos: float = 0.35      # RF_PHOTO_IDENTITY_MIN_COS
     face_restore_min_side: int = 48
 
     # --- foto final de busto (display) ---
@@ -484,6 +493,11 @@ class Config:
     pending_hard_deadline_s: float = 3600.0
     consolidate_min_cos: float = 0.35   # parecido mutuo mínimo (spec 34; impostor p99 0,15)
     consolidate_min_margin: float = 0.05
+    # Una fusión automática no puede sostenerse solo en caras pequeñas: con
+    # 30-55 px dos personas distintas superan 0,35 y produjeron las mezclas
+    # 30/43/70. Si la mejor evidencia facial del par está por debajo de este
+    # lado, la consolidación no fusiona.
+    consolidate_min_face_side: float = 40.0  # RF_CONSOLIDATE_MIN_FACE_SIDE
     consolidate_interval_s: float = 60.0
     # Spec 41: topes de la vista de comparación (galería + evidencia). Sin tope
     # de evidencia, 80 pases de una toma fija dominan la media; sin tope de
@@ -632,7 +646,15 @@ class Config:
     # crea una identidad PROVISIONAL que se refuerza y consolida después.
     # Estos umbrales deciden qué evidencia basta para existir.
     identity_min_sharpness: float = 25.0      # nitidez mínima (face_sharpness)
-    identity_min_face_side: float = 30.0      # lado mínimo del bbox (px originales)
+    # Piso de resolubilidad: por debajo no hay información facial útil. Antes
+    # 30 px descartaba la mayoría de caras del hotel (p10=20, mediana=42). Las
+    # caras pequeñas ya NO se tiran: se conservan como evidencia y la decisión
+    # se gradua por calidad/consenso (`identity_keep_small_faces`).
+    identity_min_face_side: float = 16.0      # lado mínimo del bbox (px originales)
+    # Piso absoluto de resolubilidad: por debajo de esto NO hay información
+    # facial; con `identity_keep_small_faces` las caras entre ambos pisos se
+    # conservan como evidencia de baja calidad en vez de descartarse.
+    identity_hard_floor_side: float = 16.0    # RF_IDENTITY_HARD_FLOOR_SIDE
     identity_min_det_score: float = 0.55      # confianza mínima del detector
     # "Faceness" (2026-12-07, docs/specs/33): norma del embedding ArcFace SIN
     # normalizar. Es un indicador de calidad/visibilidad de la cara: con nuca,
@@ -719,6 +741,16 @@ class Config:
     identity_gray_confirm: bool = True        # RF_IDENTITY_GRAY_CONFIRM
     identity_gray_min_obs: int = 2            # RF_IDENTITY_GRAY_MIN_OBS
     identity_publish_margin: float = 0.10     # RF_IDENTITY_PUBLISH_MARGIN
+    # Anti-infiltración (2026-12-15): en banda gris NO basta un fotograma con
+    # margen amplio; exige confirmación de la misma pista (`identity_gray_min_obs`).
+    identity_gray_margin_publish: bool = False  # RF_IDENTITY_GRAY_MARGIN_PUBLISH
+    # Conservar caras pequeñas como evidencia (no descartarlas al nacer).
+    identity_keep_small_faces: bool = True     # RF_IDENTITY_KEEP_SMALL_FACES
+    # Consenso multi-observación para match de cara pequeña al resolver sesión:
+    # solo con N observaciones coherentes y score de consenso se asigna; una
+    # sola cara pequeña nunca basta (era la fuente de infiltraciones).
+    identity_small_face_consensus_obs: int = 3      # RF_SMALL_FACE_CONSENSUS_OBS
+    identity_small_face_consensus_threshold: float = 0.42  # RF_SMALL_FACE_CONSENSUS_COS
     # Admisión a galería endurecida (anti-contaminación): un encoding solo
     # entra si la cara es frontal, lo bastante grande y con score de match
     # SEGURO. Las altas (bootstrap) mantienen su suelo de existencia.
@@ -737,7 +769,7 @@ class Config:
     # propia pista (con sus fotos). `identity_session_crops` recortes por sesión.
     identity_session_crops: int = 3           # RF_IDENTITY_SESSION_CROPS
     identity_session_resolve: bool = True     # RF_IDENTITY_SESSION_RESOLVE
-    identity_session_resolve_min_side: float = 24.0   # RF_IDENTITY_SESSION_MIN_SIDE
+    identity_session_resolve_min_side: float = 16.0   # RF_IDENTITY_SESSION_MIN_SIDE
     # Memoria corta por cámara: una cara coherente con un match reciente de la
     # misma cámara hereda la persona (sobrevive a la caducidad de la pista).
     identity_cam_memory: bool = True          # RF_IDENTITY_CAM_MEMORY
@@ -1121,6 +1153,14 @@ class Config:
         cfg.sr_embed_min_face = get_int(ruta, "RF_SR_EMBED_MIN_FACE", cfg.sr_embed_min_face)
         cfg.sr_model = get(ruta, "RF_SR_MODEL", cfg.sr_model)
         cfg.sr_mf_enabled = get_bool(ruta, "RF_SR_MF_ENABLED", cfg.sr_mf_enabled)
+        cfg.stream_hq_enabled = get_bool(
+            ruta, "RF_STREAM_HQ_ENABLED", cfg.stream_hq_enabled)
+        cfg.stream_hq_frames = get_int(
+            ruta, "RF_STREAM_HQ_FRAMES", cfg.stream_hq_frames)
+        cfg.photo_identity_check = get_bool(
+            ruta, "RF_PHOTO_IDENTITY_CHECK", cfg.photo_identity_check)
+        cfg.photo_identity_min_cos = get_float(
+            ruta, "RF_PHOTO_IDENTITY_MIN_COS", cfg.photo_identity_min_cos)
         cfg.sr_mf_k = get_int(ruta, "RF_SR_MF_K", cfg.sr_mf_k)
         cfg.sr_mf_min_face = get_int(ruta, "RF_SR_MF_MIN_FACE", cfg.sr_mf_min_face)
         cfg.sr_face_enabled = get_bool(ruta, "RF_SR_FACE_ENABLED", cfg.sr_face_enabled)
@@ -1206,6 +1246,8 @@ class Config:
         cfg.pending_hard_deadline_s = get_float(ruta, "RF_PENDING_HARD_DEADLINE_S", cfg.pending_hard_deadline_s)
         cfg.consolidate_min_cos = get_float(ruta, "RF_CONSOLIDATE_MIN_COS", cfg.consolidate_min_cos)
         cfg.consolidate_min_margin = get_float(ruta, "RF_CONSOLIDATE_MIN_MARGIN", cfg.consolidate_min_margin)
+        cfg.consolidate_min_face_side = get_float(
+            ruta, "RF_CONSOLIDATE_MIN_FACE_SIDE", cfg.consolidate_min_face_side)
         cfg.consolidation_evidence_max = get_int(
             ruta, "RF_CONSOLIDATION_EVIDENCE_MAX",
             cfg.consolidation_evidence_max)
@@ -1280,6 +1322,8 @@ class Config:
             ruta, "RF_IDENTITY_MIN_SHARPNESS", cfg.identity_min_sharpness)
         cfg.identity_min_face_side = get_float(
             ruta, "RF_IDENTITY_MIN_FACE_SIDE", cfg.identity_min_face_side)
+        cfg.identity_hard_floor_side = get_float(
+            ruta, "RF_IDENTITY_HARD_FLOOR_SIDE", cfg.identity_hard_floor_side)
         cfg.identity_min_det_score = get_float(
             ruta, "RF_IDENTITY_MIN_DET_SCORE", cfg.identity_min_det_score)
         cfg.identity_min_emb_norm = get_float(
@@ -1346,6 +1390,18 @@ class Config:
             ruta, "RF_IDENTITY_GRAY_CONFIRM", cfg.identity_gray_confirm)
         cfg.identity_gray_min_obs = get_int(
             ruta, "RF_IDENTITY_GRAY_MIN_OBS", cfg.identity_gray_min_obs)
+        cfg.identity_gray_margin_publish = get_bool(
+            ruta, "RF_IDENTITY_GRAY_MARGIN_PUBLISH",
+            cfg.identity_gray_margin_publish)
+        cfg.identity_keep_small_faces = get_bool(
+            ruta, "RF_IDENTITY_KEEP_SMALL_FACES",
+            cfg.identity_keep_small_faces)
+        cfg.identity_small_face_consensus_obs = get_int(
+            ruta, "RF_SMALL_FACE_CONSENSUS_OBS",
+            cfg.identity_small_face_consensus_obs)
+        cfg.identity_small_face_consensus_threshold = get_float(
+            ruta, "RF_SMALL_FACE_CONSENSUS_COS",
+            cfg.identity_small_face_consensus_threshold)
         cfg.identity_admit_min_score = get_float(
             ruta, "RF_IDENTITY_ADMIT_MIN_SCORE", cfg.identity_admit_min_score)
         cfg.identity_admit_min_side = get_float(

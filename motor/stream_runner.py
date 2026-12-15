@@ -244,6 +244,7 @@ class StreamRunner:
         reconnect_jitter: float = 0.25,
         startup_spread_s: float = 5.0,
         buffer_fps: float | None = None,
+        early_motion_trigger: bool = True,
         max_event_s: float = 180.0,
         shed_above: int = 150,
         selector_min_gap_ms: int = 2000,
@@ -324,6 +325,7 @@ class StreamRunner:
         self.startup_spread_s = max(0.0, float(startup_spread_s))
         # Ritmo de JPEG de fotogramas no candidatos (búfer/clip).
         self.buffer_fps = float(buffer_fps) if buffer_fps is not None else 2.0
+        self.early_motion_trigger = bool(early_motion_trigger)
         self.max_event_s = float(max_event_s)
         # Backpressure de origen (guardia extra): a partir de esta cola se
         # descartan mejoras sin perder el primer fotograma de cada evento
@@ -420,11 +422,16 @@ class StreamRunner:
         selector = CandidateSelector(SelectorConfig(
             min_gap_ms=self.selector_min_gap_ms,
             burst_ms=self.selector_burst_ms))
+        # La ventana de movimiento debe usar el fps REAL de procesado, no el
+        # fps nominal de la cámara: con `fps=15` y `max_fps=8` la ventana de
+        # 3 s abarcaba 5,6 s y exigía 36 fotogramas con movimiento (~4,5 s).
+        eff_fps = max(1, min(float(spec.fps), float(self.max_fps))
+                      if self.max_fps else float(spec.fps))
         motion = MotionDetector(MotionConfig(
             segundos_analizar=spec.segundos_analizar,
             porcentaje_mov=spec.porcentaje_mov,
             dontCare=spec.dontCare,
-            fps=max(1, spec.fps),
+            fps=int(round(eff_fps)),
             sensibilidad=max(1, spec.sensibilidad),
             threshold=spec.threshold if spec.threshold is not None else 21,
             blur=spec.blur if spec.blur is not None else 21,
@@ -443,7 +450,8 @@ class StreamRunner:
             on_event_closed=lambda e: self._on_event_closed(holder["w"], e),
             motion_detector=motion,
             resize_scale=self.resize,
-            fps=min(spec.fps, self.max_fps) if self.max_fps else spec.fps,
+            fps=int(round(eff_fps)),
+            early_motion_trigger=self.early_motion_trigger,
             max_event_s=self.max_event_s,
             crossing_tracker=tracker,
             capture_factory=self._make_capture_factory(spec),
@@ -1072,6 +1080,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="segundos de reparto al abrir cámaras tras un reinicio")
     ap.add_argument("--max-event-s", type=float, default=180.0,
                     help="duración máxima de un evento antes de cerrarlo")
+    ap.add_argument("--early-motion", type=int, choices=(0, 1),
+                    default=_gi(None, "RF_STREAM_EARLY_MOTION", 1),
+                    help="abrir evento con el primer fotograma con movimiento "
+                         "(1=defecto; evita perder pases cortos/lejanos)")
     ap.add_argument("--shed-above", type=int,
                     default=_gi(None, "RF_STREAM_SHED_ABOVE", 150),
                     help="cola a partir de la cual se descartan mejoras (0 = nunca)")
@@ -1149,6 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
             reconnect_jitter=args.reconnect_jitter,
             startup_spread_s=args.startup_spread,
             buffer_fps=args.buffer_fps,
+            early_motion_trigger=bool(args.early_motion),
             max_event_s=args.max_event_s,
             shed_above=args.shed_above,
             broker_max_items=args.broker_max,

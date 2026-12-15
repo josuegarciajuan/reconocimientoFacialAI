@@ -291,6 +291,42 @@ def _evidence_rows(ruta: str | None, local_id: str | None,
     return [r for r in rows if isinstance(r, dict)]
 
 
+def _max_evidence_side(ruta: str | None, local_id: str | None,
+                       cod: str) -> float | None:
+    """Mayor lado de cara (px) en la evidencia de `cod`, o None si no consta.
+
+    El tamaño no está en la galería; sí en el ledger (`side`). Se usa para no
+    fusionar dos personas a partir exclusivamente de caras pequeñas (30-55 px):
+    en ese rango dos identidades distintas superan el umbral de coseno y fueron
+    el origen de las mezclas 30/43/70.
+    """
+    sides = []
+    for r in _evidence_rows(ruta, local_id, cod):
+        try:
+            v = float(r.get("side") or 0)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            sides.append(v)
+    return max(sides) if sides else None
+
+
+def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
+                           a: str, b: str, cfg: Config) -> bool:
+    """¿Hay al menos una cara de calidad suficiente en el par que se fusiona?"""
+    min_side = float(getattr(cfg, "consolidate_min_face_side", 0.0) or 0.0)
+    if min_side <= 0:
+        return True
+    sa = _max_evidence_side(ruta, local_id, a)
+    sb = _max_evidence_side(ruta, local_id, b)
+    # Sin datos de tamaño (instalaciones antiguas/tests) no se bloquea: se
+    # conserva el comportamiento previo. Si hay datos y NINGUNA cara del par
+    # llega al mínimo, no se fusiona.
+    if sa is None and sb is None:
+        return True
+    return max(sa or 0.0, sb or 0.0) >= min_side
+
+
 def _decode_evidence_rows(rows: list[dict]) -> list[np.ndarray]:
     """Embeddings normalizados de filas del ledger (ignora corruptas/objetos)."""
     import base64
@@ -840,8 +876,12 @@ def choose_merge_candidate(store: FaceStore, cfg: Config, cod: str,
             canon = canonical_member(store, cands)
         except Exception:  # noqa: BLE001
             return None
+        if not _merge_face_quality_ok(ruta, local_id, cod, canon or best_cod, cfg):
+            return None
         return canon or best_cod
     if best_rob < cfg.consolidate_min_cos - 0.05:
+        return None
+    if not _merge_face_quality_ok(ruta, local_id, cod, best_cod, cfg):
         return None
     return best_cod
 
@@ -1379,6 +1419,11 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             if pair_blocked:
                 log(f"[consolidar] {op}: {other} co-ocurre con {canon} "
                     f"(personas distintas), no se fusiona")
+                continue
+            if not _merge_face_quality_ok(ruta, local_id, other, canon, cfg):
+                log(f"[consolidar] {op}: {other} -> {canon} solo tiene caras "
+                    f"pequeñas (<{getattr(cfg, 'consolidate_min_face_side', 40)} px); "
+                    "no se fusiona")
                 continue
             if not apply:
                 log(f"[consolidar] {op}: se fusionaría {other} -> {canon}")
