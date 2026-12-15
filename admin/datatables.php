@@ -38,20 +38,75 @@ $offset = $request['start']; $limit = $request['length'];
 
 try {
 if ($table === 'visitantes') {
+    // Filtro opcional (desmarcado por defecto): incluir presencias sin rostro.
+    $sinRostro = (string)($_GET['sin_rostro'] ?? '') === '1';
     $where = ['e.camara_id IN (SELECT id FROM camaras WHERE local_id = ?)']; $params = [$local];
     $from = 'estancias e JOIN personas p ON p.id=e.persona_id';
     if (!empty($_GET['camara']) && $_GET['camara'] !== '-') { $where[]='e.camara_id=?'; $params[]=(int)$_GET['camara']; }
     if ((string)($_GET['trabajador'] ?? '') === '1') $where[]='p.trabajador=1';
     // Rango por defecto: hoy completo (00:00 → 23:59) si el filtro no llega.
-    $where[]='e.fecha_ini>=?'; $params[]=rango_a_sql(trim((string)($_GET['desde'] ?? '')), date('Y-m-d 00:00:00'));
-    $where[]='e.fecha_ini<=?'; $params[]=rango_a_sql(trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 23:59:59'));
+    $fdesde = rango_a_sql(trim((string)($_GET['desde'] ?? '')), date('Y-m-d 00:00:00'));
+    $fhasta = rango_a_sql(trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 23:59:59'));
+    $where[]='e.fecha_ini>=?'; $params[]=$fdesde;
+    $where[]='e.fecha_ini<=?'; $params[]=$fhasta;
     if ($like !== '') { $where[]='(p.nombre LIKE ? OR p.cod_interno LIKE ?)'; $params[]="%$like%"; $params[]="%$like%"; }
     $w=implode(' AND ',$where);
     $total=(int)(DB::selectOne('SELECT COUNT(DISTINCT e.persona_id) n FROM '.$from.' WHERE e.camara_id IN (SELECT id FROM camaras WHERE local_id=?)',[$local])['n']??0);
     $filtered=(int)(DB::selectOne('SELECT COUNT(DISTINCT e.persona_id) n FROM '.$from.' WHERE '.$w,$params)['n']??0);
     $order=datatables_order($request['column'], ['0'=>'MAX(e.fecha_ini)','1'=>'p.nombre','2'=>'MAX(e.fecha_ini)','3'=>'COUNT(e.id)']);
-    $rows=DB::select('SELECT e.persona_id,p.cod_interno,p.nombre,p.trabajador,MAX(e.fecha_ini) ultima,COUNT(e.id) estancias FROM '.$from.' WHERE '.$w.' GROUP BY e.persona_id,p.cod_interno,p.nombre,p.trabajador ORDER BY '.$order.' '.$request['direction'].' LIMIT '.$limit.' OFFSET '.$offset,$params);
-    $data=[]; foreach($rows as $r){ $id=(int)$r['persona_id']; $name=$r['nombre']!==''?$r['nombre']:$r['cod_interno']; $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a> · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a> · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>'; $foto=foto_persona_url($id); $celda_foto=$foto!==''?'<span class="inline-block">'.rf_face_thumb(foto_persona_primera_id($id),'','Foto de '.$name,'rf-face-thumb--xs').'</span>':'<span class="text-xs text-gray-500">—</span>'; $data[]=[
+    $rows=DB::select('SELECT e.persona_id,p.cod_interno,p.nombre,p.trabajador,MAX(e.fecha_ini) ultima,COUNT(e.id) estancias FROM '.$from.' WHERE '.$w.' GROUP BY e.persona_id,p.cod_interno,p.nombre,p.trabajador ORDER BY '.$order.' '.$request['direction'].' LIMIT '.($sinRostro ? 2000 : $limit).' OFFSET '.($sinRostro ? 0 : $offset),$params);
+    $sinRows = [];
+    $camaras_por_id = [];
+    if ($sinRostro) {
+        foreach (DB::select('SELECT id, descripcion FROM camaras WHERE local_id = ?', [$local]) as $c) {
+            $camaras_por_id[(int)$c['id']] = (string)$c['descripcion'];
+        }
+        // Los avistamientos sin_rostro no tienen persona: no aparecen al filtrar
+        // por trabajador ni al buscar por nombre.
+        if ((string)($_GET['trabajador'] ?? '') !== '1' && $like === '') {
+            $sw = ['a.local_id = ?', "a.estado = 'sin_rostro'", 'a.ts_ini IS NOT NULL', 'a.ts_ini >= ?', 'a.ts_ini <= ?'];
+            $sp = [$local, $fdesde, $fhasta];
+            if (!empty($_GET['camara']) && $_GET['camara'] !== '-') {
+                $sw[] = 'a.camara_id = ?'; $sp[] = (string)(int)$_GET['camara'];
+            }
+            $sinRows = DB::select('SELECT a.id,a.camara_id,a.ts_ini,a.metodo,a.calidad,(SELECT f.id FROM fotos f WHERE f.avistamiento_id = a.id ORDER BY f.id ASC LIMIT 1) foto_id FROM avistamientos a WHERE '.implode(' AND ',$sw).' ORDER BY a.ts_ini '.$request['direction'].' LIMIT 2000',$sp);
+        }
+    }
+    $items = [];
+    foreach ($rows as $r) { $items[] = ['ts' => (int)strtotime((string)$r['ultima']), 'persona' => $r]; }
+    foreach ($sinRows as $s) { $items[] = ['ts' => (int)strtotime((string)$s['ts_ini']), 'sin_rostro' => $s]; }
+    if ($sinRostro) {
+        $filtered += count($sinRows);
+        usort($items, static function ($a, $b) use ($request) {
+            return $request['direction'] === 'ASC' ? ($a['ts'] <=> $b['ts']) : ($b['ts'] <=> $a['ts']);
+        });
+        $items = array_slice($items, $offset, $limit);
+    }
+    $data=[];
+    foreach ($items as $it) {
+        if (isset($it['sin_rostro'])) {
+            $s = $it['sin_rostro'];
+            $fid = (int)($s['foto_id'] ?? 0);
+            $celda_sr = $fid > 0 ? '<span class="inline-block">'.rf_face_thumb($fid,'','Evidencia sin rostro','rf-face-thumb--xs').'</span>' : '<span class="text-xs text-gray-500">—</span>';
+            $cam_sr = (int)$s['camara_id'];
+            $cam_lbl = $camaras_por_id[$cam_sr] ?? ('cam_' . $cam_sr);
+            $motivo = trim((string)($s['metodo'] ?? ''));
+            $sub = $motivo !== '' ? '<span class="block text-xs text-gray-500 dark:text-gray-600">'.$esc($motivo).'</span>' : '';
+            $furl = $fid > 0 ? foto_url($fid) : '';
+            $acc_sr = $furl !== ''
+                ? '<a class="text-theme-1 font-medium hover:underline" href="javascript:;" onclick="verFoto('.datatables_html((string)json_encode($furl, JSON_UNESCAPED_SLASHES)).',\'Presencia sin rostro\')">Ver foto</a>'
+                : '<span class="text-xs text-gray-500">—</span>';
+            $data[] = [
+                $celda_sr,
+                '<span class="rf-badge rf-badge--muted">Sin rostro identificable</span>'.$sub,
+                camara_link($cam_sr, $cam_lbl).'<br>'.$esc($s['ts_ini']),
+                '—',
+                $acc_sr
+            ];
+            continue;
+        }
+        $r = $it['persona'];
+        $id=(int)$r['persona_id']; $name=$r['nombre']!==''?$r['nombre']:$r['cod_interno']; $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a> · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a> · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>'; $foto=foto_persona_url($id); $celda_foto=$foto!==''?'<span class="inline-block">'.rf_face_thumb(foto_persona_primera_id($id),'','Foto de '.$name,'rf-face-thumb--xs').'</span>':'<span class="text-xs text-gray-500">—</span>'; $data[]=[
         $celda_foto,
         '<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc(persona_label($name,$r['cod_interno'])).'</a>',
         $esc($r['ultima']), (int)$r['estancias'], $acciones]; }
