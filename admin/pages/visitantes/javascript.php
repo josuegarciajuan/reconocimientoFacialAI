@@ -21,7 +21,7 @@
         <div class="rf-im-body"></div>
     </div>
 </div>
-<script src="./files/identidad-manual.js?v=20261215-unir-mover2"></script>
+<script src="./files/identidad-manual.js?v=20261215-unir-mover3"></script>
 <script>
     window.RF_IM = {
         csrf: "<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>",

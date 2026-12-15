@@ -141,6 +141,35 @@ def test_unir_mueve_galeria_y_conserva_destino(tmp_path, monkeypatch):
     assert e["estancias"] == [7]
     assert e["src_person"] and e["dst_person"]
     assert res["fotos"] == 3
+    assert res["encodings_moved"] == 2
+    assert res["encodings_net"] == 2
+    assert res["encodings_dropped"] == 0
+    assert e["encodings_dst_before"] == 1
+    assert "dst_confirmada_en" in e
+
+
+def test_unir_informa_de_encodings_descartados_por_outliers(tmp_path, monkeypatch):
+    """La galería poda outliers al fusionar: el resultado debe dar el neto."""
+    _preparar_unir(tmp_path, monkeypatch)
+    (tmp_path / "face_enc_v2").unlink()
+    v0 = _enc(42)
+    dst_encs = []
+    for i in range(10):
+        rng = np.random.default_rng(1000 + i)
+        v = v0 + 0.02 * rng.standard_normal(512).astype(np.float32)
+        dst_encs.append(v / np.linalg.norm(v))
+    src_enc = _enc(999)
+    # ortogonalizarestricto respecto a v0
+    src_enc = src_enc - float(src_enc @ v0) * v0
+    src_enc = src_enc / np.linalg.norm(src_enc)
+    store = _store(tmp_path, {"DST": dst_encs, "SRC": [src_enc]})
+    monkeypatch.setattr(mi, "_make_store", lambda ruta, local, cfg: store)
+    res = mi.unir(str(tmp_path), "1", 1, 2)
+    assert res["ok"] is True
+    assert res["encodings_moved"] == 1
+    assert res["encodings_net"] == 0
+    assert res["encodings_dropped"] == 1
+    assert store.count("DST") == 10
 
 
 def test_unir_respeta_restriccion_nunca_unir(tmp_path, monkeypatch):
@@ -186,6 +215,7 @@ def test_deshacer_unir_restaura_galeria_y_bd(tmp_path, monkeypatch):
     assert s2.count("DST") == 1
     undo_sql = "\n".join(scripts)
     assert "fusionada_en = NULL" in undo_sql
+    assert "confirmada_en = NULL" in undo_sql
     assert "UPDATE estancias SET persona_id = 2 WHERE id IN (7)" in undo_sql
     assert "UPDATE avistamientos SET persona_id = 2, estado = 'asignado' WHERE id = 5" in undo_sql
     # no se puede deshacer dos veces la misma operación

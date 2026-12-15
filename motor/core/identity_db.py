@@ -239,8 +239,11 @@ class IdentityDB:
         # `confirmada_en` es DATETIME: usar NOW() del servidor, nunca un epoch
         # float (`time.time()`), que MySQL rechaza con error 1292 y dejaba la
         # fusión a medias (estado movido, destino sin confirmar, excepción).
+        # También una fusión manual (`humano`): el operador acaba de confirmar
+        # que ambas fichas son la misma persona.
         self.run("UPDATE personas SET estado = 'confirmada', confirmada_en = NOW() "
-                 "WHERE id = ? AND estado = 'tentativa' AND ? = 'consolidacion'",
+                 "WHERE id = ? AND estado = 'tentativa' "
+                 "AND ? IN ('consolidacion', 'humano')",
                  [dst, fuente])
         # Detalle para el journal del panel (poder deshacer la fusión exacta).
         return {"avistamientos": len(movidos), "estancias": n_est,
