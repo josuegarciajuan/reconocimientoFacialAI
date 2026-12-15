@@ -127387,7 +127387,7 @@ __webpack_require__.r(__webpack_exports__);
         }
       });
 
-      table.DataTable({
+      var dt = table.DataTable({
         serverSide: true,
         processing: true,
         pageLength: 100,
@@ -127402,13 +127402,25 @@ __webpack_require__.r(__webpack_exports__);
             if (worker) {
               d.trabajador = worker.checked ? 1 : 0;
             }
+            var sinRostro = document.getElementById('sin_rostro');
+            if (sinRostro) {
+              d.sin_rostro = sinRostro.checked ? 1 : 0;
+            }
           }
         },
         order: [[0, 'desc']],
         responsive: true,
         columnDefs: rfResponsiveColumnDefs(table)
       });
+      window.rfDataTables = window.rfDataTables || {};
+      window.rfDataTables[table.data('datatable-source')] = dt;
     });
+  };
+  window.rfReloadDataTable = function (source) {
+    var dt = window.rfDataTables && window.rfDataTables[source];
+    if (dt) {
+      dt.ajax.reload();
+    }
   };
 
   $(function () {
