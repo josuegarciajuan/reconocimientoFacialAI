@@ -427,17 +427,25 @@ function accesos_foto_url(string $fuente, int $fuente_id): string
     if ($fuente === "estancia") {
         return foto_estancia_url($fuente_id);
     }
+    $id = accesos_foto_cruce_id($fuente_id);
+    return $id > 0 ? "./caras_procesadas/" . $id . ".jpg" : "";
+}
+
+/** id de la foto (portada) del avistamiento asociado a un cruce, o 0. */
+function accesos_foto_cruce_id(int $cruce_id): int
+{
+    require_once __DIR__ . "/fotos.php";
     $rows = DB::select(
         "SELECT f.id FROM cruces_lineas cl JOIN fotos f ON f.avistamiento_id = cl.avistamiento_id
          WHERE cl.id = ? ORDER BY f.es_portada DESC, f.id ASC LIMIT 5",
-        [$fuente_id]
+        [$cruce_id]
     );
     foreach ($rows as $r) {
         if (foto_existe((int)$r["id"])) {
-            return "./caras_procesadas/" . (int)$r["id"] . ".jpg";
+            return (int)$r["id"];
         }
     }
-    return "";
+    return 0;
 }
 
 /** IDs de cámaras con un sentido dado, según el modo y la configuración. */

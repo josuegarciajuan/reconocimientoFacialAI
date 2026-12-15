@@ -10,6 +10,7 @@
 require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/fechas.php";
 require_once __DIR__ . "/../../../libs/fotos.php";
+require_once __DIR__ . "/../../../libs/accesos.php";
 require_once __DIR__ . "/../../../libs/face_thumb.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
 
@@ -85,8 +86,8 @@ $trabajadores = DB::select(
 
         $rows = DB::select(
             "SELECT f.id AS fid, f.persona_id, f.fecha, f.bloque, f.estado,
-                    f.entrada_hora, f.entrada_camara_id, f.entrada_estancia_id,
-                    f.salida_hora, f.salida_camara_id, f.salida_estancia_id,
+                    f.entrada_hora, f.entrada_camara_id, f.entrada_estancia_id, f.entrada_cruce_id,
+                    f.salida_hora, f.salida_camara_id, f.salida_estancia_id, f.salida_cruce_id,
                     p.cod_interno, p.nombre,
                     ce.descripcion AS cam_entrada, cs.descripcion AS cam_salida
              FROM fichajes f
@@ -124,13 +125,13 @@ $trabajadores = DB::select(
                 <td class="text-center border-b"><?= htmlspecialchars($entrada_fmt); ?></td>
                 <td class="text-center border-b"><?= (int)$r["entrada_camara_id"] > 0 ? camara_link((int)$r["entrada_camara_id"], $r["cam_entrada"] ?? "—") : "—"; ?></td>
                 <td class="text-center border-b">
-                    <?php $fid_e = $r["entrada_estancia_id"] ? foto_estancia_primera_id((int)$r["entrada_estancia_id"]) : 0; ?>
+                    <?php $fid_e = $r["entrada_estancia_id"] ? foto_estancia_primera_id((int)$r["entrada_estancia_id"]) : ($r["entrada_cruce_id"] ? accesos_foto_cruce_id((int)$r["entrada_cruce_id"]) : 0); ?>
                     <?php echo $fid_e > 0 ? '<span class="inline-block">' . rf_face_thumb($fid_e, "Entrada", "Foto de entrada de " . $nombre, "rf-face-thumb--xs") . '</span>' : '<span class="text-gray-500 dark:text-gray-500">—</span>'; ?>
                 </td>
                 <td class="text-center border-b"><?= htmlspecialchars($salida_fmt); ?></td>
                 <td class="text-center border-b"><?= (int)$r["salida_camara_id"] > 0 ? camara_link((int)$r["salida_camara_id"], $r["cam_salida"] ?? "—") : "—"; ?></td>
                 <td class="text-center border-b">
-                    <?php $fid_s = $r["salida_estancia_id"] ? foto_estancia_primera_id((int)$r["salida_estancia_id"], true) : 0; ?>
+                    <?php $fid_s = $r["salida_estancia_id"] ? foto_estancia_primera_id((int)$r["salida_estancia_id"], true) : ($r["salida_cruce_id"] ? accesos_foto_cruce_id((int)$r["salida_cruce_id"]) : 0); ?>
                     <?php echo $fid_s > 0 ? '<span class="inline-block">' . rf_face_thumb($fid_s, "Salida", "Foto de salida de " . $nombre, "rf-face-thumb--xs") . '</span>' : '<span class="text-gray-500 dark:text-gray-500">—</span>'; ?>
                 </td>
                 <td class="text-center border-b"><?= htmlspecialchars($duracion); ?></td>
