@@ -25,6 +25,10 @@ while (true) {
     foreach ($locales as $l) {
         $local_id = (int)$l["id"];
 
+        // Cambio de configuración de acceso (o de persona de un cruce):
+        // regenerar los fichajes del rango con la configuración vigente.
+        recalcular_local_si_pendiente($local_id, $backfill_dias);
+
         // Backfill histórico solo si el local aún no tiene ningún fichaje.
         $n = DB::selectOne("SELECT COUNT(*) AS n FROM fichajes WHERE local_id = ?", [$local_id]);
         if ($n && (int)$n["n"] === 0) {
@@ -56,16 +60,38 @@ while (true) {
 function conciliar_local_dia(int $local_id, string $fecha, bool $finalizado): void {
     $fin = date("Y-m-d H:i:s", strtotime($fecha . " +1 day"));
     $personas = DB::select(
-        "SELECT DISTINCT e.persona_id
-         FROM estancias e
-         JOIN camaras c ON c.id = e.camara_id
-         JOIN personas p ON p.id = e.persona_id
-         WHERE c.local_id = ? AND p.trabajador = 1
-           AND (c.puerta = 1 OR c.salida = 1)
-           AND e.fecha_ini >= ? AND e.fecha_ini < ?",
+        "SELECT DISTINCT v.persona_id
+         FROM v_acceso_eventos v
+         JOIN personas p ON p.id = v.persona_id
+         WHERE v.local_id = ? AND p.trabajador = 1
+           AND v.instante >= ? AND v.instante < ?",
         [$local_id, $fecha . " 00:00:00", $fin]
     );
     foreach ($personas as $p) {
         conciliar_dia($local_id, (int)$p["persona_id"], $fecha, $finalizado);
     }
+}
+
+/**
+ * Si el local tiene `acceso_recalc_pendiente`, borra y regenera sus fichajes
+ * de los últimos $dias días con la configuración de acceso vigente.
+ * El flag se limpia ANTES de empezar: una marca nueva durante el recálculo
+ * provoca otra pasada.
+ */
+function recalcular_local_si_pendiente(int $local_id, int $dias): void {
+    $r = DB::selectOne("SELECT acceso_recalc_pendiente AS p FROM locales WHERE id = ?", [$local_id]);
+    if (!$r || (int)$r["p"] !== 1) {
+        return;
+    }
+    DB::execute("UPDATE locales SET acceso_recalc_pendiente = 0 WHERE id = ?", [$local_id]);
+    $dias = max(1, $dias);
+    DB::execute(
+        "DELETE FROM fichajes WHERE local_id = ? AND fecha >= ?",
+        [$local_id, date("Y-m-d", strtotime("-" . $dias . " day"))]
+    );
+    for ($i = $dias; $i >= 1; $i--) {
+        conciliar_local_dia($local_id, date("Y-m-d", strtotime("-" . $i . " day")), true);
+    }
+    conciliar_local_dia($local_id, date("Y-m-d"), false);
+    echo "[conciliador] local $local_id: fichajes regenerados tras cambio de acceso\n";
 }
