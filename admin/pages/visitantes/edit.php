@@ -68,9 +68,6 @@ foreach (DB::select(
     $counts[(int)$row["camara_id"]] = (int)$row["n"];
 }
 
-// listado de personas para "mover imagen"
-$personas_list = DB::select("SELECT id, cod_interno, nombre FROM personas WHERE local_id = ? ORDER BY id ASC", [$local_id]);
-
 // escapado para atributos onclick (patrón ui-common: verFoto('url','titulo'))
 $js_quote = function ($s) {
     return htmlspecialchars(str_replace(["\\", "'"], ["\\\\", "\\'"], (string)$s), ENT_QUOTES);
@@ -215,6 +212,14 @@ if ($estancias) {
                 <span style="display:none" id="cargador<?= $persona_id; ?>"></span>
                 <span style="display:none" id="cargador2<?= $persona_id; ?>"></span>
             </div>
+            <div class="flex flex-wrap items-center gap-2 mt-2">
+                <button type="button" class="button bg-theme-2 text-white shadow-md rf-im-unir"
+                        data-id="<?= $persona_id; ?>"
+                        data-label="<?= htmlspecialchars(persona_label($persona["nombre"], $persona["cod_interno"]), ENT_QUOTES); ?>"
+                        data-cod="<?= htmlspecialchars((string)$persona["cod_interno"], ENT_QUOTES); ?>"
+                        data-thumb="<?= htmlspecialchars($imagen_perfil, ENT_QUOTES); ?>"
+                        title="Unir esta persona con otra que sea la misma (fusiona galería, fotos y evidencia)">Unir con otra persona…</button>
+            </div>
         </div>
 
         <div class="rf-persona-hero__metrics">
@@ -242,15 +247,8 @@ if ($estancias) {
                 </div>
                 <div class="p-3 sm:p-5">
                     <div class="flex flex-wrap items-center gap-2 mb-3 p-2 rounded bg-gray-100 dark:bg-dark-5">
-                        <span class="text-sm font-medium">Mover seleccionadas a:</span>
-                        <select id="separar_destino" class="input border">
-                            <option value="0">NUEVA PERSONA</option>
-                            <?php foreach ($personas_list as $p): ?>
-                                <?php $pn = ($p["nombre"] !== "") ? $p["nombre"] : $p["cod_interno"]; ?>
-                                <option value="<?= (int)$p["id"]; ?>"><?= htmlspecialchars($pn); ?></option>
-                            <?php endforeach; ?>
-                        </select>
-                        <button class="button text-white bg-theme-1 shadow-md" onclick="rfSepararSeleccionadas()">Mover seleccionadas</button>
+                        <span class="text-sm font-medium">Mover fotos seleccionadas:</span>
+                        <button type="button" class="button text-white bg-theme-1 shadow-md" onclick="RFIMMoverSeleccionadas(<?= $persona_id; ?>)">Elegir destino…</button>
                         <span class="text-xs text-gray-600 dark:text-gray-300" id="rf_sel_count"></span>
                     </div>
                     <?php if (!$galeria): ?>
@@ -316,14 +314,8 @@ if ($estancias) {
                             <?php endif; ?>
                             <details class="rf-photo-move mt-1">
                                 <summary class="text-xs text-gray-500 cursor-pointer">Mover imagen</summary>
-                                <select id="mover_<?= $fid; ?>" class="input border w-full mt-1" onchange="mover_img(<?= (int)$fid; ?>,this.value)">
-                                    <option>Mover Imagen</option>
-                                    <option value="0">NUEVA PERSONA</option>
-                                    <?php foreach ($personas_list as $p): ?>
-                                        <?php $pn = ($p["nombre"] !== "") ? $p["nombre"] : $p["cod_interno"]; ?>
-                                        <option value="<?= (int)$p["id"]; ?>"><?= htmlspecialchars($pn); ?></option>
-                                    <?php endforeach; ?>
-                                </select>
+                                <button type="button" class="button button--sm text-white bg-theme-1 shadow-md w-full mt-1"
+                                        onclick="RFIMMoverFoto(<?= (int)$fid; ?>, <?= $persona_id; ?>)">Mover a otra persona…</button>
                             </details>
                         </div>
                     <?php

@@ -166,6 +166,19 @@ class IdentityDB:
         return [int(r[0]) for r in self.run(
             "SELECT id FROM avistamientos WHERE persona_id = ?", [persona_id])]
 
+    def avistamientos_estado_de(self, persona_id: int) -> dict[int, str]:
+        """`{avistamiento_id: estado}` de los avistamientos de una persona."""
+        out: dict[int, str] = {}
+        for fila in self.run(
+                "SELECT id, estado FROM avistamientos WHERE persona_id = ?",
+                [int(persona_id)]):
+            try:
+                aid = int(fila[0])
+            except (TypeError, ValueError, IndexError):
+                continue
+            out[aid] = str(fila[1]) if len(fila) > 1 and fila[1] else "asignado"
+        return out
+
     # -- historial -----------------------------------------------------
 
     def _historial(self, avistamiento_id, antes, despues, fuente, score,
@@ -210,6 +223,7 @@ class IdentityDB:
                 f"fusionar {src}->{dst} crearía un ciclo (canónico {canon})")
         dst = canon
         movidos = self.avistamientos_de(src)
+        estados_antes = self.avistamientos_estado_de(src)
         hist = []
         for av in movidos:
             self.run("UPDATE avistamientos SET persona_id = ?, "
@@ -217,7 +231,7 @@ class IdentityDB:
                      "ELSE estado END WHERE id = ?", [dst, av])
             hist.append(self._historial(av, src, dst, fuente, score,
                                         {"op": "fusionar", "src": src, "dst": dst}))
-        n_est = self._mover_estancias(src, dst)
+        n_est, estancia_ids = self._mover_estancias(src, dst)
         self._mover_restricciones(src, dst)
         self.run("UPDATE personas SET estado = 'fusionada', fusionada_en = ? "
                  "WHERE id = ?", [dst, src])
@@ -228,8 +242,13 @@ class IdentityDB:
         self.run("UPDATE personas SET estado = 'confirmada', confirmada_en = NOW() "
                  "WHERE id = ? AND estado = 'tentativa' AND ? = 'consolidacion'",
                  [dst, fuente])
+        # Detalle para el journal del panel (poder deshacer la fusión exacta).
         return {"avistamientos": len(movidos), "estancias": n_est,
-                "historial_ids": hist}
+                "historial_ids": hist,
+                "avistamiento_ids": movidos,
+                "estancia_ids": estancia_ids,
+                "avistamientos_prev": [[int(a), estados_antes.get(int(a), "asignado")]
+                                       for a in movidos]}
 
     def renombrar_cod(self, pid: int, cod_nuevo: str) -> bool:
         """Cambia `cod_interno` de una persona sin tocar sus referencias.
@@ -257,20 +276,40 @@ class IdentityDB:
         filas = self.run("SELECT id FROM personas WHERE id = ? LIMIT 1", [pid])
         return int(filas[0][0]) if filas else None
 
-    def _mover_estancias(self, src: int, dst: int) -> int:
+    def _mover_estancias(self, src: int, dst: int) -> tuple[int, list[int]]:
         filas = self.run("SELECT COUNT(*) FROM estancias WHERE persona_id = ?", [src])
         n = int(filas[0][0]) if filas else 0
+        ids: list[int] = []
         if n:
+            try:
+                for f in self.run("SELECT id FROM estancias WHERE persona_id = ?", [src]):
+                    try:
+                        ids.append(int(f[0]))
+                    except (TypeError, ValueError, IndexError):
+                        continue
+            except Exception:  # noqa: BLE001 — el detalle es opcional
+                ids = []
             self.run("UPDATE estancias SET persona_id = ? WHERE persona_id = ?",
                      [dst, src])
-        return n
+        return n, ids
 
     def _mover_restricciones(self, src: int, dst: int) -> None:
-        """Las restricciones siguen a la persona superviviente."""
-        self.run("UPDATE restricciones_identidad SET a_id = ? "
+        """Las restricciones siguen a la persona superviviente.
+
+        `UPDATE IGNORE`: si el destino ya tiene una restricción del mismo tipo
+        contra la misma contraparte, la clave única `uq_restr_par` haría fallar
+        el UPDATE a mitad de la fusión; se conserva la del destino y se limpia
+        la duplicada en el borrado de autorestricciones.
+        """
+        self.run("UPDATE IGNORE restricciones_identidad SET a_id = ? "
                  "WHERE a_tipo = 'persona' AND a_id = ?", [dst, src])
-        self.run("UPDATE restricciones_identidad SET b_id = ? "
+        self.run("UPDATE IGNORE restricciones_identidad SET b_id = ? "
                  "WHERE b_tipo = 'persona' AND b_id = ?", [dst, src])
+        # Si el destino ya tenía la misma restricción (IGNORE), la fila del
+        # origen queda apuntando a una persona fusionada: se retira.
+        self.run("DELETE FROM restricciones_identidad "
+                 "WHERE (a_tipo = 'persona' AND a_id = ?) OR "
+                 "(b_tipo = 'persona' AND b_id = ?)", [src, src])
         # Autorestricciones creadas por la propia fusión no tienen sentido.
         self.run("DELETE FROM restricciones_identidad WHERE a_tipo='persona' "
                  "AND b_tipo='persona' AND a_id = b_id")
