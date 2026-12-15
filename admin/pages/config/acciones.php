@@ -24,11 +24,11 @@ switch ($_GET["accion"] ?? "") {
         $url_conexion = str_replace("--jos--", "&", $_GET["url_conexion"] ?? "");
         $fps_nueva = rf_camara_perfil_fps($url_conexion, (int)CONFIG_fps);
         $id = DB::insert(
-            "INSERT INTO camaras (local_id, descripcion, url_conexion, sistema, puerta, salida, encendida, ipcamlive_alias, segundos_analizar, porcentaje_mov, dontCare, fps, maximo_videos, redimesionframe, sensibilidad, alarma_heredar, alarma_24h, threshold, blur, dilate, seg_antes, seg_despues)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO camaras (local_id, descripcion, url_conexion, sistema, encendida, ipcamlive_alias, segundos_analizar, porcentaje_mov, dontCare, fps, maximo_videos, redimesionframe, sensibilidad, alarma_heredar, alarma_24h, threshold, blur, dilate, seg_antes, seg_despues)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
             [
                 (int)$_SESSION["local_id"], $_GET["nombre_nueva"], $url_conexion, 0,
-                (int)($_GET["puerta"] ?? 0), (int)($_GET["salida"] ?? 0), (int)($_GET["encendida_nueva"] ?? 0),
+                (int)($_GET["encendida_nueva"] ?? 0),
                 "-",
                 CONFIG_segundos_analizar, CONFIG_porcentaje_mov, CONFIG_dontCare, $fps_nueva,
                 CONFIG_maximo_videos, CONFIG_redimesionframe, CONFIG_sensibilidad,
@@ -66,10 +66,10 @@ switch ($_GET["accion"] ?? "") {
             $fps_guardar = $fps_perfil;
         }
         DB::execute(
-            "UPDATE camaras SET local_id=?, descripcion=?, url_conexion=?, sistema=?, puerta=?, salida=?, encendida=?, ipcamlive_alias=?, url_desdeserver=?, segundos_analizar=?, porcentaje_mov=?, dontCare=?, fps=?, maximo_videos=?, redimesionframe=?, sensibilidad=?, alarma_heredar=?, alarma_hora_inicio=?, alarma_hora_fin=?, alarma_24h=?, threshold=?, blur=?, dilate=?, seg_antes=?, seg_despues=? WHERE id=?",
+            "UPDATE camaras SET local_id=?, descripcion=?, url_conexion=?, sistema=?, encendida=?, ipcamlive_alias=?, url_desdeserver=?, segundos_analizar=?, porcentaje_mov=?, dontCare=?, fps=?, maximo_videos=?, redimesionframe=?, sensibilidad=?, alarma_heredar=?, alarma_hora_inicio=?, alarma_hora_fin=?, alarma_24h=?, threshold=?, blur=?, dilate=?, seg_antes=?, seg_despues=? WHERE id=?",
             [
                 (int)$_SESSION["local_id"], $_GET["nombre"], $url_conexion, 0,
-                (int)($_GET["puerta"] ?? 0), (int)($_GET["salida"] ?? 0), (int)($_GET["encendida"] ?? 0),
+                (int)($_GET["encendida"] ?? 0),
                 "-", $url_desdeserver,
                 (int)($_GET["segundos_analizar"] ?? 0), (int)($_GET["porcentaje_mov"] ?? 0), (int)($_GET["dontCare"] ?? 0),
                 $fps_guardar, (int)($_GET["maximo_videos"] ?? 0), (int)($_GET["redimesionframe"] ?? 0),

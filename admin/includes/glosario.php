@@ -125,7 +125,7 @@ function rf_glosario() {
         ],
         "fichajes" => [
             "termino"    => "Fichajes",
-            "significado" => "Control horario de los trabajadores: entrada (primera captura por cámara de puerta) y salida (última por cámara de salida) de cada día.",
+            "significado" => "Control horario de los trabajadores: entrada (primer evento de entrada del día) y salida (último evento de salida), según las puertas configuradas del local.",
             "match"      => "auto",
         ],
         "el-concilio" => [
@@ -254,7 +254,7 @@ function rf_glosario() {
         ],
         "entradas-salidas" => [
             "termino"    => "Entradas vs Salidas",
-            "significado" => "Comparativa de entradas (cámara de puerta) y salidas (cámara de salida) por hora de hoy.",
+            "significado" => "Comparativa de entradas y salidas por hora de hoy según las puertas configuradas del local.",
             "match"      => "auto",
         ],
         "alcance-ojo" => [
@@ -440,17 +440,17 @@ function rf_glosario() {
         ],
         "puerta-camara" => [
             "termino"    => "Puerta",
-            "significado" => "Cámara de entrada: marca el instante en que alguien cruza hacia dentro (genera el 'acceso' de entrada y los fichajes). Puede ser también de salida si se marca ambas.",
+            "significado" => "Sentido de entrada de una cámara o línea. Se configura por local en Configuración → Locales → Editar puertas.",
             "match"      => "explicito",
         ],
         "salida-camara" => [
             "termino"    => "Salida",
-            "significado" => "Cámara de salida: marca el instante en que alguien cruza hacia fuera (genera el acceso de salida y cierra los fichajes del día). Puede ser también de entrada si se marca ambas.",
+            "significado" => "Sentido de salida de una cámara o línea. Se configura por local en Configuración → Locales → Editar puertas.",
             "match"      => "explicito",
         ],
         "puerta-y-salida" => [
             "termino"    => "Entrada y salida a la vez",
-            "significado" => "Una cámara puede ser de Puerta (entrada) y Salida a la vez si las personas entran y salen por el mismo sitio.",
+            "significado" => "Cada local define sus puertas por cámaras (cada cámara un único sentido) o por líneas de cruce (cada línea indica qué dirección es entrada; la contraria es salida).",
             "match"      => "explicito",
         ],
         "encendida" => [
@@ -578,13 +578,13 @@ function rf_glosario() {
         ],
         "pro-config-puerta" => [
             "termino"    => "Puerta",
-            "significado" => "Cámara de entrada: marca el instante en que alguien entra (genera el acceso de entrada y los fichajes). Puede ser también de salida si se marcan ambas.",
+            "significado" => "Sentido de entrada. Se configura por local en Editar puertas (por cámaras o por líneas).",
             "match"      => "explicito",
             "tema"       => "pro",
         ],
         "pro-config-salida" => [
             "termino"    => "Salida",
-            "significado" => "Cámara de salida: marca el instante en que alguien sale (genera el acceso de salida y cierra los fichajes del día). Puede ser también de entrada si se marcan ambas.",
+            "significado" => "Sentido de salida. Se configura por local en Editar puertas (por cámaras o por líneas).",
             "match"      => "explicito",
             "tema"       => "pro",
         ],

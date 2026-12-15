@@ -243,7 +243,7 @@ $diagnostico = "Usuario: " . ($usuario !== "" ? $usuario : "—")
 
     <a href="?page=fichajes" class="ayuda-card box p-5 intro-y block">
         <div class="ayuda-card__head"><span class="ayuda-card__emoji" aria-hidden="true">⏳</span><span class="ayuda-card__title">Fichajes</span></div>
-        <p class="ayuda-card__text">Entradas y salidas de los trabajadores agrupadas por persona y día: la entrada es el primer cruce por cámara de puerta y la salida el último por cámara de salida.</p>
+        <p class="ayuda-card__text">Entradas y salidas de los trabajadores agrupadas por persona y día: la entrada es el primer evento de entrada y la salida el último de salida, según las puertas configuradas del local (Configuración → Locales → Editar puertas).</p>
         <span class="ayuda-card__go">Entrar →</span>
     </a>
 

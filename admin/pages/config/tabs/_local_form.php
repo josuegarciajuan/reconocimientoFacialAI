@@ -33,8 +33,8 @@ $val = function ($k, $d = "") use ($lf) {
 <div class="mt-5">
     <h3 class="field-label">Horario de trabajo habitual (fichajes)</h3>
     <p class="text-xs text-gray-500 dark:text-gray-500 mt-1">
-        La primera captura del día por cámara de puerta es la entrada y la última por cámara de
-        salida es la salida definitiva. Con jornada partida se generan hasta 2 bloques al día.
+        La primera entrada del día es la entrada y la última salida es la salida definitiva
+        (se definen en «Editar puertas», por cámaras o por líneas). Con jornada partida se generan hasta 2 bloques al día.
         Déjalo vacío para usar la detección simple (1 entrada + 1 salida).
     </p>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2">

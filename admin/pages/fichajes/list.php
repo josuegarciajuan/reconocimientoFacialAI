@@ -58,8 +58,8 @@ $trabajadores = DB::select(
 
 <div class="intro-y datatable-wrapper box p-5 mt-5 table-wrap">
     <p class="text-xs text-gray-500 dark:text-gray-500 mb-3">
-        Generados automáticamente por <?= rf_term_html("conciliador"); ?> según el horario del local (entrada = primera captura
-        del día por cámara de puerta; salida = última por cámara de salida). <strong>Provisional</strong> = día en
+        Generados automáticamente por <?= rf_term_html("conciliador"); ?> según el horario del local (entrada = primer evento de
+        entrada del día; salida = último evento de salida, según las puertas configuradas del local). <strong>Provisional</strong> = día en
         curso (la salida aún puede cambiar); <strong>Conciliado</strong> = día cerrado con salida definitiva.
     </p>
         <table class="table table-report table-report--bordered display datatable w-full" data-datatable-source="fichajes" data-filters="persona_id,desde,hasta">

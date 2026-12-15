@@ -1307,15 +1307,13 @@ function crear() {
     var nombre_nueva = document.getElementById("nombre_nueva").value;
     var url_conexion = document.getElementById("url_conexion_nueva").value;
 
-    var puerta = document.getElementById("entrada1").checked ? 1 : 0;
-    var salida = document.getElementById("salida1").checked ? 1 : 0;
     var encendida_nueva = document.getElementById("encendida_nueva").checked ? 1 : 0;
     var alarma_24h_nueva = document.getElementById("alarma_24h_nueva") ? (document.getElementById("alarma_24h_nueva").checked ? 1 : 0) : 0;
 
     url_conexion = url_conexion.replace(/&/g, "--jos--");
 
     var uri = "?page=config&tab=camaras&sub=crear&accion=crear&nombre_nueva=" + encodeURIComponent(nombre_nueva)
-        + "&puerta=" + puerta + "&salida=" + salida + "&encendida_nueva=" + encendida_nueva
+        + "&encendida_nueva=" + encendida_nueva
         + "&alarma_24h=" + alarma_24h_nueva
         + "&url_conexion=" + encodeURIComponent(url_conexion) + "&sistema=0";
     location.href = uri;
@@ -1335,8 +1333,6 @@ function guardar() {
     var redimesionframe = document.getElementById("redimesionframe").value;
     var sensibilidad = document.getElementById("sensibilidad").value;
 
-    var puerta = document.getElementById("entrada2").checked ? 1 : 0;
-    var salida = document.getElementById("salida2").checked ? 1 : 0;
     var encendida = document.getElementById("encendida").checked ? 1 : 0;
 
     /* Vigilancia (alarmas de inactividad) */
@@ -1350,7 +1346,6 @@ function guardar() {
 
     var uri = "?page=config&tab=camaras&sub=editar&accion=guardar&camara=" + camara
         + "&nombre=" + encodeURIComponent(nombre) + "&encendida=" + encendida
-        + "&puerta=" + puerta + "&salida=" + salida
         + "&url_conexion=" + encodeURIComponent(url_conexion)
         + "&url_desdeserver=" + encodeURIComponent(url_desdeserver) + "&sistema=0"
         + "&segundos_analizar=" + segundos_analizar + "&porcentaje_mov=" + porcentaje_mov
@@ -1377,24 +1372,22 @@ function seleccionar_camara() {
         if (ajax.readyState == 4) {
             var res = ajax.responseText.split(";;;");
             document.getElementById("nombre").value = res[0];
-            if (res[4] == 1) document.getElementById("entrada2").checked = true; else document.getElementById("entrada2").checked = false;
-            if (res[5] == 1) document.getElementById("salida2").checked = true; else document.getElementById("salida2").checked = false;
-            if (res[6] == 1) document.getElementById("encendida").checked = true; else document.getElementById("encendida").checked = false;
-            document.getElementById("url_conexion").value = String(res[7]).replace(/--jos--/g, "&");
-            document.getElementById("url_desdeserver").value = String(res[10]).replace(/--jos--/g, "&");
-            document.getElementById("segundos_analizar").value = res[11];
-            document.getElementById("porcentaje_mov").value = res[12];
-            document.getElementById("dontCare").value = res[13];
-            document.getElementById("fps").value = res[14];
-            document.getElementById("maximo_videos").value = res[15];
-            document.getElementById("redimesionframe").value = res[16];
-            document.getElementById("sensibilidad").value = res[17];
-            /* Vigilancia (alarmas de inactividad): posiciones 18-21 */
-            if (res[18] !== undefined) {
-                document.getElementById("alarma_heredar").checked = (res[18] == 1);
-                document.getElementById("alarma_24h").checked = (res[19] == 1);
-                document.getElementById("alarma_hora_inicio").value = res[20] || "";
-                document.getElementById("alarma_hora_fin").value = res[21] || "";
+            if (res[4] == 1) document.getElementById("encendida").checked = true; else document.getElementById("encendida").checked = false;
+            document.getElementById("url_conexion").value = String(res[5]).replace(/--jos--/g, "&");
+            document.getElementById("url_desdeserver").value = String(res[8]).replace(/--jos--/g, "&");
+            document.getElementById("segundos_analizar").value = res[9];
+            document.getElementById("porcentaje_mov").value = res[10];
+            document.getElementById("dontCare").value = res[11];
+            document.getElementById("fps").value = res[12];
+            document.getElementById("maximo_videos").value = res[13];
+            document.getElementById("redimesionframe").value = res[14];
+            document.getElementById("sensibilidad").value = res[15];
+            /* Vigilancia (alarmas de inactividad): posiciones 16-19 */
+            if (res[16] !== undefined) {
+                document.getElementById("alarma_heredar").checked = (res[16] == 1);
+                document.getElementById("alarma_24h").checked = (res[17] == 1);
+                document.getElementById("alarma_hora_inicio").value = res[18] || "";
+                document.getElementById("alarma_hora_fin").value = res[19] || "";
             }
             /* Reconocimiento por cámara: overrides vigentes (vacío = global). */
             var ajaxCalib = nuevoAjax();
