@@ -279,3 +279,25 @@ def test_discard_job_corrupt_json_still_removes_job(tmp_path):
     pw._discard_job(str(jp))
 
     assert not jp.exists()
+
+
+def test_process_job_identity_drift_uses_sr_only(tmp_path, monkeypatch):
+    """Si la restauración generativa cambia la identidad, se guarda SR-only."""
+    cfg = Config()
+    monkeypatch.setattr(pw, "_identity_consistent", lambda *_a, **_k: False)
+    calls = {"busto": 0, "fused": 0, "restore": []}
+
+    def fake_busto(*_a, **k):
+        calls["busto"] += 1
+        calls["restore"].append(k.get("restore"))
+        return np.zeros((10, 10, 3), np.uint8)
+
+    monkeypatch.setattr(pw, "photo_busto", fake_busto)
+    src = _write_png(tmp_path / "drift.png")
+    out = str(tmp_path / "drift.jpg")
+    jp = _write_job(tmp_path / "drift.json",
+                    {"frames": [{"src": src, "bbox": [2, 2, 18, 18]}],
+                     "out": out})
+    pw._process_job(jp, cfg)
+    assert os.path.exists(_hq(out))
+    assert calls["restore"] and calls["restore"][-1] is False

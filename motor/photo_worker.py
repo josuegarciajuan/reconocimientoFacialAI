@@ -35,6 +35,7 @@ import sys
 import time
 
 import cv2
+import numpy as np
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -124,16 +125,52 @@ def load_pairs(job_path: str):
     return out, pairs, srcs
 
 
-def compute_hq(pairs, cfg: Config):
-    """Calcula la imagen HQ: MF-SR si hay >=2 frames y está activo, si no SR simple."""
+def compute_hq(pairs, cfg: Config, *, restore: bool = True):
+    """Calcula la imagen HQ: MF-SR si hay >=2 frames y está activo, si no SR simple.
+
+    `restore=False` produce la versión SOLO SR (sin GFPGAN): se usa como
+    fallback si la restauración generativa cambia la identidad.
+    """
     img_hq = None
     if len(pairs) >= 2 and cfg.sr_mf_enabled:
-        img_hq = photo_busto_fused(pairs, cfg, model=cfg.sr_model_photo)
+        img_hq = photo_busto_fused(
+            pairs, cfg, model=cfg.sr_model_photo, restore=restore)
         if img_hq is None:
             print("[photo-worker] MF-SR sin material, un solo frame", flush=True)
     if img_hq is None:
-        img_hq = photo_busto(pairs[0][0], pairs[0][1], cfg, model=cfg.sr_model_photo)
+        img_hq = photo_busto(
+            pairs[0][0], pairs[0][1], cfg, model=cfg.sr_model_photo,
+            restore=restore)
     return img_hq
+
+
+def _identity_consistent(original, restored, cfg: Config) -> bool:
+    """¿La restauración conserva la identidad de la cara original?
+
+    GFPGAN puede inventar rasgos. Si el embedding de la cara restaurada se
+    aleja del original más de `photo_identity_min_cos`, se prefiere SR-only.
+    Best-effort: sin modelo/rostro detectable devuelve True (no bloquea la foto).
+    """
+    try:
+        if not getattr(cfg, "photo_identity_check", True):
+            return True
+        if original is None or restored is None:
+            return True
+        if min(original.shape[:2]) < 32 or min(restored.shape[:2]) < 32:
+            return True
+        if float(original.std()) < 1.0 or float(restored.std()) < 1.0:
+            return True
+        from motor.core.model import analyze
+        a = analyze(original, det_size=(640, 640), min_score=0.2)
+        b = analyze(restored, det_size=(640, 640), min_score=0.2)
+        if not a or not b:
+            return True
+        fa = max(a, key=lambda f: float(f.det_score))
+        fb = max(b, key=lambda f: float(f.det_score))
+        ca = float(np.dot(fa.embedding, fb.embedding))
+        return ca >= float(getattr(cfg, "photo_identity_min_cos", 0.35))
+    except Exception:  # noqa: BLE001 — sin modelo no se tumba el worker
+        return True
 
 
 def write_hq(hq_path: str, img_hq) -> None:
@@ -164,6 +201,12 @@ def _process_job(job_path: str, cfg: Config) -> None:
         return
     t0 = time.time()
     img_hq = compute_hq(pairs, cfg)
+    # Control de identidad: si GFPGAN desvía la cara, se guarda solo SR.
+    if getattr(cfg, "photo_identity_check", True) and not _identity_consistent(
+            pairs[0][0], img_hq, cfg):
+        print("[photo-worker] restauración no fiel a la identidad; usando SR-only",
+              flush=True)
+        img_hq = compute_hq(pairs, cfg, restore=False)
     hq_path = out + ".hq"
     # Se escribe a un .jpg temporal y se renombra de forma atómica: el contrato
     # con clasificadorV2.php es solo el NOMBRE del fichero (*.jpg.hq).
