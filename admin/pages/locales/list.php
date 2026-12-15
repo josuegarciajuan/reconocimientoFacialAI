@@ -25,7 +25,7 @@ require_once __DIR__ . "/../../../libs/db.php";
                 <th class="border-b-2 text-center">AFORO ACTUAL</th>
                 <th class="border-b-2 text-center">CÁMARAS</th>
                 <th class="border-b-2 text-center">PERSONAS</th>
-                <th class="border-b-2 text-center">ACCIONES</th>
+                <th class="border-b-2 text-center rf-col-acciones">ACCIONES</th>
             </tr>
         </thead>
         <tbody></tbody>

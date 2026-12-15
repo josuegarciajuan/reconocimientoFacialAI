@@ -47,7 +47,7 @@ $local_id = (int)($_SESSION["local_id"] ?? 0);
                     <th class="border-b-2 text-center">NOMBRE</th>
                     <th class="border-b-2 text-center">TELÉFONO</th>
                     <th class="border-b-2 text-center">ESTADO</th>
-                    <th class="border-b-2 text-center">ACCIONES</th>
+                    <th class="border-b-2 text-center rf-col-acciones">ACCIONES</th>
                 </tr>
             </thead>
             <tbody></tbody>

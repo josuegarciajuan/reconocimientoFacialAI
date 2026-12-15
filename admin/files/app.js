@@ -127347,6 +127347,17 @@ __webpack_require__.r(__webpack_exports__);
   // Keep the DataTables API and its jQuery instance together. The application
   // bundle scopes jQuery, so initialising these tables from an inline script
   // would use a different jQuery instance without the DataTables plugin.
+  function rfResponsiveColumnDefs(table) {
+    // La primera columna aloja el botón de desplegar columnas ocultas
+    // (DataTables Responsive lo pinta en :first-child). Si también se oculta,
+    // el usuario pierde el acceso a las columnas plegadas.
+    var defs = [{ targets: 0, responsivePriority: 1 }];
+    table.find('thead th.rf-col-acciones').each(function () {
+      defs.push({ targets: $(this).index(), responsivePriority: 1 });
+    });
+    return defs;
+  }
+
   window.rfInitServerSideDataTables = function (root) {
     var scope = $(root || document);
     var tables = scope.is('.datatable[data-datatable-source]') ? scope : scope.find('.datatable[data-datatable-source]');
@@ -127394,7 +127405,8 @@ __webpack_require__.r(__webpack_exports__);
           }
         },
         order: [[0, 'desc']],
-        responsive: true
+        responsive: true,
+        columnDefs: rfResponsiveColumnDefs(table)
       });
     });
   };
@@ -127407,8 +127419,15 @@ __webpack_require__.r(__webpack_exports__);
   });
 
   // Keep the legacy client-side initializer for the rest.
-  $('.datatable').not('[data-datatable-source]').DataTable({
-    responsive: true
+  $('.datatable').not('[data-datatable-source]').each(function () {
+    var table = $(this);
+    if ($.fn.dataTable.isDataTable(this)) {
+      return;
+    }
+    table.DataTable({
+      responsive: true,
+      columnDefs: rfResponsiveColumnDefs(table)
+    });
   });
 })($);
 /* WEBPACK VAR INJECTION */}.call(this, __webpack_require__(/*! jquery */ "./node_modules/jquery/dist/jquery.js")))

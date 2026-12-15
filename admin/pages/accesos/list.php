@@ -76,7 +76,7 @@ $videos_por_cam = [];
                 <th class="border-b-2 text-center">FOTOS</th>
                 <th class="border-b-2 text-center">VÍDEO</th>
                 <th class="border-b-2 text-center">TIEMPO</th>
-                <th class="border-b-2 text-center">ACCIONES</th>
+                <th class="border-b-2 text-center rf-col-acciones">ACCIONES</th>
             </tr>
         </thead>
          <tbody></tbody>

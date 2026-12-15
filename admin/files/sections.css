@@ -2152,3 +2152,60 @@ img.rf-local-logo {
   .rf-im-preview { flex-direction: column; }
   .rf-im-swap { align-self: center; transform: rotate(90deg); }
 }
+
+/* --- DataTables Responsive: control de columnas ocultas ---------------
+ * El panel vive dentro de .dataTables_wrapper (no .datatable-wrapper):
+ * sin estas reglas el botón de desplegar columnas no se veía y las acciones
+ * quedaban ocultas sin forma de recuperarlas. */
+.dataTables_wrapper table.dataTable.dtr-inline.collapsed > tbody > tr[role="row"] > td:first-child,
+.dataTables_wrapper table.dataTable.dtr-inline.collapsed > tbody > tr[role="row"] > th:first-child {
+  position: relative;
+  padding-left: 2.75rem;
+}
+.dataTables_wrapper table.dataTable.dtr-inline.collapsed > tbody > tr[role="row"] > td:first-child::before,
+.dataTables_wrapper table.dataTable.dtr-inline.collapsed > tbody > tr[role="row"] > th:first-child::before {
+  content: "+";
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: 9999px;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  margin-top: auto;
+  margin-bottom: auto;
+  margin-left: 0.9rem;
+  background: var(--mordor-oro, #c9a227);
+  color: #111;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .25);
+}
+.dataTables_wrapper table.dataTable.dtr-inline.collapsed > tbody > tr.parent > td:first-child::before,
+.dataTables_wrapper table.dataTable.dtr-inline.collapsed > tbody > tr.parent > th:first-child::before {
+  content: "−";
+}
+.dataTables_wrapper table.dataTable tbody tr td.child {
+  background: rgba(127, 127, 127, .08);
+}
+.dataTables_wrapper table.dataTable tbody tr td.child .dtr-title {
+  font-weight: 600;
+}
+.dataTables_wrapper table.dataTable tbody tr td.child .dtr-data {
+  display: block;
+  margin-top: .35rem;
+  margin-bottom: .55rem;
+}
+
+/* Enlaces de acciones de una fila (Editar · Editar puertas) sin saltos raros. */
+.rf-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .35rem;
+  white-space: nowrap;
+}

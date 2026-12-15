@@ -115,7 +115,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
                 <th class="border-b-2 text-center">PERSONA</th>
                 <th class="border-b-2 text-center">VÍDEO</th>
                 <th class="border-b-2 text-center">FOTOS</th>
-                <th class="border-b-2 text-center">CORREGIR</th>
+                <th class="border-b-2 text-center rf-col-acciones">CORREGIR</th>
             </tr>
         </thead>
         <tbody></tbody>
