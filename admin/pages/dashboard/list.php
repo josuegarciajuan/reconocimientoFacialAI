@@ -123,11 +123,11 @@ list($heat, $heat_max) = dash_heatmap($local_id, 7);
 
 /* --- Entradas vs salidas por hora (hoy) --- */
 $por_hora = DB::select(
-    "SELECT HOUR(e.fecha_ini) AS h,
-            SUM(CASE WHEN c.puerta = 1 THEN 1 ELSE 0 END) AS entra,
-            SUM(CASE WHEN c.salida = 1 THEN 1 ELSE 0 END) AS sale
-     FROM estancias e JOIN camaras c ON c.id = e.camara_id
-     WHERE c.local_id = ? AND DATE(e.fecha_ini) = CURDATE()
+    "SELECT HOUR(v.instante) AS h,
+            SUM(CASE WHEN v.sentido = 'entrada' THEN 1 ELSE 0 END) AS entra,
+            SUM(CASE WHEN v.sentido = 'salida' THEN 1 ELSE 0 END) AS sale
+     FROM v_acceso_eventos v
+     WHERE v.local_id = ? AND DATE(v.instante) = CURDATE()
      GROUP BY h",
     [$local_id]
 );

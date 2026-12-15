@@ -417,6 +417,29 @@ function accesos_hook_cruce_nuevo(int $linea_id, int $direccion): void
 /* Consultas auxiliares sobre la vista (consumidores del panel)              */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * URL de la foto asociada a un evento de acceso ("" si no hay).
+ * estancia -> primera foto de la estancia; cruce -> portada del avistamiento asociado.
+ */
+function accesos_foto_url(string $fuente, int $fuente_id): string
+{
+    require_once __DIR__ . "/fotos.php";
+    if ($fuente === "estancia") {
+        return foto_estancia_url($fuente_id);
+    }
+    $rows = DB::select(
+        "SELECT f.id FROM cruces_lineas cl JOIN fotos f ON f.avistamiento_id = cl.avistamiento_id
+         WHERE cl.id = ? ORDER BY f.es_portada DESC, f.id ASC LIMIT 5",
+        [$fuente_id]
+    );
+    foreach ($rows as $r) {
+        if (foto_existe((int)$r["id"])) {
+            return "./caras_procesadas/" . (int)$r["id"] . ".jpg";
+        }
+    }
+    return "";
+}
+
 /** IDs de cámaras con un sentido dado, según el modo y la configuración. */
 function accesos_camaras_por_sentido(int $local_id, string $sentido): array
 {

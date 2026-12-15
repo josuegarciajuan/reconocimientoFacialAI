@@ -76,16 +76,15 @@ function dash_fotos_personas(array $persona_ids) {
  * Datos agregados
  * ------------------------------------------------------------- */
 
-/** Personas distintas que pasaron por cámara puerta (entrada) o salida en el rango. */
+/** Personas distintas con evento de entrada o salida (v_acceso_eventos) en el rango. */
 function dash_movimientos_periodo($local_id, $desde, $hasta, $tipo) {
-    $flag = $tipo === "salida" ? "c.salida = 1" : "c.puerta = 1";
+    $sentido = $tipo === "salida" ? "salida" : "entrada";
     $r = DB::selectOne(
-        "SELECT COUNT(DISTINCT e.persona_id) AS cuenta
-         FROM estancias e
-         JOIN camaras c ON c.id = e.camara_id
-         JOIN personas p ON p.id = e.persona_id
-         WHERE $flag AND c.local_id = ? AND e.created >= ? AND e.created <= ?",
-        [$local_id, $desde, $hasta]
+        "SELECT COUNT(DISTINCT v.persona_id) AS cuenta
+         FROM v_acceso_eventos v
+         JOIN personas p ON p.id = v.persona_id
+         WHERE v.sentido = ? AND v.local_id = ? AND v.instante >= ? AND v.instante <= ?",
+        [$sentido, $local_id, $desde, $hasta]
     );
     return $r ? (int)$r["cuenta"] : 0;
 }
@@ -108,20 +107,20 @@ function dash_aforo($local_id) {
 }
 
 /**
- * Personas que están DENTRO ahora mismo: su último cruce de puerta (entrada)
- * es más reciente que su último cruce de salida (o nunca salieron).
+ * Personas que están DENTRO ahora mismo: su último evento de entrada
+ * es más reciente que su último de salida (o nunca salieron). Requiere persona
+ * asociada (en modo líneas los cruces sin identificar no cuentan aquí).
  */
 function dash_almas_dentro($local_id) {
     $rows = DB::select(
-        "SELECT p.id, p.cod_interno, p.nombre, MAX(e.fecha_ini) AS ultimo,
-                MAX(CASE WHEN c.puerta = 1 THEN e.fecha_ini END) AS ult_entrada
+        "SELECT p.id, p.cod_interno, p.nombre, MAX(v.instante) AS ultimo,
+                MAX(CASE WHEN v.sentido = 'entrada' THEN v.instante END) AS ult_entrada
          FROM personas p
-         JOIN estancias e ON e.persona_id = p.id
-         JOIN camaras c ON c.id = e.camara_id
-         WHERE c.local_id = ? AND (c.puerta = 1 OR c.salida = 1)
+         JOIN v_acceso_eventos v ON v.persona_id = p.id
+         WHERE v.local_id = ?
          GROUP BY p.id
-         HAVING MAX(CASE WHEN c.puerta = 1 THEN e.fecha_ini END)
-              > COALESCE(MAX(CASE WHEN c.salida = 1 THEN e.fecha_ini END), '1970-01-01 00:00:00')
+         HAVING MAX(CASE WHEN v.sentido = 'entrada' THEN v.instante END)
+              > COALESCE(MAX(CASE WHEN v.sentido = 'salida' THEN v.instante END), '1970-01-01 00:00:00')
          ORDER BY ultimo DESC",
         [(int)$local_id]
     );
@@ -401,10 +400,13 @@ function dash_power_estado() {
 /** Feed en vivo: últimos movimientos con miniatura de cara. */
 function dash_feed_html($local_id, $limite = 10) {
     $rows = DB::select(
-        "SELECT e.id, e.fecha_ini, e.persona_id, e.camara_id, c.descripcion AS cam, c.puerta, c.salida,
+        "SELECT e.id, e.fecha_ini, e.persona_id, e.camara_id, c.descripcion AS cam,
+                CASE WHEN lo.modo_acceso = 'camaras' THEN ac.sentido ELSE NULL END AS sentido,
                 p.cod_interno, p.nombre
          FROM estancias e
          JOIN camaras c ON c.id = e.camara_id
+         JOIN locales lo ON lo.id = c.local_id
+         LEFT JOIN acceso_camaras ac ON ac.camara_id = e.camara_id AND ac.local_id = c.local_id
          JOIN personas p ON p.id = e.persona_id
          WHERE c.local_id = ?
          ORDER BY e.id DESC LIMIT " . (int)$limite,
@@ -429,8 +431,8 @@ function dash_feed_html($local_id, $limite = 10) {
         $nombre = persona_label($r["nombre"], $r["cod_interno"]);
         $fid = $foto_por_est[(int)$r["id"]] ?? 0;
         $img = "./caras_procesadas/" . $fid . ".jpg";
-        if ((int)$r["puerta"] === 1)      { $tag = "entrada"; $tag_txt = "⚔️ Entrada"; }
-        elseif ((int)$r["salida"] === 1)  { $tag = "salida";  $tag_txt = "🚪 Salida"; }
+        if ($r["sentido"] === "entrada")      { $tag = "entrada"; $tag_txt = "⚔️ Entrada"; }
+        elseif ($r["sentido"] === "salida")   { $tag = "salida";  $tag_txt = "🚪 Salida"; }
         else                              { $tag = "mov";     $tag_txt = "👣 " . rf_term_html("tag-acceso"); }
         $titulo = $nombre . " · " . $r["cam"];
         $out .= '<div class="feed-item" style="--i:' . $i . '">'

@@ -6,15 +6,15 @@
 
 require_once __DIR__ . "/../libs/db.php";
 require_once __DIR__ . "/../libs/fotos.php";
+require_once __DIR__ . "/../libs/accesos.php";
 require_once __DIR__ . "/../libs/etiquetas.php";
 
 $local_id = (int)($_SESSION["local_id"] ?? 0);
 
 $hay_notificaciones = false;
 $n = DB::selectOne(
-    "SELECT COUNT(*) AS n FROM estancias e
-     JOIN camaras c ON c.id = e.camara_id
-     WHERE c.local_id = ? AND e.notificacion_vista = 0 AND (c.puerta = 1 OR c.salida = 1)",
+    "SELECT COUNT(*) AS n FROM v_acceso_eventos v
+     WHERE v.local_id = ? AND v.notificacion_vista = 0 AND v.persona_id IS NOT NULL",
     [$local_id]
 );
 $num_notificaciones = $n ? (int)$n["n"] : 0;
@@ -36,12 +36,13 @@ $hay_notificaciones = $num_notificaciones > 0;
 
             <?php
             $notis = DB::select(
-                "SELECT e.id, e.created, e.persona_id, e.camara_id, p.cod_interno, p.nombre, c.descripcion, c.puerta, c.salida
-                 FROM estancias e
-                 JOIN personas p ON p.id = e.persona_id
-                 JOIN camaras c ON c.id = e.camara_id
-                 WHERE c.local_id = ? AND (c.puerta = 1 OR c.salida = 1)
-                 ORDER BY e.id DESC LIMIT 5",
+                "SELECT v.fuente, v.fuente_id, v.instante AS created, v.persona_id, v.camara_id, v.sentido,
+                        p.cod_interno, p.nombre, c.descripcion
+                 FROM v_acceso_eventos v
+                 JOIN personas p ON p.id = v.persona_id
+                 JOIN camaras c ON c.id = v.camara_id
+                 WHERE v.local_id = ?
+                 ORDER BY v.instante DESC LIMIT 5",
                 [$local_id]
             );
             if (!$notis) {
@@ -56,12 +57,12 @@ $hay_notificaciones = $num_notificaciones > 0;
             foreach ($notis as $r) {
                 $nombre = persona_label($r["nombre"], $r["cod_interno"]);
                 $mode_html = "";
-                if ((int)$r["puerta"] === 1) {
+                if ($r["sentido"] === "entrada") {
                     $mode_html = "Entrada al local por " . camara_link((int)$r["camara_id"], $r["descripcion"]);
-                } elseif ((int)$r["salida"] === 1) {
+                } elseif ($r["sentido"] === "salida") {
                     $mode_html = "Salida del local por " . camara_link((int)$r["camara_id"], $r["descripcion"]);
                 }
-                $imagen = foto_estancia_url((int)$r["id"]);
+                $imagen = accesos_foto_url((string)$r["fuente"], (int)$r["fuente_id"]);
                 $imagen_src = $imagen !== "" ? $imagen : "./files/logo-sauron.png";
             ?>
                 <div class="cursor-pointer relative flex items-center">
