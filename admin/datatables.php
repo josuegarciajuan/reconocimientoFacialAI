@@ -106,9 +106,17 @@ if ($table === 'visitantes') {
             continue;
         }
         $r = $it['persona'];
-        $id=(int)$r['persona_id']; $name=$r['nombre']!==''?$r['nombre']:$r['cod_interno']; $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a> · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a> · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>'; $foto=foto_persona_url($id); $celda_foto=$foto!==''?'<span class="inline-block">'.rf_face_thumb(foto_persona_primera_id($id),'','Foto de '.$name,'rf-face-thumb--xs').'</span>':'<span class="text-xs text-gray-500">—</span>'; $data[]=[
+        $id=(int)$r['persona_id']; $name=$r['nombre']!==''?$r['nombre']:$r['cod_interno'];
+        $label_p = persona_label($name, $r['cod_interno']);
+        $thumb_url = foto_persona_url($id);
+        $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a> · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a> · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>';
+        $acciones.=' · <a href="javascript:;" class="rf-im-unir" data-id="'.$id.'" data-label="'.$esc($label_p).'" data-cod="'.$esc($r['cod_interno']).'" data-thumb="'.$esc($thumb_url).'" title="Unir esta persona con otra (fusionar identidades)">Unir</a>';
+        $foto=$thumb_url;
+        $celda_foto='<span class="rf-im-celda-foto"><input type="checkbox" class="rf-im-sel" data-id="'.$id.'" data-label="'.$esc($label_p).'" data-cod="'.$esc($r['cod_interno']).'" data-thumb="'.$esc($thumb_url).'" aria-label="Seleccionar para unir"></span> ';
+        $celda_foto.=$foto!==''?'<span class="inline-block">'.rf_face_thumb(foto_persona_primera_id($id),'','Foto de '.$name,'rf-face-thumb--xs').'</span>':'<span class="text-xs text-gray-500">—</span>';
+        $data[]=[
         $celda_foto,
-        '<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc(persona_label($name,$r['cod_interno'])).'</a>',
+        '<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc($label_p).'</a>',
         $esc($r['ultima']), (int)$r['estancias'], $acciones]; }
     dt_json($request,$total,$filtered,$data);
 }

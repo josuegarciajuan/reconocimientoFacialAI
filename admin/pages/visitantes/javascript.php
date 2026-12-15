@@ -11,42 +11,28 @@
 
 ?>
 
+<!-- Modal compartido de correcciones manuales (unir / mover fotos) -->
+<div class="modal" id="rf-im-modal" role="dialog" aria-modal="true" aria-labelledby="rf-im-titulo">
+    <div class="modal__content box p-5 rf-im-modal">
+        <div class="flex items-center mb-4">
+            <h3 id="rf-im-titulo" class="media-modal__title mr-auto truncate rf-im-title">Personas</h3>
+            <a href="javascript:;" data-dismiss="modal" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>
+        </div>
+        <div class="rf-im-body"></div>
+    </div>
+</div>
+<script src="./files/identidad-manual.js?v=20261215-unir-mover"></script>
 <script>
-    function mover_img(este,aeste){
-        var f=document.createElement('form'); f.method='POST'; f.action='?page=visitantes&mode=editar&id=<?= (int)($_GET["id"] ?? 0); ?>';
-        [['mover',este],['aeste',aeste],['move_key',crypto.randomUUID().replace(/-/g,'')],['csrf','<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>']].forEach(function(x){var i=document.createElement('input');i.type='hidden';i.name=x[0];i.value=x[1];f.appendChild(i);});
-        document.body.appendChild(f); f.submit();
-    }
+    window.RF_IM = {
+        csrf: "<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>",
+        url: "pages/visitantes/acciones_ajax.php"
+    };
 
     // --- P4: separar en bloque (proveniencia exacta) ---
     function rfActualizarConteo(){
         var checks = document.querySelectorAll(".rf-foto-check:checked");
         var el = document.getElementById("rf_sel_count");
         if (el) { el.textContent = checks.length + " foto(s) seleccionada(s)"; }
-    }
-    function rfMostrarCargando(){
-        var d = document.getElementById("rf-cargando");
-        if (d) { return; }
-        d = document.createElement("div");
-        d.id = "rf-cargando";
-        d.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;" +
-            "display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600;font-size:1.05rem";
-        d.textContent = "Aplicando corrección a la biblioteca…";
-        document.body.appendChild(d);
-    }
-    function rfSepararSeleccionadas(){
-        var checks = document.querySelectorAll(".rf-foto-check:checked");
-        if (checks.length === 0) { alert("Selecciona al menos una foto"); return; }
-        var destino = document.getElementById("separar_destino").value;
-        var ids = [];
-        checks.forEach(function(c){ ids.push(c.getAttribute("data-fid")); });
-        var ok = confirm("¿Mover " + ids.length + " foto(s) a la persona seleccionada?\n" +
-            "Se quitará de la biblioteca de esta persona exactamente lo que aportaron (sin residuos).");
-        if (!ok) { return; }
-        rfMostrarCargando();
-        var f=document.createElement('form'); f.method='POST'; f.action='?page=visitantes&mode=editar&id=<?= (int)($_GET["id"] ?? 0); ?>';
-        [['separar',ids.join(',')],['aeste',destino],['move_key',crypto.randomUUID().replace(/-/g,'')],['csrf','<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>']].forEach(function(x){var i=document.createElement('input');i.type='hidden';i.name=x[0];i.value=x[1];f.appendChild(i);});
-        document.body.appendChild(f); f.submit();
     }
 
    // El filtro de presencias sin rostro recarga el listado al marcarlo/desmarcarlo.
