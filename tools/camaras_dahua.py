@@ -127,8 +127,20 @@ def diff_conf(a: dict, b: dict) -> list[str]:
     return out
 
 
+def normalize_codec(valor) -> str | None:
+    """Normaliza el códec pedido a `H.264`/`H.265` (None si no se pide)."""
+    if valor is None or str(valor).strip() == "":
+        return None
+    raw = str(valor).strip().upper().replace(" ", "")
+    if raw in ("H264", "H.264", "AVC"):
+        return "H.264"
+    if raw in ("H265", "H.265", "HEVC"):
+        return "H.265"
+    raise CamaraError(f"codec no soportado: {valor!r} (usa H.264 o H.265)")
+
+
 def build_encode_patch(actual: dict, fps, bitrate, width, height,
-                       gop) -> list[str]:
+                       gop, codec=None) -> list[str]:
     """Líneas setConfig para el MAIN stream (MainFormat[0]).
 
     Devuelve las líneas ``table.Encode[0].MainFormat[0].Video.X=Y``. Un valor
@@ -148,6 +160,9 @@ def build_encode_patch(actual: dict, fps, bitrate, width, height,
         if valor is None:
             continue
         patch.append(f"{ENC_PREFIX}{nombre}={int(valor)}")
+    codec_norm = normalize_codec(codec)
+    if codec_norm is not None:
+        patch.append(f"{ENC_PREFIX}Compression={codec_norm}")
     return patch
 
 
@@ -445,7 +460,7 @@ def _revertir_cambios_colaterales(transport, url: str, http_port: int,
 
 
 def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
-             fps, bitrate, res, gop, osd_move: bool) -> dict:
+             fps, bitrate, res, gop, osd_move: bool, codec=None) -> dict:
     """Aplica cambios al main stream (y OSD opcional) y verifica releyendo."""
     if find_latest_backup(out_dir, str(cam)) is None:
         raise CamaraError(
@@ -462,7 +477,7 @@ def do_apply(cam: str, url: str, transport, out_dir: str, http_port: int,
         except (TypeError, ValueError):
             ancho = alto = None
 
-    patch = build_encode_patch(actual, fps, bitrate, ancho, alto, gop)
+    patch = build_encode_patch(actual, fps, bitrate, ancho, alto, gop, codec)
     esperado = apply_patch_to(actual, patch)
     _set_config(transport, url, patch, http_port)
 
@@ -623,6 +638,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="bitrate del main stream en kbps")
     a.add_argument("--res", default=None, help="resolución ANCHOxALTO (p. ej. 1920x1080)")
     a.add_argument("--gop", type=int, default=20)
+    a.add_argument("--codec", default=None,
+                   help="códec del main stream: H.264 o H.265 (por defecto no cambia)")
     a.add_argument("--osd-move", action="store_true",
                    help="mueve fecha/título a la esquina superior derecha")
     _add_common_out(a)
@@ -677,7 +694,8 @@ def run(argv: list[str] | None = None, *, transport=None, cameras=None,
             (c,) = _select_camaras(camaras, args.cam, False)
             res = do_apply(c["cam"], c["url"], transport, args.out,
                            args.puerto_http, args.fps, args.bitrate,
-                           args.res, args.gop, args.osd_move)
+                           args.res, args.gop, args.osd_move,
+                           getattr(args, "codec", None))
             print(f"apply cam {res['cam']} ({res['host']}): "
                   f"{'verificado OK' if res['verificado'] else 'VERIFICACIÓN FALLIDA'}")
             if res["diff"]:

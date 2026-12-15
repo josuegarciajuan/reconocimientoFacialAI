@@ -145,6 +145,26 @@ def test_build_encode_patch_omite_none():
     ]
 
 
+def test_build_encode_patch_codec_se_normaliza():
+    assert cam.normalize_codec("h264") == "H.264"
+    assert cam.normalize_codec("HEVC") == "H.265"
+    assert cam.normalize_codec(None) is None
+    with pytest.raises(cam.CamaraError):
+        cam.normalize_codec("VP9")
+    patch = cam.build_encode_patch({}, 10, 4096, 1920, 1080, 20, "H.264")
+    assert "table.Encode[0].MainFormat[0].Video.Compression=H.264" in patch
+
+
+def test_apply_cambia_codec_y_verifica(tmp_path):
+    t = FakeTransport()
+    cam.do_backup("17", URL, str(tmp_path), t, 80, 1700000000.0)
+    res = cam.do_apply("17", URL, t, str(tmp_path), 80,
+                       10, 4096, None, 20, False, "H.264")
+    assert res["verificado"] is True
+    assert t.enc["table.Encode[0].MainFormat[0].Video.Compression"] == "H.264"
+    assert any("Compression" in line for line in res["diff"])
+
+
 def test_select_osd_move_a_esquina_superior_derecha():
     conf = {**cam.parse_config(ENCODE_TEXT), **cam.parse_config(WIDGET_TEXT)}
     patch = cam.select_osd_move(conf)
