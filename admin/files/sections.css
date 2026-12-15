@@ -1998,3 +1998,18 @@ img.rf-local-logo {
 .p3d-cal__acciones { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.4rem; }
 .p3d-cal__msg { font-size: 0.74rem; color: #4b5563; margin: 0.35rem 0 0; }
 .dark .p3d-cal__msg { color: #9aa4b2; }
+
+/* Filtro destacado de presencias sin rostro (listado de Presencias) */
+.filter-bar .rf-sin-rostro-filter {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--mordor-oro, #c9a227);
+  border-radius: 0.5rem;
+  background: var(--mordor-oro-suave, rgba(201, 162, 39, 0.12));
+}
+.filter-bar .rf-sin-rostro-filter label {
+  cursor: pointer;
+  color: #7a5c00;
+}
+.dark .filter-bar .rf-sin-rostro-filter label {
+  color: #f0d27a;
+}

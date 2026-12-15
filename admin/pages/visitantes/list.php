@@ -25,6 +25,7 @@ $hasta_sql = rango_a_sql($hasta, date("Y-m-d H:i:s", $fin_hoy));
 
 $camara_filtro = (isset($_GET["camara"]) && $_GET["camara"] !== "" && $_GET["camara"] !== "-") ? (int)$_GET["camara"] : 0;
 $trabajador_filtro = (isset($_GET["trabajador"]) && $_GET["trabajador"] == 1);
+$sin_rostro_filtro = (isset($_GET["sin_rostro"]) && (string)$_GET["sin_rostro"] === "1");
 $buscador = trim($_GET["buscador"] ?? "");
 
 // cámaras del local (para el select y para el contador "todas")
@@ -44,6 +45,11 @@ $js_quote = function ($s) {
 <div class="intro-y flex flex-col sm:flex-row items-center mt-8">
     <h2 class="text-lg font-medium mr-auto"><?= rf_term_html("nav-visitantes"); ?></h2>
     <div class="filter-bar mt-4 sm:mt-0">
+
+        <span class="filter-item rf-sin-rostro-filter" title="Muestra las presencias captadas sin rostro identificable (evidencia para revisión/reproceso)">
+            <label for="sin_rostro" class="font-semibold">Incluir presencias sin rostro</label>
+            <input type="checkbox" name="sin_rostro" id="sin_rostro" value="1" <?php if ($sin_rostro_filtro) { echo "checked='checked'"; } ?>>
+        </span>
 
         <span class="filter-item">
             <label for="trabajador">Trabajadores</label>
