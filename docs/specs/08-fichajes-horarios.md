@@ -101,3 +101,13 @@ duración del bloque y estado (provisional/conciliado). Filtros: persona y rango
   (sin override por persona).
 - La dirección entrada/salida la da el flag de cámara (`puerta`/`salida`),
   igual que en la versión anterior.
+
+## Nota 2026-12-15 — origen de los eventos ENTRY/EXIT
+Los eventos ya no salen de `camaras.puerta/salida` sino de la vista
+`v_acceso_eventos` según el modo de acceso del local (cámaras o líneas, ver
+`docs/specs/48-acceso-por-camaras-o-lineas.md`). `fichajes` guarda
+`entrada_estancia_id`/`salida_estancia_id` (modo cámaras) o
+`entrada_cruce_id`/`salida_cruce_id` (modo líneas). Al cambiar la configuración
+(`locales.acceso_recalc_pendiente`) el conciliador borra y regenera los fichajes
+de los últimos `CONFIG_CONCILIADOR_BACKFILL_DIAS` días con la configuración vigente.
+Solo cuentan eventos con persona asociada.

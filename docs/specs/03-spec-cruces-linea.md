@@ -103,3 +103,9 @@ Estado en producción (2026-12-07): con `authority` activo y 8 líneas, el prime
 conector detectaba sobre coordenadas incorrectas (lienzo tratado como frame) y
 sobre la recta infinita; producía falsos cruces fuera del segmento y no veía los
 pasos reales. Esta sección documenta la corrección completa.
+
+## Nota 2026-12-15 — dirección → entrada/salida
+La `direccion` de un cruce (1 | 2) ya no se interpreta por cámara: cada línea
+configurada en un local en modo "líneas" declara qué dirección es ENTRADA
+(`acceso_lineas.direccion_entrada`); la contraria es SALIDA. Ver
+`docs/specs/48-acceso-por-camaras-o-lineas.md`.

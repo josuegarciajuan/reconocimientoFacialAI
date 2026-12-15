@@ -53,8 +53,6 @@ foreach ($cams_estado as $c) {
         "num_lineas"      => (int)$c["num_lineas"],
         "num_lineas_plano"=> (int)$c["num_lineas_plano"],
         "completa"        => (bool)$c["completa"],
-        "puerta"          => (int)$c["puerta"],
-        "salida"          => (int)$c["salida"],
     ];
 }
 
