@@ -133,6 +133,47 @@ def test_fichero_corrupto_se_ignora(tmp_path):
         assert json.load(fh)["schema"] == 1
 
 
+def test_flush_no_resucita_personas_eliminadas_por_otro_proceso(tmp_path):
+    """Regresión 2026-12-15: rf-stream con memoria vieja reinyectaba en el
+    ledger personas movidas por una unión manual (`_merge_evidence` las quita).
+
+    Un flush con solo altas pendientes debe respetar lo que hay en disco.
+    """
+    a = EvidenceStore(str(tmp_path), 1)
+    _add(a, "P1", 0)
+    a.flush()
+    b = EvidenceStore(str(tmp_path), 1)          # carga P1 en memoria
+    assert "P1" in b.persons()
+    # Otro proceso (unión manual) quita P1 del disco
+    path = tmp_path / "motor" / "identity_evidence" / "1.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["persons"].pop("P1", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    # b añade un pase de P2 y vuelca: P1 NO debe volver
+    _add(b, "P2", 1)
+    b.flush()
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    assert "P1" not in disk["persons"]
+    assert "P2" in disk["persons"]
+    assert "P1" not in b.persons()
+
+
+def test_flush_sin_altas_recarga_memoria_desde_disco(tmp_path):
+    a = EvidenceStore(str(tmp_path), 1)
+    _add(a, "P1", 0)
+    a.flush()
+    b = EvidenceStore(str(tmp_path), 1)
+    assert set(b.persons()) == {"P1"}
+    # Otro proceso mueve P1 -> P9
+    path = tmp_path / "motor" / "identity_evidence" / "1.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["persons"]["P9"] = data["persons"].pop("P1")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    b.flush()                                     # sin altas: solo refresca memoria
+    assert set(b.persons()) == {"P9"}
+    assert b.entries("P1") == []
+
+
 def test_multiples_hilos_mismo_store(tmp_path):
     store = EvidenceStore(str(tmp_path), 1, cap=1000)
 

@@ -140,6 +140,11 @@ class EvidenceStore:
         self._dirty = False
         self._last_flush = 0.0
         self._data: dict[str, list[dict]] = {}
+        # Altas desde el último volcado. `_write` solo mezcla ESTO con el disco
+        # (y luego recarga el disco en `_data`): así un proceso con memoria vieja
+        # (p. ej. rf-stream tras una unión manual) no resucita personas/pases que
+        # otra herramienta movió o eliminó del ledger.
+        self._pending: dict[str, list[dict]] = {}
         try:
             self.path = self._resolve_path(ruta)
         except Exception:  # noqa: BLE001
@@ -189,17 +194,20 @@ class EvidenceStore:
     def _write(self) -> None:
         """Volcado atómico (tmp + os.replace) bajo FileLock.
 
-        Antes de escribir se MEZCLA con lo que haya en disco (dedup por
-        `(ts, event_id, camera_id, kind)`). Así dos procesos que abren el mismo
-        ledger no se pisan: cada uno aporta sus pases y el fichero queda válido y
-        completo. Sin esta mezcla, el último escritor borraría al otro.
+        Se mezclan SOLO las altas pendientes (`_pending`) con lo que haya en
+        disco (dedup por `(ts, event_id, camera_id, kind)`), y después `_data`
+        se recarga desde el disco. Así dos procesos que abren el mismo ledger
+        no se pisan (cada uno aporta sus pases), pero la memoria vieja de un
+        proceso largo (rf-stream) NO reinyecta personas/pases que otra
+        herramienta movió o eliminó del fichero (unión manual, deshacer).
         """
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with self._file_lock():
             disk = _read_file(self.path)
-            if disk:
-                for person, entries in self._data.items():
+            pend = self._pending or {}
+            if pend:
+                for person, entries in pend.items():
                     cur = disk.setdefault(person, [])
                     seen = {_entry_key(e) for e in cur}
                     for entry in entries:
@@ -208,12 +216,14 @@ class EvidenceStore:
                             cur.append(entry)
                             seen.add(key)
                     disk[person] = _apply_cap(cur, self.cap)
-                self._data = disk
-            payload = {"schema": SCHEMA, "local_id": self.local_id,
-                       "persons": self._data}
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, self.path)
+            self._data = {k: v for k, v in disk.items() if v}
+            self._pending = {}
+            if pend or not os.path.exists(self.path):
+                payload = {"schema": SCHEMA, "local_id": self.local_id,
+                           "persons": self._data}
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+                os.replace(tmp, self.path)
         self._dirty = False
         self._last_flush = time.monotonic()
 
@@ -265,6 +275,7 @@ class EvidenceStore:
                 entries = self._data.setdefault(person, [])
                 entries.append(entry)
                 self._data[person] = _apply_cap(entries, self.cap)
+                self._pending.setdefault(person, []).append(entry)
                 self._dirty = True
                 self._maybe_flush()
             return True
