@@ -3,6 +3,15 @@
 > Estado: implementado (2026-08-20). Objetivo: que las correcciones manuales del
 > panel ("Unir", "mover foto", "separar") se apliquen de forma EXACTA y completa
 > sobre `face_enc_v2` + BD, y alimenten la calibración (F3).
+>
+> **Actualización 2026-12-15 (spec 48):** el panel ya no llama a
+> `juntar_personas_v2.py`, `cambiar_foto.py` ni `separar_personas.py`.
+> "Unir" y "Mover fotos" se ejecutan con `motor/core/manual_identity.py`
+> (vía `motor/identidad_manual.py`): unión sin `DELETE` (`IdentityDB.fusionar`
+> con `fuente="humano"`), movimiento en transacción única con estancia/avistamiento
+> reasignados y restricción `nunca_unir`, todo con journal reversible y botón
+> **Deshacer** en el panel. La proveniencia (`sources`, `move_by_source`) sigue
+> siendo la base del movimiento de encodings.
 
 ## Problema
 
