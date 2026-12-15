@@ -1,0 +1,132 @@
+{
+  "schema": "spec08.ar018.reconciliation.v1",
+  "phase": "P01",
+  "subphase": "S1",
+  "recorded_at": "2026-11-27",
+  "recorded_verified_head": "879ebc94165404dd7b45041219a84ee3c5ed30e7",
+  "operator_integrated_head": "86786b4",
+  "operator_integrated_head_full": "86786b43b2dea4eddcdb077595088c7b31800281",
+  "operator_merge_commit": "f325317",
+  "operator_merge_commit_full": "f325317defa3b851258cb903d68caf50d60c2390",
+  "integration_status": "OPERATOR_ATTESTED",
+  "personal_deployment_status": "OPERATOR_ATTESTED",
+  "origin_publication_status": "BLOCKED_EXTERNAL",
+  "labor_deployment_status": "PENDING_EXTERNAL",
+  "ar018_status": "PARTIAL",
+  "ar009_status": "PASS",
+  "ar004_status": "NOT_VERIFIED",
+  "ar037_status": "NOT_VERIFIED",
+  "human_authorization": "ALREADY_GRANTED",
+  "phase_status": "BLOCKED_EXTERNAL",
+  "offline_tests_previous": {
+    "command": "motor/venv/bin/python -m pytest motor/tests -q",
+    "result": "833 passed, 1 skipped",
+    "provenance": "LOCAL_EXECUTOR_VERIFIED",
+    "python": "3.10.12",
+    "venv_isolated": true
+  },
+  "post_integration_tests": {
+    "result": "833 passed, 1 failed",
+    "provenance": "OPERATOR_REPORT",
+    "status": "PARTIAL_DUE_TO_PREEXISTING_ENVIRONMENTAL_FAILURE",
+    "test_file": "motor/tests/test_photo_pool.py",
+    "failing_assertion": "RETURNS_DIR == '/var/lib/taildeck/returns/reconocimientoFacial'"
+  },
+  "local_git_verification": {
+    "current_branch": "work/20261117232312-reconocimientofacial-plan-618c273b",
+    "current_branch_head": "86786b43b2dea4eddcdb077595088c7b31800281",
+    "main_ref": "f325317defa3b851258cb903d68caf50d60c2390",
+    "origin_main_ref": "5e44f56a40e7458018ee25ec82f25af20b09b351",
+    "recorded_verified_head_exists": true,
+    "recorded_verified_head_is_ancestor_of_operator_integrated_head": true,
+    "operator_merge_commit_exists": true,
+    "operator_merge_commit_parents": [
+      "5e44f56a40e7458018ee25ec82f25af20b09b351",
+      "86786b43b2dea4eddcdb077595088c7b31800281"
+    ],
+    "operator_merge_contains_branch_head": true,
+    "operator_integrated_head_is_ancestor_of_main": true,
+    "operator_merge_commit_is_ancestor_of_current_branch_head": false,
+    "new_commit_after_f325317": "LOCAL_ONLY_NOT_INTEGRATED",
+    "commands": [
+      "git merge-base --is-ancestor 879ebc94165404dd7b45041219a84ee3c5ed30e7 86786b4",
+      "git cat-file -e f325317^{commit}",
+      "git rev-list --parents -n 1 f325317",
+      "git merge-base --is-ancestor 86786b4 main"
+    ]
+  },
+  "environmental_failure": {
+    "status": "CORROBORATED_STATIC_LOCAL",
+    "test_file": "motor/tests/test_photo_pool.py",
+    "baseline_commit": "5e44f56a40e7458018ee25ec82f25af20b09b351",
+    "baseline_contains_assertion": true,
+    "assertion_unchanged_from_baseline_to_operator_integrated_head": true,
+    "diff_command": "git diff 5e44f56..86786b4 -- motor/tests/test_photo_pool.py motor/photo_pool.py motor/core/instance.py",
+    "diff_result": "empty",
+    "attribution": "PREEXISTING_ENVIRONMENTAL_NOT_SPEC08_REGRESSION",
+    "mechanism": "RETURNS_DIR/MODE_FILE are module-level constants computed when motor.photo_pool is imported; the test sets RF_SUPERSERVER_PROJECT after module import order may already have fixed the project.",
+    "provenance": "LOCAL_GIT_AND_STATIC_READ"
+  },
+  "personal_instance": {
+    "host": "liveyourdre2",
+    "instance": "ojos",
+    "database": "reconocimientofacial_ojos",
+    "deployment_status": "OPERATOR_ATTESTED",
+    "php_fpm": "reloaded according to operator",
+    "apache": "reloaded according to operator",
+    "rf_live": {
+      "status": "active",
+      "restarts": 0,
+      "mjpeg_http": 200,
+      "provenance": "OPERATOR_REPORT"
+    },
+    "rf_capturador": {
+      "status": "disabled+inactive",
+      "reason": "explicit operator decision",
+      "provenance": "OPERATOR_REPORT"
+    },
+    "local_verification": "NOT_VERIFIED_LOCAL_NO_PRODUCTION_ACCESS"
+  },
+  "feature_flags_off": {
+    "cascade_enabled": false,
+    "torso_enabled": false,
+    "vlm_enabled": false,
+    "openai_enabled": false,
+    "external_provider_allowed": false,
+    "provisional_backs": false,
+    "calib_apply": false,
+    "provenance": "LOCAL_CONFIG_DEFAULTS",
+    "production_effective": "NOT_VERIFIED",
+    "acceptance_note": "Flags OFF do not prove effective cascade behavior in production."
+  },
+  "external_dependencies": [
+    {
+      "id": "origin_publication",
+      "status": "BLOCKED_EXTERNAL",
+      "required_evidence": "origin/main points to the operator integration commit and the push is confirmed by the remote."
+    },
+    {
+      "id": "labor_deployment",
+      "status": "PENDING_EXTERNAL",
+      "host": "mail",
+      "database": "reconocimientofacial",
+      "required_evidence": "deploy exit code, deployed commit, migration result, backup gate result and service status."
+    },
+    {
+      "id": "labor_health",
+      "status": "PENDING_EXTERNAL",
+      "required_evidence": "systemctl is-active for labor services, logs without secrets and panel check."
+    },
+    {
+      "id": "production_flag_state",
+      "status": "PENDING_EXTERNAL",
+      "required_evidence": "production .env confirms the seven flags remain OFF where previously OFF; no new activation introduced."
+    }
+  ],
+  "remaining_acceptance_requirements": [
+    "a) Certify publication of the integration commit in origin/main.",
+    "b) Certify labor deployment of the corresponding commit.",
+    "c) Certify state and health of labor services.",
+    "d) Preserve operational decisions on services and feature flags."
+  ]
+}
