@@ -377,8 +377,17 @@ descartadas y 5.506 candidatos reemplazados desde el 12-12):
   `RF_STREAM_PUBLISH_PRESENCIA_SIN_CARA=0`. Si el mismo evento ya tiene una
   presencia, el recorte de la cara descartada no duplica el pase.
 
-Pendiente de esta línea: reproceso multiframe/ROI de la evidencia guardada,
-pilotos RTSP por cámara y prueba presencial.
+- **Reproceso multiframe/ROI de evidencias `sin_rostro`**
+  (`motor/audit/reprocesar_sin_rostro.py`): recorre los sidecars `sin_rostro`
+  (en cola y archivados), localiza el frame original
+  (`admin/fotos_originales/<fotos.id>.jpg` o staging de evidencia), recorta la
+  región de cuerpo/ROI, la amplía a `--min-side` (640) y re-detecta a
+  `--det-size` (1280). Si aparece una cara, la guarda en
+  `motor/caras/sinclasificar/` con el contrato normal del clasificador. Es
+  idempotente por `clave` (estado en `motor/logs/reproceso_sin_rostro.json`) y
+  acotado con `--limite`; `--dry-run` mide sin guardar.
+
+Pendiente de esta línea: pilotos RTSP por cámara y prueba presencial.
 
 ### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
 Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,
