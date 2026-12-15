@@ -392,6 +392,12 @@ def unir(ruta: str, local_id, dst_id: int, src_id: int, *,
             ruta,
             "SELECT COUNT(*) AS n FROM fotos f JOIN estancias e ON e.id = f.estancia_id "
             f"WHERE e.persona_id = {src_id}") or [{"n": "0"}])[0].get("n") or 0)
+        try:
+            _crows = _dicts(
+                ruta, f"SELECT confirmada_en FROM personas WHERE id = {dst_id} LIMIT 1")
+            dst_confirmada_en = _crows[0].get("confirmada_en") if _crows else None
+        except Exception:  # noqa: BLE001
+            dst_confirmada_en = None
         from motor.consolidar_nacidos import _evidence_rows
         src_evidence = [dict(r) for r in _evidence_rows(ruta, str(local_id), src_cod)]
     except Exception as exc:  # noqa: BLE001
@@ -403,6 +409,7 @@ def unir(ruta: str, local_id, dst_id: int, src_id: int, *,
         "dst_id": dst_id, "src_id": src_id, "dst_cod": dst_cod, "src_cod": src_cod,
         "dst_estado": str(dst.get("estado") or "confirmada"),
         "src_estado": str(src.get("estado") or "confirmada"),
+        "dst_confirmada_en": dst_confirmada_en,
         "src_person": _b64pickle(src_before), "dst_person": _b64pickle(dst_before),
         "avistamientos": avist_prev, "estancias": estancias_prev,
         "restricciones": restricciones_prev, "cruces": cruces_prev,
@@ -410,6 +417,7 @@ def unir(ruta: str, local_id, dst_id: int, src_id: int, *,
         "forzado": bool(restriccion_previa and forzar),
         "restriccion_previa": bool(restriccion_previa),
         "encodings_moved": 0, "gallery_added": 0, "evidence_moved": 0,
+        "encodings_dst_before": 0, "encodings_net": 0, "encodings_dropped": 0,
         "fotos": fotos_src,
         "snapshot": "face_enc_v2.bak", "db_snapshot": "db_snapshot.sql",
     }
@@ -432,12 +440,18 @@ def unir(ruta: str, local_id, dst_id: int, src_id: int, *,
         return {"ok": False, "error": f"No se pudo fusionar en la BD: {exc}"}
 
     try:
+        entry["encodings_dst_before"] = int(store.count(dst_cod))
         merged = store.merge_undoable(dst_cod, src_cod)
         entry["encodings_moved"] = int(merged.get("encodings_moved", 0) or 0)
         if src_evidence:
             from motor.consolidar_nacidos import _enrich_gallery_from_evidence
             entry["gallery_added"] = int(_enrich_gallery_from_evidence(
                 cfg, store, src_evidence, dst_cod, log=_log_stderr) or 0)
+        enc_after = int(store.count(dst_cod))
+        entry["encodings_net"] = enc_after - entry["encodings_dst_before"]
+        # Lo que `_prune` (outliers/cap) descarta tras mover: informar del neto
+        entry["encodings_dropped"] = max(
+            0, entry["encodings_moved"] + entry["gallery_added"] - entry["encodings_net"])
         from motor.consolidar_nacidos import _merge_evidence
         entry["evidence_moved"] = int(_merge_evidence(
             ruta, str(local_id), src_cod, dst_cod) or 0)
@@ -473,6 +487,8 @@ def unir(ruta: str, local_id, dst_id: int, src_id: int, *,
         "dst_label": str(dst.get("nombre") or dst_cod),
         "encodings_moved": entry["encodings_moved"],
         "gallery_added": entry["gallery_added"],
+        "encodings_net": entry.get("encodings_net", 0),
+        "encodings_dropped": entry.get("encodings_dropped", 0),
         "evidence_moved": entry["evidence_moved"],
         "fotos": entry["fotos"],
         "estancias": len(estancias_prev),
@@ -499,9 +515,14 @@ def _deshacer_bd_unir(ruta: str, entry: dict) -> None:
     stmts.append("UPDATE personas SET estado = "
                  f"{_q(entry.get('src_estado') or 'confirmada')}, fusionada_en = NULL "
                  f"WHERE id = {src_id};")
+    extra_confirm = ""
+    if "dst_confirmada_en" in entry:
+        val = entry.get("dst_confirmada_en")
+        extra_confirm = (f", confirmada_en = {_q(str(val))}" if val
+                         else ", confirmada_en = NULL")
     stmts.append("UPDATE personas SET estado = "
-                 f"{_q(entry.get('dst_estado') or 'confirmada')}, fusionada_en = NULL "
-                 f"WHERE id = {dst_id};")
+                 f"{_q(entry.get('dst_estado') or 'confirmada')}, fusionada_en = NULL"
+                 f"{extra_confirm} WHERE id = {dst_id};")
     cruces = [int(x) for x in (entry.get("cruces") or [])]
     if cruces:
         stmts.append("UPDATE cruces_lineas SET persona_id = "

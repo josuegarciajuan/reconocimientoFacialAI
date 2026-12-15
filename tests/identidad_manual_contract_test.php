@@ -89,6 +89,12 @@ foreach (['"unir"', '"mover_fotos"', '"deshacer"', '"candidatos"', '"preview_uni
 }
 $exige(strpos($iman, 'rf-im-swap') !== false, 'vista previa: botón para intercambiar superviviente');
 $exige(strpos($iman, 'data-rfim-accion="undo"') !== false, 'resultado: botón Deshacer');
+$exige(strpos($iman, 'encodings_net') !== false && strpos($iman, 'encodings_dropped') !== false,
+    'resultado de unir: informa del neto y de los encodings descartados');
+$exige(strpos($leer('motor/core/manual_identity.py'), 'encodings_dropped') !== false,
+    'núcleo: unir guarda encodings_dropped (podados por outliers/cap)');
+$exige(strpos($leer('motor/core/manual_identity.py'), 'dst_confirmada_en') !== false,
+    'núcleo: unir guarda confirmada_en del destino para deshacerlo exacto');
 $exige(strpos($iman, 'win.rfAbrirModal') === false,
     'el modal no depende de window.rfAbrirModal (ui-common.js no lo exporta)');
 $exige(strpos($iman, 'data-toggle') !== false && strpos($iman, 'data-target') !== false,

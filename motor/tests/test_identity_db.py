@@ -196,6 +196,16 @@ def test_confirmada_en_usa_now_no_epoch_float():
     assert not any("1796897380" in s for s in st)
 
 
+def test_fusionar_humano_confirma_destino_tentativo():
+    """Una fusión manual confirma el destino si estaba tentativo."""
+    r = FakeRunner(personas={1: "tentativa", 2: "confirmada"})
+    db = IdentityDB(r, clock=lambda: 1.0)
+    db.fusionar(1, 2, fuente="humano")
+    st = r.statements()
+    assert any("estado = 'confirmada', confirmada_en = NOW()" in s
+               and "'humano' IN ('consolidacion', 'humano')" in s for s in st)
+
+
 def test_separar_inserta_confirmada_en_con_now():
     r = FakeRunner()
     db = IdentityDB(r, clock=lambda: 1796897380.5)

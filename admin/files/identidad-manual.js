@@ -321,9 +321,14 @@
         return;
       }
       cerrarModal();
-      var txt = "Unidas: " + (res.fotos || 0) + " foto(s) y " +
-        ((res.encodings_moved || 0) + (res.gallery_added || 0)) + " encodings movidos a «" +
-        (res.dst_label || d.dst.label) + "».";
+      var encNet = (typeof res.encodings_net === "number")
+        ? res.encodings_net
+        : ((res.encodings_moved || 0) + (res.gallery_added || 0));
+      var encDrop = res.encodings_dropped || 0;
+      var txt = "Unidas: " + (res.fotos || 0) + " foto(s) a «" +
+        (res.dst_label || d.dst.label) + "». Galería: " +
+        (encNet > 0 ? "+" + encNet : encNet) + " encodings" +
+        (encDrop > 0 ? " (" + encDrop + " descartado(s) por el filtro de outliers)" : "") + ".";
       mostrarResultado(res.backup, txt);
     });
   }
