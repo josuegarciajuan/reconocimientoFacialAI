@@ -9,6 +9,7 @@
 
 require_once("config/rutas.php");
 require_once("libs/db.php");
+require_once("libs/accesos.php");
 require_once("libs/fotos.php");
 require_once("libs/fechas.php");
 require_once("libs/vinculos.php");
@@ -302,7 +303,7 @@ function procesa_foto($ruta, $elemento) {
             [$persona_id, $camara_id, $datos["entrada"]["fecha_completa_consegs"], $datos["salida"]["fecha_completa_consegs"]]
         );
         if ($camara_id !== "0") {
-            control_aforo($camara_id, $local_id);
+            accesos_hook_estancia_nueva($camara_id, $local_id);
         }
     } else {
         $persona_id = $p["id"];
@@ -332,7 +333,7 @@ function procesa_foto($ruta, $elemento) {
                 [$persona_id, $camara_id, $datos["entrada"]["fecha_completa_consegs"], $datos["salida"]["fecha_completa_consegs"]]
             );
             if ($camara_id !== "0") {
-                control_aforo($camara_id, $local_id);
+                accesos_hook_estancia_nueva($camara_id, $local_id);
             }
         }
     }
@@ -518,23 +519,4 @@ function extrae_datos($file) {
     $return["fecha_completa_consegs"] = date("Y-m-d H:i:s", $fecha_foto);
 
     return $return;
-}
-
-function control_aforo($camara_id, $local_id) {
-    $c = DB::selectOne("SELECT puerta, salida FROM camaras WHERE id = ?", [$camara_id]);
-    if (!$c) {
-        return;
-    }
-    $loc = DB::selectOne("SELECT aforo_actual FROM locales WHERE id = ?", [$local_id]);
-    if (!$loc) {
-        return;
-    }
-    $aforo = (int)$loc["aforo_actual"];
-    if ((int)$c["puerta"] === 1) {
-        $aforo++;
-    }
-    if ((int)$c["salida"] === 1) {
-        $aforo--;
-    }
-    DB::execute("UPDATE locales SET aforo_actual = ? WHERE id = ?", [$aforo, $local_id]);
 }

@@ -11,6 +11,7 @@ ini_set('display_errors', '0');
 
 require_once("config/rutas.php");
 require_once("libs/db.php");
+require_once("libs/accesos.php");
 require_once("libs/alarmas.php");
 require_once("libs/embudo.php");
 
@@ -191,6 +192,7 @@ switch ($accion) {
         $identificador = (string) arg(7);
         DB::insert("INSERT INTO cruces_lineas (linea_id, fecha, direccion, x_cruce, y_cruce, identificador) VALUES (?, ?, ?, ?, ?, ?)",
                    [$linea_id, $fecha, $direccion, $x_cruce, $y_cruce, $identificador]);
+        accesos_hook_cruce_nuevo($linea_id, $direccion);
         break;
 
     case "guarda_cruce_v2":
@@ -227,7 +229,7 @@ switch ($accion) {
         $evt = is_string($event_id) ? trim($event_id) : "";
         $fidx = is_numeric($frame_idx) ? (int)$frame_idx : null;
 
-        DB::insert(
+        $cruce_nuevo_id = DB::insert(
             "INSERT INTO cruces_lineas
                 (linea_id, fecha, direccion, x_cruce, y_cruce, identificador,
                  capture_ts, event_id, frame_idx, body_track_key,
@@ -239,6 +241,9 @@ switch ($accion) {
              $track !== "" ? substr($track, 0, 191) : null,
              $bbox[0] ?? null, $bbox[1] ?? null, $bbox[2] ?? null, $bbox[3] ?? null]
         );
+        if ($cruce_nuevo_id > 0) {
+            accesos_hook_cruce_nuevo($linea_id, $direccion);
+        }
         break;
 
     case "guardar_video":
