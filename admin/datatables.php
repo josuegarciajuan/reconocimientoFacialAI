@@ -235,9 +235,9 @@ if ($table === 'alarmas' || $table === 'alarmas_telefonos' || $table === 'config
 
 if ($table === 'rutas') {
     // Evita generar IN () cuando el local aún no tiene puerta configurada.
-    [$puertas_disponibles, $salidas_disponibles] = camaras_puerta_salida($local);
-    if (!$puertas_disponibles) { dt_json($request, 0, 0, []); }
-    [$puertas,$salidas]=camaras_puerta_salida($local);$where=['e.camara_id IN ('.implode(',',array_map('intval',$puertas)).')','e.fecha_ini>=?','e.fecha_ini<=?'];$params=[rango_a_sql(trim((string)($_GET['desde']??'')),date('Y-m-d 00:00:00')),rango_a_sql(trim((string)($_GET['hasta']??'')),date('Y-m-d 23:59:59'))];if(!empty($_GET['persona_id'])&&$_GET['persona_id']!=='-'){$where[]='e.persona_id=?';$params[]=(int)$_GET['persona_id'];}$w=implode(' AND ',$where);$total=(int)(DB::selectOne('SELECT COUNT(*) n FROM estancias e WHERE '.$w,$params)['n']??0);$rows=DB::select('SELECT e.* FROM estancias e WHERE '.$w.' ORDER BY e.fecha_ini ASC LIMIT '.$limit.' OFFSET '.$offset,$params);$data=[];foreach($rows as $e){$r=construye_ruta($e,$salidas);$data[]=[$esc($r['inicio']),$esc($r['fin']),persona_link((int)$r['persona_id'],$r['nombre']),(int)$r['num_camaras'],$esc($r['tiempo']),'<a href="javascript:;" onclick="abrirCamino('.(int)$r['inicio_id'].')">'.htmlspecialchars(rf_term("ver-camino"),ENT_QUOTES).'</a>'];}dt_json($request,$total,$total,$data);
+    [$puertas, $salidas] = camaras_puerta_salida($local);
+    if (!$puertas) { dt_json($request, 0, 0, []); }
+    $where=['e.camara_id IN ('.implode(',',array_map('intval',$puertas)).')','e.fecha_ini>=?','e.fecha_ini<=?'];$params=[rango_a_sql(trim((string)($_GET['desde']??'')),date('Y-m-d 00:00:00')),rango_a_sql(trim((string)($_GET['hasta']??'')),date('Y-m-d 23:59:59'))];if(!empty($_GET['persona_id'])&&$_GET['persona_id']!=='-'){$where[]='e.persona_id=?';$params[]=(int)$_GET['persona_id'];}$w=implode(' AND ',$where);$total=(int)(DB::selectOne('SELECT COUNT(*) n FROM estancias e WHERE '.$w,$params)['n']??0);$rows=DB::select('SELECT e.* FROM estancias e WHERE '.$w.' ORDER BY e.fecha_ini ASC LIMIT '.$limit.' OFFSET '.$offset,$params);$data=[];foreach($rows as $e){$r=construye_ruta($e,$salidas);$data[]=[$esc($r['inicio']),$esc($r['fin']),persona_link((int)$r['persona_id'],$r['nombre']),(int)$r['num_camaras'],$esc($r['tiempo']),'<a href="javascript:;" onclick="abrirCamino('.(int)$r['inicio_id'].')">'.htmlspecialchars(rf_term("ver-camino"),ENT_QUOTES).'</a>'];}dt_json($request,$total,$total,$data);
 }
 
 dt_json($request, 0, 0, [], 'Listado no soportado');

@@ -7,16 +7,23 @@
 
 require_once __DIR__ . "/fechas.php";
 require_once __DIR__ . "/db.php";
+require_once __DIR__ . "/accesos.php";
 require_once __DIR__ . "/nodos.php";
 require_once __DIR__ . "/avatars.php";
 require_once __DIR__ . "/senderos_rutas.php";
 require_once __DIR__ . "/etiquetas.php";
 
-/** Cámaras de entrada (puerta) y salida de un local. */
+/**
+ * Cámaras de entrada y de salida de un local según su configuración de acceso
+ * (libs/accesos.php). En modo líneas ambas listas son las cámaras con alguna
+ * línea configurada. Listas de enteros; pueden estar vacías (el llamante debe
+ * evitar generar `IN ()`).
+ */
 function camaras_puerta_salida($local_id) {
-    $puerta = array_column(DB::select("SELECT id FROM camaras WHERE local_id = ? AND puerta = 1", [$local_id]), "id");
-    $salida = array_column(DB::select("SELECT id FROM camaras WHERE local_id = ? AND salida = 1", [$local_id]), "id");
-    return [$puerta, $salida];
+    return [
+        array_map("intval", accesos_camaras_por_sentido((int)$local_id, "entrada")),
+        array_map("intval", accesos_camaras_por_sentido((int)$local_id, "salida")),
+    ];
 }
 
 /**
