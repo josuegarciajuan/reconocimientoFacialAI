@@ -68,6 +68,10 @@ foreach (['"unir"', '"mover_fotos"', '"deshacer"', '"candidatos"', '"preview_uni
 }
 $exige(strpos($iman, 'rf-im-swap') !== false, 'vista previa: botón para intercambiar superviviente');
 $exige(strpos($iman, 'data-rfim-accion="undo"') !== false, 'resultado: botón Deshacer');
+$exige(strpos($iman, 'win.rfAbrirModal') === false,
+    'el modal no depende de window.rfAbrirModal (ui-common.js no lo exporta)');
+$exige(strpos($iman, 'data-toggle') !== false && strpos($iman, 'data-target') !== false,
+    'el modal se abre por el trigger Midone data-toggle/data-target');
 
 $core = $leer('motor/core/manual_identity.py');
 $exige(strpos($core, 'db.fusionar(src_id, dst_id, fuente="humano")') !== false,
