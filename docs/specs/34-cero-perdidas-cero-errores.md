@@ -355,58 +355,8 @@ descartadas y 5.506 candidatos reemplazados desde el 12-12):
   La clave del sink es `sin_rostro:<session_key>` (una publicación por pista).
   Desactivable con `RF_STREAM_PUBLISH_SIN_ROSTRO=0`.
 
-- **Alertas contextuales por cámara** (`motor/audit/alertas_contextuales.py`):
-  detecta `camara_sin_frames`, `errores_reconexion`, `sin_publicaciones`
-  (solo si la cámara suele publicar según su baseline EMA), `descartes_masivos`,
-  `cara_pequena` y `cabecera_backpressure`. No usa el volumen absoluto, así que
-  Archivo (20) con actividad baja normal no alerta. Escribe
-  `motor/logs/alertas_contextuales.json` y admite `--since`, `--json` y
-  `--actualizar-base`.
-- **Filtro de presencias sin rostro en Presencias** (panel): checkbox
-  “Incluir presencias sin rostro” (desmarcado por defecto) que añade los
-  avistamientos `estado=sin_rostro` al listado con su evidencia, cámara, hora
-  y motivo; respeta los filtros de fecha/cámara y no crea personas.
-
-- **Presencia sin ninguna cara detectada** (`stream_publish_presencia_sin_cara`):
-  cuando un candidato no produce ninguna cara, el worker publica una sola vez
-  por evento (`sin_rostro:evt:<event_id>`) una evidencia `sin_rostro` con el
-  recorte de la caja corporal (`body_tracks`) o del ROI de movimiento. Solo si
-  hay evidencia de persona: pista corporal, o ROI con área ≥
-  `RF_STREAM_PRESENCIA_MIN_ROI` (0.02) y movimiento disparado
-  (`RF_STREAM_PRESENCIA_MIN_MOTION`, 0.04). Nunca crea persona. Apagar con
-  `RF_STREAM_PUBLISH_PRESENCIA_SIN_CARA=0`. Si el mismo evento ya tiene una
-  presencia, el recorte de la cara descartada no duplica el pase.
-
-- **Reproceso multiframe/ROI de evidencias `sin_rostro`**
-  (`motor/audit/reprocesar_sin_rostro.py`): recorre los sidecars `sin_rostro`
-  (en cola y archivados), localiza el frame original
-  (`admin/fotos_originales/<fotos.id>.jpg` o staging de evidencia), recorta la
-  región de cuerpo/ROI, la amplía a `--min-side` (640) y re-detecta a
-  `--det-size` (1280). Si aparece una cara, la guarda en
-  `motor/caras/sinclasificar/` con el contrato normal del clasificador. Es
-  idempotente por `clave` (estado en `motor/logs/reproceso_sin_rostro.json`) y
-  acotado con `--limite`; `--dry-run` mide sin guardar.
-
-### Piloto RTSP por cámara (Paco 15)
-
-`tools/camaras_dahua.py` admite `--codec H.264|H.265` en `apply` (además de
-fps/bitrate/gop/res/OSD). Procedimiento seguro, una cámara cada vez:
-
-```bash
-# 1) inventario y copia de la configuración actual (red de seguridad)
-python3 tools/camaras_dahua.py show --cam 15
-python3 tools/camaras_dahua.py backup --cam 15
-# 2) aplicar SOLO el cambio deseado conservando fps/bitrate/gop actuales
-python3 tools/camaras_dahua.py apply --cam 15 --fps 6 --bitrate 4096 --gop 20 --codec H.264
-# 3) verificar y observar rf-stream; rollback si empeora
-python3 tools/camaras_dahua.py restore --cam 15 --from <YYYYmmddTHHMMSS>
-```
-
-Preferir H.264 reduce los errores de HEVC (`Could not find ref`, NAL, POC).
-El cambio de configuración de la cámara es manual y requiere red/permisos de
-administración de la cámara; el código del resto del plan no depende de él.
-
-Pendiente de esta línea: prueba presencial.
+Pendiente de esta línea: visibilidad de `sin_rostro` en el panel, emisión para
+eventos sin ninguna cara detectada, piloto RTSP por cámara y prueba presencial.
 
 ### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
 Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,
