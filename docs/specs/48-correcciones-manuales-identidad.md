@@ -155,6 +155,30 @@ Solución (mismo patrón que `rf_power.sh`):
 `motor/separar_personas.py` se conservan como CLI/documentación (spec 13) pero
 el panel ya no los invoca.
 
+## Correcciones posteriores (2026-12-15, tras revisar uniones reales)
+
+- **Evidencia que resucitaba (`EvidenceStore._write`)**: `rf-stream` mantiene el
+  ledger en memoria toda la vida del proceso; al volcar mezclaba TODO su
+  `_data` con el disco, así que reinyectaba las filas que `unir` había movido
+  (`_merge_evidence`) o que `deshacer` había quitado. Ahora se guarda
+  `_pending` (altas desde el último volcado) y `_write` mezcla SOLO eso con el
+  disco y recarga `_data` de disco. Tests:
+  `test_flush_no_resucita_personas_eliminadas_por_otro_proceso`,
+  `test_flush_sin_altas_recarga_memoria_desde_disco`.
+- **Limpieza de restos**: `tools/reconciliar_evidencia_fusionadas.py`
+  (dry-run por defecto, `--apply`) recorre la evidencia, busca códigos cuya
+  fila en `personas` está `fusionada` y apunta a una viva, pasa sus pases a la
+  canónica (con `_apply_cap`, tope de config) y elimina el código fusionado;
+  backup del JSON en `motor/backups/<ts>_reconciliar_evidencia/`.
+- **Neto real de la galería al unir**: `unir` guarda y devuelve
+  `encodings_net` y `encodings_dropped` (los que `_prune` descarta por
+  outliers/cap); el panel informa del neto. En las uniones revisadas el store
+  descartó como outliers los encodings de la absorbida (su similitud media con
+  la galería del superviviente era < 0.25), por lo que el resultado neto fue 0.
+- **Destino tentativo**: `IdentityDB.fusionar(fuente="humano")` confirma el
+  destino si estaba `tentativa` (`confirmada_en=NOW()`); el journal guarda
+  `dst_confirmada_en` para que `deshacer` lo restaure exacto.
+
 ## Pruebas
 
 - `motor/tests/test_manual_identity.py` (15): unión (galería, journal,
