@@ -1,7 +1,7 @@
 <?php
 
 /*
- * Config · "Editar puertas" — AJAX (docs/specs/48-acceso-por-camaras-o-lineas.md).
+ * Config · "Editar puertas" — AJAX (docs/specs/49-acceso-por-camaras-o-lineas.md).
  *
  *   GET  puertas_ajax.php?local=ID      -> configuración + cámaras (con snapshot) + líneas activas + avisos
  *   POST puertas_ajax.php  (JSON)       -> guarda {csrf, local, modo, camaras[], lineas[]}

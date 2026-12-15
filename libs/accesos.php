@@ -5,7 +5,7 @@ declare(strict_types=1);
 /*
  * libs/accesos.php — configuración de acceso (entradas/salidas) por local.
  *
- * Sustituye a camaras.puerta / camaras.salida (docs/specs/48-acceso-por-camaras-o-lineas.md).
+ * Sustituye a camaras.puerta / camaras.salida (docs/specs/49-acceso-por-camaras-o-lineas.md).
  *
  *   modo 'camaras': cada cámara tiene UN sentido (entrada|salida); cada estancia
  *                   nueva en ella es un evento de acceso.

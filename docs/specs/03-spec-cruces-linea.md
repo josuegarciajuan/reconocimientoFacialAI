@@ -108,4 +108,4 @@ pasos reales. Esta sección documenta la corrección completa.
 La `direccion` de un cruce (1 | 2) ya no se interpreta por cámara: cada línea
 configurada en un local en modo "líneas" declara qué dirección es ENTRADA
 (`acceso_lineas.direccion_entrada`); la contraria es SALIDA. Ver
-`docs/specs/48-acceso-por-camaras-o-lineas.md`.
+`docs/specs/49-acceso-por-camaras-o-lineas.md`.
