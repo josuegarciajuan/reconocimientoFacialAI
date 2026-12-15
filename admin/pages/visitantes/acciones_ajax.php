@@ -41,20 +41,36 @@ function rf_im_persona(int $id, int $local): ?array
 
 /**
  * Ejecuta motor/identidad_manual.py y devuelve su JSON.
- * La última línea JSON válida de stdout es la respuesta; los prints de las
- * librerías van a stderr y no contaminan.
+ *
+ * En producción el panel (Apache) corre como www-data, pero los datos que toca
+ * el CLI (motor/backups, face_enc_v2, identity_evidence, caras) son de root.
+ * Por eso se ejecuta a través del wrapper `deploy/rf_identidad.sh` con la regla
+ * sudoers `/etc/sudoers.d/rf-identidad` (mismo patrón que `rf_power.sh`).
+ * Si PHP ya corre como root, se llama al wrapper directamente.
+ *
+ * La última línea JSON válida de la salida es la respuesta; los prints de las
+ * librerías van a stderr y no contaminan (se leen de atrás hacia delante).
  */
 function rf_im_cli(array $args): array
 {
-    $script = rtrim(RUTA_PROYECTO, "/") . "/motor/identidad_manual.py";
-    $cmd = escapeshellarg(RUTA_PYTHON) . " " . escapeshellarg($script);
+    $raiz = rtrim(RUTA_PROYECTO, "/");
+    $wrapper = $raiz . "/deploy/rf_identidad.sh";
+    $es_root = function_exists("posix_geteuid") && posix_geteuid() === 0;
+    if (is_file($wrapper) && !$es_root) {
+        $cmd = "sudo -n " . escapeshellarg($wrapper);
+    } elseif (is_file($wrapper)) {
+        $cmd = escapeshellarg($wrapper);
+    } else {
+        $cmd = escapeshellarg(RUTA_PYTHON) . " " . escapeshellarg($raiz . "/motor/identidad_manual.py");
+    }
     foreach ($args as $a) {
         $cmd .= " " . escapeshellarg((string)$a);
     }
-    $cmd .= " --ruta " . escapeshellarg(rtrim(RUTA_PROYECTO, "/")) . " 2>/dev/null";
+    $cmd .= " --ruta " . escapeshellarg($raiz) . " 2>&1";
     $out = trim((string)shell_exec($cmd));
     if ($out === "") {
-        return ["ok" => false, "error" => "El motor no respondió."];
+        return ["ok" => false, "error" => "El motor no respondió. Revisa la regla sudoers "
+            . "/etc/sudoers.d/rf-identidad (deploy/install_identity_ctl.sh)."];
     }
     $lines = preg_split('/\r?\n/', $out);
     for ($i = count($lines) - 1; $i >= 0; $i--) {
@@ -63,7 +79,9 @@ function rf_im_cli(array $args): array
             return $dec;
         }
     }
-    return ["ok" => false, "error" => "Respuesta inválida del motor."];
+    $detalle = trim((string)end($lines));
+    return ["ok" => false, "error" => "Respuesta inválida del motor: "
+        . substr($detalle, 0, 300)];
 }
 
 switch ($_GET["a"] ?? "") {
