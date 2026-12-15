@@ -84,7 +84,7 @@ $personas_opciones = DB::select(
                 <th class="border-b-2 text-center">PERSONA</th>
                 <th class="border-b-2 text-center">NUM CÁMARAS</th>
                 <th class="border-b-2 text-center">TIEMPO</th>
-                <th class="border-b-2 text-center">ACCIONES</th>
+                <th class="border-b-2 text-center rf-col-acciones">ACCIONES</th>
             </tr>
         </thead>
         <tbody></tbody>

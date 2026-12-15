@@ -130,7 +130,7 @@ $rf_tema_color = ($rf_tema === "mordor") ? "#16121a" : "#F5F3EC";
         <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Cinzel:wght@500;600;700;800&family=Cinzel+Decorative:wght@700;900&display=swap" rel="stylesheet">
         <link rel="stylesheet" href="./files/app.css">
         <link rel="stylesheet" href="./files/custom.css?v=9">
-        <link rel="stylesheet" href="./files/sections.css?v=20261215-sin-rostro">
+        <link rel="stylesheet" href="./files/sections.css?v=20261215-datatables-responsive">
         <?php if (($_GET["page"] ?? "dash") === "dash"): ?>
         <link rel="stylesheet" href="./files/dashboard.css?v=20260819">
         <?php endif; ?>
@@ -1855,7 +1855,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
         <!-- BEGIN: JS Assets-->
         <script src="./files/markerclusterer.js"></script>
         <script src="./files/js"></script>
-        <script src="./files/app.js?v=20261215-sin-rostro"></script>
+        <script src="./files/app.js?v=20261215-datatables-responsive"></script>
         <script src="./files/sauron-eye.js"></script>
         <script src="./files/ui-common.js?v=20261207-live-lines"></script>
         <script src="./files/filterbar.js?v=20261207b"></script>

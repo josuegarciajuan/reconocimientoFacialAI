@@ -97,7 +97,7 @@ $js_quote = function ($s) {
                 <th class="border-b-2 text-center">PERSONA</th>
                 <th class="border-b-2 text-center">ÚLTIMA VISTA</th>
                 <th class="border-b-2 text-center">ESTANCIAS</th>
-                <th class="border-b-2 text-center">ACCIONES</th>
+                <th class="border-b-2 text-center rf-col-acciones">ACCIONES</th>
             </tr>
         </thead>
         <tbody></tbody>
