@@ -355,8 +355,21 @@ descartadas y 5.506 candidatos reemplazados desde el 12-12):
   La clave del sink es `sin_rostro:<session_key>` (una publicación por pista).
   Desactivable con `RF_STREAM_PUBLISH_SIN_ROSTRO=0`.
 
-Pendiente de esta línea: visibilidad de `sin_rostro` en el panel, emisión para
-eventos sin ninguna cara detectada, piloto RTSP por cámara y prueba presencial.
+- **Alertas contextuales por cámara** (`motor/audit/alertas_contextuales.py`):
+  detecta `camara_sin_frames`, `errores_reconexion`, `sin_publicaciones`
+  (solo si la cámara suele publicar según su baseline EMA), `descartes_masivos`,
+  `cara_pequena` y `cabecera_backpressure`. No usa el volumen absoluto, así que
+  Archivo (20) con actividad baja normal no alerta. Escribe
+  `motor/logs/alertas_contextuales.json` y admite `--since`, `--json` y
+  `--actualizar-base`.
+- **Filtro de presencias sin rostro en Presencias** (panel): checkbox
+  “Incluir presencias sin rostro” (desmarcado por defecto) que añade los
+  avistamientos `estado=sin_rostro` al listado con su evidencia, cámara, hora
+  y motivo; respeta los filtros de fecha/cámara y no crea personas.
+
+Pendiente de esta línea: emisión para eventos sin ninguna cara detectada,
+reproceso multiframe/ROI de la evidencia guardada, pilotos RTSP por cámara y
+prueba presencial.
 
 ### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
 Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,
