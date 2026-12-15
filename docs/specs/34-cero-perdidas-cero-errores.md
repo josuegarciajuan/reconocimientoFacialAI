@@ -387,7 +387,26 @@ descartadas y 5.506 candidatos reemplazados desde el 12-12):
   idempotente por `clave` (estado en `motor/logs/reproceso_sin_rostro.json`) y
   acotado con `--limite`; `--dry-run` mide sin guardar.
 
-Pendiente de esta línea: pilotos RTSP por cámara y prueba presencial.
+### Piloto RTSP por cámara (Paco 15)
+
+`tools/camaras_dahua.py` admite `--codec H.264|H.265` en `apply` (además de
+fps/bitrate/gop/res/OSD). Procedimiento seguro, una cámara cada vez:
+
+```bash
+# 1) inventario y copia de la configuración actual (red de seguridad)
+python3 tools/camaras_dahua.py show --cam 15
+python3 tools/camaras_dahua.py backup --cam 15
+# 2) aplicar SOLO el cambio deseado conservando fps/bitrate/gop actuales
+python3 tools/camaras_dahua.py apply --cam 15 --fps 6 --bitrate 4096 --gop 20 --codec H.264
+# 3) verificar y observar rf-stream; rollback si empeora
+python3 tools/camaras_dahua.py restore --cam 15 --from <YYYYmmddTHHMMSS>
+```
+
+Preferir H.264 reduce los errores de HEVC (`Could not find ref`, NAL, POC).
+El cambio de configuración de la cámara es manual y requiere red/permisos de
+administración de la cámara; el código del resto del plan no depende de él.
+
+Pendiente de esta línea: prueba presencial.
 
 ### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
 Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,
