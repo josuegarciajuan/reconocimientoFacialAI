@@ -297,6 +297,9 @@ class Config:
     # rf-photo; el panel recibe la versión restaurada por el contrato *.hq.
     stream_hq_enabled: bool = True            # RF_STREAM_HQ_ENABLED
     stream_hq_frames: int = 4                 # RF_STREAM_HQ_FRAMES
+    # Espera antes de encolar la foto HQ: da tiempo a que la pista sume frames
+    # (si hay >=2 se encola antes; si no, al vencer este plazo con 1 frame).
+    stream_hq_flush_s: float = 2.0            # RF_STREAM_HQ_FLUSH_S
     # La restauración generativa (GFPGAN) no puede cambiar la identidad: si el
     # embedding de la cara restaurada se aleja del original, se guarda sin
     # restauración (solo SR).
@@ -751,6 +754,9 @@ class Config:
     # sola cara pequeña nunca basta (era la fuente de infiltraciones).
     identity_small_face_consensus_obs: int = 3      # RF_SMALL_FACE_CONSENSUS_OBS
     identity_small_face_consensus_threshold: float = 0.42  # RF_SMALL_FACE_CONSENSUS_COS
+    # Resolución tardía de caras >= match_min_side: si el score no es seguro,
+    # exige también consenso de la pista (evita late_match de un solo frame).
+    identity_late_min_obs: int = 2            # RF_IDENTITY_LATE_MIN_OBS
     # Admisión a galería endurecida (anti-contaminación): un encoding solo
     # entra si la cara es frontal, lo bastante grande y con score de match
     # SEGURO. Las altas (bootstrap) mantienen su suelo de existencia.
@@ -1157,6 +1163,8 @@ class Config:
             ruta, "RF_STREAM_HQ_ENABLED", cfg.stream_hq_enabled)
         cfg.stream_hq_frames = get_int(
             ruta, "RF_STREAM_HQ_FRAMES", cfg.stream_hq_frames)
+        cfg.stream_hq_flush_s = get_float(
+            ruta, "RF_STREAM_HQ_FLUSH_S", cfg.stream_hq_flush_s)
         cfg.photo_identity_check = get_bool(
             ruta, "RF_PHOTO_IDENTITY_CHECK", cfg.photo_identity_check)
         cfg.photo_identity_min_cos = get_float(
@@ -1402,6 +1410,8 @@ class Config:
         cfg.identity_small_face_consensus_threshold = get_float(
             ruta, "RF_SMALL_FACE_CONSENSUS_COS",
             cfg.identity_small_face_consensus_threshold)
+        cfg.identity_late_min_obs = get_int(
+            ruta, "RF_IDENTITY_LATE_MIN_OBS", cfg.identity_late_min_obs)
         cfg.identity_admit_min_score = get_float(
             ruta, "RF_IDENTITY_ADMIT_MIN_SCORE", cfg.identity_admit_min_score)
         cfg.identity_admit_min_side = get_float(

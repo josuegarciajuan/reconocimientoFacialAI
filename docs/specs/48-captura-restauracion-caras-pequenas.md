@@ -92,3 +92,29 @@ descartaban o impedían reconocer esas caras.
   medir CPU/latencia y decidir snapshot/stream principal bajo demanda.
 - Banco etiquetado por tamaño/calidad para calibrar umbrales (fase 0 del plan).
 - Backfill/reproceso masivo de fotos antiguas HQ bajo presupuesto de CPU.
+
+## Correcciones 2026-12-16 (cámaras nuevas, carga y MF-SR diferido)
+
+- **Migración `sql/2026-12-16-camaras-viavalentia-captura.sql`**:
+  - actualiza las cámaras de viavalentia que hayan quedado en `3/80/220`
+    (incluidas las 50–65 creadas después de la migración anterior);
+  - pasa las cámaras del NVR `:557` de `streamType=main` (2560×1440) a
+    `streamType=sub` (352×288) para no decodificar 16 streams principales en
+    el proceso de captura;
+  - cambia los defaults de `camaras` a `2/35/120`.
+- **Reparto de CPU** (`deploy/systemd`):
+  - `rf-stream` oficina `2-6`; `rf-stream-viavalentia` `7-9`; `rf-photo` `0-1`.
+- **Salud** (`motor/core/stream_health.py`): p95 de inferencia ≥10 s o
+  extremo a extremo ≥30 s marcan `degraded` (sin reinicio), para no mostrar
+  `ok` con la inferencia atrasada.
+- **Consolidación** (`motor/stream_runner.py`): lock por local
+  `consolidate_<local>.lock`; un timeout de lock ya no imprime traceback.
+- **MF-SR diferido** (`motor/stream_inference_worker.py`): la foto HQ se
+  programa al publicar y se encola cuando la pista tiene ≥2 frames o vence
+  `RF_STREAM_HQ_FLUSH_S`; así el worker usa MF-SR de verdad cuando la pista
+  aporta varios fotogramas.
+- **`late_match`**: además de las caras pequeñas, las caras ≥40 px con score
+  no seguro exigen consenso de la pista (`RF_IDENTITY_LATE_MIN_OBS=2`).
+- **Métrica** `small_face_kept`: cuenta caras de baja calidad conservadas
+  (entre el piso absoluto y `identity_match_min_side`), no solo las que
+  disparaban `R_SMALL_FACE`.

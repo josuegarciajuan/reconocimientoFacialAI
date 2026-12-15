@@ -887,13 +887,19 @@ class AutonomousIdentityService:
                 self.discard_reasons[reason] = self.discard_reasons.get(
                     reason, 0) + 1
                 return IdentityDecision(DISCARD, reason, session_key=key)
-            self.small_face_kept += 1
 
         # 1) ¿Existe ya una identidad con evidencia suficiente?
         #    Una cara demasiado pequeña (< identity_match_min_side) NUNCA hace
         #    match: su embedding no discrimina (cos 0.83-0.85 entre personas
         #    distintas a 52-85 px). Sí puede acumularse en sesión.
         low_quality = float(obs.face_side) < float(self.cfg.identity_match_min_side)
+        # Métrica real de caras conservadas como evidencia de baja calidad:
+        # incluye las que pasan del piso absoluto aunque no disparen la rama
+        # `R_SMALL_FACE` (p. ej. 16-39 px con min_face_side=16).
+        if (low_quality
+                and float(obs.face_side) >= float(getattr(
+                    self.cfg, "identity_hard_floor_side", 16.0))):
+            self.small_face_kept += 1
         klass = pose_class(obs, self.cfg)
 
         # 1a) PERFIL: la cara de perfil no decide por sí sola (su embedding no
@@ -1607,6 +1613,11 @@ class AutonomousIdentityService:
                 cfg, "identity_small_face_consensus_threshold", 0.42)))
             consensus_ok = (session.size >= min_obs
                             and float(res.best_score) >= min_score)
+        elif float(res.best_score) < float(self.secure_threshold()):
+            # Cara grande pero match NO seguro: tampoco un único fotograma
+            # puede resolver como late_match (riesgo residual de infiltración).
+            min_obs = max(2, int(getattr(cfg, "identity_late_min_obs", 2)))
+            consensus_ok = session.size >= min_obs
         if (res.person and float(res.best_score) >= th
                 and float(res.best_score) - float(res.second_score) >= margin
                 and consensus_ok):

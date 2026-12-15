@@ -34,7 +34,7 @@ Restart=always
 RestartSec=15
 User=root
 Nice=10
-CPUAffinity=2-7
+CPUAffinity=2-6
 # Dos modelos (640 y 1280) residentes: ~3 GB. 2G forzaba swap y ralentizaba
 # la carga en frío hasta minutos. Con captura aislada se añade el doble búfer
 # en memoria compartida de cada cámara (~0,2-0,3 GB para 11 cámaras).

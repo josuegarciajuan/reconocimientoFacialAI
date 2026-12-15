@@ -34,9 +34,9 @@ CREATE TABLE IF NOT EXISTS camaras(
   ipcamlive_alias varchar(255),
   created timestamp DEFAULT CURRENT_TIMESTAMP,
 
-  segundos_analizar int(11) default 3,
-  porcentaje_mov int(11) default 80,
-  dontCare int(11) default 220,
+  segundos_analizar int(11) default 2,
+  porcentaje_mov int(11) default 35,
+  dontCare int(11) default 120,
   fps int(11) default 15,
   maximo_videos int(11) default 60,
   redimesionframe int(11) default 60,

@@ -841,7 +841,11 @@ class StreamRunner:
         if cfg is None or store is None or local is None:
             return
         interval = max(5.0, float(getattr(cfg, "consolidate_interval_s", 60.0)))
-        lock_path = os.path.join(PROYECTO, "motor", "pending", "consolidate.lock")
+        # Un lock por local: oficina y viavalentia tienen colas independientes
+        # y no deben bloquearse entre sí (antes compartían consolidate.lock y
+        # los dos runners se hacían timeout cada minuto).
+        lock_path = os.path.join(
+            PROYECTO, "motor", "pending", f"consolidate_{local}.lock")
 
         while not stop.is_set():
             try:
@@ -879,8 +883,14 @@ class StreamRunner:
                 if n:
                     self._consolidation_ops += int(n)
                 self._consolidation_last = time.time()
-            except Exception:  # noqa: BLE001 — nunca detener el pipeline
-                traceback.print_exc()
+            except Exception as exc:  # noqa: BLE001 — nunca detener el pipeline
+                # Un lock ocupado es normal entre barridos: no inundar el log
+                # con tracebacks. Los errores reales sí se registran.
+                if exc.__class__.__name__ == "Timeout":
+                    print(f"[consolidar] lock ocupado, reintento: {exc}",
+                          file=sys.stderr)
+                else:
+                    traceback.print_exc()
             stop.wait(interval)
 
     def consolidation_status(self) -> dict:

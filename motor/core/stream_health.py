@@ -47,6 +47,8 @@ def evaluate(
     camera_stale_degraded_s: float = 30.0,
     camera_stale_critical_s: float = 60.0,
     inference_stall_critical_s: float = 90.0,
+    inference_latency_degraded_s: float = 10.0,
+    inference_end_to_end_degraded_s: float = 30.0,
 ) -> dict:
     capture_state = "ok"
     pipeline_state = "ok"
@@ -109,8 +111,25 @@ def evaluate(
         elif broker_oldest >= pending_degraded_s:
             mark("degraded", f"inferencia atrasada {broker_oldest:.0f}s")
 
-    # Pool de inferencia: ¿está vivo y avanzando?
+    # Latencia del procesamiento: un p95 de minutos es saturación real aunque
+    # la cola pendiente se mantenga acotada por el backpressure. Se marca
+    # `degraded` (recuperable, no reinicia) para que desaparezca el falso `ok`.
     inf = status.get("inference") or {}
+    if not warming:
+        try:
+            p95 = float(((inf.get("latency_s") or {}).get("p95")) or 0.0)
+        except (TypeError, ValueError):
+            p95 = 0.0
+        if p95 >= float(inference_latency_degraded_s):
+            mark("degraded", f"inferencia lenta p95 {p95:.1f}s")
+        try:
+            e2e = float(((inf.get("end_to_end_s") or {}).get("p95")) or 0.0)
+        except (TypeError, ValueError):
+            e2e = 0.0
+        if e2e >= float(inference_end_to_end_degraded_s):
+            mark("degraded", f"latencia extremo a extremo p95 {e2e:.1f}s")
+
+    # Pool de inferencia: ¿está vivo y avanzando?
     workers = inf.get("workers") or {}
     if workers:
         threads = int(workers.get("threads") or 0)
