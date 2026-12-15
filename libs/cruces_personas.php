@@ -24,6 +24,7 @@ declare(strict_types=1);
  */
 
 require_once __DIR__ . "/db.php";
+require_once __DIR__ . "/accesos.php";
 
 const CRUCE_ESTADOS_MANUALES = ["identificado_manual", "no_identificado_manual"];
 
@@ -145,6 +146,11 @@ function cruces_historial(
     ?string $actor,
     ?string $motivo
 ): void {
+    // Toda decisión cambia (potencialmente) la persona del cruce: los fichajes
+    // del local en modo líneas deben regenerarse (conciliador.php).
+    if ($persona_antes !== $persona_despues) {
+        accesos_marcar_recalculo_cruce($cruce_id);
+    }
     DB::insert(
         "INSERT INTO cruce_asignaciones_historial
             (cruce_id, avistamiento_antes, avistamiento_despues, persona_antes,

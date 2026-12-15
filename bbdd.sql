@@ -286,3 +286,12 @@ CREATE TABLE IF NOT EXISTS restricciones_identidad(
   KEY idx_restr_a (a_tipo, a_id),
   KEY idx_restr_b (b_tipo, b_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 2026-12-15: acceso por cámaras o líneas (sql/2026-12-15-acceso-modo-puertas.sql,
+-- docs/specs/48). Las instalaciones existentes aplican la migración idempotente;
+-- una instalación nueva con este fichero debe ejecutarla también (crea la vista).
+alter table locales add column modo_acceso enum('camaras','lineas') NOT NULL default 'camaras';
+alter table locales add column acceso_recalc_pendiente tinyint NOT NULL default 0;
+alter table cruces_lineas add column notificacion_vista tinyint NOT NULL default 0;
+alter table fichajes add column entrada_cruce_id int unsigned default NULL;
+alter table fichajes add column salida_cruce_id int unsigned default NULL;

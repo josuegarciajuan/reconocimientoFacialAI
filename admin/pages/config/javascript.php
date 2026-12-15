@@ -53,8 +53,6 @@ foreach ($cams_estado as $c) {
         "num_lineas"      => (int)$c["num_lineas"],
         "num_lineas_plano"=> (int)$c["num_lineas_plano"],
         "completa"        => (bool)$c["completa"],
-        "puerta"          => (int)$c["puerta"],
-        "salida"          => (int)$c["salida"],
     ];
 }
 
@@ -1307,15 +1305,13 @@ function crear() {
     var nombre_nueva = document.getElementById("nombre_nueva").value;
     var url_conexion = document.getElementById("url_conexion_nueva").value;
 
-    var puerta = document.getElementById("entrada1").checked ? 1 : 0;
-    var salida = document.getElementById("salida1").checked ? 1 : 0;
     var encendida_nueva = document.getElementById("encendida_nueva").checked ? 1 : 0;
     var alarma_24h_nueva = document.getElementById("alarma_24h_nueva") ? (document.getElementById("alarma_24h_nueva").checked ? 1 : 0) : 0;
 
     url_conexion = url_conexion.replace(/&/g, "--jos--");
 
     var uri = "?page=config&tab=camaras&sub=crear&accion=crear&nombre_nueva=" + encodeURIComponent(nombre_nueva)
-        + "&puerta=" + puerta + "&salida=" + salida + "&encendida_nueva=" + encendida_nueva
+        + "&encendida_nueva=" + encendida_nueva
         + "&alarma_24h=" + alarma_24h_nueva
         + "&url_conexion=" + encodeURIComponent(url_conexion) + "&sistema=0";
     location.href = uri;
@@ -1335,8 +1331,6 @@ function guardar() {
     var redimesionframe = document.getElementById("redimesionframe").value;
     var sensibilidad = document.getElementById("sensibilidad").value;
 
-    var puerta = document.getElementById("entrada2").checked ? 1 : 0;
-    var salida = document.getElementById("salida2").checked ? 1 : 0;
     var encendida = document.getElementById("encendida").checked ? 1 : 0;
 
     /* Vigilancia (alarmas de inactividad) */
@@ -1350,7 +1344,6 @@ function guardar() {
 
     var uri = "?page=config&tab=camaras&sub=editar&accion=guardar&camara=" + camara
         + "&nombre=" + encodeURIComponent(nombre) + "&encendida=" + encendida
-        + "&puerta=" + puerta + "&salida=" + salida
         + "&url_conexion=" + encodeURIComponent(url_conexion)
         + "&url_desdeserver=" + encodeURIComponent(url_desdeserver) + "&sistema=0"
         + "&segundos_analizar=" + segundos_analizar + "&porcentaje_mov=" + porcentaje_mov
@@ -1377,24 +1370,22 @@ function seleccionar_camara() {
         if (ajax.readyState == 4) {
             var res = ajax.responseText.split(";;;");
             document.getElementById("nombre").value = res[0];
-            if (res[4] == 1) document.getElementById("entrada2").checked = true; else document.getElementById("entrada2").checked = false;
-            if (res[5] == 1) document.getElementById("salida2").checked = true; else document.getElementById("salida2").checked = false;
-            if (res[6] == 1) document.getElementById("encendida").checked = true; else document.getElementById("encendida").checked = false;
-            document.getElementById("url_conexion").value = String(res[7]).replace(/--jos--/g, "&");
-            document.getElementById("url_desdeserver").value = String(res[10]).replace(/--jos--/g, "&");
-            document.getElementById("segundos_analizar").value = res[11];
-            document.getElementById("porcentaje_mov").value = res[12];
-            document.getElementById("dontCare").value = res[13];
-            document.getElementById("fps").value = res[14];
-            document.getElementById("maximo_videos").value = res[15];
-            document.getElementById("redimesionframe").value = res[16];
-            document.getElementById("sensibilidad").value = res[17];
-            /* Vigilancia (alarmas de inactividad): posiciones 18-21 */
-            if (res[18] !== undefined) {
-                document.getElementById("alarma_heredar").checked = (res[18] == 1);
-                document.getElementById("alarma_24h").checked = (res[19] == 1);
-                document.getElementById("alarma_hora_inicio").value = res[20] || "";
-                document.getElementById("alarma_hora_fin").value = res[21] || "";
+            if (res[4] == 1) document.getElementById("encendida").checked = true; else document.getElementById("encendida").checked = false;
+            document.getElementById("url_conexion").value = String(res[5]).replace(/--jos--/g, "&");
+            document.getElementById("url_desdeserver").value = String(res[8]).replace(/--jos--/g, "&");
+            document.getElementById("segundos_analizar").value = res[9];
+            document.getElementById("porcentaje_mov").value = res[10];
+            document.getElementById("dontCare").value = res[11];
+            document.getElementById("fps").value = res[12];
+            document.getElementById("maximo_videos").value = res[13];
+            document.getElementById("redimesionframe").value = res[14];
+            document.getElementById("sensibilidad").value = res[15];
+            /* Vigilancia (alarmas de inactividad): posiciones 16-19 */
+            if (res[16] !== undefined) {
+                document.getElementById("alarma_heredar").checked = (res[16] == 1);
+                document.getElementById("alarma_24h").checked = (res[17] == 1);
+                document.getElementById("alarma_hora_inicio").value = res[18] || "";
+                document.getElementById("alarma_hora_fin").value = res[19] || "";
             }
             /* Reconocimiento por cámara: overrides vigentes (vacío = global). */
             var ajaxCalib = nuevoAjax();
@@ -1903,4 +1894,225 @@ document.addEventListener("DOMContentLoaded", function () {
         TemplarModo();
     }
 });
+
+/* ============ Editar puertas (acceso por cámaras o líneas) · docs/specs/48 ============ */
+var Puertas = { localId: 0, data: null, modo: "camaras", sentidos: {}, dirs: {}, csrf: "" };
+
+function puertasEl(tag, cls, txt) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (txt !== undefined && txt !== null) e.textContent = txt;
+    return e;
+}
+/* Vector unitario de movimiento de una dirección (motor/cruces.py):
+ * signed_distance = (dx*(py-y1) - dy*(px-x1))/len; dirección 1 = de lado
+ * positivo a negativo  => movimiento (dy,-dx)/len ; dirección 2 = inverso. */
+function puertasVector(l, dir) {
+    var dx = l.x2 - l.x1, dy = l.y2 - l.y1, len = Math.sqrt(dx * dx + dy * dy);
+    if (!len) return null;
+    var v = [dy / len, -dx / len];
+    return dir === 1 ? v : [-v[0], -v[1]];
+}
+function puertasOpuesta(d) { return d === 1 ? 2 : 1; }
+
+function puertasAbrir(localId) {
+    Puertas.localId = localId;
+    var modal = document.getElementById("puertasModal");
+    if (!modal) return;
+    document.getElementById("puertasCuerpo").textContent = "Cargando…";
+    document.getElementById("puertasAvisos").textContent = "";
+    modal.classList.add("show");
+    modal.style.marginTop = "0"; modal.style.marginLeft = "0"; modal.style.zIndex = "99999";
+    if (modal.parentNode !== document.body) document.body.appendChild(modal);
+    document.body.classList.add("overflow-y-hidden");
+    fetch("pages/config/puertas_ajax.php?local=" + encodeURIComponent(localId), { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+            if (!d.ok) { document.getElementById("puertasCuerpo").textContent = d.error || "Error al cargar."; return; }
+            Puertas.data = d; Puertas.modo = d.modo; Puertas.csrf = d.csrf;
+            Puertas.sentidos = {}; Puertas.dirs = {};
+            d.camaras.forEach(function (c) { if (c.sentido) Puertas.sentidos[c.id] = c.sentido; });
+            d.lineas.forEach(function (l) { if (l.direccion_entrada) Puertas.dirs[l.id] = l.direccion_entrada; });
+            document.getElementById("puertasTitulo").textContent = "🚪 Editar puertas · " + d.local.nombre;
+            puertasRender();
+        })
+        .catch(function () { document.getElementById("puertasCuerpo").textContent = "No se pudo cargar la configuración."; });
+}
+function puertasCerrar() {
+    var modal = document.getElementById("puertasModal");
+    if (!modal) return;
+    modal.classList.remove("show");
+    modal.style.marginTop = ""; modal.style.marginLeft = ""; modal.style.zIndex = "";
+    document.body.classList.remove("overflow-y-hidden");
+}
+function puertasSetModo(m) { Puertas.modo = m; puertasRender(); }
+
+function puertasAvisosActualizar() {
+    var av = [];
+    if (Puertas.modo === "lineas") {
+        if (!Object.keys(Puertas.dirs).length) av.push("No hay ninguna línea seleccionada: no se detectarán entradas ni salidas.");
+    } else {
+        var s = Object.keys(Puertas.sentidos).map(function (k) { return Puertas.sentidos[k]; });
+        if (s.indexOf("entrada") < 0) av.push("Ninguna cámara está marcada como ENTRADA.");
+        if (s.indexOf("salida") < 0) av.push("Ninguna cámara está marcada como SALIDA.");
+    }
+    var box = document.getElementById("puertasAvisos");
+    box.textContent = av.length ? "⚠️ " + av.join(" ") : "";
+}
+
+function puertasRender() {
+    var d = Puertas.data, cuerpo = document.getElementById("puertasCuerpo");
+    cuerpo.textContent = "";
+    var sel = puertasEl("div", "flex flex-wrap gap-4 mb-4");
+    [["camaras", "Por cámaras"], ["lineas", "Por líneas de cruce"]].forEach(function (o) {
+        var lab = puertasEl("label", "flex items-center gap-2 cursor-pointer");
+        var r = document.createElement("input");
+        r.type = "radio"; r.name = "puertasModo"; r.value = o[0]; r.checked = Puertas.modo === o[0];
+        r.onchange = function () { puertasSetModo(o[0]); };
+        lab.appendChild(r); lab.appendChild(puertasEl("span", "", o[1]));
+        sel.appendChild(lab);
+    });
+    cuerpo.appendChild(sel);
+    cuerpo.appendChild(puertasEl("p", "text-xs text-gray-500 dark:text-gray-600 mb-3",
+        Puertas.modo === "camaras"
+            ? "Cada cámara tiene un único sentido (entrada o salida). Puede haber varias por sentido."
+            : "Marca las líneas que cuentan como puerta y elige, con las flechas, qué dirección es ENTRADA (la contraria es SALIDA)."));
+    if (Puertas.modo === "camaras") puertasRenderCamaras(cuerpo); else puertasRenderLineas(cuerpo);
+    puertasAvisosActualizar();
+}
+
+function puertasImagen(cam, w, h) {
+    var wrap = puertasEl("div", "relative");
+    wrap.style.cssText = "width:100%;max-width:" + w + "px;aspect-ratio:" + w + "/" + h + ";background:#161219;overflow:hidden;border-radius:6px";
+    if (cam && cam.snapshot) {
+        var img = document.createElement("img");
+        img.src = cam.snapshot; img.alt = "Imagen de " + cam.nombre; img.loading = "lazy";
+        img.style.cssText = "position:absolute;inset:0;width:100%;height:100%;object-fit:fill";
+        wrap.appendChild(img);
+    } else {
+        wrap.appendChild(puertasEl("div", "text-xs text-gray-500 p-2", "Sin imagen (esquema)"));
+    }
+    return wrap;
+}
+
+function puertasRenderCamaras(cuerpo) {
+    var grid = puertasEl("div", "grid grid-cols-1 sm:grid-cols-2 gap-4");
+    Puertas.data.camaras.forEach(function (c) {
+        var card = puertasEl("div", "border rounded p-2");
+        var imgw = puertasImagen(c, 360, 270);
+        card.appendChild(imgw);
+        card.appendChild(puertasEl("div", "font-medium mt-2", c.nombre));
+        var s = document.createElement("select");
+        s.className = "input border w-full mt-1";
+        [["", "Sin asignar"], ["entrada", "Entrada"], ["salida", "Salida"]].forEach(function (o) {
+            var op = document.createElement("option");
+            op.value = o[0]; op.textContent = o[1];
+            if ((Puertas.sentidos[c.id] || "") === o[0]) op.selected = true;
+            s.appendChild(op);
+        });
+        s.onchange = function () {
+            if (s.value) Puertas.sentidos[c.id] = s.value; else delete Puertas.sentidos[c.id];
+            puertasAvisosActualizar();
+        };
+        card.appendChild(s);
+        grid.appendChild(card);
+    });
+    if (!Puertas.data.camaras.length) grid.appendChild(puertasEl("p", "text-xs", "Este local no tiene cámaras."));
+    cuerpo.appendChild(grid);
+}
+
+function puertasRenderLineas(cuerpo) {
+    var d = Puertas.data, cw = d.canvas.w, ch = d.canvas.h;
+    d.camaras.forEach(function (c) {
+        var ls = d.lineas.filter(function (l) { return l.camara_id === c.id; });
+        if (!ls.length) return;
+        var sec = puertasEl("div", "mb-4 border rounded p-2");
+        sec.appendChild(puertasEl("div", "font-medium mb-2", c.nombre));
+        ls.forEach(function (l) {
+            var fila = puertasEl("div", "mb-3");
+            var lab = puertasEl("label", "flex items-center gap-2 cursor-pointer");
+            var cb = document.createElement("input");
+            cb.type = "checkbox"; cb.checked = !!Puertas.dirs[l.id];
+            cb.onchange = function () {
+                if (cb.checked) Puertas.dirs[l.id] = Puertas.dirs[l.id] || 1; else delete Puertas.dirs[l.id];
+                puertasRender();
+            };
+            lab.appendChild(cb); lab.appendChild(puertasEl("span", "", l.nombre));
+            fila.appendChild(lab);
+            if (Puertas.dirs[l.id]) fila.appendChild(puertasPrevia(c, l, cw, ch));
+            sec.appendChild(fila);
+        });
+        cuerpo.appendChild(sec);
+    });
+    if (!d.lineas.length) cuerpo.appendChild(puertasEl("p", "text-xs", "Este local no tiene líneas activas. Créalas en Líneas de vigilancia."));
+}
+
+function puertasPrevia(cam, l, cw, ch) {
+    var NS = "http://www.w3.org/2000/svg";
+    var wrap = puertasImagen(cam, 480, Math.round(480 * ch / cw));
+    wrap.style.marginTop = "6px";
+    var svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + cw + " " + ch);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.style.cssText = "position:absolute;inset:0;width:100%;height:100%";
+    var ln = document.createElementNS(NS, "line");
+    ln.setAttribute("x1", l.x1); ln.setAttribute("y1", l.y1); ln.setAttribute("x2", l.x2); ln.setAttribute("y2", l.y2);
+    ln.setAttribute("stroke", "#facc15"); ln.setAttribute("stroke-width", "4");
+    svg.appendChild(ln);
+    var entrada = Puertas.dirs[l.id];
+    var mx = (l.x1 + l.x2) / 2, my = (l.y1 + l.y2) / 2;
+    [1, 2].forEach(function (dir) {
+        var v = puertasVector(l, dir);
+        if (!v) return;
+        var esEntrada = dir === entrada, color = esEntrada ? "#16a34a" : "#dc2626";
+        var largo = 90, ox = mx + v[0] * 20, oy = my + v[1] * 20;
+        var ex = ox + v[0] * largo, ey = oy + v[1] * largo;
+        var g = document.createElementNS(NS, "g");
+        g.style.cursor = "pointer";
+        g.setAttribute("role", "button");
+        g.setAttribute("aria-label", "Marcar esta dirección como entrada");
+        g.addEventListener("click", function () { Puertas.dirs[l.id] = dir; puertasRender(); });
+        var sh = document.createElementNS(NS, "line");
+        sh.setAttribute("x1", ox); sh.setAttribute("y1", oy); sh.setAttribute("x2", ex); sh.setAttribute("y2", ey);
+        sh.setAttribute("stroke", color); sh.setAttribute("stroke-width", "10"); sh.setAttribute("stroke-linecap", "round");
+        var px = -v[1], py = v[0], hl = 26, hw = 16;
+        var head = document.createElementNS(NS, "polygon");
+        head.setAttribute("points", [
+            (ex + v[0] * hl) + "," + (ey + v[1] * hl),
+            (ex + px * hw) + "," + (ey + py * hw),
+            (ex - px * hw) + "," + (ey - py * hw)].join(" "));
+        head.setAttribute("fill", color);
+        var t = document.createElementNS(NS, "text");
+        t.setAttribute("x", ex + v[0] * (hl + 14) - (Math.abs(v[0]) > 0.5 ? (v[0] > 0 ? 0 : 70) : 30));
+        t.setAttribute("y", ey + v[1] * (hl + 16));
+        t.setAttribute("fill", color); t.setAttribute("font-size", "22"); t.setAttribute("font-weight", "bold");
+        t.setAttribute("stroke", "#000"); t.setAttribute("stroke-width", "0.6");
+        t.textContent = esEntrada ? "ENTRADA" : "SALIDA";
+        g.appendChild(sh); g.appendChild(head); g.appendChild(t);
+        svg.appendChild(g);
+    });
+    wrap.appendChild(svg);
+    return wrap;
+}
+
+function puertasGuardar() {
+    var camaras = [], lineas = [];
+    Object.keys(Puertas.sentidos).forEach(function (k) { camaras.push({ camara_id: parseInt(k, 10), sentido: Puertas.sentidos[k] }); });
+    Object.keys(Puertas.dirs).forEach(function (k) { lineas.push({ linea_id: parseInt(k, 10), direccion_entrada: Puertas.dirs[k] }); });
+    var btn = document.getElementById("puertasGuardarBtn");
+    btn.disabled = true;
+    fetch("pages/config/puertas_ajax.php", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ csrf: Puertas.csrf, local: Puertas.localId, modo: Puertas.modo, camaras: camaras, lineas: lineas })
+    }).then(function (r) { return r.json(); }).then(function (r) {
+        btn.disabled = false;
+        if (!r.ok) { alert(r.error || "No se pudo guardar."); return; }
+        var msg = "Configuración de puertas guardada.";
+        if (r.ajuste_aforo) msg += " Aforo ajustado en " + (r.ajuste_aforo > 0 ? "+" : "") + r.ajuste_aforo + ".";
+        if (r.avisos && r.avisos.length) msg += " Aviso: " + r.avisos.join(" ");
+        if (typeof window.rfToast === "function") window.rfToast(msg, r.avisos && r.avisos.length ? "warn" : "ok"); else alert(msg);
+        puertasCerrar();
+    }).catch(function () { btn.disabled = false; alert("Error de red al guardar."); });
+}
 </script>

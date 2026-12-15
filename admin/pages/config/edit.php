@@ -61,8 +61,6 @@ if ($camara_sel) {
     }
 }
 
-$puerta_sel    = (int)($camara_sel["puerta"] ?? 0);
-$salida_sel    = (int)($camara_sel["salida"] ?? 0);
 $encendida_sel = (int)($camara_sel["encendida"] ?? 0);
 $sistema_sel   = (int)($camara_sel["sistema"] ?? 0);
 

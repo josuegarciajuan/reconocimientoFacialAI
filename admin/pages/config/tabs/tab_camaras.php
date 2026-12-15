@@ -9,7 +9,7 @@
  *    con botón ↺ por campo (restaurar a fábrica) y badges de recomendación del probe.
  *  - Vista "Templar": calibrador con stream anotado en vivo + rituales + restaurar.
  *
- * Variables disponibles: $camaras, $camara_sel, $cfg, $puerta_sel, $salida_sel,
+ * Variables disponibles: $camaras, $camara_sel, $cfg,
  * $encendida_sel y la función rf_cfg_select_rango() (edit.php).
  */
 require_once __DIR__ . "/../../../../libs/etiquetas.php";
@@ -122,20 +122,6 @@ $deriva_alertas_local = calib_deriva_alertas((int) ($_SESSION["local_id"] ?? 0))
             <input type="text" name="url_desdeserver" id="url_desdeserver" class="input border w-full" placeholder="url_desdeserver" value="<?= htmlspecialchars($camara_sel["url_desdeserver"] ?? ""); ?>">
         </div>
 
-        <div>
-            <span class="field-label">Tipo de acceso</span>
-            <div class="flex flex-wrap gap-x-4 gap-y-2 items-center">
-                <label for="entrada2" class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400" data-lore="puerta-camara" data-lore-pro="pro-config-puerta">
-                    <input type="checkbox" name="eos2_puerta" id="entrada2" value="1" style="accent-color:var(--mordor-oro)" <?= $puerta_sel === 1 ? "checked" : ""; ?>> Puerta
-                </label>
-                <label for="salida2" class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400" data-lore="salida-camara" data-lore-pro="pro-config-salida">
-                    <input type="checkbox" name="eos2_salida" id="salida2" value="1" style="accent-color:var(--mordor-oro)" <?= $salida_sel === 1 ? "checked" : ""; ?>> Salida
-                </label>
-            </div>
-            <p class="text-xs text-gray-500 dark:text-gray-600 mt-1" data-lore="puerta-y-salida">
-                Puedes marcar ambas: la cámara será de entrada y salida a la vez.
-            </p>
-        </div>
 
         <div>
             <span class="field-label">Estado</span>
@@ -573,20 +559,6 @@ $deriva_alertas_local = calib_deriva_alertas((int) ($_SESSION["local_id"] ?? 0))
             <input type="text" name="url_conexion_nueva" id="url_conexion_nueva" class="input border w-full" placeholder="Url conexion / id camara local">
         </div>
 
-        <div>
-            <span class="field-label">Tipo de acceso</span>
-            <div class="flex flex-wrap gap-x-4 gap-y-2 items-center">
-                <label for="entrada1" class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400" data-lore="puerta-camara" data-lore-pro="pro-config-puerta">
-                    <input type="checkbox" name="eos1_puerta" id="entrada1" value="1" style="accent-color:var(--mordor-oro)"> Puerta
-                </label>
-                <label for="salida1" class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400" data-lore="salida-camara" data-lore-pro="pro-config-salida">
-                    <input type="checkbox" name="eos1_salida" id="salida1" value="1" style="accent-color:var(--mordor-oro)"> Salida
-                </label>
-            </div>
-            <p class="text-xs text-gray-500 dark:text-gray-600 mt-1" data-lore="puerta-y-salida">
-                Puedes marcar ambas: la cámara será de entrada y salida a la vez.
-            </p>
-        </div>
 
         <div>
             <span class="field-label">Estado</span>

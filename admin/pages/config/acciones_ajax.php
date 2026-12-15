@@ -26,7 +26,7 @@ switch ($_GET["a"]) {
         $c = DB::selectOne("SELECT * FROM camaras WHERE id = ?", [$camara]);
         if ($c) {
             echo implode(";;;", [
-                $c["descripcion"], $c["directorio"], $c["x"], $c["y"], $c["puerta"], $c["salida"],
+                $c["descripcion"], $c["directorio"], $c["x"], $c["y"],
                 $c["encendida"], $c["url_conexion"], $c["sistema"], $c["ipcamlive_alias"], $c["url_desdeserver"],
                 $c["segundos_analizar"], $c["porcentaje_mov"], $c["dontCare"], $c["fps"],
                 $c["maximo_videos"], $c["redimesionframe"], $c["sensibilidad"],

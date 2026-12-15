@@ -10,6 +10,7 @@
 require_once '../config/rutas.php';
 require_once '../libs/db.php';
 require_once '../libs/fotos.php';
+require_once '../libs/accesos.php';
 require_once '../libs/etiquetas.php';
 require_once '../libs/alarmas.php';
 require_once './pages/dashboard/widgets.php';
@@ -110,12 +111,13 @@ switch ($_GET["a"] ?? "") {
     case "1": // notificaciones sin ver
         $return = "false";
         $rows = DB::select(
-            "SELECT e.id, e.camara_id, e.persona_id, e.created, p.cod_interno, p.nombre, c.descripcion, c.puerta, c.salida
-             FROM estancias e
-             JOIN personas p ON p.id = e.persona_id
-             JOIN camaras c ON c.id = e.camara_id
-             WHERE c.local_id = ? AND e.notificacion_vista = 0
-             ORDER BY e.id DESC LIMIT 5",
+            "SELECT v.fuente, v.fuente_id, v.camara_id, v.persona_id, v.instante AS created, v.sentido,
+                    p.cod_interno, p.nombre, c.descripcion
+             FROM v_acceso_eventos v
+             JOIN personas p ON p.id = v.persona_id
+             JOIN camaras c ON c.id = v.camara_id
+             WHERE v.local_id = ? AND v.notificacion_vista = 0
+             ORDER BY v.instante DESC LIMIT 5",
             [$local_id]
         );
         if ($rows) {
@@ -124,12 +126,12 @@ switch ($_GET["a"] ?? "") {
                 $nombre = persona_label($r["nombre"], $r["cod_interno"]);
                 $cam_desc = camara_label($r["descripcion"]);
                 $mode = "-";
-                if ((int)$r["puerta"] === 1) {
+                if ($r["sentido"] === "entrada") {
                     $mode = "Entrada al local por " . $cam_desc;
-                } elseif ((int)$r["salida"] === 1) {
+                } elseif ($r["sentido"] === "salida") {
                     $mode = "Salida del local por " . $cam_desc;
                 }
-                $img = foto_estancia_url((int)$r["id"]);
+                $img = accesos_foto_url((string)$r["fuente"], (int)$r["fuente_id"]);
                 if ($img === "") { $img = "./files/logo-sauron.png"; }
                 $return .= (int)$r["persona_id"] . "///" . $nombre . "///" . (int)$r["camara_id"] . "///" . $cam_desc . "///" . $mode . "///" . $img . "///" . $img . "///" . $r["created"] . "###";
             }
@@ -141,6 +143,11 @@ switch ($_GET["a"] ?? "") {
         DB::execute(
             "UPDATE estancias e JOIN camaras c ON c.id = e.camara_id
              SET e.notificacion_vista = 1 WHERE c.local_id = ? AND e.notificacion_vista = 0",
+            [$local_id]
+        );
+        DB::execute(
+            "UPDATE cruces_lineas cl JOIN lineas l ON l.id = cl.linea_id JOIN camaras c ON c.id = l.camara_id
+             SET cl.notificacion_vista = 1 WHERE c.local_id = ? AND cl.notificacion_vista = 0",
             [$local_id]
         );
         break;
@@ -254,14 +261,13 @@ switch ($_GET["a"] ?? "") {
         break;
 }
 
-/** Nº de personas distintas que entraron (cámara puerta) en el rango. */
+/** Nº de personas distintas (no trabajadoras) que entraron en el rango. */
 function cuenta_entradas($local_id, $desde, $hasta) {
     $r = DB::selectOne(
-        "SELECT COUNT(DISTINCT e.persona_id) AS cuenta
-         FROM estancias e
-         JOIN camaras c ON c.id = e.camara_id
-         JOIN personas p ON p.id = e.persona_id
-         WHERE p.trabajador = 0 AND c.puerta = 1 AND c.local_id = ? AND e.created >= ? AND e.created < ?",
+        "SELECT COUNT(DISTINCT v.persona_id) AS cuenta
+         FROM v_acceso_eventos v
+         JOIN personas p ON p.id = v.persona_id
+         WHERE p.trabajador = 0 AND v.sentido = 'entrada' AND v.local_id = ? AND v.instante >= ? AND v.instante < ?",
         [$local_id, $desde, $hasta]
     );
     return $r ? (int)$r["cuenta"] : 0;

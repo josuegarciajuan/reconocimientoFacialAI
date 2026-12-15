@@ -9,8 +9,9 @@
  *
  * Modelo de eventos
  * -----------------
- * Un "evento de puerta" es una estancia de un trabajador en una cámara
- * marcada como puerta (ENTRY) o salida (EXIT). Un trabajador pasa por la
+ * Un "evento de puerta" es un evento de la vista v_acceso_eventos (libs/accesos.php)
+ * de un trabajador identificado: entrada (ENTRY) o salida (EXIT) según la
+ * configuración del local (por cámaras: estancia; por líneas: cruce). Un trabajador pasa por la
  * puerta varias veces al día; solo interesan el primero (entrada al trabajo)
  * y el último (salida definitiva) de cada bloque horario. Los pasos
  * intermedios (fumar, recoger, etc.) se ignoran por construcción.
@@ -148,23 +149,23 @@ function conciliar_dia(int $local_id, int $persona_id, string $fecha, bool $fina
 
     $fin = date("Y-m-d H:i:s", strtotime($fecha . " +1 day"));
     $rows = DB::select(
-        "SELECT e.id AS estancia_id, e.camara_id, e.fecha_ini,
-                CASE WHEN c.puerta = 1 THEN 'ENTRY' ELSE 'EXIT' END AS tipo
-         FROM estancias e
-         JOIN camaras c ON c.id = e.camara_id
-         WHERE e.persona_id = ? AND c.local_id = ?
-           AND (c.puerta = 1 OR c.salida = 1)
-           AND e.fecha_ini >= ? AND e.fecha_ini < ?
-         ORDER BY e.fecha_ini ASC",
+        "SELECT v.fuente, v.fuente_id, v.camara_id, v.instante,
+                CASE WHEN v.sentido = 'entrada' THEN 'ENTRY' ELSE 'EXIT' END AS tipo
+         FROM v_acceso_eventos v
+         WHERE v.persona_id = ? AND v.local_id = ?
+           AND v.instante >= ? AND v.instante < ?
+         ORDER BY v.instante ASC, v.fuente_id ASC",
         [$persona_id, $local_id, $fecha . " 00:00:00", $fin]
     );
 
     $eventos = [];
     foreach ($rows as $r) {
+        $es_cruce = $r["fuente"] === "cruce";
         $eventos[] = [
-            "hora"        => $r["fecha_ini"],
+            "hora"        => $r["instante"],
             "tipo"        => $r["tipo"],
-            "estancia_id" => (int)$r["estancia_id"],
+            "estancia_id" => $es_cruce ? null : (int)$r["fuente_id"],
+            "cruce_id"    => $es_cruce ? (int)$r["fuente_id"] : null,
             "camara_id"   => (int)$r["camara_id"],
         ];
     }
@@ -183,13 +184,13 @@ function conciliar_dia(int $local_id, int $persona_id, string $fecha, bool $fina
         DB::insert(
             "INSERT INTO fichajes
                (local_id, persona_id, fecha, bloque,
-                entrada_estancia_id, entrada_hora, entrada_camara_id,
-                salida_estancia_id, salida_hora, salida_camara_id, estado)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                entrada_estancia_id, entrada_cruce_id, entrada_hora, entrada_camara_id,
+                salida_estancia_id, salida_cruce_id, salida_hora, salida_camara_id, estado)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 $local_id, $persona_id, $fecha, (int)$b["bloque"],
-                $en ? $en["estancia_id"] : null, $en ? $en["hora"] : null, $en ? $en["camara_id"] : null,
-                $sa ? $sa["estancia_id"] : null, $sa ? $sa["hora"] : null, $sa ? $sa["camara_id"] : null,
+                $en["estancia_id"] ?? null, $en["cruce_id"] ?? null, $en ? $en["hora"] : null, $en ? $en["camara_id"] : null,
+                $sa["estancia_id"] ?? null, $sa["cruce_id"] ?? null, $sa ? $sa["hora"] : null, $sa ? $sa["camara_id"] : null,
                 $estado,
             ]
         );

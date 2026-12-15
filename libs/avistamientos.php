@@ -24,6 +24,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . "/db.php";
 require_once __DIR__ . "/cruces_personas.php";
+require_once __DIR__ . "/accesos.php";
 
 /** Límites de longitud de las columnas que reciben strings del sidecar. */
 const AVIST_MAX_CLAVE = 191;
@@ -428,8 +429,8 @@ function avist_estancia_para(
          VALUES (?, ?, ?, ?, ?)",
         [$persona_id, $camara_id, $fecha_ini, $fecha_fin, $avistamiento_id]
     );
-    if ($camara_id !== "0" && function_exists("control_aforo")) {
-        control_aforo($camara_id, $local_id);
+    if ($camara_id !== "0") {
+        accesos_hook_estancia_nueva($camara_id, $local_id);
     }
     return $estancia_id;
 }

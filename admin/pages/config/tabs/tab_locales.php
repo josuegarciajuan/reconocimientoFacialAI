@@ -115,4 +115,19 @@ if ($sub === "editar") {
         </table>
     </div>
 </div>
+<!-- ============ Modal: Editar puertas (acceso por cámaras o líneas) ============ -->
+<div id="puertasModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="puertasTitulo">
+    <div class="modal__content box p-5 modal__content--xl" style="max-height:90vh;overflow:auto">
+        <div class="flex items-center mb-4">
+            <h3 id="puertasTitulo" class="media-modal__title mr-auto truncate">🚪 Editar puertas</h3>
+            <a href="javascript:;" onclick="puertasCerrar()" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>
+        </div>
+        <div id="puertasCuerpo">Cargando…</div>
+        <p id="puertasAvisos" class="text-xs mt-3" style="color:#b45309" role="status"></p>
+        <div class="mt-4 flex gap-2">
+            <button type="button" id="puertasGuardarBtn" class="button text-white bg-theme-1 shadow-md" onclick="puertasGuardar()">Guardar</button>
+            <button type="button" class="button text-white bg-theme-2 shadow-md" onclick="puertasCerrar()">Cancelar</button>
+        </div>
+    </div>
+</div>
 <?php endif; ?>
