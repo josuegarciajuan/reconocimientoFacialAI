@@ -25,6 +25,7 @@ import statistics
 import sys
 import threading
 import time
+import types
 import uuid
 from collections import deque
 
@@ -302,6 +303,48 @@ def _default_analyze(img, det_size, min_score):
     from motor.core.model import analyze
 
     return analyze(img, det_size=det_size, min_score=min_score)
+
+
+def _crop_norm_region(img, box, *, margin: float = 0.05):
+    """Recorta `img` según una caja normalizada (o en píxeles) con margen.
+
+    Se usa solo para la evidencia de presencia sin cara (spec 34). Ante
+    cualquier duda (caja inválida, imagen no ndarray) devuelve el frame entero:
+    nunca rompe la publicación.
+    """
+    if box is None:
+        return img
+    try:
+        if len(box) != 4:
+            return img
+        x1, y1, x2, y2 = (float(v) for v in box)
+    except (TypeError, ValueError):
+        return img
+    shape = getattr(img, "shape", None)
+    try:
+        h, w = int(shape[0]), int(shape[1])
+    except (TypeError, ValueError, IndexError):
+        return img
+    if h <= 0 or w <= 0:
+        return img
+    # Convención normalizada (0..1); si viene en píxeles, se normaliza.
+    if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.5:
+        x1, y1, x2, y2 = x1 / w, y1 / h, x2 / w, y2 / h
+    if x2 <= x1 or y2 <= y1:
+        return img
+    bw, bh = x2 - x1, y2 - y1
+    x1 = max(0.0, x1 - bw * margin)
+    y1 = max(0.0, y1 - bh * margin)
+    x2 = min(1.0, x2 + bw * margin)
+    y2 = min(1.0, y2 + bh * margin)
+    px1, py1 = max(0, int(x1 * w)), max(0, int(y1 * h))
+    px2, py2 = min(w, int(round(x2 * w))), min(h, int(round(y2 * h)))
+    if px2 - px1 < 8 or py2 - py1 < 8:
+        return img
+    try:
+        return img[py1:py2, px1:px2]
+    except Exception:  # noqa: BLE001 — el recorte nunca rompe el flujo
+        return img
 
 
 def _frame_size(img) -> tuple[float, float]:
@@ -863,6 +906,10 @@ class InferenceWorker:
                 for idx, face in enumerate(faces):
                     self._handle(candidate, img, face, idx)
                     self._drain_pending()
+                if not faces:
+                    # Presencia sin ninguna cara detectada (spec 34): pase
+                    # real con cuerpo/ROI pero sin rostro utilizable.
+                    self._publish_presencia_sin_cara(candidate, img)
         except Exception:  # noqa: BLE001
             self.errors += 1
             # Un error silencioso por cara oculta un fallo real (p. ej. una capa
@@ -1883,6 +1930,93 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
 
+    def _publish_presencia_sin_cara(self, candidate, img) -> str:
+        """Registra un pase real cuando NO se detectó ninguna cara.
+
+        Conservador: solo publica si hay evidencia de persona (una pista
+        corporal del tracker o un ROI de movimiento con área/movimiento
+        mínimos). Una clave por evento (`sin_rostro:evt:<event_id>`) garantiza
+        una sola presencia por pase y evita inundar el listado de movimiento
+        puro. No crea persona ni entra en galería.
+        """
+        if not bool(getattr(self.cfg, "stream_publish_presencia_sin_cara", True)):
+            return "disabled"
+        if not bool(getattr(self.cfg, "stream_publish_sin_rostro", True)):
+            return "disabled"
+        if self.sink is None:
+            return "no_sink"
+        event_id = str(getattr(candidate, "event_id", "") or "")
+        if not event_id:
+            return "no_event"
+        session_key = f"evt:{event_id}"
+        key = f"sin_rostro:{session_key}"
+        try:
+            if hasattr(self.sink, "is_applied") and self.sink.is_applied(key):
+                return "duplicate"
+        except Exception:  # noqa: BLE001
+            pass
+        body_tracks = tuple(getattr(candidate, "body_tracks", ()) or ())
+        roi = getattr(candidate, "roi", None)
+        motion = float(getattr(candidate, "motion_ratio", 0.0) or 0.0)
+        area = 0.0
+        try:
+            if roi is not None and len(roi) == 4:
+                area = (max(0.0, float(roi[2]) - float(roi[0]))
+                        * max(0.0, float(roi[3]) - float(roi[1])))
+        except (TypeError, ValueError):
+            area = 0.0
+        min_motion = float(getattr(self.cfg, "stream_presencia_min_motion", 0.04) or 0.04)
+        min_roi = float(getattr(self.cfg, "stream_presencia_min_roi", 0.02) or 0.02)
+        if not body_tracks and not (area >= min_roi and motion >= min_motion):
+            return "no_presence"
+        box = None
+        for t in body_tracks:
+            bb = t.get("bbox") if isinstance(t, dict) else None
+            try:
+                if bb and len(bb) == 4:
+                    bx1, by1, bx2, by2 = (float(v) for v in bb)
+                    if bx2 > bx1 and by2 > by1:
+                        box = (bx1, by1, bx2, by2)
+                        break
+            except (TypeError, ValueError):
+                continue
+        if box is None and roi is not None and len(roi) == 4:
+            try:
+                box = tuple(float(v) for v in roi)
+            except (TypeError, ValueError):
+                box = None
+        crop_img = _crop_norm_region(img, box)
+        try:
+            crop = self.encode(crop_img)
+            frame_ev = evidence_jpeg(img, self.cfg)
+        except Exception:  # noqa: BLE001 — la evidencia nunca rompe el flujo
+            return "encode_error"
+        if not crop:
+            return "no_crop"
+        ts = float(getattr(candidate, "frame_ts", None) or self.clock())
+        decision = types.SimpleNamespace(
+            action="discard", reason="sin_cara", person=None, score=0.0,
+            second=0.0, second_person=None, candidates=[])
+        body_key = None
+        if body_tracks:
+            first = body_tracks[0]
+            if isinstance(first, dict):
+                body_key = str(first.get("track_key") or "") or None
+        return self._apply_decision(decision, {
+            "sin_rostro": True, "crop": crop, "frame": frame_ev,
+            "event_id": event_id,
+            "camera_id": candidate.camera_id,
+            "local_id": candidate.local_id,
+            "ts": ts, "bbox": [float(v) for v in (box or ())],
+            "frame_idx": int(getattr(candidate, "frame_idx", 0) or 0),
+            "side": 0.0, "pose": None, "yaw": 0.0, "pitch": 0.0,
+            "det_score": 0.0, "session_key": session_key, "rep_key": key,
+            "sharpness": 0.0, "face_bbox": None,
+            "body_track_key": body_key,
+            "body_bbox": list(box) if box else None,
+            "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
+        })
+
     def _publish_sin_rostro(self, candidate, img, face, bbox, decision,
                             session_key, obs) -> str:
         """Registra la evidencia de un pase SIN identidad resuelta.
@@ -1900,6 +2034,11 @@ class InferenceWorker:
         key = f"sin_rostro:{session_key}"
         try:
             if hasattr(self.sink, "is_applied") and self.sink.is_applied(key):
+                return "duplicate"
+            # Si el evento ya tiene una presencia sin cara (evt), no se duplica
+            # el pase con el recorte de la cara descartada.
+            event_id = str(getattr(candidate, "event_id", "") or "")
+            if event_id and self.sink.is_applied(f"sin_rostro:evt:{event_id}"):
                 return "duplicate"
         except Exception:  # noqa: BLE001
             pass

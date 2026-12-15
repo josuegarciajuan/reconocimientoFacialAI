@@ -367,9 +367,18 @@ descartadas y 5.506 candidatos reemplazados desde el 12-12):
   avistamientos `estado=sin_rostro` al listado con su evidencia, cámara, hora
   y motivo; respeta los filtros de fecha/cámara y no crea personas.
 
-Pendiente de esta línea: emisión para eventos sin ninguna cara detectada,
-reproceso multiframe/ROI de la evidencia guardada, pilotos RTSP por cámara y
-prueba presencial.
+- **Presencia sin ninguna cara detectada** (`stream_publish_presencia_sin_cara`):
+  cuando un candidato no produce ninguna cara, el worker publica una sola vez
+  por evento (`sin_rostro:evt:<event_id>`) una evidencia `sin_rostro` con el
+  recorte de la caja corporal (`body_tracks`) o del ROI de movimiento. Solo si
+  hay evidencia de persona: pista corporal, o ROI con área ≥
+  `RF_STREAM_PRESENCIA_MIN_ROI` (0.02) y movimiento disparado
+  (`RF_STREAM_PRESENCIA_MIN_MOTION`, 0.04). Nunca crea persona. Apagar con
+  `RF_STREAM_PUBLISH_PRESENCIA_SIN_CARA=0`. Si el mismo evento ya tiene una
+  presencia, el recorte de la cara descartada no duplica el pase.
+
+Pendiente de esta línea: reproceso multiframe/ROI de la evidencia guardada,
+pilotos RTSP por cámara y prueba presencial.
 
 ### F4 — Esquema de avistamientos y "todo pase acaba en persona" (planificado)
 Tablas `avistamientos`, `avistamiento_caras`, `asignaciones_historial`,

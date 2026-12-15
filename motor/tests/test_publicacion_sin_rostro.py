@@ -100,6 +100,99 @@ def _cfg(**kw):
     return cfg
 
 
+def _worker_sin_cara(tmp_path, cand, sink, *, cfg=None, analyze=None):
+    class Store:
+        path = str(tmp_path / "face_enc_v2")
+
+        def persons(self):
+            return []
+
+        def person(self, cod):
+            return {}
+
+    class Buf:
+        jpeg = b"jpg"
+
+    w = InferenceWorker(
+        broker=_Broker(cand), supervisor=_Sup(),
+        buffer_for=lambda c: Buf(), release=lambda c: None,
+        store=Store(), cfg=cfg or _cfg(), sink=sink, generation="g1",
+        local_id=1, review_root=str(tmp_path),
+        analyze_fn=analyze or (lambda img: []),
+        decode_fn=lambda j: object(), crop_fn=lambda i, f: b"crop",
+        encode_fn=lambda i: b"crop",
+    )
+    return w
+
+
+def test_presencia_sin_cara_con_body_track_publica_una_vez(tmp_path):
+    sink = _Sink()
+    cand = FrameCandidate(
+        candidate_id="evt:c0", event_id="evt", local_id=1, camera_id="17",
+        frame_idx=0, frame_ts=time.time(), bucket_idx=0,
+        body_tracks=({"track_key": "t1", "bbox": [0.2, 0.2, 0.5, 0.9]},))
+    w = _worker_sin_cara(tmp_path, cand, sink)
+    w.process_once()
+    sin = [c for c in sink.calls if c.get("sin_rostro")]
+    assert len(sin) == 1
+    d = sin[0]
+    assert d["key"] == "sin_rostro:evt:evt"
+    assert d["session_key"] == "evt:evt"
+    assert d["person"] is None
+    assert d["body_track_key"] == "t1"
+    assert d["reason"] == "sin_cara"
+
+
+def test_presencia_sin_cara_sin_evidencia_no_publica(tmp_path):
+    sink = _Sink()
+    cand = FrameCandidate(
+        candidate_id="evt:c0", event_id="evt", local_id=1, camera_id="17",
+        frame_idx=0, frame_ts=time.time(), bucket_idx=0)
+    w = _worker_sin_cara(tmp_path, cand, sink)
+    w.process_once()
+    assert sink.calls == []
+
+
+def test_presencia_sin_cara_por_roi_exige_umbral(tmp_path):
+    sink = _Sink()
+    cand = FrameCandidate(
+        candidate_id="evt:c0", event_id="evt", local_id=1, camera_id="17",
+        frame_idx=0, frame_ts=time.time(), bucket_idx=0,
+        roi=(0.1, 0.1, 0.4, 0.5), motion_ratio=0.01)
+    w = _worker_sin_cara(tmp_path, cand, sink)
+    w.process_once()
+    assert sink.calls == []
+    cand2 = FrameCandidate(
+        candidate_id="evt:c1", event_id="evt2", local_id=1, camera_id="17",
+        frame_idx=1, frame_ts=time.time(), bucket_idx=0,
+        roi=(0.1, 0.1, 0.4, 0.5), motion_ratio=0.2)
+    sink2 = _Sink()
+    w2 = _worker_sin_cara(tmp_path, cand2, sink2)
+    w2.process_once()
+    sin = [c for c in sink2.calls if c.get("sin_rostro")]
+    assert len(sin) == 1
+
+
+def test_presencia_sin_cara_no_repite_por_evento(tmp_path):
+    sink = _Sink()
+    cand = FrameCandidate(
+        candidate_id="evt:c0", event_id="evt", local_id=1, camera_id="17",
+        frame_idx=0, frame_ts=time.time(), bucket_idx=0,
+        body_tracks=({"track_key": "t1", "bbox": [0.2, 0.2, 0.5, 0.9]},))
+    w = _worker_sin_cara(tmp_path, cand, sink)
+    w.process_once()
+    # Segunda pasada: _Broker ya no devuelve candidato, repetimos inyectando
+    # otro candidato del mismo evento con is_applied del sink.
+    cand2 = FrameCandidate(
+        candidate_id="evt:c1", event_id="evt", local_id=1, camera_id="17",
+        frame_idx=1, frame_ts=time.time(), bucket_idx=0,
+        body_tracks=({"track_key": "t1", "bbox": [0.2, 0.2, 0.5, 0.9]},))
+    w.broker = _Broker(cand2)
+    w.process_once()
+    sin = [c for c in sink.calls if c.get("sin_rostro")]
+    assert len(sin) == 1
+
+
 def test_descarte_publica_sin_rostro_y_no_repite_por_pista(tmp_path):
     class Face:
         embedding = [1.0, 0.0, 0.0]
