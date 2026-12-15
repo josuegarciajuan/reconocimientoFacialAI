@@ -27,7 +27,7 @@ RestartSec=15
 User=root
 Nice=10
 # Cores 8-9: la captura de oficina queda en 2-7 (rf-stream.service).
-CPUAffinity=8-9
+CPUAffinity=7-9
 
 [Install]
 WantedBy=multi-user.target

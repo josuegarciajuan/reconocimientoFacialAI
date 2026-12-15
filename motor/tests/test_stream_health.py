@@ -220,3 +220,19 @@ def test_estado_sano_no_recomienda_reiniciar():
     out = evaluate(_status())
     assert out["state"] == "ok"
     assert out["restart_recommended"] is False
+
+
+def test_inferencia_lenta_degrada_aunque_la_cola_este_acotada():
+    inf = {"workers": {"threads": 3, "alive": 3, "heartbeat_age_s": 0.3},
+           "latency_s": {"p95": 40.0}, "end_to_end_s": {"p95": 60.0}}
+    out = evaluate(_status(inference=inf, broker={"saturated": False,
+                                                  "oldest_frame_age_s": 2.0}))
+    assert out["state"] == "degraded"
+    assert out["restart_required"] is False
+    assert any("inferencia lenta" in r for r in out["reasons"])
+
+
+def test_latencia_no_penaliza_durante_calentamiento():
+    inf = {"workers": {"threads": 3, "alive": 3, "heartbeat_age_s": 0.3},
+           "latency_s": {"p95": 40.0}, "end_to_end_s": {"p95": 60.0}}
+    assert evaluate(_status(inference=inf, elapsed_s=5))["state"] == "ok"

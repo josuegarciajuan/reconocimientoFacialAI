@@ -103,8 +103,8 @@ foreach ($rows as $r) {
     $url = preg_replace('/([?&]subtype=)\d+/i', '${1}' . $subtype, $url);
     $label = trim((string) $r['label']);
     $out[] = sprintf(
-        "INSERT INTO camaras (local_id, descripcion, url_conexion, url_desdeserver, sistema, encendida, orden)\n"
-        . "SELECT l.id, %s, %s, %s, 0, 1, (SELECT COALESCE(MAX(c2.orden),0)+1 FROM camaras c2 WHERE c2.local_id=l.id)\n"
+        "INSERT INTO camaras (local_id, descripcion, url_conexion, url_desdeserver, sistema, encendida, orden, segundos_analizar, porcentaje_mov, dontCare)\n"
+        . "SELECT l.id, %s, %s, %s, 0, 1, (SELECT COALESCE(MAX(c2.orden),0)+1 FROM camaras c2 WHERE c2.local_id=l.id), 2, 35, 120\n"
         . "FROM locales l WHERE l.nombre='viavalentia'\n"
         . "  AND NOT EXISTS (SELECT 1 FROM camaras c WHERE c.local_id=l.id AND c.descripcion=%s);",
         sql_quote($label), sql_quote($url), sql_quote($url), sql_quote($label)

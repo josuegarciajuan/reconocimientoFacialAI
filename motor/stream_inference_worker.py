@@ -771,6 +771,7 @@ class InferenceWorker:
         # Fotos HQ del stream: frames de busto (crop + bbox local) acumulados
         # por pista para la restauración multi-frame del worker único.
         self._hq_frames: dict[str, list[tuple[float, object, list[float]]]] = {}
+        self._hq_pending: dict[str, dict] = {}
         self.hq_queued = 0
         self.cascade = None
         if bool(getattr(cfg, "stream_cascade", True)):
@@ -854,6 +855,8 @@ class InferenceWorker:
             self.objects_suppressed = 0
         if not hasattr(self, "_hq_frames"):
             self._hq_frames = {}
+        if not hasattr(self, "_hq_pending"):
+            self._hq_pending = {}
         if not hasattr(self, "hq_queued"):
             self.hq_queued = 0
 
@@ -933,6 +936,7 @@ class InferenceWorker:
             latency = max(0.0, float(self.clock()) - started)
             self._record(queue_wait_s, frame_age, latency, frame_age + latency,
                          started)
+            self._flush_stream_hq()
         return len(faces)
 
     # -- métricas de latencia -------------------------------------------
@@ -1569,26 +1573,48 @@ class InferenceWorker:
             pass
 
     def _queue_stream_hq(self, ctx: dict, person: str, foto_id: str) -> None:
-        """Encola la foto HQ del stream en `motor/photo_queue` (contrato rf-photo)."""
+        """Programa la foto HQ diferida (se encola cuando la pista sume frames).
+
+        Antes se encolaba en la primera publicación (1 frame) y se descartaba
+        la caché de la pista. Ahora se guarda la publicación pendiente y
+        `_flush_stream_hq` la vuelca cuando hay >=2 frames o vence el plazo;
+        así MF-SR recibe varios fotogramas cuando la pista los tiene.
+        """
         try:
             if not getattr(self.cfg, "stream_hq_enabled", True):
                 return
             if not person or not foto_id:
                 return
             key = str(ctx.get("session_key") or "")
-            frames = self._hq_frames.pop(key, None) if key else None
-            if not frames:
+            if not key:
                 return
+            self._hq_pending[str(foto_id)] = {
+                "local_id": ctx.get("local_id") or 1,
+                "camera_id": str(ctx.get("camera_id") or ""),
+                "ts": ctx.get("ts"),
+                "session_key": key,
+                "person": str(person),
+                "foto_id": str(foto_id),
+                "created": time.time(),
+            }
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _write_stream_hq_job(self, rec: dict, frames: list) -> bool:
+        """Escribe un job PNG+JSON para `photo_worker` (contrato rf-photo)."""
+        try:
+            if not frames or not rec.get("camera_id") or not rec.get("person"):
+                return False
             import cv2
-            local = str(ctx.get("local_id") or 1)
-            cam = str(ctx.get("camera_id") or "")
-            if not cam:
-                return
+            local = str(rec.get("local_id") or 1)
+            cam = str(rec.get("camera_id") or "")
+            person = str(rec.get("person") or "")
+            foto_id = str(rec.get("foto_id") or "")
             root = self.review_root or PROYECTO
             out_dir = os.path.join(root, "motor", "caras", local, cam, person)
             out_path = os.path.join(
-                out_dir, album_filename(cam, float(ctx.get("ts") or time.time()),
-                                        foto_id))
+                out_dir, album_filename(
+                    cam, float(rec.get("ts") or time.time()), foto_id))
             qdir = os.path.join(root, "motor", "photo_queue", local, cam)
             os.makedirs(qdir, exist_ok=True)
             items = []
@@ -1596,16 +1622,44 @@ class InferenceWorker:
                 src_path = os.path.join(qdir, f"{foto_id}_f{i}.png")
                 if not cv2.imwrite(src_path, z, [cv2.IMWRITE_PNG_COMPRESSION, 3]):
                     continue
-                items.append({"src": src_path, "bbox": [int(round(v)) for v in fb]})
+                items.append({"src": src_path,
+                              "bbox": [int(round(v)) for v in fb]})
             if not items:
-                return
+                return False
             job = {"frames": items, "out": out_path, "ts": time.time()}
             tmp = os.path.join(qdir, "." + foto_id + ".json.tmp")
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(job, fh)
             os.replace(tmp, os.path.join(qdir, foto_id + ".json"))
             self.hq_queued += 1
+            return True
         except Exception:  # noqa: BLE001 — HQ es diferible; nunca rompe el stream
+            return False
+
+    def _flush_stream_hq(self, force: bool = False) -> None:
+        """Vuelca las publicaciones HQ cuando hay frames suficientes o vencen."""
+        try:
+            if not self._hq_pending:
+                return
+            now = time.time()
+            flush_s = float(getattr(self.cfg, "stream_hq_flush_s", 2.0) or 2.0)
+            for fid, rec in list(self._hq_pending.items()):
+                frames = self._hq_frames.get(rec.get("session_key") or "") or []
+                age = now - float(rec.get("created") or now)
+                if not frames:
+                    if age >= flush_s or force:
+                        self._hq_pending.pop(fid, None)
+                    continue
+                if not force and len(frames) < 2 and age < flush_s:
+                    continue
+                self._write_stream_hq_job(rec, list(frames))
+                self._hq_pending.pop(fid, None)
+            # Liberar cachés de pistas que ya no tienen publicaciones pendientes.
+            for key in list(self._hq_frames):
+                if not any(r.get("session_key") == key
+                           for r in self._hq_pending.values()):
+                    self._hq_frames.pop(key, None)
+        except Exception:  # noqa: BLE001
             pass
 
     def _display_crop(self, img, face, bbox):
