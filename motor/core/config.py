@@ -838,6 +838,11 @@ class Config:
     # torso/atributos/VLM en vez de perderse, y solo el último escalón (OpenAI)
     # se reserva para decisiones irreversibles.
     stream_publish_sin_rostro: bool = True    # RF_STREAM_PUBLISH_SIN_ROSTRO
+    # Presencia sin NINGUNA cara detectada (body-track o ROI con movimiento):
+    # registra la evidencia del pase sin crear persona. Conservador por diseño.
+    stream_publish_presencia_sin_cara: bool = True  # RF_STREAM_PUBLISH_PRESENCIA_SIN_CARA
+    stream_presencia_min_motion: float = 0.04       # RF_STREAM_PRESENCIA_MIN_MOTION
+    stream_presencia_min_roi: float = 0.02          # RF_STREAM_PRESENCIA_MIN_ROI
     stream_cascade: bool = True               # RF_STREAM_CASCADE
     # Escalera ANTES de crear una persona (spec 34): con los 3 mejores
     # candidatos consulta torso/silueta/atributos y solo asigna con >= 2
@@ -1408,6 +1413,14 @@ class Config:
         # Cascada en el stream (2026-12-04).
         cfg.stream_publish_sin_rostro = get_bool(
             ruta, "RF_STREAM_PUBLISH_SIN_ROSTRO", cfg.stream_publish_sin_rostro)
+        cfg.stream_publish_presencia_sin_cara = get_bool(
+            ruta, "RF_STREAM_PUBLISH_PRESENCIA_SIN_CARA",
+            cfg.stream_publish_presencia_sin_cara)
+        cfg.stream_presencia_min_motion = get_float(
+            ruta, "RF_STREAM_PRESENCIA_MIN_MOTION",
+            cfg.stream_presencia_min_motion)
+        cfg.stream_presencia_min_roi = get_float(
+            ruta, "RF_STREAM_PRESENCIA_MIN_ROI", cfg.stream_presencia_min_roi)
         cfg.stream_cascade = get_bool(
             ruta, "RF_STREAM_CASCADE", cfg.stream_cascade)
         _cb = str(get(ruta, "RF_STREAM_CASCADE_BIRTH", cfg.stream_cascade_birth)
