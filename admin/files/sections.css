@@ -2152,3 +2152,18 @@ img.rf-local-logo {
   .rf-im-preview { flex-direction: column; }
   .rf-im-swap { align-self: center; transform: rotate(90deg); }
 }
+
+/* Filtro destacado de presencias sin rostro (listado de Presencias) */
+.filter-bar .rf-sin-rostro-filter {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--mordor-oro, #c9a227);
+  border-radius: 0.5rem;
+  background: var(--mordor-oro-suave, rgba(201, 162, 39, 0.12));
+}
+.filter-bar .rf-sin-rostro-filter label {
+  cursor: pointer;
+  color: #7a5c00;
+}
+.dark .filter-bar .rf-sin-rostro-filter label {
+  color: #f0d27a;
+}
