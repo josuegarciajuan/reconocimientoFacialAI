@@ -11,6 +11,7 @@ require_once __DIR__ . "/../../../libs/etiquetas.php";
 $local_id = (int)$_SESSION["local_id"];
 $camara_filtro = (isset($_GET["camara"]) && $_GET["camara"] !== "" && $_GET["camara"] !== "-") ? (int)$_GET["camara"] : 0;
 $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $_GET["persona_id"] !== "-") ? (int)$_GET["persona_id"] : 0;
+$sin_rostro_filtro = (isset($_GET["sin_rostro"]) && (string)$_GET["sin_rostro"] === "1");
 
 // Rango por defecto: últimas 24h (desde hace 24h hasta ahora) para que el listado nunca arranque vacío.
 $ahora = time();
@@ -34,6 +35,10 @@ $videos_por_cam = [];
 <div class="intro-y flex flex-col sm:flex-row items-center mt-8">
     <h2 class="text-lg font-medium mr-auto"><?= rf_term_html("movimientos"); ?></h2>
     <div class="filter-bar mt-4 sm:mt-0">
+        <div class="filter-item rf-sin-rostro-filter" title="Muestra las presencias captadas sin rostro identificable (evidencia para revisión/reproceso)">
+            <label for="sin_rostro" class="font-semibold">Incluir presencias sin rostro</label>
+            <input type="checkbox" name="sin_rostro" id="sin_rostro" value="1" <?php if ($sin_rostro_filtro) { echo "checked='checked'"; } ?>>
+        </div>
         <div class="filter-item">
             <label for="camara">Cámara</label>
             <select class="input border" id="camara">

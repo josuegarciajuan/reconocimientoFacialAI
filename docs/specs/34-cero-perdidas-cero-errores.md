@@ -355,7 +355,8 @@ descartadas y 5.506 candidatos reemplazados desde el 12-12):
   La clave del sink es `sin_rostro:<session_key>` (una publicación por pista).
   Desactivable con `RF_STREAM_PUBLISH_SIN_ROSTRO=0`.
 
-- **Filtro de presencias sin rostro en Presencias** (panel): checkbox
+- **Filtro de presencias sin rostro en Presencias** (`accesos`; también en
+  Personas/`visitantes`): checkbox
   “Incluir presencias sin rostro” (desmarcado por defecto) que añade los
   avistamientos `estado=sin_rostro` al listado con su evidencia, cámara, hora
   y motivo; respeta los filtros de fecha/cámara y no crea personas.
