@@ -11,7 +11,9 @@ require_once __DIR__ . "/../../../libs/etiquetas.php";
 $local_id = (int)$_SESSION["local_id"];
 $camara_filtro = (isset($_GET["camara"]) && $_GET["camara"] !== "" && $_GET["camara"] !== "-") ? (int)$_GET["camara"] : 0;
 $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $_GET["persona_id"] !== "-") ? (int)$_GET["persona_id"] : 0;
-$sin_rostro_filtro = (isset($_GET["sin_rostro"]) && (string)$_GET["sin_rostro"] === "1");
+// Filtro de presencias: "" = solo identificadas (defecto), "todos", "1" = solo sin identificar.
+$sin_rostro_filtro = (string)($_GET["sin_rostro"] ?? "");
+if (!in_array($sin_rostro_filtro, ["1", "todos"], true)) { $sin_rostro_filtro = ""; }
 
 // Rango por defecto: últimas 24h (desde hace 24h hasta ahora) para que el listado nunca arranque vacío.
 $ahora = time();
@@ -35,9 +37,13 @@ $videos_por_cam = [];
 <div class="intro-y flex flex-col sm:flex-row items-center mt-8">
     <h2 class="text-lg font-medium mr-auto"><?= rf_term_html("movimientos"); ?></h2>
     <div class="filter-bar mt-4 sm:mt-0">
-        <div class="filter-item rf-sin-rostro-filter" title="Muestra las presencias captadas sin rostro identificable (evidencia para revisión/reproceso)">
-            <label for="sin_rostro" class="font-semibold">Incluir presencias sin rostro</label>
-            <input type="checkbox" name="sin_rostro" id="sin_rostro" value="1" <?php if ($sin_rostro_filtro) { echo "checked='checked'"; } ?>>
+        <div class="filter-item rf-sin-rostro-filter" title="Elige si el listado muestra solo presencias identificadas, todas o solo las que no se pudieron identificar">
+            <label for="sin_rostro" class="font-semibold">Presencias</label>
+            <select class="input border" id="sin_rostro" data-advance="1">
+                <option value="" <?php if ($sin_rostro_filtro === "") { echo "selected='selected'"; } ?>>Identificadas</option>
+                <option value="todos" <?php if ($sin_rostro_filtro === "todos") { echo "selected='selected'"; } ?>>Todas</option>
+                <option value="1" <?php if ($sin_rostro_filtro === "1") { echo "selected='selected'"; } ?>>Solo sin identificar</option>
+            </select>
         </div>
         <div class="filter-item">
             <label for="camara">Cámara</label>
@@ -71,7 +77,7 @@ $videos_por_cam = [];
 </div>
 
 <div class="intro-y datatable-wrapper box p-5 mt-5 table-wrap">
-        <table class="table table-report table-report--bordered display datatable w-full rf-cards-mobile" data-datatable-source="accesos" data-filters="camara,persona_id,desde,hasta">
+        <table class="table table-report table-report--bordered display datatable w-full rf-cards-mobile" data-datatable-source="accesos" data-filters="camara,persona_id,desde,hasta,sin_rostro">
         <thead>
             <tr>
                 <th class="border-b-2 text-center">HORA</th>

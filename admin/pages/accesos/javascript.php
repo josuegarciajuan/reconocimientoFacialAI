@@ -11,7 +11,7 @@
 ?>
 
 <script>
-   // El filtro de presencias sin rostro recarga el listado al marcarlo/desmarcarlo.
+   // El filtro de presencias recarga el listado al cambiar la opción.
    if (!window.rfSinRostroAccesosBound) {
        window.rfSinRostroAccesosBound = true;
        document.addEventListener("change", function (e) {
@@ -28,9 +28,9 @@
        hasta=document.getElementById("hasta").value;
        persona_id=document.getElementById("persona_id").value;
        var srEl=document.getElementById("sin_rostro");
-       var sinRostro=(srEl && srEl.checked)?1:0;
+       var sinRostro=srEl ? srEl.value : "";
 
-       url='?page=accesos&buscar=1&camara='+encodeURIComponent(camara)+'&desde='+encodeURIComponent(desde)+'&hasta='+encodeURIComponent(hasta)+'&persona_id='+encodeURIComponent(persona_id)+'&sin_rostro='+sinRostro;
+       url='?page=accesos&buscar=1&camara='+encodeURIComponent(camara)+'&desde='+encodeURIComponent(desde)+'&hasta='+encodeURIComponent(hasta)+'&persona_id='+encodeURIComponent(persona_id)+'&sin_rostro='+encodeURIComponent(sinRostro);
        if(descargar>0){
            url+="&descargar="+descargar;
        }
