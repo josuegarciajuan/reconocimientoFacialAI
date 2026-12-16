@@ -146,16 +146,25 @@ def build_cases() -> list[Case]:
         ),
         Case(
             "pegados_hombro_hombro",
-            [person_crossing_line(LINE, lane_px=-10.0, cross_t=CROSS_T, speed=SPEED),
-             person_crossing_line(LINE, lane_px=+10.0, cross_t=CROSS_T, speed=SPEED)],
+            [person_crossing_line(LINE, lane_px=-30.0, cross_t=CROSS_T, speed=SPEED,
+                                  shape="ellipse"),
+             person_crossing_line(LINE, lane_px=+30.0, cross_t=CROSS_T, speed=SPEED,
+                                  shape="ellipse", value=200)],
             expected=None,
-            description="caso pegado (se fusionan en un blob) -> informativo",
+            description="caso pegado (se fusionan en un blob) -> informativo / split 2",
+        ),
+        Case(
+            "persona_ancha_sola",
+            [person_crossing_line(LINE, lane_px=0.0, cross_t=CROSS_T, speed=SPEED,
+                                  width=50.0, height=140.0, shape="ellipse")],
+            expected=None,
+            description="persona ancha sola -> informativo (1 con split; n con group)",
         ),
     ]
 
 
-def run_case(case: Case, fps: float, dedup_mode: str) -> dict:
-    cfg = CrossingConfig(dedup_mode=dedup_mode)
+def run_case(case: Case, fps: float, dedup_mode: str, **cfg_overrides) -> dict:
+    cfg = CrossingConfig(dedup_mode=dedup_mode, **cfg_overrides)
     engine = CrossingEngine([LINE], cfg)
     events = []
     for frame, ts in iter_sequence(
@@ -205,7 +214,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("time", "spatial", "both"), default="spatial")
     ap.add_argument("--baseline", action="store_true",
                     help="solo informa; exit code 0 aunque haya fallos")
+    ap.add_argument("--dilate", type=int, default=None,
+                    help="CrossingConfig.dilate_iterations (Fase 2.1)")
+    ap.add_argument("--close-vertical", action="store_true",
+                    help="cierre morfológico vertical (Fase 2.1)")
+    ap.add_argument("--split", action="store_true",
+                    help="partir blobs anchos (Fase 2.3)")
+    ap.add_argument("--split-max", type=int, default=None,
+                    help="máximo de partes por blob partido")
+    ap.add_argument("--group-count", action="store_true",
+                    help="estimar n cruces en blob ancho (Fase 2.4)")
+    ap.add_argument("--group-max", type=int, default=None,
+                    help="tope de n estimado")
     args = ap.parse_args(argv)
+
+    overrides: dict = {}
+    if args.dilate is not None:
+        overrides["dilate_iterations"] = args.dilate
+    if args.close_vertical:
+        overrides["vertical_close"] = True
+    if args.split:
+        overrides["split_blobs"] = True
+    if args.split_max is not None:
+        overrides["split_max_parts"] = args.split_max
+    if args.group_count:
+        overrides["group_count"] = True
+    if args.group_max is not None:
+        overrides["group_max"] = args.group_max
 
     modes = ["time", "spatial"] if args.mode == "both" else [args.mode]
     cases = build_cases()
@@ -217,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{'falt':>5} {'sobr':>5} {'neto':>5}  estado  detalle")
         for case in cases:
             for fps in FPS_LIST:
-                res = run_case(case, fps, mode)
+                res = run_case(case, fps, mode, **overrides)
                 ok, det, faltan, sobran, neto = _evaluate(case, res)
                 if case.expected is None:
                     estado = "INFO"
