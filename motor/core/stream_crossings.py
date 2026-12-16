@@ -111,6 +111,9 @@ class StreamCrossing:
     # Fotograma elegido como evidencia (el más cercano a la línea). Puede ser el
     # anterior a la lectura que confirmó el cruce (`frame_is_prev`).
     frame: object | None = None
+    # Evento estimado por conteo de grupo (varias personas fundidas).
+    group_member: bool = False
+    estimated: bool = False
 
 
 def _line_signature(lineas: Sequence[Line]) -> tuple:
@@ -281,6 +284,8 @@ class CameraCrossingTracker:
                 body_bbox_norm=bbox_norm,
                 frame_idx=self._frame_idx,
                 frame=evidencia,
+                group_member=bool(getattr(ev, "group_member", False)),
+                estimated=bool(getattr(ev, "estimated", False)),
             ))
         self._frame_idx += 1
         self.total += len(eventos)

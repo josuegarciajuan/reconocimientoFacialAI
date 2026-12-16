@@ -26,7 +26,11 @@ hace el orquestador (`procesa_video.py` o `core/stream_crossings.py`).
 """
 from __future__ import annotations
 
+import collections
+import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 
 import cv2
@@ -35,6 +39,10 @@ import numpy as np
 # Sistema de coordenadas canónico del panel (lienzo del trazador).
 CANVAS_WIDTH = 750
 CANVAS_HEIGHT = 562
+
+# Ventana temporal máxima del dedup en modo spatial: los fragmentos del mismo
+# cuerpo cruzan prácticamente a la vez; dos personas separadas ~0,5 s no.
+SPATIAL_DEDUP_WINDOW_S = 0.3
 
 
 @dataclass
@@ -63,6 +71,10 @@ class CrossingEvent:
     track_id: int = 0
     bbox: tuple[float, float, float, float] | None = None
     frames: int = 0
+    # Evento estimado por conteo de grupo (varias personas fundidas en un
+    # blob que no se pudo partir): no es un cuerpo distinto trazado 1-a-1.
+    group_member: bool = False
+    estimated: bool = False
 
 
 @dataclass
@@ -88,6 +100,17 @@ class CrossingConfig:
     # son indistinguibles a esos fps y antes se contaban dos veces.
     dedup_seconds: float = 2.0            # ventana temporal del dedup (0 = desactivado)
     dedup_radius_px: float = 0.0          # 0 = sin límite de distancia
+    # Modo de dedup de EVENTOS:
+    #   "time"    = comportamiento histórico: un evento por línea y ventana
+    #               temporal (dedup_seconds), sin mirar la posición.
+    #   "spatial" = además exige que el evento anterior sea compatible
+    #               espacialmente (bbox solapada/cercana o punto de cruce a
+    #               menos de `dedup_width_factor * person_width_px` a lo largo
+    #               de la línea, en px del lienzo). Separación temporal efectiva
+    #               acotada al tiempo que tarda un cuerpo en cubrir su ancho.
+    dedup_mode: str = "time"
+    person_width_px: float = 60.0         # ancho de referencia de una persona (px lienzo)
+    dedup_width_factor: float = 0.6       # fracción del ancho = mismo cuerpo
     # Un cambio de lado solo cuenta si se observa en N lecturas seguidas: corta
     # los picos de una sola lectura (ruido del bbox).
     stable_confirm: int = 2
@@ -105,11 +128,22 @@ class CrossingConfig:
     gate_dist_factor: float = 1.5         # × tamaño de la caja del track
     gate_size_ratio: float = 0.3          # similitud de área mínima entre cajas
     ref_dt: float = 0.125                 # dt de referencia (8 fps)
+    # Fase 2: máscara menos fusionante y separación de cuerpos fundidos.
+    dilate_iterations: int = 2            # dilatación de la máscara de movimiento
+    vertical_close: bool = False          # cierre vertical (1×3) en vez de 3×3
+    split_blobs: bool = False             # partir blobs anchos junto a una línea
+    split_max_parts: int = 3              # máx. partes por blob partido
+    group_count: bool = False             # estimar n cruces en blob ancho
+    group_max: int = 4                    # tope de n estimado
+    # Aprendizaje de la anchura de persona por línea (mediana móvil).
+    width_state_path: str = ""            # vacío = solo memoria
+    width_window: int = 200
+    width_min_samples: int = 20
 
     @classmethod
     def from_env(cls, ruta: str | None = None) -> "CrossingConfig":
         """Config con los overrides del `.env` (RF_CRUCE_*)."""
-        from .core.env import get_float, get_int  # import tardío: mantiene el módulo puro
+        from .core.env import get, get_bool, get_float, get_int  # import tardío: mantiene el módulo puro
 
         cfg = cls()
         cfg.area_min = get_float(ruta, "RF_CRUCE_AREA_MIN", cfg.area_min)
@@ -118,9 +152,27 @@ class CrossingConfig:
         cfg.segment_margin_px = get_float(ruta, "RF_CRUCE_SEGMENT_MARGIN", cfg.segment_margin_px)
         cfg.dedup_seconds = get_float(ruta, "RF_CRUCE_DEDUP_SECONDS", cfg.dedup_seconds)
         cfg.dedup_radius_px = get_float(ruta, "RF_CRUCE_DEDUP_RADIUS", cfg.dedup_radius_px)
+        modo = (get(ruta, "RF_CRUCE_DEDUP_MODE", cfg.dedup_mode) or "").strip().lower()
+        if modo in ("time", "spatial"):
+            cfg.dedup_mode = modo
+        cfg.person_width_px = get_float(ruta, "RF_CRUCE_PERSON_WIDTH_PX",
+                                        cfg.person_width_px)
+        cfg.dedup_width_factor = get_float(ruta, "RF_CRUCE_DEDUP_WIDTH_FACTOR",
+                                           cfg.dedup_width_factor)
         cfg.stable_confirm = get_int(ruta, "RF_CRUCE_STABLE_CONFIRM", cfg.stable_confirm)
         cfg.track_cooldown_s = get_float(ruta, "RF_CRUCE_TRACK_COOLDOWN",
                                          cfg.track_cooldown_s)
+        cfg.dilate_iterations = max(0, get_int(
+            ruta, "RF_CRUCE_DILATE_ITER", cfg.dilate_iterations))
+        cfg.vertical_close = get_bool(
+            ruta, "RF_CRUCE_CLOSE_VERTICAL", cfg.vertical_close)
+        cfg.split_blobs = get_bool(ruta, "RF_CRUCE_SPLIT", cfg.split_blobs)
+        cfg.split_max_parts = max(1, get_int(
+            ruta, "RF_CRUCE_SPLIT_MAX", cfg.split_max_parts))
+        cfg.group_count = get_bool(ruta, "RF_CRUCE_GROUP_COUNT", cfg.group_count)
+        cfg.group_max = max(1, get_int(ruta, "RF_CRUCE_GROUP_MAX", cfg.group_max))
+        cfg.width_state_path = (get(ruta, "RF_CRUCE_WIDTH_STATE",
+                                    cfg.width_state_path) or "").strip()
         return cfg
 
 
@@ -198,6 +250,62 @@ def iou(b1, b2) -> float:
     inter = iw * ih
     union = (w1 * h1) + (w2 * h2) - inter
     return inter / union if union > 0 else 0.0
+
+
+def bbox_overlap_ratio(a, b) -> float:
+    """Intersección / área del bbox menor (1.0 si uno contiene al otro)."""
+    x1, y1, w1, h1 = a
+    x2, y2, w2, h2 = b
+    a1, a2 = w1 * h1, w2 * h2
+    if a1 <= 0 or a2 <= 0:
+        return 0.0
+    ix1, iy1 = max(x1, x2), max(y1, y2)
+    ix2, iy2 = min(x1 + w1, x2 + w2), min(y1 + h1, y2 + h2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    return inter / min(a1, a2)
+
+
+def bbox_gap(a, b) -> float:
+    """Separación euclídea entre dos bboxes (0 si se solapan o tocan)."""
+    x1, y1, w1, h1 = a
+    x2, y2, w2, h2 = b
+    gx = max(0.0, max(x1 - (x2 + w2), x2 - (x1 + w1)))
+    gy = max(0.0, max(y1 - (y2 + h2), y2 - (y1 + h1)))
+    return math.hypot(gx, gy)
+
+
+def _line_unit(line: Line) -> tuple[float, float, float]:
+    dx = line.x2 - line.x1
+    dy = line.y2 - line.y1
+    ln = math.hypot(dx, dy) or 1.0
+    return dx / ln, dy / ln, ln
+
+
+def bbox_proj_width(bbox: tuple[float, float, float, float], line: Line) -> float:
+    """Extensión del bbox proyectada sobre la dirección de la línea (px)."""
+    ux, uy, _ = _line_unit(line)
+    return bbox[2] * abs(ux) + bbox[3] * abs(uy)
+
+
+def bbox_near_line(bbox: tuple[float, float, float, float], line: Line,
+                   margin: float) -> bool:
+    """¿El bbox (lienzo) está a <= margin px del segmento de la línea?"""
+    x, y, w, h = bbox
+    ux, uy, ln = _line_unit(line)
+    mx, my = x + w / 2.0, y + h / 2.0
+    # Distancia perpendicular entre el centro del bbox y la recta. La
+    # extensión perpendicular del bbox usa la normal (-uy, ux).
+    d_center = signed_distance(line, (mx, my))
+    d_extent = (w / 2.0) * abs(uy) + (h / 2.0) * abs(ux)
+    if abs(d_center) > d_extent + margin:
+        return False
+    # Rango de proyección sobre el segmento.
+    corners = ((x, y), (x + w, y), (x, y + h), (x + w, y + h))
+    ts = [project_param(line, p) for p in corners]
+    margen = margin / ln
+    if max(ts) < -margen or min(ts) > 1.0 + margen:
+        return False
+    return True
 
 
 class _Track:
@@ -284,7 +392,8 @@ class CrossingEngine:
     """
 
     def __init__(self, lines: list[Line], cfg: CrossingConfig | None = None,
-                 coord_scale: tuple[float, float] = (1.0, 1.0)):
+                 coord_scale: tuple[float, float] = (1.0, 1.0),
+                 width_state_path: str | None = None):
         # `coord_scale` = (sx, sy) del fotograma al lienzo del panel. Las LÍNEAS
         # se reciben ya en coordenadas del lienzo y la geometría (distancias,
         # proyección, histéresis) se evalúa SIEMPRE en ese espacio. El panel
@@ -300,6 +409,10 @@ class CrossingEngine:
             detectShadows=self.cfg.detect_shadows,
         )
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self.close_kernel = (
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3))
+            if self.cfg.vertical_close else self.kernel
+        )
         self.tracks: list[_Track] = []
         self._next_id = 0
         self.frames = 0
@@ -307,22 +420,114 @@ class CrossingEngine:
         self.rejected_outside_segment = 0
         self.rejected_short_track = 0
         self.rejected_dedup = 0
+        self.rejected_dedup_time = 0
+        self.rejected_dedup_space = 0
+        self.split_blobs = 0
+        self.group_crossings = 0
         self.by_line: dict[str, int] = {}
         self._last_cross: dict[str, float] = {}
-        # Cruces recientes por línea para el dedup espacial+temporal.
-        self._recent: dict[str, list[tuple[float, float, float]]] = {}
+        # Cruces recientes por línea para el dedup espacial+temporal:
+        # (ts, x_canvas, y_canvas, t_linea, bbox_canvas, ventana_s).
+        self._recent: dict[str, list[tuple]] = {}
         self.rejected_static = 0
         # Fotograma anterior (referencia, sin copia): permite elegir la imagen
         # más cercana a la línea cuando el cambio de lado se confirma después.
         self._prev_frame = None
+        # Anchura de persona aprendida por línea (mediana móvil de anchuras
+        # de bbox proyectadas sobre la línea, en px del lienzo).
+        self._width_samples: dict[str, collections.deque] = {}
+        self._width_state_path = (width_state_path
+                                  if width_state_path is not None
+                                  else self.cfg.width_state_path)
+        self._load_width_state()
+
+    # -- anchura de persona aprendida ----------------------------------
+
+    def _load_width_state(self) -> None:
+        path = self._width_state_path
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            lines = data.get("lines") if isinstance(data, dict) else None
+            if not isinstance(lines, dict):
+                return
+            maxlen = max(1, int(self.cfg.width_window))
+            for lid, values in lines.items():
+                if not isinstance(values, list):
+                    continue
+                dq = collections.deque(maxlen=maxlen)
+                for v in values:
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if fv > 0:
+                        dq.append(fv)
+                if dq:
+                    self._width_samples[str(lid)] = dq
+        except Exception:  # noqa: BLE001 — estado opcional, nunca rompe el motor
+            return
+
+    def _save_width_state(self) -> None:
+        path = self._width_state_path
+        if not path:
+            return
+        try:
+            data = {
+                "version": 1,
+                "lines": {lid: list(dq)
+                          for lid, dq in self._width_samples.items() if dq},
+            }
+            folder = os.path.dirname(os.path.abspath(path))
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".width_state_", suffix=".tmp",
+                                       dir=folder or None)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, ensure_ascii=False)
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+        except Exception:  # noqa: BLE001 — permisos/fs: se ignora el guardado
+            return
+
+    def _effective_person_width(self, lid: str) -> float:
+        dq = self._width_samples.get(str(lid))
+        if dq and len(dq) >= max(1, int(self.cfg.width_min_samples)):
+            return float(np.median(np.asarray(dq, dtype=np.float64)))
+        return float(self.cfg.person_width_px)
+
+    def _record_width_sample(self, lid: str, width_px: float) -> None:
+        if width_px <= 0:
+            return
+        lid = str(lid)
+        dq = self._width_samples.get(lid)
+        if dq is None:
+            dq = collections.deque(maxlen=max(1, int(self.cfg.width_window)))
+            self._width_samples[lid] = dq
+        dq.append(float(width_px))
+        self._save_width_state()
 
     # -- detección de objetos ------------------------------------------
 
-    def _candidates(self, frame: np.ndarray) -> list[tuple[tuple, tuple]]:
+    def _foreground(self, frame: np.ndarray) -> np.ndarray:
         fg = self.fgbg.apply(frame)
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.kernel)
-        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self.kernel)
-        fg = cv2.dilate(fg, None, iterations=2)
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self.close_kernel)
+        iters = max(0, int(self.cfg.dilate_iterations))
+        if iters > 0:
+            fg = cv2.dilate(fg, None, iterations=iters)
+        return fg
+
+    def _candidates(self, frame: np.ndarray) -> list[tuple[tuple, tuple]]:
+        fg = self._foreground(frame)
 
         contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cands = []
@@ -334,8 +539,204 @@ class CrossingEngine:
             ar = h / max(1, w)
             if not (self.cfg.aspect_min <= ar <= self.cfg.aspect_max):
                 continue
-            cands.append(((x, y, w, h), (x + w / 2.0, y + h / 2.0)))
+            bbox = (x, y, w, h)
+            if self.cfg.split_blobs:
+                parts = self._maybe_split_contour(fg, c, bbox)
+                if parts:
+                    self.split_blobs += 1
+                    cands.extend(parts)
+                    continue
+            cands.append((bbox, (x + w / 2.0, y + h / 2.0)))
         return cands
+
+    def _maybe_split_contour(
+        self, fg: np.ndarray, contour, bbox: tuple[int, int, int, int],
+    ) -> list[tuple[tuple, tuple]] | None:
+        """Parte un blob ancho que toca una línea (Fase 2.3)."""
+        x, y, w, h = bbox
+        sx, sy = self.coord_scale
+        bbox_canvas = (x / sx, y / sy, w / sx, h / sy)
+        trigger: tuple[Line, float, float] | None = None
+        for line in self.lines:
+            width_lid = self._effective_person_width(line.line_id)
+            # Zona de aproximación: unos cuantos anchos de persona alrededor
+            # del segmento para que las partes tengan historial antes del
+            # cruce aun con pocos fps. Fuera de esta zona no se parte.
+            margin = max(self.cfg.segment_margin_px, 5.0 * width_lid)
+            if not bbox_near_line(bbox_canvas, line, margin):
+                continue
+            w_proj = bbox_proj_width(bbox_canvas, line)
+            if w_proj > 1.5 * width_lid:
+                if trigger is None or w_proj / max(width_lid, 1e-6) > trigger[2]:
+                    trigger = (line, width_lid, w_proj / max(width_lid, 1e-6))
+        if trigger is None:
+            return None
+        line, width_lid, _ratio = trigger
+        ux, uy, _ln = _line_unit(line)
+        along_rows = abs(uy) >= abs(ux)
+        scale_axis = sy if along_rows else sx
+        min_part = max(1.0, 0.5 * width_lid * scale_axis)
+
+        local = np.zeros((h, w), dtype=np.uint8)
+        shifted = contour - np.array([[[x, y]]], dtype=contour.dtype)
+        cv2.drawContours(local, [shifted], -1, 255, -1)
+        if along_rows:
+            prof = local.sum(axis=1).astype(np.float32) / 255.0
+        else:
+            prof = local.sum(axis=0).astype(np.float32) / 255.0
+        length = len(prof)
+        if length < 2 * min_part:
+            return None
+        smooth = np.convolve(prof, np.ones(3, dtype=np.float32) / 3.0,
+                             mode="same")
+
+        bounds = self._find_split_bounds(
+            smooth, along_rows, min_part, max(2, int(self.cfg.split_max_parts)),
+            local, bbox, line, width_lid)
+        if bounds is None:
+            return None
+        parts = self._extract_parts(local, x, y, bbox, bounds, along_rows,
+                                    line, width_lid, sx, sy)
+        if parts is None or len(parts) < 2:
+            return None
+        return parts
+
+    def _find_split_bounds(
+        self, prof: np.ndarray, along_rows: bool, min_part: float,
+        max_parts: int, local: np.ndarray,
+        bbox: tuple[int, int, int, int], line: Line, width_lid: float,
+    ) -> list[int] | None:
+        """Busca cortes por valles de perfil y, si no, por distanceTransform."""
+        length = len(prof)
+        cand = []
+        for i in range(1, length - 1):
+            if prof[i] <= prof[i - 1] and prof[i] <= prof[i + 1]:
+                lmax = float(prof[:i].max())
+                rmax = float(prof[i + 1:].max())
+                if lmax <= 0 or rmax <= 0:
+                    continue
+                ref = min(lmax, rmax)
+                if prof[i] <= 0.75 * ref:
+                    cand.append((float(prof[i]) / ref, i))
+        cand.sort()
+        bounds = [0, length]
+        for _ratio, i in cand:
+            if len(bounds) - 1 >= max_parts:
+                break
+            pos = int(np.searchsorted(bounds, i))
+            left = bounds[pos - 1]
+            right = bounds[pos] if pos < len(bounds) else length
+            if i - left < min_part or right - i < min_part:
+                continue
+            bounds.insert(pos, i)
+        if len(bounds) - 1 < 2:
+            bounds = self._bounds_from_distance_transform(
+                local, along_rows, min_part, max_parts, length)
+            if bounds is None:
+                return None
+        return bounds
+
+    def _bounds_from_distance_transform(
+        self, local: np.ndarray, along_rows: bool, min_part: float,
+        max_parts: int, length: int,
+    ) -> list[int] | None:
+        """Máximos locales de distanceTransform como cabezas/hombros."""
+        try:
+            dist = cv2.distanceTransform(local, cv2.DIST_L2, 5)
+        except cv2.error:
+            return None
+        if dist.size == 0 or float(dist.max()) <= 0:
+            return None
+        # Perfil 1D de la distancia máxima por fila/columna: dos cuerpos
+        # distintos dejan un cuello (valle) entre sus máximos; una sola
+        # silueta ancha tiene un único máximo sostenido.
+        dprof = dist.max(axis=1 if along_rows else 0)
+        k = max(5, int(round(min_part)) | 1)
+        kernel = np.ones((k, k), dtype=np.uint8)
+        maxf = cv2.dilate(dist, kernel)
+        peaks = ((dist >= maxf - 1e-6)
+                 & (dist >= 0.5 * float(dist.max()))).astype(np.uint8)
+        nlab, labels, _stats, cents = cv2.connectedComponentsWithStats(
+            peaks, connectivity=8)
+        pts = []
+        for idx in range(1, nlab):
+            cx_c, cy_c = cents[idx]
+            vals = dist[labels == idx]
+            if vals.size == 0:
+                continue
+            pos = float(cy_c) if along_rows else float(cx_c)
+            pts.append((float(vals.max()), pos))
+        if len(pts) < 2:
+            return None
+        pts.sort(key=lambda p: p[0], reverse=True)
+        chosen: list[tuple[float, float]] = []
+        for val, pos in pts:
+            if all(abs(pos - q[1]) >= min_part for q in chosen):
+                chosen.append((val, pos))
+            if len(chosen) >= max_parts:
+                break
+        if len(chosen) < 2:
+            return None
+        chosen.sort(key=lambda p: p[1])
+        # Validar cuello entre máximos consecutivos.
+        for (v1, p1), (v2, p2) in zip(chosen[:-1], chosen[1:]):
+            a, b = int(min(p1, p2)), int(max(p1, p2))
+            if b - a < 2:
+                return None
+            dip = float(dprof[a + 1:b].min()) if b > a + 1 else min(v1, v2)
+            if dip > 0.85 * min(v1, v2):
+                return None
+        bounds = [0]
+        for (_v1, p1), (_v2, p2) in zip(chosen[:-1], chosen[1:]):
+            cut = int(round((p1 + p2) / 2.0))
+            if cut - bounds[-1] < min_part or length - cut < min_part:
+                continue
+            bounds.append(cut)
+        bounds.append(length)
+        if len(bounds) - 1 < 2:
+            return None
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            if b - a < min_part:
+                return None
+        return bounds
+
+    def _extract_parts(
+        self, local: np.ndarray, x: int, y: int,
+        bbox: tuple[int, int, int, int], bounds: list[int],
+        along_rows: bool, line: Line, width_lid: float, sx: float, sy: float,
+    ) -> list[tuple[tuple, tuple]] | None:
+        _ux, _uy, _ln = _line_unit(line)
+        parts: list[tuple[tuple, tuple]] = []
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            if b <= a:
+                return None
+            seg = np.zeros_like(local)
+            if along_rows:
+                seg[a:b, :] = local[a:b, :]
+            else:
+                seg[:, a:b] = local[:, a:b]
+            ys, xs = np.nonzero(seg)
+            if xs.size == 0:
+                return None
+            px = int(xs.min())
+            py = int(ys.min())
+            pw = int(xs.max() - px + 1)
+            ph = int(ys.max() - py + 1)
+            area_px = int(xs.size)
+            if area_px < self.cfg.area_min or area_px > self.cfg.area_max:
+                return None
+            ar = ph / max(1, pw)
+            if not (self.cfg.aspect_min <= ar <= self.cfg.aspect_max):
+                return None
+            part_bbox = (px + x, py + y, pw, ph)
+            part_canvas = (part_bbox[0] / sx, part_bbox[1] / sy,
+                           part_bbox[2] / sx, part_bbox[3] / sy)
+            if bbox_proj_width(part_canvas, line) < 0.5 * width_lid:
+                return None
+            parts.append((part_bbox,
+                          (part_bbox[0] + pw / 2.0,
+                           part_bbox[1] + ph / 2.0)))
+        return parts if len(parts) >= 2 else None
 
     # -- asociación entre frames ---------------------------------------
 
@@ -468,23 +869,87 @@ class CrossingEngine:
 
         # Dedup temporal: fragmentos del mismo objeto (y su reflejo) generan
         # varios tracks que cruzan la misma línea en el mismo instante.
+        sx_c, sy_c = self.coord_scale
+        bbox_canvas = None
+        if track.bbox is not None:
+            bx, by, bw, bh = (float(v) for v in track.bbox)
+            bbox_canvas = (bx / sx_c, by / sy_c, bw / sx_c, bh / sy_c)
+
         if self.cfg.dedup_seconds > 0:
             recientes = [c for c in self._recent.get(lid, ())
                          if ts - c[0] <= self.cfg.dedup_seconds]
-            for c_ts, c_x, c_y in recientes:
-                if (self.cfg.dedup_radius_px <= 0
-                        or math.hypot(punto_cruce[0] - c_x,
-                                      punto_cruce[1] - c_y) <= self.cfg.dedup_radius_px):
-                    self._recent[lid] = recientes
+            if self.cfg.dedup_mode == "spatial":
+                dup = self._is_spatial_duplicate(
+                    recientes, ts, punto_cruce, t, bbox_canvas, line)
+                self._recent[lid] = recientes
+                if dup:
                     self.rejected_dedup += 1
+                    self.rejected_dedup_space += 1
                     _accept()
                     return
-            self._recent[lid] = recientes
+            else:
+                for c in recientes:
+                    c_ts, c_x, c_y = c[0], c[1], c[2]
+                    if (self.cfg.dedup_radius_px <= 0
+                            or math.hypot(punto_cruce[0] - c_x,
+                                          punto_cruce[1] - c_y)
+                            <= self.cfg.dedup_radius_px):
+                        self._recent[lid] = recientes
+                        self.rejected_dedup += 1
+                        self.rejected_dedup_time += 1
+                        _accept()
+                        return
+                self._recent[lid] = recientes
 
         # Compatibilidad con el panel/legacy: dirección 1 = de distancia
         # positiva a negativa (A -> B en el sentido del trazado).
         direction = 1 if (prev > 0 > side) else 2
         ev_frame, is_prev, ev_ts = track.pending_frame.get(lid, (frame, False, ts))
+        ev_bbox = (tuple(float(v) for v in track.bbox)
+                   if track.bbox is not None else None)
+        width_eff = self._effective_person_width(lid)
+        w_proj = (bbox_proj_width(bbox_canvas, line)
+                  if bbox_canvas is not None else 0.0)
+        group_n = 0
+        if (self.cfg.group_count and bbox_canvas is not None
+                and w_proj > 1.5 * width_eff):
+            est = int(round(w_proj / max(width_eff, 1e-6)))
+            est = max(1, min(max(1, int(self.cfg.group_max)), est))
+            if est >= 2:
+                group_n = est
+        win = (self._spatial_window_s(track, ts, punto)
+               if self.cfg.dedup_mode == "spatial" else self.cfg.dedup_seconds)
+
+        if group_n >= 2:
+            dxl = line.x2 - line.x1
+            dyl = line.y2 - line.y1
+            for idx in range(group_n):
+                off = ((idx + 0.5) / group_n - 0.5) * w_proj
+                ti = max(0.0, min(1.0, t + off / length))
+                xi = line.x1 + ti * dxl
+                yi = line.y1 + ti * dyl
+                events.append(CrossingEvent(
+                    line_id=lid,
+                    direction=direction,
+                    x=xi, y=yi,
+                    timestamp=ev_ts, frame=ev_frame,
+                    frame_is_prev=bool(is_prev),
+                    track_id=int(getattr(track, "tid", 0)),
+                    bbox=ev_bbox,
+                    frames=int(getattr(track, "frames", 0)),
+                    group_member=True,
+                    estimated=True,
+                ))
+                self._recent.setdefault(lid, []).append(
+                    (ts, xi, yi, ti, bbox_canvas, win))
+            self.crossings += group_n
+            self.group_crossings += group_n
+            self.by_line[lid] = self.by_line.get(lid, 0) + group_n
+            track.last_cross[lid] = ts
+            self._last_cross[lid] = ts
+            _accept()
+            return
+
         events.append(CrossingEvent(
             line_id=lid,
             direction=direction,
@@ -492,15 +957,89 @@ class CrossingEngine:
             timestamp=ev_ts, frame=ev_frame,
             frame_is_prev=bool(is_prev),
             track_id=int(getattr(track, "tid", 0)),
-            bbox=tuple(float(v) for v in track.bbox) if track.bbox is not None else None,
+            bbox=ev_bbox,
             frames=int(getattr(track, "frames", 0)),
         ))
         self.crossings += 1
         self.by_line[lid] = self.by_line.get(lid, 0) + 1
         track.last_cross[lid] = ts
         self._last_cross[lid] = ts
-        self._recent.setdefault(lid, []).append((ts, punto_cruce[0], punto_cruce[1]))
+        self._recent.setdefault(lid, []).append(
+            (ts, punto_cruce[0], punto_cruce[1], t, bbox_canvas, win))
+        # Aprender anchura de persona por línea con pasos aislados y de
+        # tamaño compatible con una sola persona (no blobs anchos).
+        if (bbox_canvas is not None and w_proj > 0
+                and w_proj <= 1.5 * width_eff
+                and self._is_isolated_track(track, line, w_proj)):
+            self._record_width_sample(lid, w_proj)
         _accept()
+
+    def _is_isolated_track(self, track: _Track, line: Line,
+                           w_proj: float) -> bool:
+        """¿No hay otro track activo a menos de ~1.5 × su ancho?"""
+        if track.bbox is None:
+            return False
+        sx, sy = self.coord_scale
+        bx, by, bw, bh = (float(v) for v in track.bbox)
+        cx, cy = (bx + bw / 2.0) / sx, (by + bh / 2.0) / sy
+        min_dist = 1.5 * max(w_proj, 1.0)
+        for other in self.tracks:
+            if other.tid == track.tid or other.bbox is None or other.stale > 1:
+                continue
+            ox, oy, ow, oh = (float(v) for v in other.bbox)
+            ocx, ocy = (ox + ow / 2.0) / sx, (oy + oh / 2.0) / sy
+            if math.hypot(ocx - cx, ocy - cy) < min_dist:
+                return False
+        return True
+
+    def _spatial_window_s(self, track: _Track, ts: float,
+                          punto: tuple[float, float]) -> float:
+        """Ventana temporal efectiva en modo spatial.
+
+        En modo spatial el dedup solo debe fusionar fragmentos simultáneos del
+        mismo cuerpo (varios blobs que cruzan en el mismo instante o en frames
+        contiguos), no a dos personas que cruzan el mismo carril con ~0,5 s de
+        diferencia. Se acota `dedup_seconds` a una ventana corta (constante
+        SPATIAL_DEDUP_WINDOW_S): así una persona con ~0,5 s de separación se
+        conserva aunque sus cajas se solapen.
+        """
+        if self.cfg.dedup_seconds <= 0:
+            return 0.0
+        return min(self.cfg.dedup_seconds, SPATIAL_DEDUP_WINDOW_S)
+
+    def _is_spatial_duplicate(
+        self,
+        recientes: list[tuple],
+        ts: float,
+        punto_cruce: tuple[float, float],
+        t: float,
+        bbox_canvas: tuple[float, float, float, float] | None,
+        line: Line,
+    ) -> bool:
+        """¿El evento actual es duplicado de alguno reciente según spatial?"""
+        length = math.hypot(line.x2 - line.x1, line.y2 - line.y1) or 1.0
+        width_eff = self._effective_person_width(line.line_id)
+        width_thresh = self.cfg.dedup_width_factor * width_eff
+        gap_thresh = 0.4 * width_eff
+        for c in recientes:
+            c_ts = c[0]
+            c_x, c_y = c[1], c[2]
+            c_t = c[3] if len(c) > 3 else project_param(line, (c_x, c_y))
+            c_bbox = c[4] if len(c) > 4 else None
+            c_win = c[5] if len(c) > 5 else self.cfg.dedup_seconds
+            if ts - c_ts > c_win:
+                continue
+            if c_bbox is not None and bbox_canvas is not None:
+                # (a) mismo cuerpo fragmentado/duplicado con caja solapada.
+                if bbox_overlap_ratio(bbox_canvas, c_bbox) >= 0.3:
+                    return True
+                # (b) cruce muy próximo a lo largo de la línea y cajas cercanas.
+                if (abs(t - c_t) * length < width_thresh
+                        and bbox_gap(bbox_canvas, c_bbox) <= gap_thresh):
+                    return True
+            elif abs(t - c_t) * length < width_thresh:
+                return True
+        return False
 
     def process(self, frame: np.ndarray, ts: float) -> list[CrossingEvent]:
         """Procesa un frame y devuelve los cruces de TODAS las líneas."""
@@ -560,6 +1099,7 @@ class CrossingEngine:
         ]
 
     def stats(self) -> dict:
+        lids = {str(l.line_id) for l in self.lines} | set(self._width_samples)
         return {
             "frames": self.frames,
             "tracks": len(self.tracks),
@@ -568,6 +1108,16 @@ class CrossingEngine:
             "rejected_short_track": self.rejected_short_track,
             "rejected_static": self.rejected_static,
             "rejected_dedup": self.rejected_dedup,
+            "rejected_dedup_time": self.rejected_dedup_time,
+            "rejected_dedup_space": self.rejected_dedup_space,
+            "split_blobs": self.split_blobs,
+            "group_crossings": self.group_crossings,
+            "person_width_px": {
+                lid: round(self._effective_person_width(lid), 2) for lid in lids
+            },
+            "width_samples": {
+                lid: len(self._width_samples.get(lid, ())) for lid in lids
+            },
             "by_line": dict(self.by_line),
         }
 
