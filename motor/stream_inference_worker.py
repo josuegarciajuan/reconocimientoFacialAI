@@ -886,12 +886,15 @@ class InferenceWorker:
             return 0
 
         # 2) Orden: nunca un fotograma anterior al ya resuelto de esa cámara.
+        # Los candidatos HQ (recorte del main, spec 50) usan su propio espacio
+        # de índices y no compiten con el orden del substream.
+        es_hq = str(getattr(candidate, "source", "") or "") == "hq"
         last_done = self._last_done.get(camera_id)
         try:
             frame_idx = int(candidate.frame_idx)
         except (TypeError, ValueError):
             frame_idx = 0
-        if last_done is not None and frame_idx < last_done:
+        if not es_hq and last_done is not None and frame_idx < last_done:
             self.out_of_order += 1
             self.supervisor.complete_with(self.release, candidate)
             return 0
@@ -909,6 +912,15 @@ class InferenceWorker:
             with self.usar_camara(candidate.camera_id):
                 faces = self._detect(img, candidate.camera_id,
                                      roi=getattr(candidate, "roi", None))
+                if not faces:
+                    # Spec 50, Fase 1 (C9): segunda pasada sobre el cuerpo.
+                    # Si el detector no ve la cara en el frame completo, se
+                    # amplía la caja del cuerpo/ROI y se reintenta.
+                    extra = self._redetect_body(img, candidate)
+                    if extra:
+                        faces = extra
+                        self.body_redetected = int(
+                            getattr(self, "body_redetected", 0) or 0) + 1
                 if faces and self.on_face_found is not None:
                     try:
                         self.on_face_found(candidate.camera_id, candidate.event_id)
@@ -931,8 +943,9 @@ class InferenceWorker:
         finally:
             self.supervisor.complete_with(self.release, candidate)
             self.processed += 1
-            self._last_done[camera_id] = max(
-                self._last_done.get(camera_id, frame_idx), frame_idx)
+            if not es_hq:
+                self._last_done[camera_id] = max(
+                    self._last_done.get(camera_id, frame_idx), frame_idx)
             latency = max(0.0, float(self.clock()) - started)
             self._record(queue_wait_s, frame_age, latency, frame_age + latency,
                          started)
@@ -970,6 +983,65 @@ class InferenceWorker:
             "max": round(vals[-1], 3),
             "avg": round(statistics.fmean(vals), 3),
         }
+
+    def _redetect_body(self, img, candidate) -> list:
+        """Reintenta la detección sobre la caja del cuerpo/ROI ampliada (C9).
+
+        Conservador: como mucho 2 cajas por fotograma, ampliación topada por
+        `body_redetect_max_side`, y solo cuando la detección normal no vio
+        ninguna cara. Las caras se mapean a coordenadas del frame nativo.
+        """
+        cfg = self.cfg
+        if not bool(getattr(cfg, "body_redetect_enabled", True)):
+            return []
+        try:
+            h, w = img.shape[:2]
+        except (AttributeError, ValueError):
+            return []
+        if h <= 0 or w <= 0:
+            return []
+        cajas = []
+        for t in (getattr(candidate, "body_tracks", ()) or ()):
+            bb = t.get("bbox") if isinstance(t, dict) else None
+            if bb is not None and len(bb) == 4:
+                cajas.append([float(v) for v in bb])
+        roi = getattr(candidate, "roi", None)
+        if not cajas and roi is not None and len(roi) == 4:
+            cajas.append([float(v) for v in roi])
+        if not cajas:
+            return []
+        up = float(getattr(cfg, "body_redetect_upscale", 2.5) or 2.5)
+        max_side = float(getattr(cfg, "body_redetect_max_side", 1280) or 1280)
+        from motor.core.prefilter import upscale_crop
+
+        out = []
+        for bb in cajas[:2]:
+            # Las pistas llegan normalizadas 0..1; se acepta también px.
+            if max(abs(v) for v in bb) <= 1.5:
+                px = [bb[0] * w, bb[1] * h, bb[2] * w, bb[3] * h]
+            else:
+                px = bb
+            x1 = max(0, int(round(min(px[0], px[2]))))
+            y1 = max(0, int(round(min(px[1], px[3]))))
+            x2 = min(w, int(round(max(px[0], px[2]))))
+            y2 = min(h, int(round(max(px[1], px[3]))))
+            if (x2 - x1) < 16 or (y2 - y1) < 16:
+                continue
+            crop = img[y1:y2, x1:x2]
+            factor = up
+            cap = max_side / float(max(x2 - x1, y2 - y1))
+            if cap > 0:
+                factor = min(factor, cap)
+            crop_in = upscale_crop(
+                crop, factor,
+                denoise=bool(getattr(cfg, "prefilter_denoise", True)),
+                max_side=max_side)
+            canal = factor if factor > 0 else 1.0
+            faces = list(self.analyze_low(crop_in) or [])
+            if not faces:
+                continue
+            out.extend(self._map_face(f, x1, y1, canal) for f in faces)
+        return out
 
     def _detect(self, img, camera_id: str, roi=None) -> list:
         """Detección en dos etapas sobre el frame completo (comportamiento
@@ -1131,11 +1203,19 @@ class InferenceWorker:
 
         crop = img[ry1:ry2, rx1:rx2]
         if abs(factor - 1.0) > 1e-3:
-            import cv2
+            if bool(getattr(self.cfg, "prefilter_enabled", True)):
+                from motor.core.prefilter import upscale_crop
 
-            interp = cv2.INTER_AREA if factor < 1.0 else cv2.INTER_LINEAR
-            crop_in = cv2.resize(crop, None, fx=factor, fy=factor,
-                                 interpolation=interp)
+                crop_in = upscale_crop(
+                    crop, factor,
+                    denoise=bool(getattr(self.cfg, "prefilter_denoise", True)),
+                    max_side=float(max_crop or 0))
+            else:
+                import cv2
+
+                interp = cv2.INTER_AREA if factor < 1.0 else cv2.INTER_LINEAR
+                crop_in = cv2.resize(crop, None, fx=factor, fy=factor,
+                                     interpolation=interp)
         else:
             # Vista sin ampliar: contigua para backends que no admiten vistas.
             crop_in = np.ascontiguousarray(crop)
@@ -1284,10 +1364,20 @@ class InferenceWorker:
         factor = min(factor, max(1.0, limit))
 
         if factor > 1.001:
-            import cv2
+            if bool(getattr(self.cfg, "prefilter_enabled", True)):
+                # Spec 50, Fase 1: denoise ligero + Lanczos en vez de
+                # INTER_LINEAR (más definición en el recorte que ve el detector).
+                from motor.core.prefilter import upscale_crop
 
-            crop_in = cv2.resize(crop, None, fx=factor, fy=factor,
-                                 interpolation=cv2.INTER_LINEAR)
+                crop_in = upscale_crop(
+                    crop, factor,
+                    denoise=bool(getattr(self.cfg, "prefilter_denoise", True)),
+                    max_side=float(getattr(self.cfg, "prefilter_max_side", 1280) or 0))
+            else:
+                import cv2
+
+                crop_in = cv2.resize(crop, None, fx=factor, fy=factor,
+                                     interpolation=cv2.INTER_LINEAR)
         else:
             # Vista sin ampliar: se hace contigua porque algunos backends de
             # OpenCV/onnxruntime no aceptan recortes no contiguos.

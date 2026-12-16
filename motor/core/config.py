@@ -307,6 +307,35 @@ class Config:
     photo_identity_min_cos: float = 0.35      # RF_PHOTO_IDENTITY_MIN_COS
     face_restore_min_side: int = 48
 
+    # --- spec 50: calidad de captura (sin bajar umbrales) ---
+    # Fase 1: se mejora la señal que entra al detector/embedding, no las puertas.
+    prefilter_enabled: bool = True            # RF_PREFILTER (denoise+Lanczos)
+    prefilter_denoise: bool = True            # RF_PREFILTER_DENOISE
+    prefilter_max_side: float = 1280.0        # RF_PREFILTER_MAX_SIDE
+    stream_cand_jpeg_q: int = 94              # RF_STREAM_CAND_JPEG_Q (antes 80)
+    stream_quality_selector: bool = True      # RF_STREAM_QUALITY_SELECTOR
+    body_redetect_enabled: bool = True        # RF_BODY_REDETECT
+    body_redetect_upscale: float = 2.5        # RF_BODY_REDETECT_UPSCALE
+    body_redetect_max_side: float = 1280.0    # RF_BODY_REDETECT_MAX_SIDE
+    # Fase 2: captura RTSP main en sesión caliente (pool).
+    hq_capture_enabled: bool = True           # RF_HQ_CAPTURE
+    hq_max_concurrent: int = 2                # RF_HQ_MAX_CONCURRENT
+    hq_window_s: float = 3.0                  # RF_HQ_WINDOW_S
+    hq_fps: float = 4.0                       # RF_HQ_FPS
+    hq_cooldown_s: float = 2.0                # RF_HQ_COOLDOWN_S
+    hq_keepalive_s: float = 20.0              # RF_HQ_KEEPALIVE_S
+    hq_open_timeout_ms: int = 8000            # RF_HQ_OPEN_TIMEOUT_MS
+    # Fase 4: rescate asíncrono con doble embedding (reglas conservadoras).
+    rescue_enabled: bool = True               # RF_RESCUE
+    rescue_min_frames: int = 2                # RF_RESCUE_MIN_FRAMES
+    rescue_min_cos: float = 0.45              # RF_RESCUE_MIN_COS (orig vs SR)
+    rescue_min_score: float = 0.60            # RF_RESCUE_MIN_SCORE
+    rescue_max_queue: int = 64                # RF_RESCUE_MAX_QUEUE
+    # Fase 5: asignación tentativa por apariencia (torso).
+    apariencia_enabled: bool = True           # RF_APARIENCIA
+    apariencia_min_cos: float = 0.80          # RF_APARIENCIA_MIN_COS
+    apariencia_max_age_s: float = 120.0       # RF_APARIENCIA_MAX_AGE_S
+
     # --- foto final de busto (display) ---
     # La foto que se muestra en el panel se genera desde un crop de busto (torso
     # real nítido) y solo la región de la cara se restaura con GFPGAN. La cara
@@ -1165,6 +1194,53 @@ class Config:
             ruta, "RF_STREAM_HQ_FRAMES", cfg.stream_hq_frames)
         cfg.stream_hq_flush_s = get_float(
             ruta, "RF_STREAM_HQ_FLUSH_S", cfg.stream_hq_flush_s)
+        # spec 50: calidad de captura (fases 1, 2, 4 y 5).
+        cfg.prefilter_enabled = get_bool(
+            ruta, "RF_PREFILTER", cfg.prefilter_enabled)
+        cfg.prefilter_denoise = get_bool(
+            ruta, "RF_PREFILTER_DENOISE", cfg.prefilter_denoise)
+        cfg.prefilter_max_side = get_float(
+            ruta, "RF_PREFILTER_MAX_SIDE", cfg.prefilter_max_side)
+        cfg.stream_cand_jpeg_q = get_int(
+            ruta, "RF_STREAM_CAND_JPEG_Q", cfg.stream_cand_jpeg_q)
+        cfg.stream_quality_selector = get_bool(
+            ruta, "RF_STREAM_QUALITY_SELECTOR", cfg.stream_quality_selector)
+        cfg.body_redetect_enabled = get_bool(
+            ruta, "RF_BODY_REDETECT", cfg.body_redetect_enabled)
+        cfg.body_redetect_upscale = get_float(
+            ruta, "RF_BODY_REDETECT_UPSCALE", cfg.body_redetect_upscale)
+        cfg.body_redetect_max_side = get_float(
+            ruta, "RF_BODY_REDETECT_MAX_SIDE", cfg.body_redetect_max_side)
+        cfg.hq_capture_enabled = get_bool(
+            ruta, "RF_HQ_CAPTURE", cfg.hq_capture_enabled)
+        cfg.hq_max_concurrent = get_int(
+            ruta, "RF_HQ_MAX_CONCURRENT", cfg.hq_max_concurrent)
+        cfg.hq_window_s = get_float(
+            ruta, "RF_HQ_WINDOW_S", cfg.hq_window_s)
+        cfg.hq_fps = get_float(
+            ruta, "RF_HQ_FPS", cfg.hq_fps)
+        cfg.hq_cooldown_s = get_float(
+            ruta, "RF_HQ_COOLDOWN_S", cfg.hq_cooldown_s)
+        cfg.hq_keepalive_s = get_float(
+            ruta, "RF_HQ_KEEPALIVE_S", cfg.hq_keepalive_s)
+        cfg.hq_open_timeout_ms = get_int(
+            ruta, "RF_HQ_OPEN_TIMEOUT_MS", cfg.hq_open_timeout_ms)
+        cfg.rescue_enabled = get_bool(
+            ruta, "RF_RESCUE", cfg.rescue_enabled)
+        cfg.rescue_min_frames = get_int(
+            ruta, "RF_RESCUE_MIN_FRAMES", cfg.rescue_min_frames)
+        cfg.rescue_min_cos = get_float(
+            ruta, "RF_RESCUE_MIN_COS", cfg.rescue_min_cos)
+        cfg.rescue_min_score = get_float(
+            ruta, "RF_RESCUE_MIN_SCORE", cfg.rescue_min_score)
+        cfg.rescue_max_queue = get_int(
+            ruta, "RF_RESCUE_MAX_QUEUE", cfg.rescue_max_queue)
+        cfg.apariencia_enabled = get_bool(
+            ruta, "RF_APARIENCIA", cfg.apariencia_enabled)
+        cfg.apariencia_min_cos = get_float(
+            ruta, "RF_APARIENCIA_MIN_COS", cfg.apariencia_min_cos)
+        cfg.apariencia_max_age_s = get_float(
+            ruta, "RF_APARIENCIA_MAX_AGE_S", cfg.apariencia_max_age_s)
         cfg.photo_identity_check = get_bool(
             ruta, "RF_PHOTO_IDENTITY_CHECK", cfg.photo_identity_check)
         cfg.photo_identity_min_cos = get_float(

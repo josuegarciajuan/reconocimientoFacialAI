@@ -64,17 +64,49 @@ y guardas automáticas.
 - `admin/files/app.js`: el valor de `#sin_rostro` se lee como `value` si es
   `<select>` (antes solo `checked`).
 
-## Fases siguientes
+## Fase 1 — preprocesado (C8, C9, A3) — hecho
 
-1. **Fase 1 — preprocesado (C8, C9, A3):** calidad JPEG de candidatos,
-   prefiltro (`motor/core/prefilter.py`), interpolación en el recorte ROI,
-   mejor fotograma por pista, redetección sobre el cuerpo.
-2. **Fase 2 — captura HQ RTSP main (A1):** `motor/core/hq_capture.py` con
-   pool caliente, semáforo, cooldown y circuit breaker; candidatos `source=hq`
-   que actualizan el mismo avistamiento.
-3. **Fase 3 — calidad aprendida (B6):** `p_fiable` en paralelo a las puertas.
+- **Calidad JPEG de candidatos**: `CameraWorker(candidate_jpeg_quality=...)`
+  codifica los candidatos a `RF_STREAM_CAND_JPEG_Q` (default 94) en lugar de
+  reutilizar el JPEG 80 del búfer. Elimina la doble compresión antes de medir
+  nitidez/embedding.
+- **Prefiltro** (`motor/core/prefilter.py`): `upscale_crop` = denoise
+  bilateral ligero + `INTER_LANCZOS4` (antes `INTER_LINEAR`) en `_detect_in_roi`
+  y `_escalate_face_crop`. No se usa para medir las puertas (que siguen sobre
+  el recorte nativo): solo mejora la imagen que entra al detector/embedding.
+  Flags `RF_PREFILTER`, `RF_PREFILTER_DENOISE`, `RF_PREFILTER_MAX_SIDE`.
+- **Mejor fotograma (A3)**: `FrameQualityScorer` se inyecta como `quality_fn`
+  del `CameraWorker` (`RF_STREAM_QUALITY_SELECTOR`). Antes era `0.0` fijo, así
+  que las «mejoras de calidad» del selector nunca se disparaban. Con la
+  puntuación real, el selector emite el mejor fotograma del cubo (nitidez
+  «blocks» + luz) además del primero.
+- **Redetección sobre el cuerpo (C9)**: si dos pasadas no ven cara,
+  `InferenceWorker._redetect_body` amplía la caja del cuerpo/ROI
+  (`RF_BODY_REDETECT_UPSCALE=2.5`, tope `body_redetect_max_side=1280`) y
+  reintenta con `analyze_low`; las caras se mapean a coordenadas nativas.
+
+## Fase 2 — captura HQ RTSP main (A1) — hecho
+
+- `motor/core/hq_capture.py`: `HQCaptureManager` con **pool caliente** (la
+  sesión main se mantiene `hq_keepalive_s` tras el último evento y se
+  reutiliza), semáforo `hq_max_concurrent`, cooldown por cámara y circuit
+  breaker externo (`paused` = cola de inferencia saturada).
+- Disparo proactivo en `StreamRunner._on_candidate` al primer candidato del
+  evento (`NEW_EVENT`), con el ROI de movimiento. Solo para cámaras cuyo
+  stream actual NO es main (local 3); local 1 ya captura 1920×1080.
+- Cada fotograma leído del main se recorta al ROI **conservando resolución
+  nativa** y se encola como candidato `source="hq"` en el mismo búfer (índice
+  sintético 1.000.000+) con prioridad `QUALITY_IMPROVEMENT`. El worker de
+  inferencia no aplica el control de orden del substream a los candidatos HQ.
+- Estado en `stream_status.json` → `hq` (`manager.snapshot()` + candidatos).
+
+## Fases pendientes
+
+3. **Fase 3 — calidad aprendida (B6):** `p_fiable` en paralelo a las puertas
+   (requiere banco etiquetado; `medir_banco.py`).
 4. **Fase 4 — rescate asíncrono (B5, B7):** worker con doble embedding y
    reglas conservadoras (solo match/refuerzo, sin crear persona, sin galería).
+   Gate previo: medir en el banco si SR mejora la discriminación.
 5. **Fase 5 — apariencia y reproceso (D10, D11).**
 6. **Fase 6 bis — insignias de origen y contadores por fase.**
 

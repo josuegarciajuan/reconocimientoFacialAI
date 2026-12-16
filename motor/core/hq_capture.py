@@ -1,0 +1,275 @@
+"""Captura RTSP de alta resolución bajo demanda con «pool caliente» (spec 50).
+
+Contexto medido (2026-12-16, cam 40, NVR `:556`): abrir el stream principal
+CUESTA ~4,9 s (P50). Abrir una sesión nueva «por evento» no llega a un pase
+corto. Por eso la sesión se mantiene **caliente**: una vez abierta, sigue
+leyendo unos segundos tras el último evento de esa cámara y se reutiliza en
+los siguientes; si sobra presupuesto se cierra al vencer `keepalive_s`.
+
+Diseño:
+- `main_url(url)` deriva la URL del stream principal (`subtype=0`).
+- `HQCaptureManager` mantiene como mucho `max_concurrent` sesiones (semáforo),
+  con cooldown por cámara y circuit breaker externo (`paused()`).
+- Cada fotograma leído se recorta a la caja de interés (ROI normalizado del
+  movimiento) y se entrega a `on_frame(camera_id, local_id, ts, jpeg, roi)`.
+  El recorte conserva la resolución **nativa** del main: la cara llega con
+  más píxeles reales que en el substream.
+- `opener` inyectable para tests (por defecto `LatestFrameCapture`).
+
+Es un módulo sin dependencias obligatorias de OpenCV: si falta `cv2`/captura,
+el manager no arranca sesiones (degrada a no-op) y lo cuenta en `stats()`.
+"""
+from __future__ import annotations
+
+import collections
+import dataclasses
+import os
+import re
+import threading
+import time
+
+_SUBTYPE_RE = re.compile(r"([?&]subtype=)\d+")
+
+
+def main_url(url: str) -> str:
+    """URL RTSP del stream principal (subtype=0) a partir de la del substream."""
+    u = str(url or "")
+    if not u:
+        return ""
+    if _SUBTYPE_RE.search(u):
+        return _SUBTYPE_RE.sub(r"\g<1>0", u)
+    return u + ("&" if "?" in u else "?") + "subtype=0"
+
+
+def is_main(url: str) -> bool:
+    """¿La URL ya es el stream principal?"""
+    m = re.search(r"[?&]subtype=(\d+)", str(url or ""))
+    return bool(m and m.group(1) == "0")
+
+
+@dataclasses.dataclass
+class _Session:
+    camera_id: str
+    local_id: int
+    url: str
+    roi: tuple | None
+    deadline: float
+    stop: threading.Event
+    thread: threading.Thread | None = None
+
+
+class HQCaptureManager:
+    """Sesiones RTSP main calientes con presupuesto (ver docstring del módulo)."""
+
+    def __init__(
+        self,
+        *,
+        on_frame,
+        cfg=None,
+        opener=None,
+        clock=time.monotonic,
+        paused=None,
+        jpeg_quality: int = 92,
+        logger=None,
+    ):
+        self.on_frame = on_frame
+        self.cfg = cfg
+        self.clock = clock
+        self.paused = paused or (lambda: False)
+        self.jpeg_quality = int(jpeg_quality)
+        self.logger = logger
+        self._opener = opener
+        self._lock = threading.Lock()
+        self._sessions: dict[str, _Session] = {}
+        self._last_start: dict[str, float] = {}
+        self._sem = threading.BoundedSemaphore(
+            max(1, int(self._cfg("hq_max_concurrent", 2))))
+        self.stats = collections.Counter()
+        self._last_close_reason = ""
+
+    # -- configuración ---------------------------------------------------
+
+    def _cfg(self, name: str, default):
+        return getattr(self.cfg, name, default) if self.cfg is not None else default
+
+    # -- API -------------------------------------------------------------
+
+    def is_active(self, camera_id: str) -> bool:
+        with self._lock:
+            return str(camera_id) in self._sessions
+
+    def request(self, camera_id: str, local_id: int, url: str,
+                roi=None) -> str:
+        """Pide (o refresca) una sesión HQ para una cámara.
+
+        Devuelve el resultado: "active", "started", "cooldown", "budget",
+        "paused", "disabled", "no_url" o "error".
+        """
+        cam = str(camera_id)
+        if not bool(self._cfg("hq_capture_enabled", True)):
+            return "disabled"
+        if not url:
+            return "no_url"
+        if self.paused():
+            self.stats["paused"] += 1
+            return "paused"
+        now = self.clock()
+        keep = max(0.0, float(self._cfg("hq_keepalive_s", 20.0) or 0.0))
+        window = max(0.5, float(self._cfg("hq_window_s", 3.0) or 3.0))
+        with self._lock:
+            sess = self._sessions.get(cam)
+            if sess is not None:
+                sess.roi = tuple(roi) if roi is not None else sess.roi
+                sess.deadline = max(sess.deadline, now + window + keep)
+                self.stats["refreshed"] += 1
+                return "active"
+            cooldown = max(0.0, float(self._cfg("hq_cooldown_s", 2.0) or 0.0))
+            last = self._last_start.get(cam, 0.0)
+            if cooldown > 0 and (now - last) < cooldown:
+                self.stats["cooldown"] += 1
+                return "cooldown"
+            if not self._sem.acquire(blocking=False):
+                self.stats["budget_dropped"] += 1
+                return "budget"
+            self._last_start[cam] = now
+            sess = _Session(
+                camera_id=cam, local_id=int(local_id), url=url,
+                roi=tuple(roi) if roi is not None else None,
+                deadline=now + window + keep,
+                stop=threading.Event())
+            self._sessions[cam] = sess
+        try:
+            t = threading.Thread(
+                target=self._run, args=(sess,), name=f"hq-cam-{cam}",
+                daemon=True)
+            sess.thread = t
+            t.start()
+            self.stats["started"] += 1
+            return "started"
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._sessions.pop(cam, None)
+            self._sem.release()
+            self._note_error(exc, url)
+            self.stats["error"] += 1
+            return "error"
+
+    def stop(self) -> None:
+        with self._lock:
+            sesiones = list(self._sessions.values())
+            self._sessions.clear()
+        for s in sesiones:
+            s.stop.set()
+        for s in sesiones:
+            if s.thread is not None:
+                s.thread.join(timeout=2.0)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            activas = sorted(self._sessions)
+        return {
+            "active": activas,
+            "max_concurrent": int(self._cfg("hq_max_concurrent", 2)),
+            "stats": dict(self.stats),
+            "last_error": self._last_close_reason,
+        }
+
+    # -- sesión ----------------------------------------------------------
+
+    def _note_error(self, exc: BaseException, url: str) -> None:
+        """Registra un error sin la URL (puede llevar credenciales)."""
+        msg = f"{type(exc).__name__}: {exc}"
+        if url:
+            msg = msg.replace(url, "<url>")
+        msg = re.sub(r"rtsp://\S+", "<url>", msg, flags=re.IGNORECASE)
+        self._last_close_reason = " ".join(msg.split())[:200]
+        if self.logger is not None:
+            try:
+                self.logger(f"[hq] {self._last_close_reason}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _open(self, url: str):
+        if self._opener is not None:
+            return self._opener(url)
+        from motor.core.stream_capture import LatestFrameCapture
+
+        open_ms = int(self._cfg("hq_open_timeout_ms", 8000) or 8000)
+        return LatestFrameCapture(
+            url, rtsp_transport="tcp", n_threads=1,
+            open_timeout_ms=open_ms, read_timeout_ms=open_ms,
+            backoff_s=0.2, backoff_max_s=1.0, name="hq-capture")
+
+    def _run(self, sess: _Session) -> None:
+        cam = sess.camera_id
+        cap = None
+        try:
+            cap = self._open(sess.url)
+            if hasattr(cap, "start"):
+                cap.start()
+            fps = max(0.5, float(self._cfg("hq_fps", 4.0) or 4.0))
+            period = 1.0 / fps
+            import cv2
+
+            while not sess.stop.is_set():
+                now = self.clock()
+                if now > sess.deadline:
+                    self._last_close_reason = "idle_timeout"
+                    break
+                ok, frame, ts, _dropped = (
+                    cap.read_latest(0.2) if hasattr(cap, "read_latest")
+                    else (*cap.read(), self.clock(), 0))
+                if not ok or frame is None:
+                    continue
+                crop, jpeg = self._crop_jpeg(cv2, frame, sess.roi)
+                if jpeg is None:
+                    continue
+                self.stats["frames"] += 1
+                if crop is not None:
+                    self.stats["crops"] += 1
+                try:
+                    self.on_frame(cam, sess.local_id, float(ts or now),
+                                  jpeg, sess.roi)
+                except Exception as exc:  # noqa: BLE001 — nunca romper la sesión
+                    self._note_error(exc, sess.url)
+                    self.stats["callback_errors"] += 1
+                # Respiración: no bloquear si el clock es real y el frame es rápido.
+                remaining = period - (self.clock() - now)
+                if remaining > 0:
+                    sess.stop.wait(min(remaining, period))
+        except Exception as exc:  # noqa: BLE001
+            self._note_error(exc, sess.url)
+            self.stats["error"] += 1
+        finally:
+            try:
+                if cap is not None and hasattr(cap, "stop"):
+                    cap.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            with self._lock:
+                if self._sessions.get(cam) is sess:
+                    self._sessions.pop(cam, None)
+            try:
+                self._sem.release()
+            except ValueError:
+                pass
+
+    def _crop_jpeg(self, cv2, frame, roi):
+        """Recorta a `roi` (normalizado 0..1) y codifica JPEG; conserva resolución nativa."""
+        try:
+            img = frame
+            if roi is not None and len(roi) == 4:
+                h, w = img.shape[:2]
+                x1 = max(0, int(round(float(roi[0]) * w)))
+                y1 = max(0, int(round(float(roi[1]) * h)))
+                x2 = min(w, int(round(float(roi[2]) * w)))
+                y2 = min(h, int(round(float(roi[3]) * h)))
+                if (x2 - x1) >= 16 and (y2 - y1) >= 16:
+                    img = img[y1:y2, x1:x2]
+            ok, buf = cv2.imencode(
+                ".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+            if not ok:
+                return None, None
+            return img, buf.tobytes()
+        except Exception:  # noqa: BLE001
+            return None, None
