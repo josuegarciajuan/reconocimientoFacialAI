@@ -44,12 +44,13 @@ switch ($_GET["a"] ?? "") {
         header("Content-Type: application/json; charset=utf-8");
         $dentro = dash_almas_dentro($local_id);
         $falta  = dash_falta_fichar($local_id);
+        $aforo  = dash_aforo($local_id);
         echo json_encode([
             "ok"          => true,
             "feed"        => dash_feed_html($local_id, 10),
             "dentro"      => dash_dentro_html($local_id),
             "falta"       => dash_falta_html($local_id),
-            "dentro_count"=> count($dentro),
+            "dentro_count"=> (int)$aforo["actual"],
             "falta_count" => count($falta),
             "updated"     => "hace un momento",
         ], JSON_UNESCAPED_UNICODE);

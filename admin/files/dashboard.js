@@ -128,6 +128,12 @@
         gauge.classList.remove("aforo-gauge--ok", "aforo-gauge--warn", "aforo-gauge--full");
         gauge.classList.add("aforo-gauge--" + r.estado);
       }
+      var kpiEl = document.getElementById("kpi-dentro");
+      var heroEl = document.getElementById("hero-dentro");
+      var dcEl = document.getElementById("dentro-count");
+      if (kpiEl) { kpiEl.textContent = r.actual; }
+      if (heroEl) { heroEl.textContent = r.actual; }
+      if (dcEl) { dcEl.textContent = r.actual; }
       if (input) { input.value = ""; }
       if (window.rfToast) { rfToast("⚒️ Aforo fijado: " + r.actual + " almas", "ok"); }
     });
@@ -149,8 +155,10 @@
       if (r.dentro_count !== undefined) {
         var dc = document.getElementById("dentro-count");
         var hd = document.getElementById("hero-dentro");
+        var kd = document.getElementById("kpi-dentro");
         if (dc) { dc.textContent = r.dentro_count; }
         if (hd) { hd.textContent = r.dentro_count; }
+        if (kd) { kd.textContent = r.dentro_count; }
       }
       if (r.falta_count !== undefined) {
         var fc = document.getElementById("falta-count");

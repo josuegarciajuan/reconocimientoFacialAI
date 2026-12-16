@@ -20,7 +20,9 @@ $es_admin = (int)($_SESSION["admin"] ?? 0) === 1;
  * ------------------------------------------------------------- */
 $aforo   = dash_aforo($local_id);
 $dentro  = dash_almas_dentro($local_id);
-$almas_dentro = count($dentro);
+// El KPI "Personas dentro ahora" usa el mismo valor que el indicador de aforo
+// (locales.aforo_actual), para que ambos números coincidan siempre.
+$almas_dentro = (int)$aforo["actual"];
 
 $hoy_ini = date("Y-m-d 00:00:00");
 $hoy_fin = date("Y-m-d 23:59:59");
@@ -390,7 +392,7 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
                         <div class="kpi-chip"><div class="menu__emoji kpi-emoji">👁️</div></div>
                         <div class="ml-auto"><span class="live-dot" aria-hidden="true"></span></div>
                     </div>
-                    <div class="kpi-number mt-4 tnum count-up" data-count="<?= $almas_dentro; ?>"><?= $almas_dentro; ?></div>
+                    <div class="kpi-number mt-4 tnum count-up" id="kpi-dentro" data-count="<?= $almas_dentro; ?>"><?= $almas_dentro; ?></div>
                     <div class="kpi-label mt-1"><?= rf_term_html("dash-almas-ahora"); ?> <span class="kpi-sub">· <?= $aforo["max"] > 0 ? $aforo["pct"] . "% " . rf_term("de-fortaleza") : "aforo sin límite"; ?></span></div>
                 </div>
             </div>
