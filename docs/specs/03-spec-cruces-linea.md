@@ -92,6 +92,34 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   - `RF_CRUCE_DEDUP_WIDTH_FACTOR` (0,6): fracción del ancho anterior que se
     considera "mismo cuerpo" a lo largo de la línea.
   - `RF_CRUCE_DEDUP_RADIUS` sigue aplicándose solo en modo `time`.
+  - **Fase 2 (todas las flags con default seguro; producción no cambia si no
+    se activan)**:
+    - `RF_CRUCE_DILATE_ITER` (2): iteraciones de dilatación de la máscara.
+    - `RF_CRUCE_CLOSE_VERTICAL` (0): cierre morfológico vertical `(1,3)` en vez
+      del kernel `3×3`, para no unir dos siluetas laterales.
+    - `RF_CRUCE_SPLIT` (0): parte blobs anchos que tocan la zona de una línea
+      (`> 1.5 × person_width_px` proyectado, zona de 5 anchos para conservar
+      historial con pocos fps). Usa valles del perfil a lo largo de la línea y
+      si no `distanceTransform` (cabezas/hombros). Cada parte se emite como
+      candidato independiente; se descartan partes `< area_min`, con anchura
+      mínima `< 0.5 × person_width_px` y más de `RF_CRUCE_SPLIT_MAX` (3). Los
+      blobs lejos de toda línea no se parten.
+    - `RF_CRUCE_GROUP_COUNT` (0) y `RF_CRUCE_GROUP_MAX` (4): si un blob sigue
+      `> 1.5 × person_width_px` tras el split, estima
+      `n = round(w_proj / person_width_px)` cruces de la misma dirección con
+      puntos repartidos sobre el ancho del blob; los eventos salen con
+      `group_member=True` y `estimated=True` (propagados a `StreamCrossing`)
+      para que la asociación cara-cruce no los trate como un mismo cuerpo.
+    - **Anchura aprendida por línea**: los pasos aislados (sin otro track a
+      menos de `1.5 ×` la anchura proyectada, caja no anómala) alimentan una
+      mediana móvil de 200 muestras por `line_id`; con `>= 20` muestras
+      sustituye a `RF_CRUCE_PERSON_WIDTH_PX` en el dedup espacial, split y
+      conteo. `RF_CRUCE_WIDTH_STATE` (vacío = solo memoria) permite persistirla
+      en un JSON bajo `data/` con escritura atómica y tolerante a errores.
+    - `stats()` añade `split_blobs`, `group_crossings`, `person_width_px` (por
+      línea) y `width_samples`; la suite sintética admite `--split`,
+      `--group-count`, `--dilate`, `--close-vertical`, `--split-max` y
+      `--group-max`.
 - **Cooldown por track**: un mismo track no vuelve a cruzar la misma línea en
   `RF_CRUCE_TRACK_COOLDOWN` (60 s). Evita que una persona sentada o parada junto
   a la línea registre cruces repetidos por oscilación del bbox; un paso real
