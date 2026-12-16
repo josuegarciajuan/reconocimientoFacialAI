@@ -266,6 +266,15 @@ class HQCaptureManager:
                 y2 = min(h, int(round(float(roi[3]) * h)))
                 if (x2 - x1) >= 16 and (y2 - y1) >= 16:
                     img = img[y1:y2, x1:x2]
+            # Tope de coste de inferencia: el recorte HQ no pasa de max_crop_side
+            # en el lado mayor (conserva resolución nativa de la cara).
+            max_side = float(self._cfg("hq_max_crop_side", 640.0) or 0.0)
+            if max_side > 0 and max(img.shape[:2]) > max_side:
+                h, w = img.shape[:2]
+                f = max_side / float(max(h, w))
+                img = cv2.resize(img, (max(1, int(round(w * f))),
+                                       max(1, int(round(h * f)))),
+                                 interpolation=cv2.INTER_AREA)
             ok, buf = cv2.imencode(
                 ".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
             if not ok:

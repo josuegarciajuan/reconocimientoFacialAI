@@ -325,6 +325,7 @@ class Config:
     hq_cooldown_s: float = 2.0                # RF_HQ_COOLDOWN_S
     hq_keepalive_s: float = 20.0              # RF_HQ_KEEPALIVE_S
     hq_open_timeout_ms: int = 8000            # RF_HQ_OPEN_TIMEOUT_MS
+    hq_max_crop_side: float = 640.0           # RF_HQ_MAX_CROP_SIDE (coste de inferencia)
     # Fase 4: rescate asíncrono con doble embedding (reglas conservadoras).
     rescue_enabled: bool = True               # RF_RESCUE
     rescue_min_frames: int = 2                # RF_RESCUE_MIN_FRAMES
@@ -1225,6 +1226,8 @@ class Config:
             ruta, "RF_HQ_KEEPALIVE_S", cfg.hq_keepalive_s)
         cfg.hq_open_timeout_ms = get_int(
             ruta, "RF_HQ_OPEN_TIMEOUT_MS", cfg.hq_open_timeout_ms)
+        cfg.hq_max_crop_side = get_float(
+            ruta, "RF_HQ_MAX_CROP_SIDE", cfg.hq_max_crop_side)
         cfg.rescue_enabled = get_bool(
             ruta, "RF_RESCUE", cfg.rescue_enabled)
         cfg.rescue_min_frames = get_int(
