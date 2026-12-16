@@ -1,0 +1,14 @@
+[Unit]
+Description=RF reproceso periodico de evidencias sin identificar (spec 50)
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/reconocimientoFacial
+# Segunda oportunidad para las evidencias sin identificar del directo, en
+# franja de bajo trafico y con prioridad de CPU baja (--limite acota el lote).
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reprocesar_sin_rostro --ruta /root/reconocimientoFacial --local-id 1 --limite 200
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reprocesar_sin_rostro --ruta /root/reconocimientoFacial --local-id 3 --limite 200
+User=root
+Nice=15

@@ -141,7 +141,15 @@ if ($table === 'accesos') {
         $cam_id = (int)$s['camara_id'];
         $cam_lbl = $camaras_por_id[$cam_id] ?? ('cam_' . $cam_id);
         $motivo = avist_motivo_legible($local, $sid, (string)($s['metodo'] ?? ''));
+        $origen = avist_origen_legible($local, $sid);
         $sub = '<span class="block text-xs text-gray-500 dark:text-gray-600">'.$esc($motivo).'</span>';
+        if ($origen !== '') {
+            $sub .= '<span class="rf-badge rf-badge--muted">'.$esc($origen).'</span>';
+        }
+        $ap = avist_apariencia_legible($local, $sid);
+        if ($ap !== '') {
+            $sub .= '<span class="block text-xs text-gray-500 dark:text-gray-600">'.$esc($ap).'</span>';
+        }
         $acc = $furl !== ''
             ? '<a class="text-theme-1 font-medium hover:underline" href="javascript:;" onclick="verFoto('.datatables_html((string)json_encode($furl, JSON_UNESCAPED_SLASHES)).',\'Presencia sin identificar\')">Ver foto</a>'
             : '<span class="text-xs text-gray-500">—</span>';

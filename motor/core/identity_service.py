@@ -882,7 +882,30 @@ class AutonomousIdentityService:
                                            True))
                           and float(obs.face_side) >= float(getattr(
                               self.cfg, "identity_hard_floor_side", 16.0)))
+            # Spec 50, Fase 3: calidad combinada aprendida. Una cara que cae por
+            # UNA puerta pero tiene evidencia global buena (p. ej. pequeña
+            # pero nítida y frontal) no se descarta.
+            fiable = False
             if not keep_small:
+                try:
+                    from motor.core.calidad_fiable import (
+                        debe_aceptar, ruta_modelo, cargar_modelo)
+                    modelo = None
+                    ruta = ruta_modelo(self.cfg)
+                    if ruta:
+                        modelo = getattr(self, "_calidad_modelo", None)
+                        if modelo is None or getattr(
+                                self, "_calidad_modelo_ruta", "") != ruta:
+                            modelo = cargar_modelo(ruta)
+                            self._calidad_modelo = modelo
+                            self._calidad_modelo_ruta = ruta
+                    fiable = bool(debe_aceptar(obs, reason, self.cfg, modelo))
+                    if fiable:
+                        self.calidad_fiable_accepts = int(
+                            getattr(self, "calidad_fiable_accepts", 0)) + 1
+                except Exception:  # noqa: BLE001 — la puerta nueva nunca rompe
+                    fiable = False
+            if not keep_small and not fiable:
                 self.discarded += 1
                 self.discard_reasons[reason] = self.discard_reasons.get(
                     reason, 0) + 1

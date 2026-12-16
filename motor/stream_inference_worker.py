@@ -491,6 +491,10 @@ def build_sidecar(d: dict) -> dict:
         "person": None if sin_rostro else (person or None),
         "verdict": verdict or None,
         "reason": d.get("reason"),
+        # Spec 50: origen de la captura ("" = substream, "hq" = main, "rescue").
+        "source": str(d.get("source") or ""),
+        "apariencia_persona": d.get("apariencia_persona"),
+        "apariencia_cos": d.get("apariencia_cos"),
         "score": d.get("score"),
         "second": d.get("second"),
         "second_person": d.get("second_person"),
@@ -771,6 +775,15 @@ class InferenceWorker:
         # Fotos HQ del stream: frames de busto (crop + bbox local) acumulados
         # por pista para la restauración multi-frame del worker único.
         self._hq_frames: dict[str, list[tuple[float, object, list[float]]]] = {}
+        # Spec 50, Fase 4: material de rescate (crop original + kps locales)
+        # por pista, y executor de un hilo para el rescate asíncrono.
+        self._rescue_material: dict[str, list[tuple[object, object]]] = {}
+        self._rescue_executor = None
+        self.rescue_queued = 0
+        self.rescue_done = 0
+        self.rescue_matched = 0
+        self.rescue_rejected = 0
+        self.body_redetected = 0
         self._hq_pending: dict[str, dict] = {}
         self.hq_queued = 0
         self.cascade = None
@@ -859,6 +872,14 @@ class InferenceWorker:
             self._hq_pending = {}
         if not hasattr(self, "hq_queued"):
             self.hq_queued = 0
+        if not hasattr(self, "_rescue_material"):
+            self._rescue_material = {}
+        if not hasattr(self, "_rescue_executor"):
+            self._rescue_executor = None
+        for _c in ("rescue_queued", "rescue_done", "rescue_matched",
+                   "rescue_rejected", "body_redetected"):
+            if not hasattr(self, _c):
+                setattr(self, _c, 0)
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -1656,11 +1677,188 @@ class InferenceWorker:
             bucket.append((score, z.copy(), [float(v) for v in fb]))
             bucket.sort(key=lambda t: -t[0])
             del bucket[keep:]
+            self._remember_rescue_material(key, img, face, bbox)
             if len(self._hq_frames) > 256:
                 # acotado: se descarta el más antiguo (dict conserva orden)
                 self._hq_frames.pop(next(iter(self._hq_frames)), None)
         except Exception:  # noqa: BLE001 — la foto HQ nunca rompe la decisión
             pass
+
+    def _remember_rescue_material(self, key: str, img, face, bbox) -> None:
+        """Guarda crop original + kps locales de la pista para el rescate (F4)."""
+        try:
+            if not bool(getattr(self.cfg, "rescue_enabled", True)):
+                return
+            kps = getattr(face, "kps", None)
+            if kps is None:
+                return
+            import numpy as np
+
+            fw = abs(float(bbox[2]) - float(bbox[0]))
+            fh = abs(float(bbox[3]) - float(bbox[1]))
+            pad = int(0.35 * max(fw, fh)) + 10
+            h, w = img.shape[:2]
+            x1 = max(0, int(round(float(bbox[0]) - pad)))
+            y1 = max(0, int(round(float(bbox[1]) - pad)))
+            x2 = min(w, int(round(float(bbox[2]) + pad)))
+            y2 = min(h, int(round(float(bbox[3]) + pad)))
+            if (x2 - x1) < 16 or (y2 - y1) < 16:
+                return
+            crop = img[y1:y2, x1:x2].copy()
+            kk = np.asarray(kps, dtype=np.float32).reshape(-1, 2).copy()
+            kk[:, 0] -= x1
+            kk[:, 1] -= y1
+            bucket = self._rescue_material.setdefault(key, [])
+            bucket.append((crop, kk))
+            del bucket[4:]
+            if len(self._rescue_material) > 256:
+                self._rescue_material.pop(
+                    next(iter(self._rescue_material)), None)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _rescue_maybe(self, decision, obs, session_key, *, crop, frame,
+                      camera_id, local_id, event_id, frame_idx, bbox, ts,
+                      face_shape=None) -> None:
+        """Encola un rescate asíncrono si la cara cayó por calidad (F4)."""
+        try:
+            cfg = self.cfg
+            if not bool(getattr(cfg, "rescue_enabled", True)):
+                return
+            reason = str(getattr(decision, "reason", "") or "")
+            if reason not in ("small_face", "low_sharpness",
+                              "low_det_score", "low_faceness"):
+                return
+            material = list(self._rescue_material.get(session_key) or [])
+            min_frames = max(2, int(getattr(cfg, "rescue_min_frames", 2) or 2))
+            if len(material) < min_frames:
+                return
+            if getattr(obs, "embedding", None) is None:
+                return
+            ex = getattr(self, "_rescue_executor", None)
+            if ex is None:
+                from concurrent.futures import ThreadPoolExecutor
+                ex = ThreadPoolExecutor(max_workers=1,
+                                        thread_name_prefix="rescue")
+                self._rescue_executor = ex
+            self.rescue_queued = int(getattr(self, "rescue_queued", 0)) + 1
+            ex.submit(
+                self._rescue_task, obs, session_key, material, crop, frame,
+                {"camera_id": camera_id, "local_id": local_id,
+                 "event_id": event_id, "frame_idx": frame_idx,
+                 "bbox": bbox, "ts": ts, "face_shape": face_shape})
+        except Exception:  # noqa: BLE001 — el rescate nunca rompe la decisión
+            pass
+
+    def _rescue_task(self, obs, session_key, material, crop, frame, meta) -> None:
+        """Doble embedding (original vs restaurado) y match conservador (F4/B7)."""
+        try:
+            import numpy as np
+            from motor.core.model import reembed_face
+            from motor.core.superres import enhance
+            from motor.core.identity_service import (
+                IdentityDecision, Observation, MATCH)
+
+            cam = str(meta.get("camera_id") or "")
+            try:
+                cfg = self._cfg_for(cam) if callable(
+                    getattr(self, "_cfg_for", None)) else self.cfg
+            except Exception:  # noqa: BLE001
+                cfg = self.cfg
+            min_cos = float(getattr(cfg, "rescue_min_cos", 0.45) or 0.45)
+            e0 = np.asarray(obs.embedding, dtype=np.float32)
+            n0 = float(np.linalg.norm(e0))
+            if n0 <= 1e-9:
+                return
+            e0 = e0 / n0
+            embs = []
+            for c, kps in material[:4]:
+                try:
+                    up = enhance(c, cfg)
+                    if up is None:
+                        continue
+                    sx = up.shape[1] / float(max(1, c.shape[1]))
+                    sy = up.shape[0] / float(max(1, c.shape[0]))
+                    kk = np.asarray(kps, dtype=np.float32).copy()
+                    kk[:, 0] *= sx
+                    kk[:, 1] *= sy
+                    e = reembed_face(up, kk)
+                    if e is None:
+                        continue
+                    e = np.asarray(e, dtype=np.float32)
+                    n = float(np.linalg.norm(e))
+                    if n <= 1e-9:
+                        continue
+                    e = e / n
+                    if float(np.dot(e, e0)) >= min_cos:
+                        embs.append(e)
+                except Exception:  # noqa: BLE001
+                    continue
+            if not embs:
+                self.rescue_rejected = int(
+                    getattr(self, "rescue_rejected", 0)) + 1
+                return
+            mean = np.mean(np.stack(embs, axis=0), axis=0).astype(np.float32)
+            nm = float(np.linalg.norm(mean))
+            if nm <= 1e-9:
+                return
+            mean = mean / nm
+            rescue_obs = Observation(
+                embedding=mean, sharpness=float(getattr(obs, "sharpness", 0.0)),
+                det_score=float(getattr(obs, "det_score", 0.0)),
+                face_side=float(getattr(obs, "face_side", 0.0)),
+                pose=getattr(obs, "pose", None),
+                yaw=float(getattr(obs, "yaw", 0.0)),
+                pitch=float(getattr(obs, "pitch", 0.0)))
+            lock = getattr(self, "_decision_lock", None)
+            if lock is None:
+                from contextlib import nullcontext
+                ctx_lock = nullcontext()
+            else:
+                ctx_lock = lock
+            with ctx_lock:
+                res = self.identity._score(rescue_obs)
+                best = getattr(res, "person", None)
+                score = float(getattr(res, "best_score", 0.0) or 0.0)
+                second = float(getattr(res, "second_score", 0.0) or 0.0)
+                min_score = float(getattr(cfg, "rescue_min_score", 0.60) or 0.60)
+                # Reglas conservadoras: solo match a identidad existente, score
+                # seguro y margen claro sobre el segundo; nunca crea persona.
+                if (not best or score < min_score or (score - second) < 0.05):
+                    self.rescue_rejected = int(
+                        getattr(self, "rescue_rejected", 0)) + 1
+                    return
+                decision = IdentityDecision(
+                    MATCH, "rescue", person=str(best), session_key=session_key,
+                    score=score, second=second, representative=rescue_obs)
+                ctx = {
+                    "sin_rostro": False, "crop": crop, "frame": frame,
+                    "event_id": meta.get("event_id"),
+                    "camera_id": cam, "local_id": meta.get("local_id"),
+                    "ts": meta.get("ts"), "bbox": meta.get("bbox"),
+                    "frame_idx": meta.get("frame_idx"),
+                    "side": float(getattr(obs, "face_side", 0.0) or 0.0),
+                    "pose": getattr(obs, "pose", None),
+                    "yaw": float(getattr(obs, "yaw", 0.0) or 0.0),
+                    "pitch": float(getattr(obs, "pitch", 0.0) or 0.0),
+                    "det_score": float(getattr(obs, "det_score", 0.0) or 0.0),
+                    "session_key": session_key,
+                    "rep_key": f"rescue:{session_key}",
+                    "sharpness": float(getattr(obs, "sharpness", 0.0) or 0.0),
+                    "frame_shape": meta.get("face_shape"),
+                    "source": "rescue",
+                }
+                status = self._apply_decision(decision, ctx)
+                if status == "applied":
+                    self.rescue_matched = int(
+                        getattr(self, "rescue_matched", 0)) + 1
+                else:
+                    self.rescue_rejected = int(
+                        getattr(self, "rescue_rejected", 0)) + 1
+        except Exception:  # noqa: BLE001
+            self.rescue_rejected = int(getattr(self, "rescue_rejected", 0)) + 1
+        finally:
+            self.rescue_done = int(getattr(self, "rescue_done", 0)) + 1
 
     def _queue_stream_hq(self, ctx: dict, person: str, foto_id: str) -> None:
         """Programa la foto HQ diferida (se encola cuando la pista sume frames).
@@ -2079,6 +2277,7 @@ class InferenceWorker:
                 "body_track_key": body_track_key,
                 "body_bbox": body_bbox,
                 "capture_ts": ts,
+                "source": str(getattr(candidate, "source", "") or ""),
             })
         finally:
             self._decision_lock.release()
@@ -2248,6 +2447,7 @@ class InferenceWorker:
             "body_track_key": body_key,
             "body_bbox": list(box) if box else None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
+            "source": str(getattr(candidate, "source", "") or ""),
         })
 
     def _publish_sin_rostro(self, candidate, img, face, bbox, decision,
@@ -2283,8 +2483,29 @@ class InferenceWorker:
         if not crop:
             return "no_crop"
         ts = float(getattr(candidate, "frame_ts", None) or self.clock())
-        return self._apply_decision(decision, {
+        # Fase 5 (D10): pista tentativa por apariencia (solo informativa; no
+        # decide identidad, no admite en galería, no crea personas).
+        ap_persona = ""
+        ap_cos = 0.0
+        try:
+            torso = getattr(obs, "torso", None)
+            if (torso is not None
+                    and bool(getattr(self.cfg, "apariencia_enabled", True))
+                    and self.store is not None):
+                from motor.core.apariencia_match import best_match
+                cod, cos = best_match(
+                    torso, self.store, list(self.store.persons() or []),
+                    min_cos=float(getattr(self.cfg, "apariencia_min_cos", 0.80) or 0.80),
+                    max_age_s=float(getattr(self.cfg, "apariencia_max_age_s", 120.0) or 0.0),
+                    now=time.time())
+                if cod:
+                    ap_persona, ap_cos = str(cod), float(cos)
+                    self.apariencia_hits = int(getattr(self, "apariencia_hits", 0)) + 1
+        except Exception:  # noqa: BLE001
+            ap_persona, ap_cos = "", 0.0
+        status = self._apply_decision(decision, {
             "sin_rostro": True, "crop": crop, "frame": frame_ev,
+            "apariencia_persona": ap_persona, "apariencia_cos": ap_cos,
             "event_id": candidate.event_id,
             "camera_id": candidate.camera_id,
             "local_id": candidate.local_id,
@@ -2300,6 +2521,17 @@ class InferenceWorker:
             "face_bbox": None, "body_track_key": None, "body_bbox": None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
         })
+        # Spec 50, Fase 4: rescate asíncrono (SR + doble embedding) para caras
+        # que cayeron por calidad. Nunca crea persona ni admite en galería.
+        self._rescue_maybe(
+            decision, obs, session_key, crop=crop, frame=frame_ev,
+            camera_id=str(getattr(candidate, "camera_id", "")),
+            local_id=int(getattr(candidate, "local_id", 0) or 0),
+            event_id=str(getattr(candidate, "event_id", "")),
+            frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
+            bbox=bbox, ts=ts,
+            face_shape=getattr(img, "shape", None))
+        return status
 
     def _apply_decision(self, decision, ctx: dict) -> str:
         """Publica una decisión (inmediata o tardía) y aplica la admisión.
@@ -2389,6 +2621,10 @@ class InferenceWorker:
                 "faceness": ctx.get("faceness"),
                 "calidad": ctx.get("calidad"),
                 "foto_id": foto_id,
+                "source": str(ctx.get("source") or
+                              getattr(ctx.get("face"), "source", "") or ""),
+                "apariencia_persona": ctx.get("apariencia_persona"),
+                "apariencia_cos": ctx.get("apariencia_cos"),
                 "profile_only": bool(ctx.get("profile_only")),
             })
         self._prof_t1("publish", t_pub)
@@ -2917,6 +3153,17 @@ class InferenceWorker:
             "profile_ms": self.profile_stats(),
             # F2: nº de detecciones en ROI y si la zona de cada cámara está lista.
             "detect_roi": int(self.detect_roi),
+            # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).
+            "body_redetected": int(getattr(self, "body_redetected", 0)),
+            "calidad_fiable_accepts": int(getattr(
+                getattr(self, "identity", None), "calidad_fiable_accepts", 0)),
+            "apariencia_hits": int(getattr(self, "apariencia_hits", 0)),
+            "rescue": {
+                "queued": int(getattr(self, "rescue_queued", 0)),
+                "done": int(getattr(self, "rescue_done", 0)),
+                "matched": int(getattr(self, "rescue_matched", 0)),
+                "rejected": int(getattr(self, "rescue_rejected", 0)),
+            },
             "zones_ready": {
                 str(cam): bool(getattr(m, "ready", False))
                 for cam, m in list(self._zones_models.items())

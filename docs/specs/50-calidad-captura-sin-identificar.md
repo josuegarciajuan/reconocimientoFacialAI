@@ -100,15 +100,65 @@ y guardas automáticas.
   inferencia no aplica el control de orden del substream a los candidatos HQ.
 - Estado en `stream_status.json` → `hq` (`manager.snapshot()` + candidatos).
 
-## Fases pendientes
+## Fase 3 — calidad combinada aprendida (B6) — hecho
 
-3. **Fase 3 — calidad aprendida (B6):** `p_fiable` en paralelo a las puertas
-   (requiere banco etiquetado; `medir_banco.py`).
-4. **Fase 4 — rescate asíncrono (B5, B7):** worker con doble embedding y
-   reglas conservadoras (solo match/refuerzo, sin crear persona, sin galería).
-   Gate previo: medir en el banco si SR mejora la discriminación.
-5. **Fase 5 — apariencia y reproceso (D10, D11).**
-6. **Fase 6 bis — insignias de origen y contadores por fase.**
+- `motor/core/calidad_fiable.py`: `p_fiable` = logística sobre lado, nitidez
+  normalizada, `det_score` y faceness. Se activa solo para el motivo
+  `small_face` (una cara peor valorada por UNA puerta puede aceptarse si la
+  evidencia combinada es buena). **No** relaja `low_sharpness`,
+  `low_det_score`, `low_faceness` ni el piso absoluto de 16 px.
+- `identity_service._decide`: si `debe_aceptar(obs, reason, cfg)` la cara sigue
+  el camino normal (sesión/candidato) en lugar de `DISCARD`. Contador
+  `calidad_fiable_accepts` expuesto en `stream_status.json`.
+- Coeficientes por defecto conservadores en código; entrenables con
+  `motor/audit/entrenar_calidad.py` (`--csv banco.csv`) a
+  `motor/models/calidad_facial.json` (gitignored). Flags `RF_CALIDAD_FIABLE`,
+  `RF_CALIDAD_FIABLE_MIN` (0.85), `RF_CALIDAD_FIABLE_MODEL`.
+
+## Fase 4 — rescate asíncrono con doble embedding (B5, B7) — hecho
+
+- `InferenceWorker._remember_rescue_material`: por pista guarda hasta 4
+  `(crop original, kps locales)` de la cara.
+- `_rescue_maybe` (desde `_publish_sin_rostro`, tras publicar la evidencia
+  `sin_rostro`): si el motivo fue `small_face` / `low_sharpness` /
+  `low_det_score` / `low_faceness` y hay `>= rescue_min_frames`, encola un
+  trabajo en un `ThreadPoolExecutor(max_workers=1)`.
+- `_rescue_task`: por cada recorte, `superres.enhance` (SR no generativo) +
+  `reembed_face` con los kps escalados; **doble embedding**: solo se usa si
+  `cos(restaurado, original) >= RF_RESCUE_MIN_COS` (0.45). Media de los
+  aceptados y `identity._score` contra la galería.
+- Reglas conservadoras: solo MATCH a identidad existente con
+  `score >= RF_RESCUE_MIN_SCORE` (0.60) y margen >= 0.05; **nunca crea
+  persona** y **no admite en galería** (el ctx no lleva `embedding`).
+  Publica con `rep_key=rescue:<session_key>` y el mismo `session_key`, de modo
+  que la ingesta PHP actualiza el mismo avistamiento por `clave`.
+- Contadores `rescue.queued/done/matched/rejected` en `stream_status.json`.
+  Flag `RF_RESCUE`.
+
+## Fase 5 — apariencia y reproceso (D10, D11) — hecho
+
+- `motor/core/apariencia_match.py`: `best_match(desc, store, persons, ...)`
+  compara el descriptor de torso con la galería de apariencia reciente
+  (`max_age_s`), exige `>= RF_APARIENCIA_MIN_COS` (0.80) y margen 0.05 sobre
+  el segundo (un empate no es pista).
+- En `_publish_sin_rostro` se guarda en el sidecar `apariencia_persona` y
+  `apariencia_cos`; el panel muestra «Tal vez <cod> (por apariencia)».
+  **Solo informativa**: no decide identidad, no admite en galería, no crea
+  personas. Flag `RF_APARIENCIA`, contador `apariencia_hits`.
+- Reproceso periódico: `deploy/systemd/rf-sin-rostro.service` + `.timer`
+  (`05:30`, `Nice=15`, locales 1 y 3, `--limite 200`), añadidos a
+  `deploy/install_services.sh` (`TIMERS`/`ONESHOT_UNITS`).
+
+## Fase 6 bis — insignias y contadores — hecho
+
+- Sidecar de avistamiento: nuevos campos `source` (`""`/`hq`/`rescue`),
+  `apariencia_persona`, `apariencia_cos`.
+- Panel (`admin/datatables.php`): en las presencias sin identificar se añade
+  la insignia de origen (`Captura HQ`, `Recuperada por SR`) y la pista de
+  apariencia.
+- Contadores en `stream_status.json` → `inference`: `body_redetected`,
+  `calidad_fiable_accepts`, `apariencia_hits`, `rescue{queued,done,matched,rejected}`;
+  y `hq{manager,candidates}`.
 
 ## Flags de apagado
 
