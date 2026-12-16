@@ -307,7 +307,7 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
                         <span class="aforo-gauge__tick aforo-gauge__tick--t4" aria-hidden="true"></span>
                     </div>
                     <div class="aforo-gauge__readout">
-                        <div class="aforo-gauge__value tnum" id="aforo-actual"><?= (int)$aforo["actual"]; ?></div>
+                        <div class="aforo-gauge__value tnum aforo-clickable" id="aforo-actual" role="button" tabindex="0" title="Ver quién está dentro"><?= (int)$aforo["actual"]; ?></div>
                         <div class="aforo-gauge__of">de <span id="aforo-max" class="tnum"><?= (int)$aforo["max"]; ?></span> plazas</div>
                         <div class="aforo-gauge__sem" id="aforo-sem" data-lore="semaforo-aforo"><?php
                             if ($aforo["estado"] === "full") { echo "🔴 " . rf_term_html("aforo-full") . " · " . $aforo["pct"] . "%"; }
@@ -392,7 +392,7 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
                         <div class="kpi-chip"><div class="menu__emoji kpi-emoji">👁️</div></div>
                         <div class="ml-auto"><span class="live-dot" aria-hidden="true"></span></div>
                     </div>
-                    <div class="kpi-number mt-4 tnum count-up" id="kpi-dentro" data-count="<?= $almas_dentro; ?>"><?= $almas_dentro; ?></div>
+                    <div class="kpi-number mt-4 tnum count-up aforo-clickable" id="kpi-dentro" role="button" tabindex="0" title="Ver quién está dentro" data-count="<?= $almas_dentro; ?>"><?= $almas_dentro; ?></div>
                     <div class="kpi-label mt-1"><?= rf_term_html("dash-almas-ahora"); ?> <span class="kpi-sub">· <?= $aforo["max"] > 0 ? $aforo["pct"] . "% " . rf_term("de-fortaleza") : "aforo sin límite"; ?></span></div>
                 </div>
             </div>
@@ -804,5 +804,19 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
         <div class="daemons mt-4" id="daemons-grid">
             <?= dash_daemons_html(); ?>
         </div>
+    </div>
+</div>
+
+<!-- ================================================================
+     🚶 CAPTURAS DE QUIEN ESTÁ DENTRO (modal del aforo)
+     ================================================================ -->
+<div class="modal" id="aforo-modal" role="dialog" aria-modal="true" aria-labelledby="aforo-modal-titulo">
+    <div class="modal__content box p-5 modal__content--xl">
+        <div class="flex items-center mb-1">
+            <h3 id="aforo-modal-titulo" class="media-modal__title mr-auto truncate">🚶 Personas dentro</h3>
+            <a href="javascript:;" data-dismiss="modal" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>
+        </div>
+        <p class="text-xs text-gray-500 dark:text-gray-600 mb-4" id="aforo-modal-sub"></p>
+        <div id="aforo-modal-body" class="aforo-modal__grid"></div>
     </div>
 </div>

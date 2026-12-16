@@ -235,4 +235,110 @@
 
   var powerBtn = document.getElementById("power-btn");
   if (powerBtn) { powerBtn.addEventListener("click", dashPowerToggle); }
+
+  /* ----------------------------------------------------------
+   * Modal «capturas de quien está dentro» (clic en el aforo)
+   * -------------------------------------------------------- */
+  function dashAforoModalRender(data) {
+    var body = document.getElementById("aforo-modal-body");
+    var sub = document.getElementById("aforo-modal-sub");
+    var tit = document.getElementById("aforo-modal-titulo");
+    if (!body) { return; }
+    body.innerHTML = "";
+    if (tit) {
+      tit.textContent = (data.modo === "lineas") ? "🚶 Últimas entradas (cruces)" : "🚶 Personas dentro";
+    }
+    var items = (data && data.items) ? data.items : [];
+    if (sub) {
+      var txt = "Aforo actual: " + data.aforo + " · mostradas " + items.length;
+      if (items.length < data.aforo) {
+        txt += " — el resto no tiene captura o el aforo se fijó a mano";
+      }
+      sub.textContent = txt;
+    }
+    if (!items.length) {
+      var vacio = document.createElement("div");
+      vacio.className = "empty-state";
+      vacio.textContent = "Nadie dentro ahora mismo.";
+      body.appendChild(vacio);
+      return;
+    }
+    items.forEach(function (it) {
+      var card = document.createElement("div");
+      card.className = "aforo-modal__item";
+
+      var img = document.createElement("img");
+      img.className = "aforo-modal__img";
+      img.alt = "Captura de " + (it.titulo || "acceso");
+      img.loading = "lazy";
+      img.src = it.foto || "";
+      img.onerror = function () { card.classList.add("aforo-modal__item--sinfoto"); };
+      img.onclick = function () {
+        if (!it.foto) { return; }
+        if (window.verFoto) { window.verFoto(it.foto, it.titulo || "Captura"); }
+        else if (window.rfLightbox) { window.rfLightbox(it.foto, it.titulo || "Captura"); }
+      };
+      card.appendChild(img);
+
+      var titulo = document.createElement("div");
+      titulo.className = "aforo-modal__titulo";
+      if (it.url) {
+        var a = document.createElement("a");
+        a.href = it.url;
+        a.textContent = it.titulo || "";
+        titulo.appendChild(a);
+      } else {
+        titulo.textContent = it.titulo || "";
+      }
+      card.appendChild(titulo);
+
+      var s = document.createElement("div");
+      s.className = "aforo-modal__sub";
+      s.textContent = it.sub || "";
+      card.appendChild(s);
+
+      body.appendChild(card);
+    });
+  }
+
+  /* Abre el modal Midone por el mecanismo del panel (a[data-toggle="modal"]):
+     ui-common.js define rfAbrirModal pero NO lo exporta a window. */
+  function dashAbrirModalMidone(id) {
+    var trigger = document.getElementById(id + "-dash-trigger");
+    if (!trigger) {
+      trigger = document.createElement("a");
+      trigger.id = id + "-dash-trigger";
+      trigger.href = "javascript:;";
+      trigger.setAttribute("data-toggle", "modal");
+      trigger.setAttribute("data-target", "#" + id);
+      trigger.style.display = "none";
+      document.body.appendChild(trigger);
+    }
+    try { trigger.click(); } catch (e) {}
+  }
+
+  function dashAbrirAforoModal() {
+    dashAbrirModalMidone("aforo-modal");
+    var body = document.getElementById("aforo-modal-body");
+    if (body) { body.innerHTML = '<div class="empty-state">Cargando capturas…</div>'; }
+    dashAjaxGet("accionesAjax.php?a=8", function (r) {
+      if (!r || r.ok !== true) {
+        if (body) { body.innerHTML = '<div class="empty-state">No se han podido cargar las capturas.</div>'; }
+        return;
+      }
+      dashAforoModalRender(r);
+    });
+  }
+
+  ["aforo-actual", "kpi-dentro"].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (!el) { return; }
+    el.addEventListener("click", dashAbrirAforoModal);
+    el.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        dashAbrirAforoModal();
+      }
+    });
+  });
 })();

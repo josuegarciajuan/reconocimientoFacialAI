@@ -141,7 +141,7 @@ $rf_tema_color = ($rf_tema === "mordor") ? "#16121a" : "#F5F3EC";
         <link rel="stylesheet" href="./files/custom.css?v=9">
         <link rel="stylesheet" href="./files/sections.css?v=20261215-datatables-responsive">
         <?php if (($_GET["page"] ?? "dash") === "dash"): ?>
-        <link rel="stylesheet" href="./files/dashboard.css?v=20260819">
+        <link rel="stylesheet" href="./files/dashboard.css?v=20261216-aforomodal">
         <?php endif; ?>
         <!-- Tema profesional "Iris" (claro). Cargado el último para ganar en cascada. -->
         <link rel="stylesheet" href="./files/theme-pro.css?v=3">
@@ -1885,7 +1885,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
         <script>window.RF_GLOSARIO = <?= rf_glosario_json(); ?>;</script>
         <script src="./files/lore.js"></script>
         <?php if (($_GET["page"] ?? "dash") === "dash"): ?>
-        <script src="./files/dashboard.js?v=20260823"></script>
+        <script src="./files/dashboard.js?v=20261216-aforomodal"></script>
         <?php endif; ?>
         <?php
         require_once("../includes/javascript.php");
