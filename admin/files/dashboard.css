@@ -1144,3 +1144,59 @@
     animation: none;
   }
 }
+
+/* ---------- Modal de capturas de aforo (clic en el número) ---------- */
+.aforo-clickable {
+  cursor: pointer;
+}
+.aforo-clickable:hover,
+.aforo-clickable:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  outline: none;
+}
+.aforo-modal__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 12px;
+  max-height: 65vh;
+  overflow-y: auto;
+}
+.aforo-modal__item {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.15);
+  padding-bottom: 8px;
+}
+.aforo-modal__img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  cursor: zoom-in;
+  background: rgba(0, 0, 0, 0.25);
+}
+.aforo-modal__item--sinfoto .aforo-modal__img {
+  visibility: hidden;
+}
+.aforo-modal__titulo {
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 6px 8px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aforo-modal__titulo a {
+  color: inherit;
+  text-decoration: underline;
+}
+.aforo-modal__sub {
+  font-size: 0.72rem;
+  opacity: 0.75;
+  padding: 2px 8px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
