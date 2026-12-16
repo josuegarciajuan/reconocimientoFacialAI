@@ -1,0 +1,8 @@
+{
+  "productionBranch": "main",
+  "remote": "origin",
+  "push": true,
+  "gates": [],
+  "deploy": "bash deploy/ojos/deploy_all.sh",
+  "smoke": ""
+}
