@@ -77,6 +77,21 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   criterio fiable es temporal, no de distancia. `RF_CRUCE_DEDUP_RADIUS` (0 =
   sin límite) permite además exigir cercanía si se quiere separar personas
   simultáneas en líneas largas.
+  - `RF_CRUCE_DEDUP_MODE` (`time` por defecto): `time` mantiene el
+    comportamiento anterior (un evento por línea y ventana temporal, sin mirar
+    la posición). `spatial` añade criterio espacial: dentro de una ventana
+    corta (`0,3 s`, acotada por `RF_CRUCE_DEDUP_SECONDS`) un evento solo se
+    descarta si el anterior está en el mismo cuerpo: bboxes solapadas o
+    contenidas (`intersección / área menor ≥ 0,3`) o punto de cruce a menos de
+    `RF_CRUCE_DEDUP_WIDTH_FACTOR × RF_CRUCE_PERSON_WIDTH_PX` a lo largo de la
+    línea (en px del lienzo) con cajas cercanas. Sin solape espacial, dos
+    personas separadas lateralmente (p.ej. 0,5 m) o en el tiempo (~0,5 s)
+    generan dos eventos.
+  - `RF_CRUCE_PERSON_WIDTH_PX` (60 px de lienzo): ancho de referencia de una
+    persona a lo largo de la línea.
+  - `RF_CRUCE_DEDUP_WIDTH_FACTOR` (0,6): fracción del ancho anterior que se
+    considera "mismo cuerpo" a lo largo de la línea.
+  - `RF_CRUCE_DEDUP_RADIUS` sigue aplicándose solo en modo `time`.
 - **Cooldown por track**: un mismo track no vuelve a cruzar la misma línea en
   `RF_CRUCE_TRACK_COOLDOWN` (60 s). Evita que una persona sentada o parada junto
   a la línea registre cruces repetidos por oscilación del bbox; un paso real
@@ -96,7 +111,10 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
 - **Métricas**: `stream_status.json` publica `crossings` con `total`, `saved`,
   `errors`, `pending`, `dropped`, `rejected_outside_segment`,
   `rejected_short_track`, `rejected_static`, `rejected_dedup`, `by_camera` y
-  `by_line`.
+  `by_line`. El motor expone además `rejected_dedup_time` y
+  `rejected_dedup_space` (`rejected_dedup` es la suma de ambos) y la suite
+  sintética `motor/eval_cruces_suite.py` compara la línea base (`--mode time
+  --baseline`) con `--mode spatial`.
 - **Control**: `--no-crossings` desactiva la detección en `rf-stream`.
 
 Estado en producción (2026-12-07): con `authority` activo y 8 líneas, el primer
