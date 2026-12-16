@@ -8,6 +8,7 @@ require_once __DIR__ . "/../libs/db.php";
 require_once __DIR__ . "/../libs/fotos.php";
 require_once __DIR__ . "/../libs/accesos.php";
 require_once __DIR__ . "/../libs/etiquetas.php";
+require_once __DIR__ . "/includes/brand.php";
 
 $local_id = (int)($_SESSION["local_id"] ?? 0);
 
@@ -63,11 +64,11 @@ $hay_notificaciones = $num_notificaciones > 0;
                     $mode_html = "Salida del local por " . camara_link((int)$r["camara_id"], $r["descripcion"]);
                 }
                 $imagen = accesos_foto_url((string)$r["fuente"], (int)$r["fuente_id"]);
-                $imagen_src = $imagen !== "" ? $imagen : "./files/logo-sauron.png";
+                $imagen_src = $imagen !== "" ? $imagen : rf_avatar_fallback_rel();
             ?>
                 <div class="cursor-pointer relative flex items-center">
                     <div class="w-12 h-12 flex-none image-fit mr-1">
-                        <img alt="" class="rounded-full" src="<?= htmlspecialchars($imagen_src); ?>" onerror="this.onerror=null;this.src='./files/logo-sauron.png';">
+                        <img alt="" class="rounded-full" src="<?= htmlspecialchars($imagen_src); ?>" onerror="this.onerror=null;this.src='<?= htmlspecialchars(rf_avatar_fallback_rel(), ENT_QUOTES); ?>';">
                         <div class="w-3 h-3 bg-theme-9 absolute right-0 bottom-0 rounded-full border-2 border-white"></div>
                     </div>
                     <div class="ml-2 overflow-hidden">

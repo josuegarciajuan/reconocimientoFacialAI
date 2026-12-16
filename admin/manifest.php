@@ -12,22 +12,26 @@ require_once __DIR__ . '/includes/brand.php';
 header('Content-Type: application/manifest+json; charset=utf-8');
 header('Cache-Control: public, max-age=300');
 
+// El manifest no conoce la cookie de tema: usa la identidad profesional/neutra
+// por defecto. Las instancias que sobrescriben RF_BRAND_* (p. ej. ojos) se
+// respetan mediante los helpers de brand.php.
+$tema = 'pro';
 $start = './';
 $icons = [
     [
-        'src' => rf_brand_icon_rel(192),
+        'src' => rf_brand_icon_rel(192, $tema),
         'sizes' => '192x192',
         'type' => 'image/png',
         'purpose' => 'any',
     ],
     [
-        'src' => rf_brand_icon_rel(512),
+        'src' => rf_brand_icon_rel(512, $tema),
         'sizes' => '512x512',
         'type' => 'image/png',
         'purpose' => 'any',
     ],
     [
-        'src' => rf_brand_maskable_icon_rel(),
+        'src' => rf_brand_maskable_icon_rel($tema),
         'sizes' => '512x512',
         'type' => 'image/png',
         'purpose' => 'maskable',
@@ -36,15 +40,15 @@ $icons = [
 
 echo json_encode([
     'id' => './',
-    'name' => rf_brand_name(),
-    'short_name' => rf_brand_short(),
-    'description' => rf_brand_desc(),
+    'name' => rf_brand_name($tema),
+    'short_name' => rf_brand_short($tema),
+    'description' => rf_brand_desc($tema),
     'start_url' => './',
     'scope' => './',
     'display' => 'standalone',
     'display_override' => ['standalone', 'minimal-ui'],
-    'background_color' => defined('RF_BRAND_BG_COLOR') ? RF_BRAND_BG_COLOR : '#0b0a0e',
-    'theme_color' => defined('RF_BRAND_THEME_COLOR') ? RF_BRAND_THEME_COLOR : '#16121a',
+    'background_color' => rf_brand_bg_color($tema),
+    'theme_color' => rf_brand_theme_color($tema),
     'orientation' => 'portrait',
     'lang' => 'es-ES',
     'icons' => $icons,

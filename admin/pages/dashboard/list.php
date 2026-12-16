@@ -691,11 +691,11 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
                             $medalla = $i < 3 ? $medallas[$i] : (($i + 1) . "º");
                             $pct_barra = $ranking[0]["n"] > 0 ? round((int)$r["n"] / (int)$ranking[0]["n"] * 100) : 0;
                             $img = foto_url((int)$r["foto_id"]);
-                            if ($img === "") { $img = "./files/logo-sauron.png"; }
+                            if ($img === "") { $img = rf_avatar_fallback_rel(); }
                         ?>
                         <li class="ranking__li">
                             <span class="ranking__medal" aria-hidden="true"><?= $medalla; ?></span>
-                            <img class="ranking__avatar" src="<?= htmlspecialchars($img); ?>" alt="" loading="lazy" onerror="this.onerror=null;this.src='./files/logo-sauron.png';">
+                            <img class="ranking__avatar" src="<?= htmlspecialchars($img); ?>" alt="" loading="lazy" onerror="this.onerror=null;this.src='<?= htmlspecialchars(rf_avatar_fallback_rel(), ENT_QUOTES); ?>';">
                             <div class="ranking__info">
                                 <div class="ranking__name"><?= persona_link((int)$r["pid"], persona_label($r["nombre"], $r["cod_interno"])); ?></div>
                                 <div class="ranking__bar"><div class="ranking__fill" style="width:<?= $pct_barra; ?>%"></div></div>

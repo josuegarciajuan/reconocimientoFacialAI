@@ -27,6 +27,7 @@
         <li>
             <a href="?page=camaras" class="top-menu top-menu<?php if(isset($_GET["page"]) and $_GET["page"]=="camaras"){ echo "--active"; } ?>">
                 <div class="menu__icon">
+                    <?php if (function_exists("rf_tema_activo") && rf_tema_activo() === "mordor"): ?>
                     <svg class="sauron-eye sauron-eye--menu" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
                         <defs>
                             <radialGradient id="sauron-iris-menu" cx="50%" cy="38%" r="75%">
@@ -42,6 +43,7 @@
                         <path class="sauron-eye__pupil" d="M24 16.5 C 26.6 16.5 27.4 22 27.4 24 C 27.4 26 26.6 31.5 24 31.5 C 21.4 31.5 20.6 26 20.6 24 C 20.6 22 21.4 16.5 24 16.5 Z" fill="#0d0503"/>
                         <circle class="sauron-eye__shine" cx="27.4" cy="20.5" r="1.5" fill="rgba(255,235,205,0.95)"/>
                     </svg>
+                    <?php else: ?>
                     <svg class="rf-menu-aperture" viewBox="0 0 48 48" aria-hidden="true" focusable="false" fill="none" stroke="currentColor">
                         <circle cx="24" cy="24" r="21" stroke-width="2"/>
                         <circle cx="24" cy="24" r="8" stroke-width="1.4" opacity=".7"/>
@@ -52,6 +54,7 @@
                         <path d="M20 17.07 L13.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
                         <path d="M28 17.07 L34.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
                     </svg>
+                    <?php endif; ?>
                 </div>
                 <div class="top-menu__title"> <?= rf_term_html("nav-camaras"); ?> <span class="live-dot live-dot--menu" aria-hidden="true"></span></div>
             </a>

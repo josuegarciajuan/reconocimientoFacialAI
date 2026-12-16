@@ -11,7 +11,12 @@
 (function (win, doc) {
   "use strict";
 
-  var LOGO = "./files/logo-sauron.png";
+  function logoActual() {
+    if (win.RF_BRAND && win.RF_BRAND.avatarFallback) { return win.RF_BRAND.avatarFallback; }
+    return doc.documentElement.classList.contains("theme-pro")
+      ? "./files/logo.svg"
+      : "./files/logo-sauron.png";
+  }
   var state = {
     onPick: null,
     excluir: [],
@@ -152,7 +157,7 @@
 
   function itemHTML(p) {
     var img = p.thumb
-      ? '<img src="' + h(p.thumb) + '" alt="" onerror="this.onerror=null;this.src=\'' + LOGO + '\'">'
+      ? '<img src="' + h(p.thumb) + '" alt="" onerror="this.onerror=null;this.src=\'' + logoActual() + '\'">'
       : '<span class="rf-im-noimg" aria-hidden="true">👤</span>';
     var meta = [p.fotos + " foto(s)", (p.estancias || 0) + " estancia(s)"];
     if (p.ultima) { meta.push("últ. " + p.ultima); }
@@ -257,7 +262,7 @@
 
   function cardHTML(c, rol) {
     var img = c.thumb
-      ? '<img src="' + h(c.thumb) + '" alt="" onerror="this.onerror=null;this.src=\'' + LOGO + '\'">'
+      ? '<img src="' + h(c.thumb) + '" alt="" onerror="this.onerror=null;this.src=\'' + logoActual() + '\'">'
       : '<span class="rf-im-noimg" aria-hidden="true">👤</span>';
     return '<div class="rf-im-card rf-im-card--' + rol + '">' +
       '<div class="rf-im-card__img">' + img + '</div>' +

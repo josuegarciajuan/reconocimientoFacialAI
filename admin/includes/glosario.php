@@ -613,6 +613,18 @@ function rf_glosario() {
  * Devuelve el glosario serializado a JSON para inyectar en la página
  * como window.RF_GLOSARIO. El motor lore.js lo consume.
  */
-function rf_glosario_json() {
-    return json_encode(rf_glosario(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+function rf_glosario_json(?string $tema = null) {
+    if ($tema === null) {
+        $tema = function_exists("rf_tema_activo") ? rf_tema_activo() : "pro";
+    }
+    $g = rf_glosario();
+    if ($tema === "pro") {
+        // En el tema claro no se serializa el glosario temático (Mordor/LdA):
+        // solo las entradas propias del tema profesional.
+        $g = array_filter($g, static function ($e) {
+            $t = $e["tema"] ?? "mordor";
+            return $t === "pro" || $t === "ambos";
+        });
+    }
+    return json_encode($g, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 }

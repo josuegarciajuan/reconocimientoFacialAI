@@ -17,6 +17,8 @@
  *     "Fortalezas" de La Forja y el dashboard respectivamente).
  */
 
+$rf_tema = function_exists("rf_tema_activo") ? rf_tema_activo() : (($_COOKIE["rf_theme"] ?? "") === "mordor" ? "mordor" : "pro");
+$rf_es_mordor = ($rf_tema === "mordor");
 ?>
 
 <!-- BEGIN: Drawer lateral (menú principal en móvil) -->
@@ -24,8 +26,21 @@
 <aside id="panel-drawer" class="panel-drawer md:hidden" aria-hidden="true" aria-label="Menú principal del panel">
     <div class="panel-drawer__header">
         <a href="?" class="baradur-brand">
+            <?php if ($rf_es_mordor): ?>
             <span class="menu__emoji" style="font-size:1.6rem">👁️</span>
-            <span class="baradur-brand__word">Barad-<span class="font-medium">dûr</span></span>
+            <?php else: ?>
+            <svg class="rf-menu-aperture" viewBox="0 0 48 48" aria-hidden="true" focusable="false" fill="none" stroke="currentColor">
+                <circle cx="24" cy="24" r="21" stroke-width="2"/>
+                <circle cx="24" cy="24" r="8" stroke-width="1.4" opacity=".7"/>
+                <path d="M32 24 L45 24" stroke-width="1.6" stroke-linecap="round"/>
+                <path d="M28 30.93 L34.5 42.19" stroke-width="1.6" stroke-linecap="round"/>
+                <path d="M20 30.93 L13.5 42.19" stroke-width="1.6" stroke-linecap="round"/>
+                <path d="M16 24 L3 24" stroke-width="1.6" stroke-linecap="round"/>
+                <path d="M20 17.07 L13.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
+                <path d="M28 17.07 L34.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <?php endif; ?>
+            <span class="baradur-brand__word"><?= rf_term_html("marca"); ?></span>
         </a>
         <a href="javascript:;" id="panel-drawer-close" class="panel-drawer__close" aria-label="Cerrar menú">
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
@@ -36,7 +51,7 @@
         <li>
             <a href="?page=dash" class="menu menu<?php if(!isset($_GET["page"]) or $_GET["page"]=="" or $_GET["page"]=="dash"){ echo "--active"; } ?>">
 
-                <div class="menu__icon menu__emoji">👁️</div>
+                <div class="menu__icon menu__emoji"><?= $rf_es_mordor ? "👁️" : "📊"; ?></div>
 
                 <div class="menu__title"> <?= rf_term_html("nav-torre"); ?> </div>
             </a>
@@ -55,7 +70,7 @@
 
         <li>
             <a href="?page=accesos" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="accesos"){ echo "--active"; } ?>">
-                <div class="menu__icon menu__emoji">⚔️</div>
+                <div class="menu__icon menu__emoji"><?= $rf_es_mordor ? "⚔️" : "🚪"; ?></div>
                 <div class="menu__title"> <?= rf_term_html("nav-accesos"); ?> </div>
             </a>
         </li>
@@ -81,7 +96,7 @@
         <li>
             <a href="?page=visitantes" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="visitantes"){ echo "--active"; } ?>">
 
-                <div class="menu__icon menu__emoji">👹</div>
+                <div class="menu__icon menu__emoji"><?= $rf_es_mordor ? "👹" : "👤"; ?></div>
 
                 <div class="menu__title"> <?= rf_term_html("nav-visitantes"); ?> </div>
             </a>
@@ -106,7 +121,7 @@
         <li>
             <a href="?page=config" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="config"){ echo "--active"; } ?>">
 
-                <div class="menu__icon menu__emoji">⚒️</div>
+                <div class="menu__icon menu__emoji"><?= $rf_es_mordor ? "⚒️" : "⚙️"; ?></div>
 
                 <div class="menu__title"> <?= rf_term_html("nav-config"); ?> </div>
             </a>
@@ -114,7 +129,7 @@
 
         <li>
             <a href="?page=ayuda" class="menu menu<?php if(isset($_GET["page"]) and $_GET["page"]=="ayuda"){ echo "--active"; } ?>">
-                <div class="menu__icon menu__emoji">📜</div>
+                <div class="menu__icon menu__emoji"><?= $rf_es_mordor ? "📜" : "❓"; ?></div>
                 <div class="menu__title"> <?= rf_term_html("nav-ayuda"); ?> </div>
             </a>
         </li>
