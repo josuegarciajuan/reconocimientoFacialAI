@@ -5,9 +5,9 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVICES=(rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-vigilar-deriva rf-calibra rf-photo)
-TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups rf-snapshots)
+TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro)
 # Unidades oneshot disparadas por timer (se copian pero NO se arrancan con --now).
-ONESHOT_UNITS=(rf-reprocesa rf-reten-backups rf-snapshots)
+ONESHOT_UNITS=(rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro)
 # Unidades que se instalan pero NO se activan automáticamente (interruptor de
 # seguridad hasta la puesta en marcha controlada).
 DISABLED_UNITS=(rf-pipeline rf-stream rf-stream-viavalentia)

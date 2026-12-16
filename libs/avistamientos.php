@@ -1021,3 +1021,54 @@ function avist_motivo_legible(int $local_id, int $avist_id, string $metodo = "")
     }
     return $reason !== "" ? str_replace("_", " ", $base) : "Sin identificar";
 }
+
+/**
+ * Origen legible de la captura de un avistamiento (spec 50): `hq` = recorte
+ * del stream principal, `rescue` = recuperada por superresolución + doble
+ * embedding, vacío = substream normal. "" si no hay sidecar o no hay origen.
+ */
+function avist_origen_legible(int $local_id, int $avist_id): string
+{
+    if ($avist_id <= 0) {
+        return "";
+    }
+    $ruta = rtrim(RUTA_PROYECTO, "/") . "/motor/avist_sidecar/" . (int)$local_id . "/" . $avist_id . ".json";
+    if (!is_file($ruta)) {
+        return "";
+    }
+    $raw = @file_get_contents($ruta);
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($data)) {
+        return "";
+    }
+    $src = strtolower(trim((string)($data["source"] ?? "")));
+    if ($src === "hq") {
+        return "Captura HQ";
+    }
+    if ($src === "rescue") {
+        return "Recuperada por SR";
+    }
+    return "";
+}
+
+/**
+ * Persona sugerida por apariencia (torso) para una presencia sin identificar
+ * (spec 50, Fase 5). Devuelve "" si no hay pista. Solo informativa.
+ */
+function avist_apariencia_legible(int $local_id, int $avist_id): string
+{
+    if ($avist_id <= 0) {
+        return "";
+    }
+    $ruta = rtrim(RUTA_PROYECTO, "/") . "/motor/avist_sidecar/" . (int)$local_id . "/" . $avist_id . ".json";
+    if (!is_file($ruta)) {
+        return "";
+    }
+    $raw = @file_get_contents($ruta);
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($data)) {
+        return "";
+    }
+    $cod = trim((string)($data["apariencia_persona"] ?? ""));
+    return $cod !== "" ? ("Tal vez " . $cod . " (por apariencia)") : "";
+}

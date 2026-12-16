@@ -336,6 +336,11 @@ class Config:
     apariencia_enabled: bool = True           # RF_APARIENCIA
     apariencia_min_cos: float = 0.80          # RF_APARIENCIA_MIN_COS
     apariencia_max_age_s: float = 120.0       # RF_APARIENCIA_MAX_AGE_S
+    # Fase 3: calidad combinada aprendida (p_fiable). No baja umbrales: exige
+    # una probabilidad alta combinando lado/nitidez/confianza/faceness.
+    calidad_fiable_enabled: bool = True       # RF_CALIDAD_FIABLE
+    calidad_fiable_min: float = 0.85          # RF_CALIDAD_FIABLE_MIN
+    calidad_fiable_model: str = ""            # RF_CALIDAD_FIABLE_MODEL
 
     # --- foto final de busto (display) ---
     # La foto que se muestra en el panel se genera desde un crop de busto (torso
@@ -1244,6 +1249,12 @@ class Config:
             ruta, "RF_APARIENCIA_MIN_COS", cfg.apariencia_min_cos)
         cfg.apariencia_max_age_s = get_float(
             ruta, "RF_APARIENCIA_MAX_AGE_S", cfg.apariencia_max_age_s)
+        cfg.calidad_fiable_enabled = get_bool(
+            ruta, "RF_CALIDAD_FIABLE", cfg.calidad_fiable_enabled)
+        cfg.calidad_fiable_min = get_float(
+            ruta, "RF_CALIDAD_FIABLE_MIN", cfg.calidad_fiable_min)
+        cfg.calidad_fiable_model = str(
+            get(ruta, "RF_CALIDAD_FIABLE_MODEL", cfg.calidad_fiable_model) or "")
         cfg.photo_identity_check = get_bool(
             ruta, "RF_PHOTO_IDENTITY_CHECK", cfg.photo_identity_check)
         cfg.photo_identity_min_cos = get_float(
