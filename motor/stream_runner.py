@@ -661,6 +661,7 @@ class StreamRunner:
             det_size_high=(int(getattr(cfg, "det_size", 1280)),
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
+            on_sin_identidad=lambda cam, roi=None: self._hq_request(cam, roi),
             facezones_for=zones_for, facezones_save=zones_save,
             max_frame_age_s=self.max_frame_age_s,
             candidates_path=os.path.join(
@@ -714,12 +715,28 @@ class StreamRunner:
         from motor.core.hq_capture import HQCaptureManager
 
         def _paused():
-            # Breaker: con la cola de inferencia saturada no se añade trabajo.
+            # Breaker: con la cola de inferencia saturada no se añade trabajo;
+            # tampoco con la latencia extremo a extremo degradada (mismo
+            # criterio que stream_health: p95 >= 30 s).
             try:
-                return (self.shed_above > 0
-                        and self.broker.pending() >= self.shed_above)
+                if (self.shed_above > 0
+                        and self.broker.pending() >= self.shed_above):
+                    return True
             except Exception:  # noqa: BLE001
-                return False
+                pass
+            try:
+                w = getattr(self, "inference_worker", None)
+                if w is not None:
+                    samp = getattr(w, "_end_to_end", None)
+                    vals = sorted(float(v) for v in list(samp or ()))
+                    if vals:
+                        idx = min(len(vals) - 1, int(round(0.95 * (len(vals) - 1))))
+                        if vals[idx] >= float(getattr(
+                                self._capture_cfg(), "hq_pause_e2e_p95_s", 30.0) or 30.0):
+                            return True
+            except Exception:  # noqa: BLE001
+                pass
+            return False
 
         mgr = HQCaptureManager(
             on_frame=self._on_hq_frame,

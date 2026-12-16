@@ -100,6 +100,30 @@ y guardas automáticas.
   inferencia no aplica el control de orden del substream a los candidatos HQ.
 - Estado en `stream_status.json` → `hq` (`manager.snapshot()` + candidatos).
 
+## Cierre del plan (2026-12-16, segunda iteración)
+
+- **Fase 0**: `motor/audit/banco_sin_rostro.py` exporta la plantilla CSV del
+  banco etiquetable (`avistamiento_id,...,lado,nitidez,faceness,pose,motivo,
+  source,etiqueta,persona`) a partir de `avist_sidecar`. Pendiente de que una
+  persona rellene `etiqueta`/`persona`.
+- **Fase 1.4**: `prefilter.average_crops` = promedio temporal (mediana) de los
+  recortes alineados de la pista; se usa en el rescate como material extra
+  antes del SR.
+- **Fase 2**: disparo **reactivo** (`InferenceWorker.on_sin_identidad` →
+  `StreamRunner._hq_request`) además del proactivo; circuit breaker también
+  por latencia extremo a extremo (p95 ≥ 30 s); métricas `hq.manager.open_ms_p95`
+  y `inference.hq_faces`.
+- **Fase 3**: `p_fiable` se guarda en el sidecar; guarda automática
+  (`calidad_fiable_max_ratio`, ventana 200): si la proporción de aceptadas
+  supera 0.25, la vía se pausa y cuenta `calidad_fiable_guard`.
+- **Fase 4**: TTL del material (`rescue_max_age_s`), límite por carga
+  (`rescue_max_load`), breaker por racha de rechazos
+  (`rescue_breaker_fails`, pausa 10 min, contador `rescue.breaker_trips`).
+- **Fase 5**: la pista por apariencia exige **continuidad** (la persona se vio
+  hace poco en la misma cámara, `recent_passes`); si no, no se propone.
+- **Fase 6**: contadores de calidad de captura visibles en el panel
+  (Presencias), leídos de `stream_status*.json` del local.
+
 ## Fase 3 — calidad combinada aprendida (B6) — hecho
 
 - `motor/core/calidad_fiable.py`: `p_fiable` = logística sobre lado, nitidez

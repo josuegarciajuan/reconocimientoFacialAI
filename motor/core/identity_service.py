@@ -30,6 +30,7 @@ aplica la decisión con `PublicationSink` y `FaceStore`.
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
 import os
 import threading
@@ -900,6 +901,27 @@ class AutonomousIdentityService:
                             self._calidad_modelo = modelo
                             self._calidad_modelo_ruta = ruta
                     fiable = bool(debe_aceptar(obs, reason, self.cfg, modelo))
+                    # Guarda automática (spec 50, Fase 3): si en la ventana
+                    # reciente se acepta una proporción anómala (umbral laxo o
+                    # galería incompatible), la vía se pausa.
+                    try:
+                        win = max(1, int(getattr(
+                            self.cfg, "calidad_fiable_window", 200) or 200))
+                        deq = getattr(self, "_calidad_window", None)
+                        if deq is None:
+                            deq = collections.deque(maxlen=win)
+                            self._calidad_window = deq
+                        if fiable and len(deq) >= win:
+                            ratio = sum(deq) / float(len(deq))
+                            maxr = float(getattr(
+                                self.cfg, "calidad_fiable_max_ratio", 0.25) or 0.25)
+                            if ratio > maxr:
+                                fiable = False
+                                self.calidad_fiable_guard = int(
+                                    getattr(self, "calidad_fiable_guard", 0)) + 1
+                        deq.append(1 if fiable else 0)
+                    except Exception:  # noqa: BLE001
+                        pass
                     if fiable:
                         self.calidad_fiable_accepts = int(
                             getattr(self, "calidad_fiable_accepts", 0)) + 1

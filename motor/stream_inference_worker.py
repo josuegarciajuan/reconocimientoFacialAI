@@ -449,6 +449,16 @@ def _associate_body_track(face_bbox, img_shape, body_tracks):
     return (None, None)
 
 
+def _p_fiable_valor(obs, cfg) -> float | None:
+    """p_fiable de la observación (spec 50, F3); None si no se puede medir."""
+    try:
+        from motor.core.calidad_fiable import p_fiable
+
+        return round(float(p_fiable(obs)), 4)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def build_sidecar(d: dict) -> dict:
     """Sidecar de avistamiento (spec 37) a partir de la decisión publicada.
 
@@ -493,6 +503,7 @@ def build_sidecar(d: dict) -> dict:
         "reason": d.get("reason"),
         # Spec 50: origen de la captura ("" = substream, "hq" = main, "rescue").
         "source": str(d.get("source") or ""),
+        "p_fiable": d.get("p_fiable"),
         "apariencia_persona": d.get("apariencia_persona"),
         "apariencia_cos": d.get("apariencia_cos"),
         "score": d.get("score"),
@@ -632,6 +643,7 @@ class InferenceWorker:
         latency_window: int = 256,
         candidates_path=None,
         profile_ms=None,
+        on_sin_identidad=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -675,6 +687,9 @@ class InferenceWorker:
         self.clock = clock
         self.idle_sleep = float(idle_sleep)
         self.on_face_found = on_face_found
+        # Spec 50, Fase 2: aviso al runner para pedir captura HQ cuando una
+        # cara cae por calidad (disparo reactivo). Opcional.
+        self.on_sin_identidad = on_sin_identidad
         # Frescura: un fotograma que ya no representa el presente no se infiere.
         # 0 desactiva la guarda (tests con timestamps históricos).
         self.max_frame_age_s = max(0.0, float(max_frame_age_s))
@@ -942,6 +957,8 @@ class InferenceWorker:
                         faces = extra
                         self.body_redetected = int(
                             getattr(self, "body_redetected", 0) or 0) + 1
+                if es_hq and faces:
+                    self.hq_faces = int(getattr(self, "hq_faces", 0)) + 1
                 if faces and self.on_face_found is not None:
                     try:
                         self.on_face_found(candidate.camera_id, candidate.event_id)
@@ -1709,7 +1726,7 @@ class InferenceWorker:
             kk[:, 0] -= x1
             kk[:, 1] -= y1
             bucket = self._rescue_material.setdefault(key, [])
-            bucket.append((crop, kk))
+            bucket.append((crop, kk, float(time.time())))
             del bucket[4:]
             if len(self._rescue_material) > 256:
                 self._rescue_material.pop(
@@ -1729,12 +1746,35 @@ class InferenceWorker:
             if reason not in ("small_face", "low_sharpness",
                               "low_det_score", "low_faceness"):
                 return
-            material = list(self._rescue_material.get(session_key) or [])
+            ahora = float(time.time())
+            max_age = float(getattr(cfg, "rescue_max_age_s", 30.0) or 0.0)
+            material = [
+                m for m in (self._rescue_material.get(session_key) or [])
+                if (not max_age or len(m) < 3
+                    or (ahora - float(m[2])) <= max_age)]
             min_frames = max(2, int(getattr(cfg, "rescue_min_frames", 2) or 2))
             if len(material) < min_frames:
                 return
             if getattr(obs, "embedding", None) is None:
                 return
+            # Guarda automática: breaker por racha de rechazos.
+            try:
+                if ahora < float(getattr(self, "_rescue_paused_until", 0.0)):
+                    self.rescue_rejected = int(
+                        getattr(self, "rescue_rejected", 0)) + 1
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            # Límite por carga del sistema: no competir con la inferencia viva.
+            try:
+                import os as _os
+                max_load = float(getattr(cfg, "rescue_max_load", 0.0) or 0.0)
+                if max_load > 0 and _os.getloadavg()[0] > max_load:
+                    self.rescue_rejected = int(
+                        getattr(self, "rescue_rejected", 0)) + 1
+                    return
+            except Exception:  # noqa: BLE001
+                pass
             ex = getattr(self, "_rescue_executor", None)
             if ex is None:
                 from concurrent.futures import ThreadPoolExecutor
@@ -1771,8 +1811,21 @@ class InferenceWorker:
             if n0 <= 1e-9:
                 return
             e0 = e0 / n0
+            # Fase 1.4: promedio temporal de los recortes alineados (mediana
+            # de los frames de la pista) como material extra para el SR.
+            try:
+                from motor.core.prefilter import average_crops
+
+                crops = [m[0] for m in material[:4]]
+                fused = average_crops(crops)
+                if fused is not None:
+                    material = list(material[:1]) + [
+                        (fused, material[0][1], material[0][2])]
+            except Exception:  # noqa: BLE001
+                pass
             embs = []
-            for c, kps in material[:4]:
+            for item in material[:4]:
+                c, kps = item[0], item[1]
                 try:
                     up = enhance(c, cfg)
                     if up is None:
@@ -1852,13 +1905,30 @@ class InferenceWorker:
                 if status == "applied":
                     self.rescue_matched = int(
                         getattr(self, "rescue_matched", 0)) + 1
+                    self._rescue_fail_streak = 0
                 else:
                     self.rescue_rejected = int(
                         getattr(self, "rescue_rejected", 0)) + 1
+                    self._rescue_fail_streak = int(
+                        getattr(self, "_rescue_fail_streak", 0)) + 1
         except Exception:  # noqa: BLE001
             self.rescue_rejected = int(getattr(self, "rescue_rejected", 0)) + 1
+            self._rescue_fail_streak = int(
+                getattr(self, "_rescue_fail_streak", 0)) + 1
         finally:
             self.rescue_done = int(getattr(self, "rescue_done", 0)) + 1
+            # Breaker: una racha larga de rechazos pausa el rescate un rato
+            # (posible umbral laxo o galería incompatible).
+            try:
+                fails = int(getattr(self, "_rescue_fail_streak", 0))
+                lim = int(getattr(cfg, "rescue_breaker_fails", 50) or 50)
+                if lim > 0 and fails >= lim:
+                    self._rescue_paused_until = float(time.time()) + 600.0
+                    self._rescue_fail_streak = 0
+                    self.rescue_breaker_trips = int(
+                        getattr(self, "rescue_breaker_trips", 0)) + 1
+            except Exception:  # noqa: BLE001
+                pass
 
     def _queue_stream_hq(self, ctx: dict, person: str, foto_id: str) -> None:
         """Programa la foto HQ diferida (se encola cuando la pista sume frames).
@@ -2278,6 +2348,7 @@ class InferenceWorker:
                 "body_bbox": body_bbox,
                 "capture_ts": ts,
                 "source": str(getattr(candidate, "source", "") or ""),
+                "p_fiable": _p_fiable_valor(obs, self.cfg),
             })
         finally:
             self._decision_lock.release()
@@ -2487,6 +2558,7 @@ class InferenceWorker:
         # decide identidad, no admite en galería, no crea personas).
         ap_persona = ""
         ap_cos = 0.0
+        cod, cos, plausible = None, 0.0, False
         try:
             torso = getattr(obs, "torso", None)
             if (torso is not None
@@ -2499,6 +2571,24 @@ class InferenceWorker:
                     max_age_s=float(getattr(self.cfg, "apariencia_max_age_s", 120.0) or 0.0),
                     now=time.time())
                 if cod:
+                    # Continuidad (Fase 5): la pista por apariencia solo vale si
+                    # esa persona se vio hace poco en la MISMA cámara; si no,
+                    # no es contexto de este pase.
+                    try:
+                        cam_ap = str(getattr(candidate, "camera_id", "") or "")
+                        max_age = float(getattr(
+                            self.cfg, "apariencia_max_age_s", 120.0) or 120.0)
+                        ahora_ap = time.time()
+                        plausible = any(
+                            str(p.get("person")) == str(cod)
+                            and str(p.get("camera_id")) == cam_ap
+                            and (ahora_ap - float(p.get("ts") or 0.0)) <= max_age
+                            for p in self.recent_passes())
+                    except Exception:  # noqa: BLE001
+                        plausible = False
+                else:
+                    plausible = False
+                if cod and plausible:
                     ap_persona, ap_cos = str(cod), float(cos)
                     self.apariencia_hits = int(getattr(self, "apariencia_hits", 0)) + 1
         except Exception:  # noqa: BLE001
@@ -2521,6 +2611,13 @@ class InferenceWorker:
             "face_bbox": None, "body_track_key": None, "body_bbox": None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
         })
+        # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
+        try:
+            if self.on_sin_identidad is not None:
+                self.on_sin_identidad(
+                    str(getattr(candidate, "camera_id", "")), bbox)
+        except Exception:  # noqa: BLE001
+            pass
         # Spec 50, Fase 4: rescate asíncrono (SR + doble embedding) para caras
         # que cayeron por calidad. Nunca crea persona ni admite en galería.
         self._rescue_maybe(
@@ -2623,6 +2720,7 @@ class InferenceWorker:
                 "foto_id": foto_id,
                 "source": str(ctx.get("source") or
                               getattr(ctx.get("face"), "source", "") or ""),
+                "p_fiable": ctx.get("p_fiable"),
                 "apariencia_persona": ctx.get("apariencia_persona"),
                 "apariencia_cos": ctx.get("apariencia_cos"),
                 "profile_only": bool(ctx.get("profile_only")),
@@ -3158,11 +3256,13 @@ class InferenceWorker:
             "calidad_fiable_accepts": int(getattr(
                 getattr(self, "identity", None), "calidad_fiable_accepts", 0)),
             "apariencia_hits": int(getattr(self, "apariencia_hits", 0)),
+            "hq_faces": int(getattr(self, "hq_faces", 0)),
             "rescue": {
                 "queued": int(getattr(self, "rescue_queued", 0)),
                 "done": int(getattr(self, "rescue_done", 0)),
                 "matched": int(getattr(self, "rescue_matched", 0)),
                 "rejected": int(getattr(self, "rescue_rejected", 0)),
+                "breaker_trips": int(getattr(self, "rescue_breaker_trips", 0)),
             },
             "zones_ready": {
                 str(cam): bool(getattr(m, "ready", False))
