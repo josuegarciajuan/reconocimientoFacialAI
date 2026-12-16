@@ -90,20 +90,29 @@ $rf_tema_color = ($rf_tema === "mordor") ? "#16121a" : "#F5F3EC";
 </style><style>@media print {  .gm-style .gmnoprint, .gmnoprint {    display:none  }}@media screen {  .gm-style .gmnoscreen, .gmnoscreen {    display:none  }}</style><style>.gm-style-pbc{transition:opacity ease-in-out;background-color:rgba(0,0,0,0.45);text-align:center}.gm-style-pbt{font-size:22px;color:white;font-family:Roboto,Arial,sans-serif;position:relative;margin:0;top:50%;-webkit-transform:translateY(-50%);-ms-transform:translateY(-50%);transform:translateY(-50%)}
 </style><style>.gm-style img{max-width: none;}.gm-style {font: 400 11px Roboto, Arial, sans-serif; text-decoration: none;}</style>
         
-        <link href="./files/logo-sauron.png" rel="shortcut icon">
+        <link href="<?= htmlspecialchars(rf_brand_favicon_url("panel", $rf_tema), ENT_QUOTES); ?>" rel="shortcut icon" id="rf-favicon"
+              data-pro="<?= htmlspecialchars(rf_brand_favicon_url("panel", "pro"), ENT_QUOTES); ?>"
+              data-mordor="<?= htmlspecialchars(rf_brand_favicon_url("panel", "mordor"), ENT_QUOTES); ?>">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <meta name="description" content="<?= htmlspecialchars(rf_brand_desc(), ENT_QUOTES); ?>">
+        <meta name="description" id="rf-meta-description" content="<?= htmlspecialchars(rf_brand_desc($rf_tema), ENT_QUOTES); ?>"
+              data-pro="<?= htmlspecialchars(rf_brand_desc("pro"), ENT_QUOTES); ?>"
+              data-mordor="<?= htmlspecialchars(rf_brand_desc("mordor"), ENT_QUOTES); ?>">
         <meta name="keywords" content="Reconocimiento Facial">
         <meta name="author" content="Josue">
-        <title><?= htmlspecialchars(rf_brand_name(), ENT_QUOTES); ?></title>
+        <title id="rf-page-title" data-pro="<?= htmlspecialchars(rf_brand_name("pro"), ENT_QUOTES); ?>"
+              data-mordor="<?= htmlspecialchars(rf_brand_name("mordor"), ENT_QUOTES); ?>"><?= htmlspecialchars(rf_brand_name($rf_tema), ENT_QUOTES); ?></title>
         <!-- PWA: manifest + instalación (ver files/pwa-install.js) -->
         <link rel="manifest" href="./manifest.php">
         <meta name="theme-color" id="rf-theme-color" content="<?= $rf_tema_color; ?>">
         <meta name="mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-        <meta name="apple-mobile-web-app-title" content="<?= htmlspecialchars(rf_brand_short(), ENT_QUOTES); ?>">
-        <link rel="apple-touch-icon" href="<?= htmlspecialchars(rf_brand_icon_url(192), ENT_QUOTES); ?>">
+        <meta name="apple-mobile-web-app-title" id="rf-apple-title" content="<?= htmlspecialchars(rf_brand_short($rf_tema), ENT_QUOTES); ?>"
+              data-pro="<?= htmlspecialchars(rf_brand_short("pro"), ENT_QUOTES); ?>"
+              data-mordor="<?= htmlspecialchars(rf_brand_short("mordor"), ENT_QUOTES); ?>">
+        <link rel="apple-touch-icon" id="rf-apple-icon" href="<?= htmlspecialchars(rf_brand_icon_url(192, $rf_tema), ENT_QUOTES); ?>"
+              data-pro="<?= htmlspecialchars(rf_brand_icon_url(192, "pro"), ENT_QUOTES); ?>"
+              data-mordor="<?= htmlspecialchars(rf_brand_icon_url(192, "mordor"), ENT_QUOTES); ?>">
         <!-- Tema antes del primer pintado (anti-FOUC): localStorage > cookie > profesional -->
         <script>
         (function () {
@@ -1721,6 +1730,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                 <!-- END: Hamburguesa -->
                 <!-- BEGIN: Logo -->
                 <a href="?" class="-intro-x hidden md:flex baradur-brand">
+                    <?php if ($rf_tema === "mordor"): ?>
                     <svg class="sauron-eye rf-brand-eye" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
                         <defs>
                             <radialGradient id="sauron-iris-grad" cx="50%" cy="38%" r="75%">
@@ -1742,6 +1752,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                         <!-- brillo -->
                         <circle class="sauron-eye__shine" cx="27.4" cy="20.5" r="1.5" fill="rgba(255,235,205,0.95)"/>
                     </svg>
+                    <?php else: ?>
                     <!-- Marca del tema profesional: diafragma/apertura de lente -->
                     <svg class="rf-brand-aperture" viewBox="0 0 48 48" aria-hidden="true" focusable="false" fill="none" stroke="currentColor">
                         <circle cx="24" cy="24" r="21" stroke-width="2"/>
@@ -1753,6 +1764,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                         <path d="M20 17.07 L13.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
                         <path d="M28 17.07 L34.5 5.81" stroke-width="1.6" stroke-linecap="round"/>
                     </svg>
+                    <?php endif; ?>
                     <span class="baradur-brand__word">
                         <span class="rf-brand-mordor"><?= htmlspecialchars(rf_brand_short(), ENT_QUOTES); ?></span>
                         <span class="rf-brand-pro"><?= htmlspecialchars(rf_brand_topbar(), ENT_QUOTES); ?></span>
@@ -1789,7 +1801,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
         
         
 
-        <!-- BEGIN: El Ojo del Anillo — centro de mando flotante -->
+        <!-- BEGIN: Centro de mando flotante -->
         <div class="ring-hub-root">
             <button type="button" class="ring-widget" id="ring-widget"
                     aria-haspopup="dialog" aria-expanded="false" aria-controls="ring-hub"
@@ -1799,9 +1811,9 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                 <span class="ring-widget__badge" id="ring-hub-badge" aria-hidden="true"></span>
             </button>
 
-            <div class="ring-hub" id="ring-hub" role="dialog" aria-label="Centro de mando del Anillo" aria-hidden="true">
+            <div class="ring-hub" id="ring-hub" role="dialog" aria-label="<?= htmlspecialchars(rf_term("hub-aria"), ENT_QUOTES); ?>" aria-hidden="true">
                 <div class="ring-hub__head">
-                    <div class="ring-hub__title">💍 <?= rf_term_html("anillo-titulo"); ?></div>
+                    <div class="ring-hub__title"><?php if ($rf_tema === "mordor"): ?>💍 <?php endif; ?><?= rf_term_html("anillo-titulo"); ?></div>
                     <div class="ring-hub__estado" id="ring-hub-estado"><?= rf_term_html("vigila"); ?></div>
                     <button type="button" class="ring-hub__close" id="ring-hub-cerrar" aria-label="Cerrar el centro de mando">✕</button>
                 </div>
@@ -1845,23 +1857,27 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                         <span class="power-btn__label" id="ring-hub-power-label"><?= $power_estado === "on" ? rf_term("power-off") : rf_term("power-on"); ?></span>
                     </button>
                     <?php endif; ?>
-                    <div class="ring-hub__daemons-grid" id="ring-hub-daemons"><div class="ring-hub__daemons-hint">Revisando los centinelas…</div></div>
+                    <div class="ring-hub__daemons-grid" id="ring-hub-daemons"><div class="ring-hub__daemons-hint"><?= rf_term_html("revisando"); ?></div></div>
                 </div>
             </div>
         </div>
-        <!-- END: Anillo -->
+        <!-- END: Centro de mando -->
+        <?php if ($rf_tema === "mordor"): ?>
         <!-- Cenizas del Monte del Destino -->
         <div class="mordor-ashes" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+        <?php endif; ?>
         <!-- BEGIN: JS Assets-->
         <script src="./files/markerclusterer.js"></script>
         <script src="./files/js"></script>
         <script src="./files/app.js?v=20261215-datatables-responsive"></script>
+        <?php if ($rf_tema === "mordor"): ?>
         <script src="./files/sauron-eye.js"></script>
+        <?php endif; ?>
         <script src="./files/ui-common.js?v=20261207-live-lines"></script>
         <script src="./files/filterbar.js?v=20261207b"></script>
         <script src="./files/ring-hub.js?v=20260823"></script>
-        <!-- Conmutador de tema (Mordor / Profesional) -->
-        <script src="./files/theme-switch.js?v=1"></script>
+        <!-- Conmutador de tema (claro / oscuro) -->
+        <script src="./files/theme-switch.js?v=2"></script>
         <!-- Terminología por tema (intercambio en caliente) -->
         <script>window.RF_TERMINOS = <?= rf_terminos_json(); ?>;</script>
         <script src="./files/terminos.js?v=1"></script>
@@ -1880,7 +1896,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
         <!-- END: JS Assets-->
 
         <!-- PWA: registro SW + modal de instalación (post-login) -->
-        <script>window.RF_BRAND = <?= json_encode(rf_brand_js(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP); ?>;</script>
+        <script>window.RF_BRAND = <?= json_encode(rf_brand_js($rf_tema), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP); ?>;</script>
         <script src="./files/pwa-install.js?v=2"></script>
 
 </body></html>

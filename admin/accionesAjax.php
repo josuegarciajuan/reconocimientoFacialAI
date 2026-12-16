@@ -13,6 +13,7 @@ require_once '../libs/fotos.php';
 require_once '../libs/accesos.php';
 require_once '../libs/etiquetas.php';
 require_once '../libs/alarmas.php';
+require_once './includes/brand.php';
 require_once './pages/dashboard/widgets.php';
 
 $local_id = (int)($_SESSION["local_id"] ?? 0);
@@ -132,7 +133,7 @@ switch ($_GET["a"] ?? "") {
                     $mode = "Salida del local por " . $cam_desc;
                 }
                 $img = accesos_foto_url((string)$r["fuente"], (int)$r["fuente_id"]);
-                if ($img === "") { $img = "./files/logo-sauron.png"; }
+                if ($img === "") { $img = rf_avatar_fallback_rel(); }
                 $return .= (int)$r["persona_id"] . "///" . $nombre . "///" . (int)$r["camara_id"] . "///" . $cam_desc . "///" . $mode . "///" . $img . "///" . $img . "///" . $r["created"] . "###";
             }
         }

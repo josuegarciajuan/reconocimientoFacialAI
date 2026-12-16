@@ -8,6 +8,7 @@ require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/avatars.php";
 require_once __DIR__ . "/../../../libs/fotos.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
+require_once __DIR__ . "/../../../includes/brand.php";
 
 $local_id = (int)($_SESSION["local_id"] ?? 0);
 $persona_id = (int)($_GET["id"] ?? 0);
@@ -48,7 +49,7 @@ if ((string)($persona["local_id"] ?? "") !== "" && (string)$persona["local_id"] 
 $nombre_pers = ($persona["nombre"] !== "") ? $persona["nombre"] : $persona["cod_interno"];
 
 $imagen_perfil = foto_persona_url($persona_id);
-$imagen_perfil_src = $imagen_perfil !== "" ? $imagen_perfil : "./files/logo-sauron.png";
+$imagen_perfil_src = $imagen_perfil !== "" ? $imagen_perfil : rf_avatar_fallback_rel();
 $avatar_url = avatar_url($persona_id);
 
 // cámaras del local + nº de estancias por cámara (una sola consulta agregada,
@@ -192,7 +193,7 @@ if ($estancias) {
 <div class="intro-y box mt-5">
     <div class="rf-persona-hero">
         <div class="rf-persona-hero__media">
-            <img alt="Foto de perfil de <?= htmlspecialchars($persona["nombre"]); ?>" src="<?= htmlspecialchars($imagen_perfil_src); ?>" onerror="this.onerror=null;this.src='./files/logo-sauron.png';">
+            <img alt="Foto de perfil de <?= htmlspecialchars($persona["nombre"]); ?>" src="<?= htmlspecialchars($imagen_perfil_src); ?>" onerror="this.onerror=null;this.src='<?= htmlspecialchars(rf_avatar_fallback_rel(), ENT_QUOTES); ?>';">
             <?php if ($avatar_url !== ""): ?>
             <img alt="Avatar de <?= htmlspecialchars($persona["nombre"]); ?>"
                  title="<?= htmlspecialchars(rf_term("avatar-monigote"), ENT_QUOTES); ?>"

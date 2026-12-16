@@ -61,6 +61,8 @@ function rf_terminos() {
         "anillo-titulo"   => ["mordor" => "Un Anillo para gobernarlos", "pro" => "Centro de mando"],
         "anillo-aria"     => ["mordor" => "Un Anillo para gobernarlos a todos — abre el centro de mando",
                               "pro"    => "Abre el centro de mando del panel"],
+        "hub-aria"        => ["mordor" => "Centro de mando del Anillo",
+                              "pro"    => "Centro de mando del panel"],
         "centinelas"      => ["mordor" => "Los Seis Centinelas", "pro" => "Servicios del sistema"],
         "power-on"        => ["mordor" => "Encender el Ojo", "pro" => "Iniciar el sistema"],
         "power-off"       => ["mordor" => "Apagar el Ojo", "pro" => "Detener el sistema"],

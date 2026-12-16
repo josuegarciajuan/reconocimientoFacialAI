@@ -15,6 +15,7 @@ require_once __DIR__ . "/../../../libs/fechas.php";
 require_once __DIR__ . "/../../../libs/fotos.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
 require_once __DIR__ . "/../../includes/terminos.php";
+require_once __DIR__ . "/../../includes/brand.php";
 
 /* ---------------------------------------------------------------
  * Utilidades
@@ -438,7 +439,7 @@ function dash_feed_html($local_id, $limite = 10) {
         $out .= '<div class="feed-item" style="--i:' . $i . '">'
             . '<img class="feed-avatar" src="' . htmlspecialchars($img) . '" alt="Foto de ' . htmlspecialchars($nombre) . '" loading="lazy"'
             . ' onclick="verFoto(\'' . dash_js_quote($img) . '\',\'' . dash_js_quote($titulo) . '\')"'
-            . ' onerror="this.onerror=null;this.src=\'./files/logo-sauron.png\';">'
+            . ' onerror="this.onerror=null;this.src=\'' . rf_avatar_fallback_rel() . '\';">'
             . '<div class="feed-item__body">'
             . '<div class="feed-item__name">' . persona_link((int)$r["persona_id"], $nombre)
             . ' <span class="feed-item__tag feed-item__tag--' . $tag . '">' . $tag_txt . '</span></div>'
@@ -464,7 +465,7 @@ function dash_dentro_html($local_id) {
         if ($i >= 6) { break; }
         $img = "./caras_procesadas/" . (int)$p["foto_id"] . ".jpg";
         $out .= '<img class="avatar-stack__img" src="' . htmlspecialchars($img) . '" alt="" loading="lazy"'
-            . ' onerror="this.onerror=null;this.src=\'./files/logo-sauron.png\';">';
+            . ' onerror="this.onerror=null;this.src=\'' . rf_avatar_fallback_rel() . '\';">';
     }
     if (count($dentro) > 6) {
         $out .= '<span class="avatar-stack__more">+' . (count($dentro) - 6) . '</span>';
@@ -478,7 +479,7 @@ function dash_dentro_html($local_id) {
         $img = "./caras_procesadas/" . (int)$p["foto_id"] . ".jpg";
         $out .= '<li class="inside-now__li">'
             . '<img class="inside-now__avatar" src="' . htmlspecialchars($img) . '" alt="" loading="lazy"'
-            . ' onerror="this.onerror=null;this.src=\'./files/logo-sauron.png\';">'
+            . ' onerror="this.onerror=null;this.src=\'' . rf_avatar_fallback_rel() . '\';">'
             . '<span class="inside-now__name">' . persona_link((int)$p["id"], $nombre) . '</span>'
             . '<span class="inside-now__when">' . dash_tiempo_relativo($p["ultimo"]) . '</span>'
             . '</li>';
@@ -509,7 +510,7 @@ function dash_falta_html($local_id) {
         $img = "./caras_procesadas/" . (int)$p["foto_id"] . ".jpg";
         $out .= '<li class="missing__li">'
             . '<img class="missing__avatar" src="' . htmlspecialchars($img) . '" alt="" loading="lazy"'
-            . ' onerror="this.onerror=null;this.src=\'./files/logo-sauron.png\';">'
+            . ' onerror="this.onerror=null;this.src=\'' . rf_avatar_fallback_rel() . '\';">'
             . '<span class="missing__name">' . persona_link((int)$p["id"], $nombre) . '</span>'
             . '<span class="missing__when">' . ($hora_esp !== "" ? "🕐 esperado ~" . $hora_esp : "sin horario") . '</span>'
             . '</li>';
@@ -564,7 +565,7 @@ function dash_fichajes_html($local_id) {
             . '<td class="border-b">'
             . '<div class="flex items-center gap-2">'
             . '<img class="img-thumb" src="' . htmlspecialchars($avatar) . '" alt="" loading="lazy"'
-            . ' onerror="this.onerror=null;this.src=\'./files/logo-sauron.png\';">'
+            . ' onerror="this.onerror=null;this.src=\'' . rf_avatar_fallback_rel() . '\';">'
             . '<span class="truncate">' . persona_link((int)$r["persona_id"], $nombre) . '</span>'
             . '</div></td>'
             . '<td class="border-b text-center tnum">' . htmlspecialchars($entrada) . '</td>'

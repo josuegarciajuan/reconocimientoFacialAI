@@ -67,7 +67,7 @@
 
     overlay.innerHTML =
       '<div class="pwa-install-card">' +
-        '<div class="pwa-icon">' + (BRAND.emoji || '👁️') + '</div>' +
+        '<div class="pwa-icon">' + (BRAND.emoji || '📷') + '</div>' +
         '<h2 id="pwaTitle">' + (BRAND.installTitle || 'Instalar app') + '</h2>' +
         '<p class="pwa-sub">' + (BRAND.installSub || 'Sin barra del navegador, más rápido y siempre a mano.') + '</p>' +
         '<button class="pwa-btn-install" id="pwaInstallBtn">' +

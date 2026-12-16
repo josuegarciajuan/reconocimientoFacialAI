@@ -15,11 +15,11 @@
  */
 $rf_pro = (($rf_tema ?? "pro") !== "mordor");
 ?>
-<!-- BEGIN: Theme Toggle (Mordor / Profesional) -->
+<!-- BEGIN: Theme Toggle (claro / oscuro) -->
 <button type="button" id="rf-theme-toggle" class="rf-theme-toggle intro-x"
         role="switch" aria-checked="<?= $rf_pro ? "true" : "false"; ?>"
-        aria-label="<?= $rf_pro ? "Cambiar al tema Mordor" : "Cambiar al tema profesional"; ?>"
-        title="<?= $rf_pro ? "Tema actual: Profesional. Cambiar a Mordor" : "Tema actual: Mordor. Cambiar a Profesional"; ?>">
+        aria-label="<?= $rf_pro ? "Cambiar al tema oscuro" : "Cambiar al tema profesional"; ?>"
+        title="<?= $rf_pro ? "Tema actual: Profesional. Cambiar al tema oscuro" : "Tema actual: Oscuro. Cambiar a Profesional"; ?>">
     <svg class="rf-theme-toggle__aperture" viewBox="0 0 24 24" fill="none"
          stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
          aria-hidden="true" focusable="false">

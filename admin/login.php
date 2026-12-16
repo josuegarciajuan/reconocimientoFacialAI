@@ -16,6 +16,15 @@ require_once __DIR__ . '/includes/terminos.php';
 // Identidad de instancia (marca, icono, PWA)
 require_once __DIR__ . '/includes/brand.php';
 
+// Tema activo según cookie rf_theme (por defecto: profesional).
+$rf_tema = function_exists("rf_tema_activo") ? rf_tema_activo() : "pro";
+$rf_pro = ($rf_tema !== "mordor");
+$rf_term_out = static function (string $clave) use ($rf_tema): string {
+    return $rf_tema === "mordor"
+        ? rf_term_html($clave)
+        : htmlspecialchars(rf_term($clave), ENT_QUOTES);
+};
+
 // En `ojos` el único login es el patrón universal de panel-gate. Si el gate ya
 // validó la sesión, no se muestra el formulario: se entra directo al panel.
 if (rf_auth_mode_gate()) {
@@ -88,41 +97,31 @@ if(isset($_GET["login"]) and $_GET["login"]==1 and $_SERVER["REQUEST_METHOD"]===
 }
 ?>
 <!DOCTYPE html>
-<html lang="es" class="theme-pro" data-theme="pro"><!-- BEGIN: Head --><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<html lang="es" class="<?= $rf_pro ? "theme-pro" : "dark"; ?>" data-theme="<?= $rf_tema; ?>"><!-- BEGIN: Head --><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
         
-        <link href="./files_login/logo-sauron.png" rel="shortcut icon">
+        <link href="<?= htmlspecialchars(rf_brand_favicon_url("login", $rf_tema), ENT_QUOTES); ?>" rel="shortcut icon">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <meta name="description" content="<?= htmlspecialchars(rf_brand_desc(), ENT_QUOTES); ?>">
+        <meta name="description" content="<?= htmlspecialchars(rf_brand_desc($rf_tema), ENT_QUOTES); ?>">
         <meta name="keywords" content="Reconocimiento Facial">
         <meta name="author" content="Josue">
-        <title><?= htmlspecialchars(rf_brand_short(), ENT_QUOTES); ?> · Acceso</title>
+        <title><?= htmlspecialchars(rf_brand_short($rf_tema), ENT_QUOTES); ?> · Acceso</title>
         <!-- PWA: manifest + instalación (el modal solo aparece en index.php tras el login) -->
         <link rel="manifest" href="./manifest.php">
-        <meta name="theme-color" id="rf-theme-color" content="#F5F3EC">
+        <meta name="theme-color" id="rf-theme-color" content="<?= $rf_pro ? "#F5F3EC" : "#16121a"; ?>">
         <meta name="mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-        <meta name="apple-mobile-web-app-title" content="<?= htmlspecialchars(rf_brand_short(), ENT_QUOTES); ?>">
-        <link rel="apple-touch-icon" href="<?= htmlspecialchars(rf_brand_icon_url(192), ENT_QUOTES); ?>">
-        <!-- Login en tema profesional (v1). El login por cookie llegará en el refinado. -->
-        <script>
-        (function () {
-          try {
-            var r = document.documentElement;
-            r.classList.remove("dark");
-            r.classList.add("theme-pro");
-            r.setAttribute("data-theme", "pro");
-            r.style.colorScheme = "light";
-          } catch (e) {}
-        })();
-        </script>
+        <meta name="apple-mobile-web-app-title" content="<?= htmlspecialchars(rf_brand_short($rf_tema), ENT_QUOTES); ?>">
+        <link rel="apple-touch-icon" href="<?= htmlspecialchars(rf_brand_icon_url(192, $rf_tema), ENT_QUOTES); ?>">
         <!-- BEGIN: CSS Assets-->
         <link rel="preconnect" href="https://fonts.googleapis.com">
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
         <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Cinzel:wght@500;600;700;800&family=Cinzel+Decorative:wght@700;900&display=swap" rel="stylesheet">
         <link rel="stylesheet" href="./files_login/app.css">
         <link rel="stylesheet" href="./files/custom.css?v=3">
+        <?php if ($rf_pro): ?>
         <link rel="stylesheet" href="./files/theme-pro.css?v=1">
+        <?php endif; ?>
         <!-- END: CSS Assets-->
     <style type="text/css">/*!
  * 
@@ -1651,9 +1650,9 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                 <div class="h-screen xl:h-auto flex py-5 xl:py-0 my-10 xl:my-0">
                     <div class="my-auto mx-auto xl:ml-20 bg-white xl:bg-transparent px-5 sm:px-8 py-8 xl:p-0 rounded-md shadow-md xl:shadow-none w-full sm:w-3/4 lg:w-2/4 xl:w-auto">
                         <h2 class="intro-x font-bold text-2xl xl:text-3xl text-center xl:text-left">
-                            <?= rf_term_html("login-titulo"); ?>
+                            <?= $rf_term_out("login-titulo"); ?>
                         </h2>
-                        <div class="intro-x mt-2 text-gray-500 xl:hidden text-center"><?= rf_term_html("login-sub"); ?></div>
+                        <div class="intro-x mt-2 text-gray-500 xl:hidden text-center"><?= $rf_term_out("login-sub"); ?></div>
                         <form action="?login=1" method="POST">
                             <?= csrf_field(); ?>
                             <div class="intro-x mt-8">
@@ -1676,7 +1675,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                                 </div>
                             <?php endif; ?>
                             <div class="intro-x mt-5 xl:mt-8 text-center xl:text-left">
-                                <button id="boton_acceder" class="button button--lg w-full xl:w-32 btn-login xl:mr-3"><?= rf_term_html("login-entrar"); ?></button>
+                                <button id="boton_acceder" class="button button--lg w-full xl:w-32 btn-login xl:mr-3"><?= $rf_term_out("login-entrar"); ?></button>
                             </div>
                         </form>    
                             
@@ -1687,7 +1686,9 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                 <!-- BEGIN: Brand Panel -->
                 <div class="hidden xl:flex py-5 my-10 justify-end">
                     <div class="login-brand w-3/4 max-w-lg">
+                        <?php if ($rf_tema === "mordor"): ?>
                         <img class="login-brand__hero login-brand__hero--mordor" src="./files_login/hero-sauron.png" alt="El ojo que todo lo ve">
+                        <?php else: ?>
                         <div class="login-brand__aperture-wrap" aria-hidden="true">
                             <svg class="login-brand__aperture" viewBox="0 0 48 48" fill="none" stroke="currentColor">
                                 <circle cx="24" cy="24" r="21" stroke-width="1.6"/>
@@ -1700,11 +1701,18 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
                                 <path d="M28 17.07 L34.5 5.81" stroke-width="1.4" stroke-linecap="round"/>
                             </svg>
                         </div>
+                        <?php endif; ?>
                         <div class="login-brand__overlay">
-                            <img class="login-brand__logo login-brand__logo--mordor" src="<?= htmlspecialchars(rf_brand_login_logo(), ENT_QUOTES); ?>" alt="<?= htmlspecialchars(rf_brand_short(), ENT_QUOTES); ?>">
-                            <div class="login-brand__title"><?= htmlspecialchars(rf_brand_short(), ENT_QUOTES); ?></div>
+                            <?php if ($rf_tema === "mordor"): ?>
+                            <img class="login-brand__logo login-brand__logo--mordor" src="<?= htmlspecialchars(rf_brand_login_logo("mordor"), ENT_QUOTES); ?>" alt="<?= htmlspecialchars(rf_brand_short("mordor"), ENT_QUOTES); ?>">
+                            <div class="login-brand__title"><?= htmlspecialchars(rf_brand_short("mordor"), ENT_QUOTES); ?></div>
                             <div class="login-brand__tagline" data-lore="inscripcion-anillo"><?= rf_term_html("login-tagline1"); ?></div>
                             <div class="login-brand__tagline mt-2" style="font-size:0.85rem" data-lore="ojo-todo-lo-ve"><?= rf_term_html("login-tagline2"); ?></div>
+                            <?php else: ?>
+                            <div class="login-brand__title"><?= htmlspecialchars(rf_term("login-marca"), ENT_QUOTES); ?></div>
+                            <div class="login-brand__tagline"><?= htmlspecialchars(rf_term("login-tagline1"), ENT_QUOTES); ?></div>
+                            <div class="login-brand__tagline mt-2" style="font-size:0.85rem"><?= htmlspecialchars(rf_term("login-tagline2"), ENT_QUOTES); ?></div>
+                            <?php endif; ?>
                         </div>
                     </div>
                 </div>
@@ -1714,10 +1722,12 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
 
         <!-- BEGIN: JS Assets-->
         <script src="./files_login/app.js"></script>
+        <?php if ($rf_tema === "mordor"): ?>
         <!-- Lore: glosario temático + motor de bocadillos -->
-        <script>window.RF_GLOSARIO = <?= rf_glosario_json(); ?>;</script>
-        <script>window.RF_BRAND = <?= json_encode(rf_brand_js(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP); ?>;</script>
+        <script>window.RF_GLOSARIO = <?= rf_glosario_json("mordor"); ?>;</script>
         <script src="./files/lore.js"></script>
+        <?php endif; ?>
+        <script>window.RF_BRAND = <?= json_encode(rf_brand_js($rf_tema), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP); ?>;</script>
         <script>
         function alternarContrasenya() {
             var campo = document.getElementById("campo_contrasenya");

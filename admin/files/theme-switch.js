@@ -43,6 +43,25 @@
     return (k === "mordor" || k === "pro") ? k : (c || "pro");
   }
 
+  /* Sincroniza un elemento con los valores data-pro / data-mordor. */
+  function sincronizarIdentidad(clave) {
+    var t = (clave === "mordor") ? "mordor" : "pro";
+    var els = doc.querySelectorAll("title[data-pro][data-mordor], meta[data-pro][data-mordor], link[data-pro][data-mordor]");
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var v = el.getAttribute("data-" + t);
+      if (v === null) { continue; }
+      var tag = el.tagName.toLowerCase();
+      if (tag === "title") {
+        el.textContent = v;
+      } else if (tag === "meta") {
+        el.setAttribute("content", v);
+      } else if (tag === "link") {
+        el.setAttribute("href", v);
+      }
+    }
+  }
+
   /* Aplica el tema en el documento. persistir=true guarda la elección. */
   function aplicar(tema, persistir) {
     var pro = (tema !== "mordor");
@@ -54,13 +73,15 @@
     var meta = doc.getElementById("rf-theme-color");
     if (meta) { meta.setAttribute("content", pro ? COLOR_PRO : COLOR_MORDOR); }
 
+    sincronizarIdentidad(pro ? "pro" : "mordor");
+
     var btn = doc.getElementById("rf-theme-toggle");
     if (btn) {
       btn.setAttribute("aria-checked", pro ? "true" : "false");
-      btn.setAttribute("aria-label", pro ? "Cambiar al tema Mordor" : "Cambiar al tema profesional");
+      btn.setAttribute("aria-label", pro ? "Cambiar al tema oscuro" : "Cambiar al tema profesional");
       btn.setAttribute("title", pro
-        ? "Tema actual: Profesional. Cambiar a Mordor"
-        : "Tema actual: Mordor. Cambiar a Profesional");
+        ? "Tema actual: Profesional. Cambiar al tema oscuro"
+        : "Tema actual: Oscuro. Cambiar a Profesional");
     }
 
     if (persistir) {
