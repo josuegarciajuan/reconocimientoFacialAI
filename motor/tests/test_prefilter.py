@@ -42,3 +42,26 @@ def test_denoise_suaviza_ruido():
 
 def test_estimate_motion_blur_positivo_en_bordes():
     assert estimate_motion_blur(_imagen()) > 0.0
+
+
+def test_average_crops_combina_frames_de_ruido():
+    from motor.core.prefilter import average_crops
+
+    base = _imagen()
+    rng = np.random.default_rng(3)
+    frames = [np.clip(base.astype(np.int16) + rng.integers(-20, 20, base.shape),
+                      0, 255).astype(np.uint8) for _ in range(4)]
+    out = average_crops(frames)
+    assert out is not None and out.shape == base.shape
+    # la mediana reduce el ruido: el error medio contra el limpio es menor
+    err_med = float(np.abs(out.astype(np.int16) - base.astype(np.int16)).mean())
+    err_uno = float(np.abs(frames[0].astype(np.int16) - base.astype(np.int16)).mean())
+    assert err_med <= err_uno
+
+
+def test_average_crops_un_solo_frame_o_vacio():
+    from motor.core.prefilter import average_crops
+
+    assert average_crops([]) is None
+    img = _imagen()
+    assert average_crops([img]) is not None

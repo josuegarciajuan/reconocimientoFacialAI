@@ -32,6 +32,35 @@ $personas = DB::select(
 
 // Los vídeos se resolverán únicamente para la página solicitada por el endpoint AJAX.
 $videos_por_cam = [];
+
+// Spec 50: resumen de calidad de captura del motor para este local (contadores
+// de las fases: HQ, prefiltro/redetección, p_fiable, rescate y apariencia).
+$rf_calidad = null;
+try {
+    $rf_status_file = ((int)$local_id === 3)
+        ? RUTA_PROYECTO . "/motor/logs/stream_status_viavalentia.json"
+        : RUTA_PROYECTO . "/motor/logs/stream_status.json";
+    if (is_file($rf_status_file)) {
+        $rf_raw = @file_get_contents($rf_status_file);
+        $rf_st = is_string($rf_raw) ? json_decode($rf_raw, true) : null;
+        if (is_array($rf_st)) {
+            $rf_inf = is_array($rf_st["inference"] ?? null) ? $rf_st["inference"] : [];
+            $rf_hq = is_array($rf_st["hq"] ?? null) ? $rf_st["hq"] : [];
+            $rf_calidad = [
+                "hq_ok" => (int)($rf_hq["candidates"]["accepted"] ?? 0),
+                "hq_started" => (int)($rf_hq["manager"]["stats"]["started"] ?? 0),
+                "hq_faces" => (int)($rf_inf["hq_faces"] ?? 0),
+                "body_redet" => (int)($rf_inf["body_redetected"] ?? 0),
+                "p_fiable" => (int)($rf_inf["calidad_fiable_accepts"] ?? 0),
+                "rescue_queued" => (int)($rf_inf["rescue"]["queued"] ?? 0),
+                "rescue_matched" => (int)($rf_inf["rescue"]["matched"] ?? 0),
+                "apariencia" => (int)($rf_inf["apariencia_hits"] ?? 0),
+            ];
+        }
+    }
+} catch (Throwable $e) {
+    $rf_calidad = null;
+}
 ?>
 
 <div class="intro-y flex flex-col sm:flex-row items-center mt-8">
@@ -75,6 +104,17 @@ $videos_por_cam = [];
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscarHoy()">Hoy</button>
     </div>
 </div>
+
+<?php if ($rf_calidad !== null): ?>
+<div class="intro-y box p-3 mt-3 text-xs text-gray-600 dark:text-gray-500" title="Contadores del motor desde el ultimo reinicio (spec 50)">
+    <b>Calidad de captura:</b>
+    HQ <?= (int)$rf_calidad["hq_started"] ?> sesiones / <?= (int)$rf_calidad["hq_ok"] ?> fotos / <?= (int)$rf_calidad["hq_faces"] ?> caras ·
+    redetec. cuerpo <?= (int)$rf_calidad["body_redet"] ?> ·
+    p_fiable <?= (int)$rf_calidad["p_fiable"] ?> ·
+    rescate <?= (int)$rf_calidad["rescue_matched"] ?>/<?= (int)$rf_calidad["rescue_queued"] ?> ·
+    apariencia <?= (int)$rf_calidad["apariencia"] ?>
+</div>
+<?php endif; ?>
 
 <div class="intro-y datatable-wrapper box p-5 mt-5 table-wrap">
         <table class="table table-report table-report--bordered display datatable w-full rf-cards-mobile" data-datatable-source="accesos" data-filters="camara,persona_id,desde,hasta,sin_rostro">

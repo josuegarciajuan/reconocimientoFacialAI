@@ -86,6 +86,9 @@ class HQCaptureManager:
             max(1, int(self._cfg("hq_max_concurrent", 2))))
         self.stats = collections.Counter()
         self._last_close_reason = ""
+        # Latencia de apertura (ms desde start hasta el primer fotograma) y
+        # cierres por timeout, para medir el coste real del main por NVR.
+        self._open_samples = collections.deque(maxlen=50)
 
     # -- configuración ---------------------------------------------------
 
@@ -167,10 +170,17 @@ class HQCaptureManager:
     def snapshot(self) -> dict:
         with self._lock:
             activas = sorted(self._sessions)
+        samples = sorted(self._open_samples)
+        p95 = 0.0
+        if samples:
+            p95 = samples[min(len(samples) - 1,
+                              int(round(0.95 * (len(samples) - 1))))]
         return {
             "active": activas,
             "max_concurrent": int(self._cfg("hq_max_concurrent", 2)),
             "stats": dict(self.stats),
+            "open_ms_p95": round(p95, 1),
+            "open_ms_n": len(samples),
             "last_error": self._last_close_reason,
         }
 
@@ -203,6 +213,8 @@ class HQCaptureManager:
     def _run(self, sess: _Session) -> None:
         cam = sess.camera_id
         cap = None
+        t_open = self.clock()
+        first = False
         try:
             cap = self._open(sess.url)
             if hasattr(cap, "start"):
@@ -221,6 +233,10 @@ class HQCaptureManager:
                     else (*cap.read(), self.clock(), 0))
                 if not ok or frame is None:
                     continue
+                if not first:
+                    first = True
+                    self._open_samples.append(
+                        max(0.0, (self.clock() - t_open) * 1000.0))
                 crop, jpeg = self._crop_jpeg(cv2, frame, sess.roi)
                 if jpeg is None:
                     continue

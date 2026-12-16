@@ -123,3 +123,37 @@ def estimate_motion_blur(img, *, ref_side: int = 96) -> float:
         return float(np.var(cv2.Laplacian(gray, cv2.CV_64F)))
     except Exception:  # noqa: BLE001
         return 0.0
+
+
+def average_crops(crops, *, max_side: float = 0.0):
+    """Promedio temporal (mediana) de recortes alineados de la misma pista.
+
+    Spec 50, Fase 1.4. Los recortes pueden tener tamaños ligeramente distintos
+    (la cara cambia de tamaño al avanzar): se reescalan al tamaño del primero
+    antes de combinar, de modo que el ruido/compresión de los frames se
+    cancela sin inventar detalle. Devuelve None si no hay material válido.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        validos = [c for c in (crops or []) if c is not None
+                   and getattr(c, "size", 0) > 0 and getattr(c, "ndim", 0) == 3]
+        if len(validos) < 2:
+            return validos[0] if validos else None
+        ref = validos[0]
+        h, w = ref.shape[:2]
+        if h < 8 or w < 8:
+            return None
+        if max_side and max_side > 0 and max(h, w) > max_side:
+            return None
+        pila = [ref.astype(np.float32)]
+        for c in validos[1:]:
+            if c.shape[:2] != (h, w):
+                c = cv2.resize(c, (w, h), interpolation=cv2.INTER_AREA
+                               if c.shape[0] > h else cv2.INTER_LINEAR)
+            pila.append(c.astype(np.float32))
+        fused = np.median(np.stack(pila, axis=0), axis=0)
+        return np.clip(fused, 0, 255).astype(np.uint8)
+    except Exception:  # noqa: BLE001
+        return None
