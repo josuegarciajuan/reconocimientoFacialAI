@@ -412,6 +412,16 @@ class StreamRunner:
 
     # -- construcción ---------------------------------------------------
 
+    def _capture_cfg(self):
+        """Config del `.env` para la captura (perezosa, una vez por proceso)."""
+        cfg = getattr(self, "_cap_cfg", None)
+        if cfg is None:
+            from motor.core.config import Config
+
+            cfg = Config.from_env(self.project_root)
+            self._cap_cfg = cfg
+        return cfg
+
     def _build_runtime(self, spec: CameraSpec) -> CameraRuntime:
         from motor.core.motion import MotionConfig, MotionDetector
 
@@ -439,6 +449,21 @@ class StreamRunner:
         ))
 
         tracker = self._build_crossing_tracker(spec)
+        # spec 50, Fase 1: calidad JPEG de candidatos y puntuación de calidad
+        # por fotograma (activa las «mejoras de calidad» del selector: se
+        # publica el mejor fotograma del cubo, no solo el primero).
+        cap_cfg = self._capture_cfg()
+        cand_q = int(getattr(cap_cfg, "stream_cand_jpeg_q", 0) or 0)
+        quality_fn = None
+        if bool(getattr(cap_cfg, "stream_quality_selector", True)):
+            try:
+                from motor.core.frame_quality import FrameQualityScorer
+
+                _scorer = FrameQualityScorer()
+                quality_fn = lambda frame, _s=_scorer: float(
+                    _s.score(frame).score)  # noqa: E731
+            except Exception:  # noqa: BLE001 — sin cv2 se sigue con calidad 0
+                quality_fn = None
         holder: dict[str, CameraWorker] = {}
         worker = CameraWorker(
             local_id=spec.local_id,
@@ -456,6 +481,8 @@ class StreamRunner:
             crossing_tracker=tracker,
             capture_factory=self._make_capture_factory(spec),
             buffer_fps=self.buffer_fps,
+            candidate_jpeg_quality=cand_q,
+            quality_fn=quality_fn,
             on_crossing=(
                 (lambda evs, frame, ts, cam=spec.camera_id:
                  self._on_crossings(cam, evs, frame, ts))
@@ -677,6 +704,90 @@ class StreamRunner:
 
     # -- callbacks ------------------------------------------------------
 
+    # -- HQ RTSP main (spec 50, Fase 2) ---------------------------------
+
+    def _hq_manager(self):
+        """Manager de captura HQ perezoso (una sola instancia por runner)."""
+        mgr = getattr(self, "_hq_mgr", None)
+        if mgr is not None:
+            return mgr
+        from motor.core.hq_capture import HQCaptureManager
+
+        def _paused():
+            # Breaker: con la cola de inferencia saturada no se añade trabajo.
+            try:
+                return (self.shed_above > 0
+                        and self.broker.pending() >= self.shed_above)
+            except Exception:  # noqa: BLE001
+                return False
+
+        mgr = HQCaptureManager(
+            on_frame=self._on_hq_frame,
+            cfg=self._capture_cfg(),
+            paused=_paused,
+        )
+        self._hq_mgr = mgr
+        self._hq_seq = 0
+        return mgr
+
+    def _hq_request(self, camera_id: str, roi=None) -> None:
+        """Pide una sesión HQ (main) para la cámara si procede."""
+        try:
+            if self.mode != "authority":
+                return
+            rt = self._runtime_for(camera_id)
+            if rt is None:
+                return
+            from motor.core.hq_capture import is_main, main_url
+
+            if is_main(rt.spec.url):
+                # La cámara ya captura en main (p. ej. local 1): no hay HQ extra.
+                return
+            url = main_url(rt.spec.url)
+            self._hq_manager().request(
+                camera_id, rt.spec.local_id, url, roi=roi)
+        except Exception:  # noqa: BLE001 — el HQ nunca rompe la captura normal
+            pass
+
+    def _on_hq_frame(self, camera_id: str, local_id: int, ts: float,
+                     jpeg: bytes, roi=None) -> None:
+        """Recibe un recorte del main y lo encola como candidato `source=hq`."""
+        rt = self._runtime_for(camera_id)
+        if rt is None or not jpeg:
+            return
+        if not hasattr(self, "_hq_seq"):
+            self._hq_seq = 0
+        self._hq_seq += 1
+        idx = 1_000_000 + self._hq_seq
+        rt.buffer.push(idx, ts, jpeg, quality=0.0, motion_ratio=0.0)
+        rt.buffer.pin(idx)
+        cand = FrameCandidate(
+            candidate_id=f"hq-{camera_id}-{self._hq_seq}",
+            event_id=f"hq-{camera_id}",
+            local_id=int(local_id),
+            camera_id=str(camera_id),
+            frame_idx=idx,
+            frame_ts=float(ts),
+            bucket_idx=0,
+            quality=0.0,
+            motion_ratio=0.0,
+            priority=int(CandidatePriority.QUALITY_IMPROVEMENT),
+            keep_evidence=False,
+            reasons=("hq",),
+            roi=tuple(roi) if roi is not None else None,
+            source="hq",
+        )
+        res = self.supervisor.submit(rt.worker, cand)
+        name = getattr(res, "value", str(res))
+        hq_stats = getattr(self, "_hq_counts", None)
+        if hq_stats is None:
+            hq_stats = self._hq_counts = {"accepted": 0, "other": 0}
+        if name == "accepted":
+            hq_stats["accepted"] += 1
+        else:
+            hq_stats["other"] += 1
+            rt.buffer.unpin(idx)
+
     def _on_candidate(self, worker: CameraWorker, candidate: FrameCandidate) -> None:
         # Backpressure de origen: si la inferencia va muy retrasada se descartan
         # los fotogramas de mejora, nunca el primero de un evento. La evidencia
@@ -688,6 +799,16 @@ class StreamRunner:
             self.supervisor.drop_candidate(worker, candidate)
             self.shed += 1
             return
+        # Spec 50, Fase 2: al abrir un evento con movimiento/cuerpo se pide una
+        # sesión del stream principal (caliente) para captar la cara con más
+        # píxeles reales.
+        try:
+            if (int(getattr(candidate, "priority", -1)) ==
+                    int(CandidatePriority.NEW_EVENT)):
+                self._hq_request(candidate.camera_id,
+                                 getattr(candidate, "roi", None))
+        except Exception:  # noqa: BLE001
+            pass
         res = self.supervisor.submit(worker, candidate)
         name = getattr(res, "value", str(res))
         if name == "accepted":
@@ -825,6 +946,12 @@ class StreamRunner:
             if self.crossing_writer is not None and hasattr(self.crossing_writer, "stop"):
                 # Vaciar la cola: los cruces ya detectados no deben perderse.
                 self.crossing_writer.stop()
+            mgr = getattr(self, "_hq_mgr", None)
+            if mgr is not None:
+                try:
+                    mgr.stop()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # -- consolidación automática ---------------------------------------
 
@@ -983,6 +1110,10 @@ class StreamRunner:
             "facezones": (self.inference_worker.facezones_status()
                           if self.inference_worker else {}),
             "consolidation": self.consolidation_status(),
+            "hq": ({"manager": self._hq_mgr.snapshot(),
+                    "candidates": getattr(self, "_hq_counts", {})}
+                   if getattr(self, "_hq_mgr", None) is not None
+                   else {"enabled": False}),
             "broker": self.broker.stats(),
             "spool": {
                 "pending": spool_stats.pending,

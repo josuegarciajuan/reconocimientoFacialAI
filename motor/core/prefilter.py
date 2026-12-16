@@ -1,0 +1,125 @@
+"""Prefiltro barato de imagen para recortes de cara (spec 50, Fase 1).
+
+Objetivo: mejorar la señal que entra al detector y al extractor de embedding
+(no el resultado de las puertas de calidad, que se siguen midiendo sobre el
+recorte nativo). Todo OpenCV clásico, determinista y sin estado global:
+
+- `denoise_light`: suavizado bilateral ligero (reduce el ruido de compresión
+  sin borrar bordes).
+- `upscale_crop`: reescalado con Lanczos (más definición que INTER_LINEAR)
+  precedido del denoise opcional.
+- `unsharp_adaptive`: máscara de enfoque suave (opt-in; no se usa por defecto
+  en el embedding para no alterar su distribución).
+- `clahe_backlit`: ecualización adaptativa del canal L (opt-in para contraluz).
+- `estimate_motion_blur`: varianza del Laplaciano como indicador barato.
+
+Nada de este módulo lanza si OpenCV no está: en un host sin cv2 devuelve la
+entrada tal cual (los tests sin OpenCV siguen funcionando con un doble).
+"""
+from __future__ import annotations
+
+
+def _as_array(img):
+    try:
+        import numpy as np
+
+        return img if isinstance(img, np.ndarray) else np.asarray(img)
+    except ImportError:  # pragma: no cover
+        return img
+
+
+def denoise_light(img, *, h: int = 5, sigma_color: float = 25.0,
+                  sigma_space: float = 25.0):
+    """Suavizado bilateral ligero. Si OpenCV no está, devuelve `img`."""
+    try:
+        import cv2
+
+        return cv2.bilateralFilter(_as_array(img), max(3, int(h)),
+                                   float(sigma_color), float(sigma_space))
+    except Exception:  # noqa: BLE001 — el prefiltro nunca rompe el flujo
+        return img
+
+
+def upscale_crop(crop, factor: float, *, denoise: bool = True,
+                 max_side: float = 0.0):
+    """Amplía un recorte con Lanczos (y denoise opcional).
+
+    `max_side` > 0 topa el lado mayor resultante (coste acotado): si el
+    recorte ya lo supera, el factor se reduce. Devuelve un array contiguo.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        arr = _as_array(crop)
+        f = float(factor)
+        if not (f > 0.0) or f != f:  # NaN o no positivo
+            return arr
+        if max_side and max_side > 0:
+            lado = max(arr.shape[0], arr.shape[1])
+            if lado * f > max_side:
+                f = float(max_side) / float(lado)
+        if abs(f - 1.0) <= 1e-3:
+            return np.ascontiguousarray(arr)
+        src = denoise_light(arr) if denoise else arr
+        if f < 1.0:
+            interp = cv2.INTER_AREA
+        else:
+            interp = cv2.INTER_LANCZOS4
+        out = cv2.resize(src, None, fx=f, fy=f, interpolation=interp)
+        return np.ascontiguousarray(out)
+    except Exception:  # noqa: BLE001
+        return crop
+
+
+def unsharp_adaptive(img, *, amount: float = 0.4, radius: float = 1.0):
+    """Máscara de enfoque suave (opt-in)."""
+    try:
+        import cv2
+
+        arr = _as_array(img)
+        blur = cv2.GaussianBlur(arr, (0, 0), max(0.1, float(radius)))
+        return cv2.addWeighted(arr, 1.0 + float(amount), blur,
+                               -float(amount), 0)
+    except Exception:  # noqa: BLE001
+        return img
+
+
+def clahe_backlit(img, *, clip: float = 2.0, grid: int = 8):
+    """CLAHE sobre el canal L (opt-in para contraluz/sombra)."""
+    try:
+        import cv2
+
+        arr = _as_array(img)
+        lab = cv2.cvtColor(arr, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=float(clip),
+                                tileGridSize=(int(grid), int(grid)))
+        l2 = clahe.apply(l)
+        out = cv2.cvtColor(cv2.merge((l2, a, b)), cv2.COLOR_LAB2BGR)
+        return out
+    except Exception:  # noqa: BLE001
+        return img
+
+
+def estimate_motion_blur(img, *, ref_side: int = 96) -> float:
+    """Varianza del Laplaciano del recorte normalizado (indicador barato).
+
+    Mayor = más bordes/detalle. Ya se usa como `face_sharpness_norm`; aquí se
+    expone para el diagnóstico del prefiltro.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        arr = _as_array(img)
+        gray = arr if arr.ndim == 2 else cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        if h == 0 or w == 0:
+            return 0.0
+        side = max(1, int(ref_side))
+        interp = cv2.INTER_AREA if min(h, w) > side else cv2.INTER_LINEAR
+        gray = cv2.resize(gray, (side, side), interpolation=interp)
+        return float(np.var(cv2.Laplacian(gray, cv2.CV_64F)))
+    except Exception:  # noqa: BLE001
+        return 0.0

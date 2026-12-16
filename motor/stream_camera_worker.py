@@ -89,6 +89,7 @@ class CameraWorker:
         on_event_closed: Callable[[dict], None],
         motion_detector,
         encoder: Callable | None = None,
+        candidate_jpeg_quality: int = 0,
         resize: Callable | None = None,
         quality_fn: Callable | None = None,
         clock: Callable[[], float] = time.time,
@@ -122,6 +123,12 @@ class CameraWorker:
         self.crossings = 0
         self.last_crossing_error = ""
         self.encoder = encoder or _default_encoder()
+        # spec 50: los candidatos se codifican a mayor calidad que el búfer.
+        # Antes ambos usaban calidad 80 y el worker volvía a decodificar el
+        # JPEG: doble compresión antes de medir nitidez/embedding.
+        self.candidate_encoder = (
+            _default_encoder(int(candidate_jpeg_quality))
+            if int(candidate_jpeg_quality or 0) > 0 else None)
         self.resize = resize or _default_resize(resize_scale)
         self.quality_fn = quality_fn or (lambda frame: 0.0)
         self.clock = clock
@@ -298,10 +305,11 @@ class CameraWorker:
                     if tracks:
                         candidate = dataclasses.replace(
                             candidate, body_tracks=tuple(tracks))
-                if not jpeg:
+                if self.candidate_encoder is not None or not jpeg:
                     # El candidato necesita su fotograma a plena calidad: se
-                    # codifica ahora y se SUSTITUYE el del búfer (mismo índice).
-                    jpeg = self.encoder(frame)
+                    # codifica ahora (calidad de candidato si está definida) y
+                    # se SUSTITUYE el del búfer (mismo índice).
+                    jpeg = ((self.candidate_encoder or self.encoder)(frame))
                     self.buffer.push(
                         self.frame_idx, ts, jpeg, quality=0.0,
                         motion_ratio=float(motion or 0),

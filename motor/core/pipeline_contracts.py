@@ -542,6 +542,9 @@ class FrameCandidate:
     # tuple de dicts {track_key, bbox:[x1,y1,x2,y2], ts}. La cara que cae dentro
     # de una única caja hereda esa pista. Fase opcional: dicts antiguos -> ().
     body_tracks: tuple[dict[str, Any], ...] = ()
+    # Origen del candidato: "" = substream (captura normal), "hq" = recorte
+    # del stream principal captado bajo demanda (spec 50). Vacío = compat.
+    source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -559,6 +562,7 @@ class FrameCandidate:
             "reasons": list(self.reasons),
             "roi": list(self.roi) if self.roi is not None else None,
             "body_tracks": [dict(t) for t in self.body_tracks],
+            "source": self.source,
         }
 
     @classmethod
@@ -589,6 +593,7 @@ class FrameCandidate:
                 dict(t) for t in (d.get("body_tracks") or ())
                 if isinstance(t, dict)
             ),
+            source=str(d.get("source") or ""),
         )
 
 

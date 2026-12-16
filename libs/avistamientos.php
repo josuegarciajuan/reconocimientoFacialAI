@@ -970,3 +970,54 @@ function avist_deshacer(int $historial_id): bool
         return false;
     }
 }
+
+/**
+ * Motivo legible de una presencia sin identificar (spec 50).
+ *
+ * El detalle fino vive en `motor/avist_sidecar/<local>/<avist_id>.json`
+ * (`reason`); en `avistamientos.metodo` solo se guarda el veredicto
+ * (`discard`/`defer`). Se lee el sidecar de forma best-effort y se traduce el
+ * motivo a una frase corta para el panel.
+ */
+function avist_motivo_legible(int $local_id, int $avist_id, string $metodo = ""): string
+{
+    $reason = "";
+    if ($avist_id > 0) {
+        $ruta = rtrim(RUTA_PROYECTO, "/") . "/motor/avist_sidecar/" . (int)$local_id . "/" . $avist_id . ".json";
+        if (is_file($ruta)) {
+            $raw = @file_get_contents($ruta);
+            $data = is_string($raw) ? json_decode($raw, true) : null;
+            if (is_array($data)) {
+                $reason = trim((string)($data["reason"] ?? ""));
+            }
+        }
+    }
+    if ($reason === "") {
+        $reason = trim($metodo);
+    }
+    $base = preg_replace('/:\d+$/', '', $reason);
+    $mapa = [
+        "sin_cara" => "No se detectó rostro",
+        "small_face" => "Rostro demasiado pequeño",
+        "low_sharpness" => "Imagen borrosa",
+        "low_det_score" => "Detección poco fiable",
+        "low_faceness" => "Rostro poco visible o de espaldas",
+        "candidate_pending" => "Sin confirmación suficiente",
+        "accumulating" => "Pocas capturas del pase",
+        "small_face_existing" => "Rostro pequeño ya visto",
+        "profile_cascade" => "Rostro de perfil",
+        "profile_known" => "Rostro de perfil conocido",
+        "gray_pending" => "En revisión",
+        "no_evidence" => "Sin evidencia suficiente",
+        "expired" => "Pase sin confirmar",
+        "birth_pending" => "Nacimiento pendiente",
+        "birth_contradiccion_cara_buena" => "Datos contradictorios",
+        "reinforce_skipped" => "Repetición sin mejora",
+        "discard" => "Descartado por calidad",
+        "defer" => "Sin confirmar",
+    ];
+    if (isset($mapa[$base])) {
+        return $mapa[$base];
+    }
+    return $reason !== "" ? str_replace("_", " ", $base) : "Sin identificar";
+}

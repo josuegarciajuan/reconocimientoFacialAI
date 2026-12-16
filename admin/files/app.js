@@ -127404,7 +127404,8 @@ __webpack_require__.r(__webpack_exports__);
             }
             var sinRostro = document.getElementById('sin_rostro');
             if (sinRostro) {
-              d.sin_rostro = sinRostro.checked ? 1 : 0;
+              var esSelect = String(sinRostro.tagName || '').toUpperCase() === 'SELECT';
+              d.sin_rostro = esSelect ? sinRostro.value : (sinRostro.checked ? 1 : 0);
             }
           }
         },
