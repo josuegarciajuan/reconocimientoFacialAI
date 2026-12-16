@@ -34,17 +34,27 @@ El runner ya te ha colocado en un worktree aislado y en una rama `work/<...>`.
 
 ### B. Sesión manual de OpenCode fuera de josueCode
 
-1. Actualiza la principal (`git fetch` si hay remoto) y crea un worktree y una
-   rama `work/<utc>-<slug>`; no trabajes en el árbol principal.
-2. Implementa con commits atómicos y ejecuta las comprobaciones del proyecto.
-3. Antes de integrar, comprueba si la principal avanzó. Integra la principal
-   **en tu rama** y resuelve los conflictos conservando ambos lados: no pierdas
-   ni tu trabajo ni lo ya integrado.
-4. Vuelve a la principal limpia y haz `merge --no-ff` de tu rama.
-5. Si el repositorio tiene `origin`, haz push de la principal. Nunca uses
-   `--force`.
-6. Solo después de un merge y unas comprobaciones correctas elimina tu worktree
-   temporal. Si algo falla, consérvalo y reporta el error exacto.
+El plugin global `safe-git-workflow` impone el aislamiento y la publicación. No
+reimplementes el flujo con comandos git manuales.
+
+1. Llama a la herramienta **`workflow_start`** (con un slug corto) antes de
+   editar o delegar. Crea/adopta el worktree y la rama `work/<utc>-<slug>`, mueve
+   la sesión al worktree y bloquea la edición del checkout principal.
+2. Implementa con commits atómicos dentro del worktree y ejecuta las
+   comprobaciones del proyecto.
+3. Al terminar llama a **`workflow_finish`**. Bajo un único `flock` por repo:
+   verifica que `main` esté limpio y sin merge en curso, integra en un worktree
+   temporal, ejecuta gates, hace push, avanza `main` por fast-forward, ejecuta
+   el deploy configurado en `.opencode-git-workflow.json` y comprueba salud; solo
+   entonces mueve la sesión a `main` y limpia worktree/rama.
+4. Si hay conflicto (`workflow_finish` exit 30), producción queda intacta y el
+   conflicto queda en el worktree de sesión: resuelve conservando ambos lados,
+   haz `git add` + `git commit` en el worktree y repite `workflow_finish`.
+5. Si falla gate, push, deploy o smoke: conserva worktree y rama, corrige y
+   reintenta `workflow_finish` (es idempotente). Nunca crees commits `sync:` ni
+   hagas merge/push/deploy manualmente durante un workflow.
+6. `workflow_status` informa del worktree/rama activos; `workflow_abort` solo
+   cierra ramas ya integradas y limpias, sin descartar archivos.
 
 ## Prohibiciones
 
