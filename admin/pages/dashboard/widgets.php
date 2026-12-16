@@ -470,8 +470,9 @@ function dash_dentro_html($local_id) {
     if (count($dentro) > 6) {
         $out .= '<span class="avatar-stack__more">+' . (count($dentro) - 6) . '</span>';
     }
+    $aforo_actual = (int)dash_aforo($local_id)["actual"];
     $out .= '</div>'
-        . '<div class="inside-now__count tnum"><span class="count-up" data-count="' . count($dentro) . '">' . count($dentro) . '</span>'
+        . '<div class="inside-now__count tnum"><span class="count-up" data-count="' . $aforo_actual . '">' . $aforo_actual . '</span>'
         . ' <span class="inside-now__lbl">' . rf_term_html("dash-almas-dentro") . '</span></div>'
         . '<ul class="inside-now__list">';
     foreach ($dentro as $p) {
