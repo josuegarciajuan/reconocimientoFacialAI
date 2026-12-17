@@ -125,17 +125,37 @@ def estimate_motion_blur(img, *, ref_side: int = 96) -> float:
         return 0.0
 
 
-def average_crops(crops, *, max_side: float = 0.0):
+def average_crops(crops, *, max_side: float = 0.0, kps_list=None):
     """Promedio temporal (mediana) de recortes alineados de la misma pista.
 
     Spec 50, Fase 1.4. Los recortes pueden tener tamaños ligeramente distintos
     (la cara cambia de tamaño al avanzar): se reescalan al tamaño del primero
     antes de combinar, de modo que el ruido/compresión de los frames se
     cancela sin inventar detalle. Devuelve None si no hay material válido.
+
+    V3/F11B (C7): si se pasa ``kps_list`` (kps propios de cada recorte) se
+    alinean por puntos faciales antes de combinar mediante ``rescue_fusion``;
+    nunca se promedian recortes desalineados.
     """
     try:
         import cv2
         import numpy as np
+
+        if kps_list is not None:
+            from motor.core.rescue_fusion import fuse_material
+            mats = []
+            raw_crops = list(crops or [])
+            for i, c in enumerate(raw_crops):
+                if (c is None or getattr(c, "size", 0) <= 0
+                        or getattr(c, "ndim", 0) != 3):
+                    continue
+                k = kps_list[i] if i < len(kps_list) else None
+                if k is None:
+                    continue
+                mats.append((c, k, 0.0))
+            if not mats:
+                return None
+            return fuse_material(mats, max_frames=4, min_frames=2).image
 
         validos = [c for c in (crops or []) if c is not None
                    and getattr(c, "size", 0) > 0 and getattr(c, "ndim", 0) == 3]

@@ -842,14 +842,23 @@ class InferenceWorker:
         # Fotos HQ del stream: frames de busto (crop + bbox local) acumulados
         # por pista para la restauración multi-frame del worker único.
         self._hq_frames: dict[str, list[tuple[float, object, list[float]]]] = {}
-        # Spec 50, Fase 4: material de rescate (crop original + kps locales)
-        # por pista, y executor de un hilo para el rescate asíncrono.
-        self._rescue_material: dict[str, list[tuple[object, object]]] = {}
+        # Spec 50, Fase 4 / V3/F11B: material de rescate (crop original + kps
+        # locales + ts) por pista, cola diferida idempotente, métricas del
+        # embudo y executor de un hilo para el rescate asíncrono (prioridad
+        # baja, gobernado por F2).
+        self._rescue_material: dict[str, list[tuple[object, object, float]]] = {}
         self._rescue_executor = None
+        self._rescue_queue = None
+        self._rescue_metrics = None
+        self._rescue_inflight = 0
+        self._rescue_pump_lock = threading.Lock()
+        self._rescue_paused_until = 0.0
+        self._rescue_fail_streak = 0
         self.rescue_queued = 0
         self.rescue_done = 0
         self.rescue_matched = 0
         self.rescue_rejected = 0
+        self.rescue_breaker_trips = 0
         self.body_redetected = 0
         # V3/F8: estados de evidencia y política de conservación (OFF default).
         self._evidence_policy = None
@@ -975,8 +984,25 @@ class InferenceWorker:
             self._rescue_material = {}
         if not hasattr(self, "_rescue_executor"):
             self._rescue_executor = None
+        if not hasattr(self, "_rescue_queue"):
+            self._rescue_queue = None
+        if not hasattr(self, "_rescue_metrics"):
+            try:
+                from motor.core.rescue_metrics import RescueMetrics
+                self._rescue_metrics = RescueMetrics()
+            except Exception:  # noqa: BLE001
+                self._rescue_metrics = None
+        if not hasattr(self, "_rescue_inflight"):
+            self._rescue_inflight = 0
+        if not hasattr(self, "_rescue_pump_lock"):
+            self._rescue_pump_lock = threading.Lock()
+        if not hasattr(self, "_rescue_paused_until"):
+            self._rescue_paused_until = 0.0
+        if not hasattr(self, "_rescue_fail_streak"):
+            self._rescue_fail_streak = 0
         for _c in ("rescue_queued", "rescue_done", "rescue_matched",
-                   "rescue_rejected", "body_redetected"):
+                   "rescue_rejected", "rescue_breaker_trips",
+                   "body_redetected"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
         if not hasattr(self, "_evidence_policy"):
@@ -1549,6 +1575,13 @@ class InferenceWorker:
             self._record(queue_wait_s, frame_age, latency, frame_age + latency,
                          started)
             self._flush_stream_hq()
+            # V3/F11B: reanuda la cola diferida si el governor F2 volvió a
+            # NORMAL o si venció el due_ts de un reintento (sin hilos propios).
+            try:
+                if getattr(self, "_rescue_queue", None) is not None:
+                    self._rescue_pump()
+            except Exception:  # noqa: BLE001 — nunca rompe el bucle
+                pass
         return len(faces)
 
     # -- métricas de latencia -------------------------------------------
@@ -2441,22 +2474,115 @@ class InferenceWorker:
             bucket.append((score, z.copy(), [float(v) for v in fb]))
             bucket.sort(key=lambda t: -t[0])
             del bucket[keep:]
-            self._remember_rescue_material(key, img, face, bbox)
             if len(self._hq_frames) > 256:
                 # acotado: se descarta el más antiguo (dict conserva orden)
                 self._hq_frames.pop(next(iter(self._hq_frames)), None)
         except Exception:  # noqa: BLE001 — la foto HQ nunca rompe la decisión
             pass
 
+    # -- V3/F11B: rescate multiframe y cola diferida ---------------------
+
+    def _rescue_now(self) -> float:
+        """Reloj inyectado del worker (determinismo; nunca RNG)."""
+        try:
+            clk = getattr(self, "clock", None)
+            if callable(clk):
+                return float(clk())
+        except Exception:  # noqa: BLE001
+            pass
+        return float(time.time())
+
+    def _rescue_metrics_obj(self):
+        metrics = getattr(self, "_rescue_metrics", None)
+        if metrics is None:
+            from motor.core.rescue_metrics import RescueMetrics
+            metrics = RescueMetrics()
+            try:
+                self._rescue_metrics = metrics
+            except Exception:  # noqa: BLE001
+                pass
+        return metrics
+
+    def _rescue_queue_obj(self):
+        q = getattr(self, "_rescue_queue", None)
+        if q is None:
+            from motor.core.rescue_queue import RescueQueue
+            from motor.core import rescue_policy as rp
+            cfg = self.cfg
+            if cfg is None:
+                cfg = getattr(self, "_base_cfg", None)
+            max_q = rp.env_int(
+                "RF_RESCUE_MAX_QUEUE",
+                int(getattr(cfg, "rescue_max_queue", 64) or 64))
+            max_retries = rp.env_int(
+                "RF_RESCUE_MAX_RETRIES",
+                int(getattr(cfg, "rescue_max_retries", 1) or 0))
+            max_age = float(getattr(cfg, "rescue_max_age_s", 30.0) or 0.0)
+            q = RescueQueue(
+                max_queue=max_q, max_attempts=max(1, max_retries + 1),
+                max_age_s=max_age, clock=lambda: self._rescue_now(),
+                priority=7)
+            try:
+                self._rescue_queue = q
+            except Exception:  # noqa: BLE001
+                pass
+        return q
+
+    def _rescue_sync_legacy(self) -> None:
+        """Mantiene los contadores planos históricos sincronizados con el embudo."""
+        try:
+            m = self._rescue_metrics_obj()
+            self.rescue_queued = int(m.queued)
+            self.rescue_done = int(m.done)
+            self.rescue_matched = int(m.matched)
+            self.rescue_rejected = int(m.total_rejected())
+            self.rescue_breaker_trips = int(m.breaker_trips)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _rescue_stats(self) -> dict:
+        """Embudo de rescate serializable para `inference.rescue`."""
+        try:
+            m = self._rescue_metrics_obj()
+            st = m.stats()
+            q = getattr(self, "_rescue_queue", None)
+            st["queue"] = q.stats() if q is not None else {}
+            st["governor_skipped"] = int(
+                getattr(self, "rescue_governor_skipped", 0) or 0)
+            return st
+        except Exception:  # noqa: BLE001
+            return {
+                "considered": 0,
+                "skipped": {},
+                "queued": int(getattr(self, "rescue_queued", 0)),
+                "started": int(getattr(self, "rescue_done", 0)),
+                "done": int(getattr(self, "rescue_done", 0)),
+                "matched": int(getattr(self, "rescue_matched", 0)),
+                "rejected": {},
+                "deferred": 0,
+                "breaker_trips": int(
+                    getattr(self, "rescue_breaker_trips", 0)),
+                "funnel": {},
+                "queue": {},
+            }
+
     def _remember_rescue_material(self, key: str, img, face, bbox) -> None:
-        """Guarda crop original + kps locales de la pista para el rescate (F4)."""
+        """Guarda crop original + kps locales + ts de la pista para el rescate.
+
+        V3/F11B (C5): se llama siempre desde `_handle`, independiente de HQ.
+        El material es copia (nunca referencia el buffer vivo) y queda acotado
+        a 4 recortes por pista y 256 pistas (I5).
+        """
         try:
             if not bool(getattr(self.cfg, "rescue_enabled", True)):
+                return
+            if not key or img is None or bbox is None:
                 return
             kps = getattr(face, "kps", None)
             if kps is None:
                 return
             import numpy as np
+            from motor.core.rescue_policy import MAX_FRAMES, MAX_SESSIONS
 
             fw = abs(float(bbox[2]) - float(bbox[0]))
             fh = abs(float(bbox[3]) - float(bbox[1]))
@@ -2469,218 +2595,467 @@ class InferenceWorker:
             if (x2 - x1) < 16 or (y2 - y1) < 16:
                 return
             crop = img[y1:y2, x1:x2].copy()
-            kk = np.asarray(kps, dtype=np.float32).reshape(-1, 2).copy()
+            kk = np.asarray(kps, dtype=np.float32).reshape(-1, 2)
+            if kk.shape[0] < 2 or not bool(np.all(np.isfinite(kk))):
+                return
+            kk = kk.copy()
             kk[:, 0] -= x1
             kk[:, 1] -= y1
-            bucket = self._rescue_material.setdefault(key, [])
-            bucket.append((crop, kk, float(time.time())))
-            del bucket[4:]
-            if len(self._rescue_material) > 256:
+            bucket = self._rescue_material.setdefault(str(key), [])
+            bucket.append((crop, kk, float(self._rescue_now())))
+            del bucket[int(MAX_FRAMES):]
+            while len(self._rescue_material) > int(MAX_SESSIONS):
                 self._rescue_material.pop(
                     next(iter(self._rescue_material)), None)
         except Exception:  # noqa: BLE001
             pass
 
-    def _rescue_maybe(self, decision, obs, session_key, *, crop, frame,
-                      camera_id, local_id, event_id, frame_idx, bbox, ts,
-                      face_shape=None) -> None:
-        """Encola un rescate asíncrono si la cara cayó por calidad (F4)."""
+    def _rescue_maybe(self, decision, obs, session_key, *, crop=None,
+                      frame=None, camera_id, local_id, event_id, frame_idx,
+                      bbox, ts, face_shape=None, material=None):
+        """Evalúa y encola un rescate (F11B C1–C7) con embudo exacto."""
+        # 1) Governor F2 (prioridad restauración=7): se respeta antes de mirar
+        #    el material y se registra skipped{governor} (sin return silencioso).
         gov = getattr(self, "resource_governor", None)
-        if gov is not None and not gov.permite_prioridad(7):
-            self.rescue_governor_skipped = int(
-                getattr(self, "rescue_governor_skipped", 0)) + 1
-            return
+        governor_ok = True
+        if gov is not None:
+            try:
+                governor_ok = bool(gov.permite_prioridad(7))
+            except Exception:  # noqa: BLE001
+                governor_ok = True
+            if not governor_ok:
+                self.rescue_governor_skipped = int(
+                    getattr(self, "rescue_governor_skipped", 0)) + 1
+                try:
+                    self._rescue_metrics_obj().skip("governor")
+                    self._rescue_sync_legacy()
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
         try:
+            from motor.core import rescue_policy as rp
             cfg = self.cfg
-            if not bool(getattr(cfg, "rescue_enabled", True)):
-                return
-            reason = str(getattr(decision, "reason", "") or "")
-            if reason not in ("small_face", "low_sharpness",
-                              "low_det_score", "low_faceness"):
-                return
-            ahora = float(time.time())
-            max_age = float(getattr(cfg, "rescue_max_age_s", 30.0) or 0.0)
-            material = [
-                m for m in (self._rescue_material.get(session_key) or [])
-                if (not max_age or len(m) < 3
-                    or (ahora - float(m[2])) <= max_age)]
-            min_frames = max(2, int(getattr(cfg, "rescue_min_frames", 2) or 2))
-            if len(material) < min_frames:
-                return
-            if getattr(obs, "embedding", None) is None:
-                return
-            # Guarda automática: breaker por racha de rechazos.
-            try:
-                if ahora < float(getattr(self, "_rescue_paused_until", 0.0)):
-                    self.rescue_rejected = int(
-                        getattr(self, "rescue_rejected", 0)) + 1
-                    return
-            except Exception:  # noqa: BLE001
-                pass
-            # Límite por carga del sistema: no competir con la inferencia viva.
-            try:
-                import os as _os
-                max_load = float(getattr(cfg, "rescue_max_load", 0.0) or 0.0)
-                if max_load > 0 and _os.getloadavg()[0] > max_load:
-                    self.rescue_rejected = int(
-                        getattr(self, "rescue_rejected", 0)) + 1
-                    return
-            except Exception:  # noqa: BLE001
-                pass
-            ex = getattr(self, "_rescue_executor", None)
-            if ex is None:
-                from concurrent.futures import ThreadPoolExecutor
-                ex = ThreadPoolExecutor(max_workers=1,
-                                        thread_name_prefix="rescue")
-                self._rescue_executor = ex
-            self.rescue_queued = int(getattr(self, "rescue_queued", 0)) + 1
-            ex.submit(
-                self._rescue_task, obs, session_key, material, crop, frame,
-                {"camera_id": camera_id, "local_id": local_id,
-                 "event_id": event_id, "frame_idx": frame_idx,
-                 "bbox": bbox, "ts": ts, "face_shape": face_shape})
+            if cfg is None:
+                return False
+            metrics = self._rescue_metrics_obj()
+            queue = self._rescue_queue_obj()
+            now = self._rescue_now()
+            reason_raw = str(getattr(decision, "reason", "") or "")
+            if material is None:
+                material = list(self._rescue_material.get(str(session_key)) or [])
+            generation = str(getattr(self, "generation", "") or "")
+            evidence_id = f"{generation}:{session_key}"
+            already_seen = bool(generation and session_key
+                                and queue.is_known(evidence_id))
+            paused_until = float(getattr(self, "_rescue_paused_until", 0.0) or 0.0)
+            res = rp.evaluate_request(
+                reason_raw, cfg=cfg, obs=obs, material=material,
+                session_key=str(session_key or ""), event_id=str(event_id or ""),
+                now=now,
+                min_frames=getattr(cfg, "rescue_min_frames", 1),
+                max_age_s=getattr(cfg, "rescue_max_age_s", 30.0),
+                paused_until=paused_until, governor_ok=governor_ok,
+                already_seen=already_seen,
+                max_frames=rp.MAX_FRAMES)
+            if not res.eligible:
+                metrics.skip(res.cause or "reason_not_eligible")
+                self._rescue_sync_legacy()
+                return False
+            # Material copiado al encolar (I5): nunca el buffer del frame.
+            request = rp.make_request(
+                generation=generation, session_key=str(session_key or ""),
+                event_id=str(event_id or ""),
+                camera_id=str(camera_id or ""), local_id=int(local_id or 0),
+                frame_idx=int(frame_idx or 0), ts=float(ts or 0.0),
+                reason=res.normalized_reason, obs=obs,
+                material=res.material, now=now,
+                max_age_s=float(getattr(cfg, "rescue_max_age_s", 30.0) or 0.0),
+                meta={"camera_id": str(camera_id or ""),
+                      "local_id": int(local_id or 0),
+                      "event_id": str(event_id or ""),
+                      "frame_idx": int(frame_idx or 0),
+                      "bbox": list(bbox or []) if bbox is not None else None,
+                      "ts": float(ts or 0.0),
+                      "face_shape": face_shape,
+                      "crop_bytes": crop, "frame_bytes": frame})
+            if not request.material:
+                metrics.skip("bad_crop")
+                self._rescue_sync_legacy()
+                return False
+            outcome = queue.enqueue(request, now=now, priority=7)
+            if not outcome.ok:
+                metrics.skip(outcome.cause or "duplicate_session")
+                self._rescue_sync_legacy()
+                return False
+            metrics.enqueue()
+            self._rescue_sync_legacy()
+            self._rescue_pump()
+            return True
         except Exception:  # noqa: BLE001 — el rescate nunca rompe la decisión
+            try:
+                self._rescue_metrics_obj().skip("exception")
+                self._rescue_sync_legacy()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+
+    def _rescue_pump(self) -> None:
+        """Despacha trabajos listos a 1 trabajador; respeta pausa del governor."""
+        try:
+            lock = getattr(self, "_rescue_pump_lock", None)
+            if lock is None:
+                self._rescue_pump_lock = threading.Lock()
+                lock = self._rescue_pump_lock
+            with lock:
+                if int(getattr(self, "_rescue_inflight", 0) or 0) >= 1:
+                    return
+                queue = self._rescue_queue_obj()
+                metrics = self._rescue_metrics_obj()
+                now = self._rescue_now()
+                # Caducados en cola: terminales deferred (I3/I7).
+                for job in queue.drain_expired(now):
+                    if not int(getattr(job, "attempts", 0) or 0):
+                        metrics.start()
+                    metrics.finish_deferred("ttl")
+                gov = getattr(self, "resource_governor", None)
+                queue.update_governor(gov, now=now)
+                job = queue.pop(now=now, governor=gov)
+                if job is None:
+                    self._rescue_sync_legacy()
+                    return
+                if int(getattr(job, "attempts", 0) or 0) == 1:
+                    metrics.start()
+                self._rescue_sync_legacy()
+                self._rescue_inflight = 1
+                ex = getattr(self, "_rescue_executor", None)
+                if ex is None:
+                    from concurrent.futures import ThreadPoolExecutor
+                    ex = ThreadPoolExecutor(max_workers=1,
+                                            thread_name_prefix="rescue")
+                    self._rescue_executor = ex
+                ex.submit(self._rescue_run_job, job)
+        except Exception:  # noqa: BLE001
+            try:
+                self._rescue_sync_legacy()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _rescue_run_job(self, job) -> None:
+        """Ejecuta un trabajo de la cola y registra su resultado terminal."""
+        status = "rejected"
+        cause = "exception"
+        try:
+            status, cause = self._rescue_execute(job)
+        except Exception:  # noqa: BLE001
+            status, cause = "rejected", "exception"
+        finally:
+            try:
+                queue = self._rescue_queue_obj()
+                metrics = self._rescue_metrics_obj()
+                cfg = self.cfg or getattr(self, "_base_cfg", None)
+                # Reintento limitado solo para fallos transitorios (exception).
+                if status == "retry":
+                    delay = float(getattr(cfg, "rescue_retry_delay_s", 0.0) or 0.0) \
+                        if cfg is not None else 0.0
+                    if queue.retry(job, now=self._rescue_now(),
+                                   delay_s=delay, error="exception"):
+                        metrics.retry()
+                    else:
+                        status, cause = "rejected", "exception"
+                if status != "retry":
+                    if status == "matched":
+                        metrics.finish_matched()
+                        self._rescue_fail_streak = 0
+                    elif status == "deferred":
+                        metrics.finish_deferred(str(cause or "ttl"))
+                    else:
+                        status = "rejected"
+                        cause = str(cause or "exception")
+                        metrics.finish_rejected(cause)
+                        self._rescue_fail_streak = int(
+                            getattr(self, "_rescue_fail_streak", 0) or 0) + 1
+                    queue.complete(job, status, cause if status == "rejected"
+                                   else (cause if status == "deferred" else ""),
+                                   now=self._rescue_now())
+                    # Breaker por racha de rechazos (mismo comportamiento F4).
+                    try:
+                        lim = int(getattr(cfg, "rescue_breaker_fails", 50) or 50)
+                        fails = int(getattr(self, "_rescue_fail_streak", 0) or 0)
+                        if lim > 0 and fails >= lim:
+                            self._rescue_paused_until = (
+                                self._rescue_now() + 600.0)
+                            self._rescue_fail_streak = 0
+                            metrics.breaker_trip()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._rescue_sync_legacy()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                with self._rescue_pump_lock:
+                    self._rescue_inflight = 0
+            except Exception:  # noqa: BLE001
+                self._rescue_inflight = 0
+            self._rescue_pump()
+            try:
+                self._stage_t1("restore", getattr(job, "_t0", 0.0))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _rescue_execute(self, job) -> tuple[str, str]:
+        """Fusión alineada + SR + doble embedding + match conservador (I4)."""
+        import numpy as np
+        from motor.core.model import reembed_face
+        from motor.core.superres import enhance
+        from motor.core.identity_service import (
+            IdentityDecision, Observation, MATCH)
+        from motor.core import rescue_fusion as rf
+        from motor.core import rescue_policy as rp
+
+        cam = str(getattr(job, "camera_id", "") or
+                  (job.meta or {}).get("camera_id") or "")
+        try:
+            cfg = self._cfg_for(cam) if callable(
+                getattr(self, "_cfg_for", None)) else self.cfg
+        except Exception:  # noqa: BLE001
+            cfg = self.cfg
+        if cfg is None:
+            return "rejected", "exception"
+        now = self._rescue_now()
+        max_age = float(getattr(cfg, "rescue_max_age_s", 30.0) or 0.0)
+        ts = float(getattr(job, "ts", 0.0) or 0.0)
+        if max_age > 0.0 and ts > 0.0 and (now - ts) > max_age:
+            return "deferred", "ttl"
+        exp = float(getattr(job, "expires_at", 0.0) or 0.0)
+        if exp > 0.0 and now > exp:
+            return "deferred", "ttl"
+        session_key = str(getattr(job, "session_key", "") or "")
+        generation = str(getattr(job, "generation", "") or
+                         getattr(self, "generation", "") or "")
+        rep_key = (f"rescue:{generation}:{session_key}"
+                   if generation else f"rescue:{session_key}")
+        # I2: una sola aplicación por (generation, session_key). Si el sink ya
+        # aplicó esta clave (p. ej. tras reinicio del worker), no se publica.
+        try:
+            if self.sink is not None and hasattr(self.sink, "is_applied") \
+                    and self.sink.is_applied(rep_key):
+                return "rejected", "sink:duplicate"
+        except Exception:  # noqa: BLE001
             pass
 
-    def _rescue_task(self, obs, session_key, material, crop, frame, meta) -> None:
-        """Doble embedding (original vs restaurado) y match conservador (F4/B7)."""
-        marca_restore = self._stage_t0()
+        obs = getattr(job, "obs", None)
+        if obs is None or getattr(obs, "embedding", None) is None:
+            return "rejected", "no_embs"
+        e0 = np.asarray(obs.embedding, dtype=np.float32)
+        n0 = float(np.linalg.norm(e0))
+        if not np.isfinite(n0) or n0 <= 1e-9:
+            return "rejected", "no_embs"
+        e0 = e0 / n0
+        min_cos = float(getattr(cfg, "rescue_min_cos", 0.45) or 0.45)
+
+        meta = dict(getattr(job, "meta", None) or {})
+        material = list(getattr(job, "material", None) or [])
+        # Fusión temporal alineada por kps (>=2 compatibles); con 1 recorte
+        # válido se procesa igual (SR + re-embedding), sin promediar nada.
+        fusion = rf.FusionResult()
         try:
-            import numpy as np
-            from motor.core.model import reembed_face
-            from motor.core.superres import enhance
-            from motor.core.identity_service import (
-                IdentityDecision, Observation, MATCH)
+            if rp.env_bool("RF_RESCUE_FUSION", True):
+                fusion = rf.fuse_material(
+                    material, max_frames=rp.MAX_FRAMES,
+                    min_frames=rp.env_int(
+                        "RF_RESCUE_FUSION_MIN_FRAMES",
+                        int(getattr(cfg, "rescue_fusion_min_frames", 2) or 2)),
+                    max_residual=rp.env_float(
+                        "RF_RESCUE_FUSION_MAX_RESIDUAL",
+                        float(getattr(
+                            cfg, "rescue_fusion_max_residual",
+                            rf.DEFAULT_MAX_RESIDUAL)
+                            or rf.DEFAULT_MAX_RESIDUAL)),
+                    min_corr=rp.env_float(
+                        "RF_RESCUE_FUSION_MIN_CORR",
+                        float(getattr(
+                            cfg, "rescue_fusion_min_corr",
+                            rf.DEFAULT_MIN_CORR)
+                            or rf.DEFAULT_MIN_CORR)),
+                    now=now, max_age_s=max_age)
+        except Exception:  # noqa: BLE001
+            fusion = rf.FusionResult()
 
-            cam = str(meta.get("camera_id") or "")
-            try:
-                cfg = self._cfg_for(cam) if callable(
-                    getattr(self, "_cfg_for", None)) else self.cfg
-            except Exception:  # noqa: BLE001
-                cfg = self.cfg
-            min_cos = float(getattr(cfg, "rescue_min_cos", 0.45) or 0.45)
-            e0 = np.asarray(obs.embedding, dtype=np.float32)
-            n0 = float(np.linalg.norm(e0))
-            if n0 <= 1e-9:
-                return
-            e0 = e0 / n0
-            # Fase 1.4: promedio temporal de los recortes alineados (mediana
-            # de los frames de la pista) como material extra para el SR.
-            try:
-                from motor.core.prefilter import average_crops
+        candidates = []
+        if (getattr(fusion, "fused", False)
+                and getattr(fusion, "image", None) is not None
+                and getattr(fusion, "ref_kps", None) is not None):
+            candidates.append((fusion.image, fusion.ref_kps))
+        else:
+            # Sin fusión fiable: recortes válidos individuales (fallback de
+            # 1 recorte o cancelación de la alineación). Nunca se promedian
+            # imágenes desalineadas.
+            sel = rp.select_material(material, now=now, max_age_s=max_age,
+                                     max_frames=rp.MAX_FRAMES)
+            for item in sel.valid:
+                c, k, _t = rp.material_parts(item)
+                candidates.append((c, k))
+        if not candidates:
+            return "rejected", "no_embs"
 
-                crops = [m[0] for m in material[:4]]
-                fused = average_crops(crops)
-                if fused is not None:
-                    material = list(material[:1]) + [
-                        (fused, material[0][1], material[0][2])]
-            except Exception:  # noqa: BLE001
-                pass
-            embs = []
-            for item in material[:4]:
-                c, kps = item[0], item[1]
-                try:
-                    up = enhance(c, cfg)
-                    if up is None:
-                        continue
-                    sx = up.shape[1] / float(max(1, c.shape[1]))
-                    sy = up.shape[0] / float(max(1, c.shape[0]))
-                    kk = np.asarray(kps, dtype=np.float32).copy()
-                    kk[:, 0] *= sx
-                    kk[:, 1] *= sy
-                    e = reembed_face(up, kk)
-                    if e is None:
-                        continue
-                    e = np.asarray(e, dtype=np.float32)
-                    n = float(np.linalg.norm(e))
-                    if n <= 1e-9:
-                        continue
-                    e = e / n
-                    if float(np.dot(e, e0)) >= min_cos:
-                        embs.append(e)
-                except Exception:  # noqa: BLE001
+        embs = []
+        any_emb = False
+        err_count = 0
+        for c, kps in candidates[:rp.MAX_FRAMES + 1]:
+            try:
+                up = enhance(c, cfg)
+                if up is None:
                     continue
-            if not embs:
-                self.rescue_rejected = int(
-                    getattr(self, "rescue_rejected", 0)) + 1
-                return
-            mean = np.mean(np.stack(embs, axis=0), axis=0).astype(np.float32)
-            nm = float(np.linalg.norm(mean))
-            if nm <= 1e-9:
-                return
-            mean = mean / nm
-            rescue_obs = Observation(
-                embedding=mean, sharpness=float(getattr(obs, "sharpness", 0.0)),
-                det_score=float(getattr(obs, "det_score", 0.0)),
-                face_side=float(getattr(obs, "face_side", 0.0)),
-                pose=getattr(obs, "pose", None),
-                yaw=float(getattr(obs, "yaw", 0.0)),
-                pitch=float(getattr(obs, "pitch", 0.0)))
-            lock = getattr(self, "_decision_lock", None)
-            if lock is None:
-                from contextlib import nullcontext
-                ctx_lock = nullcontext()
-            else:
-                ctx_lock = lock
+                sx = up.shape[1] / float(max(1, c.shape[1]))
+                sy = up.shape[0] / float(max(1, c.shape[0]))
+                kk = np.asarray(kps, dtype=np.float32).copy()
+                kk[:, 0] *= sx
+                kk[:, 1] *= sy
+                e = reembed_face(up, kk)
+                if e is None:
+                    continue
+                e = np.asarray(e, dtype=np.float32)
+                n = float(np.linalg.norm(e))
+                if not np.isfinite(n) or n <= 1e-9:
+                    continue
+                any_emb = True
+                e = e / n
+                if float(np.dot(e, e0)) >= min_cos:
+                    embs.append(e)
+            except Exception:  # noqa: BLE001
+                err_count += 1
+                continue
+        if not embs:
+            if err_count and not any_emb:
+                return "retry", "exception"
+            return "rejected", ("low_cos" if any_emb else "no_embs")
+        mean = np.mean(np.stack(embs, axis=0), axis=0).astype(np.float32)
+        nm = float(np.linalg.norm(mean))
+        if not np.isfinite(nm) or nm <= 1e-9:
+            return "rejected", "no_embs"
+        mean = mean / nm
+
+        rescue_obs = Observation(
+            embedding=mean, sharpness=float(getattr(obs, "sharpness", 0.0)),
+            det_score=float(getattr(obs, "det_score", 0.0)),
+            face_side=float(getattr(obs, "face_side", 0.0)),
+            pose=getattr(obs, "pose", None),
+            yaw=float(getattr(obs, "yaw", 0.0)),
+            pitch=float(getattr(obs, "pitch", 0.0)),
+            ts=ts, key=str(getattr(job, "evidence_id", "") or ""),
+            camera_id=cam)
+
+        lock = getattr(self, "_decision_lock", None)
+        if lock is None:
+            from contextlib import nullcontext
+            ctx_lock = nullcontext()
+        else:
+            ctx_lock = lock
+
+        # Cifras de imagen a publicar: recorte fusionado (o mejor suelto)
+        # re-codificado por el worker; el frame completo solo si venía del
+        # pase original (nunca se referencia el buffer vivo).
+        crop_bytes = meta.get("crop_bytes")
+        frame_bytes = meta.get("frame_bytes") or b""
+        if not crop_bytes:
+            try:
+                base_img = (fusion.image if getattr(fusion, "image", None)
+                            is not None else candidates[0][0])
+                crop_bytes = self.encode(np.ascontiguousarray(base_img))
+            except Exception:  # noqa: BLE001
+                crop_bytes = b""
+        if not crop_bytes:
+            return "rejected", "sink:no_crop"
+
+        try:
             with ctx_lock:
                 res = self.identity._score(rescue_obs)
                 best = getattr(res, "person", None)
                 score = float(getattr(res, "best_score", 0.0) or 0.0)
                 second = float(getattr(res, "second_score", 0.0) or 0.0)
-                min_score = float(getattr(cfg, "rescue_min_score", 0.60) or 0.60)
-                # Reglas conservadoras: solo match a identidad existente, score
-                # seguro y margen claro sobre el segundo; nunca crea persona.
-                if (not best or score < min_score or (score - second) < 0.05):
-                    self.rescue_rejected = int(
-                        getattr(self, "rescue_rejected", 0)) + 1
-                    return
+                min_score = float(getattr(cfg, "rescue_min_score", 0.60)
+                                  or 0.60)
+                # Conservador (I4): solo match a identidad existente, score
+                # seguro y margen >= 0.05; nunca crea persona ni admite.
+                if not best or score < min_score:
+                    return "rejected", "low_score"
+                if (score - second) < 0.05:
+                    return "rejected", "margin"
                 decision = IdentityDecision(
                     MATCH, "rescue", person=str(best), session_key=session_key,
-                    score=score, second=second, representative=rescue_obs)
+                    score=score, second=second, representative=rescue_obs,
+                    candidates=[])
+                # ctx SIN "embedding": no admite en galería (I4). "late": True
+                # evita la guarda stale y no retrocede _last_publish_ts (I6).
                 ctx = {
-                    "sin_rostro": False, "crop": crop, "frame": frame,
-                    "event_id": meta.get("event_id"),
-                    "camera_id": cam, "local_id": meta.get("local_id"),
-                    "ts": meta.get("ts"), "bbox": meta.get("bbox"),
-                    "frame_idx": meta.get("frame_idx"),
+                    "sin_rostro": False, "crop": crop_bytes,
+                    "frame": frame_bytes,
+                    "event_id": meta.get("event_id") or getattr(
+                        job, "event_id", ""),
+                    "camera_id": cam,
+                    "local_id": meta.get("local_id", getattr(
+                        job, "local_id", 1)),
+                    "ts": ts,
+                    "bbox": meta.get("bbox"),
+                    "frame_idx": meta.get("frame_idx", getattr(
+                        job, "frame_idx", 0)),
                     "side": float(getattr(obs, "face_side", 0.0) or 0.0),
                     "pose": getattr(obs, "pose", None),
                     "yaw": float(getattr(obs, "yaw", 0.0) or 0.0),
                     "pitch": float(getattr(obs, "pitch", 0.0) or 0.0),
                     "det_score": float(getattr(obs, "det_score", 0.0) or 0.0),
                     "session_key": session_key,
-                    "rep_key": f"rescue:{session_key}",
+                    "rep_key": rep_key,
                     "sharpness": float(getattr(obs, "sharpness", 0.0) or 0.0),
                     "frame_shape": meta.get("face_shape"),
                     "source": "rescue",
+                    "late": True,
+                    "rescue_reason": getattr(job, "reason", ""),
+                    "rescue_fused": bool(getattr(fusion, "fused", False)),
+                    "rescue_frames": int(getattr(fusion, "used", 1) or 1),
                 }
                 status = self._apply_decision(decision, ctx)
                 if status == "applied":
-                    self.rescue_matched = int(
-                        getattr(self, "rescue_matched", 0)) + 1
-                    self._rescue_fail_streak = 0
-                else:
-                    self.rescue_rejected = int(
-                        getattr(self, "rescue_rejected", 0)) + 1
-                    self._rescue_fail_streak = int(
-                        getattr(self, "_rescue_fail_streak", 0)) + 1
+                    return "matched", ""
+                return "rejected", f"sink:{status or 'error'}"
         except Exception:  # noqa: BLE001
-            self.rescue_rejected = int(getattr(self, "rescue_rejected", 0)) + 1
-            self._rescue_fail_streak = int(
-                getattr(self, "_rescue_fail_streak", 0)) + 1
-        finally:
-            self._stage_t1("restore", marca_restore)
-            self.rescue_done = int(getattr(self, "rescue_done", 0)) + 1
-            # Breaker: una racha larga de rechazos pausa el rescate un rato
-            # (posible umbral laxo o galería incompatible).
+            return "retry", "exception"
+
+    def _rescue_task(self, obs, session_key, material, crop, frame, meta) -> None:
+        """Compatibilidad directa (sin cola) del antiguo _rescue_task F4."""
+        try:
+            from motor.core.rescue_queue import RescueJob
+            generation = str(getattr(self, "generation", "") or "")
+            job = RescueJob(
+                generation=generation, session_key=str(session_key or ""),
+                reason=str((meta or {}).get("reason") or ""),
+                event_id=str((meta or {}).get("event_id") or ""),
+                camera_id=str((meta or {}).get("camera_id") or ""),
+                local_id=int((meta or {}).get("local_id") or 1),
+                frame_idx=int((meta or {}).get("frame_idx") or 0),
+                ts=float((meta or {}).get("ts") or 0.0), obs=obs,
+                material=list(material or []), meta=dict(meta or {}),
+                payload={"crop_bytes": crop, "frame_bytes": frame})
+            meta = dict(job.meta)
+            meta.setdefault("crop_bytes", crop)
+            meta.setdefault("frame_bytes", frame)
+            job.meta = meta
+            metrics = self._rescue_metrics_obj()
+            metrics.start()
+            status, cause = self._rescue_execute(job)
+            if status == "matched":
+                metrics.finish_matched()
+            elif status == "deferred":
+                metrics.finish_deferred(cause)
+            else:
+                metrics.finish_rejected(cause)
+                self._rescue_fail_streak = int(
+                    getattr(self, "_rescue_fail_streak", 0) or 0) + 1
+            self._rescue_sync_legacy()
+        except Exception:  # noqa: BLE001
             try:
-                fails = int(getattr(self, "_rescue_fail_streak", 0))
-                lim = int(getattr(cfg, "rescue_breaker_fails", 50) or 50)
-                if lim > 0 and fails >= lim:
-                    self._rescue_paused_until = float(time.time()) + 600.0
-                    self._rescue_fail_streak = 0
-                    self.rescue_breaker_trips = int(
-                        getattr(self, "rescue_breaker_trips", 0)) + 1
+                self._rescue_metrics_obj().finish_rejected("exception")
+                self._rescue_sync_legacy()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -3056,6 +3431,8 @@ class InferenceWorker:
             tid = self._track_for(camera_id, bbox, frame_idx, ts)
             session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
             self._remember_hq_frame(session_key, img, face, bbox)
+            # V3/F11B (C5): el material de rescate no depende de HQ.
+            self._remember_rescue_material(session_key, img, face, bbox)
             self._offer_best_photo(session_key, img, face, bbox, obs)
             t_decide = self._prof_t0()
             decision = self.identity.decide(
@@ -3351,12 +3728,28 @@ class InferenceWorker:
             key = f"sin_rostro:{session_key}:{obs_key}"
         else:
             key = f"sin_rostro:{session_key}"
+        event_id = str(getattr(candidate, "event_id", "") or "")
+        # V3/F11B (C1): la idempotencia del sink protege la PUBLICATION, no la
+        # evaluación del rescate. Se evalúa/encola antes del return "duplicate"
+        # para que un defer previo o una presencia sin cara no oculten el caso.
+        try:
+            self._rescue_maybe(
+                decision, obs, session_key, crop=None, frame=None,
+                camera_id=str(getattr(candidate, "camera_id", "")),
+                local_id=int(getattr(candidate, "local_id", 0) or 0),
+                event_id=event_id,
+                frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
+                bbox=bbox,
+                ts=float(getattr(candidate, "frame_ts", None) or self.clock()),
+                face_shape=getattr(img, "shape", None),
+                material=self._rescue_material.get(session_key))
+        except Exception:  # noqa: BLE001 — el rescate nunca rompe la decisión
+            pass
         try:
             if hasattr(self.sink, "is_applied") and self.sink.is_applied(key):
                 return "duplicate"
             # Si el evento ya tiene una presencia sin cara (evt), no se duplica
             # el pase con el recorte de la cara descartada.
-            event_id = str(getattr(candidate, "event_id", "") or "")
             if not f8_on and event_id and self.sink.is_applied(
                     f"sin_rostro:evt:{event_id}"):
                 return "duplicate"
@@ -3437,16 +3830,6 @@ class InferenceWorker:
                     str(getattr(candidate, "camera_id", "")), bbox)
         except Exception:  # noqa: BLE001
             pass
-        # Spec 50, Fase 4: rescate asíncrono (SR + doble embedding) para caras
-        # que cayeron por calidad. Nunca crea persona ni admite en galería.
-        self._rescue_maybe(
-            decision, obs, session_key, crop=crop, frame=frame_ev,
-            camera_id=str(getattr(candidate, "camera_id", "")),
-            local_id=int(getattr(candidate, "local_id", 0) or 0),
-            event_id=str(getattr(candidate, "event_id", "")),
-            frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
-            bbox=bbox, ts=ts,
-            face_shape=getattr(img, "shape", None))
         return status
 
     def _apply_decision(self, decision, ctx: dict) -> str:
@@ -4224,13 +4607,8 @@ class InferenceWorker:
                 getattr(self, "identity", None), "calidad_fiable_accepts", 0)),
             "apariencia_hits": int(getattr(self, "apariencia_hits", 0)),
             "hq_faces": int(getattr(self, "hq_faces", 0)),
-            "rescue": {
-                "queued": int(getattr(self, "rescue_queued", 0)),
-                "done": int(getattr(self, "rescue_done", 0)),
-                "matched": int(getattr(self, "rescue_matched", 0)),
-                "rejected": int(getattr(self, "rescue_rejected", 0)),
-                "breaker_trips": int(getattr(self, "rescue_breaker_trips", 0)),
-            },
+            # V3/F11B: embudo exacto del rescate multiframe + cola diferida.
+            "rescue": self._rescue_stats(),
             "zones_ready": {
                 str(cam): bool(getattr(m, "ready", False))
                 for cam, m in list(self._zones_models.items())
