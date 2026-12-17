@@ -470,11 +470,18 @@ class StreamRunner:
         if gov_on:
             self.resource_governor = ResourceGovernor(enabled=True)
             self._muestreador_sistema = MuestreadorSistema(self.project_root)
+        # F14B: el presupuesto global F2 se comparte también cuando solo está
+        # activa la protección de almacenamiento (para acotar F4/F11/F5).
+        if gov_on or prot_on:
             self.resource_budget = PresupuestoGlobal(
                 os.path.join(self.project_root, "motor", "logs",
                              "resource_budget.json"))
-        self.storage_protection = (StorageProtection(self.project_root)
-                                   if prot_on else None)
+        self.storage_protection = (
+            StorageProtection(
+                self.project_root, presupuesto=self.resource_budget,
+                owner_id=f"storage:{self.instance}:{os.getpid()}",
+                pid=os.getpid())
+            if prot_on else None)
         # V3/F4B: recuperación retrospectiva end-to-end (flag off por defecto).
         self.retro_service = None
         try:
@@ -1004,6 +1011,8 @@ class StreamRunner:
                 PROYECTO, "motor", "pending", "candidates", f"{local}.json"),
             stage_profiler=self.stage_profiler,
             resource_governor=self.resource_governor,
+            resource_budget=getattr(self, "resource_budget", None),
+            storage_protection=getattr(self, "storage_protection", None),
         )
         # Candidatos sin identidad de la ejecución anterior: sobreviven al
         # reinicio del servicio (antes se perdían y el pase no se publicaba).
@@ -1085,9 +1094,23 @@ class StreamRunner:
                     return True
                 return _pausar_base()
 
+        sp = getattr(self, "storage_protection", None)
+        if sp is not None:
+            _pausar_base2 = _paused
+
+            def _paused():  # noqa: F811 — protección de disco/memoria F14B
+                try:
+                    chk = sp.puede_escribir(1, categoria="candidates")
+                    if not chk.get("ok"):
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+                return _pausar_base2()
+
         mgr = HQCaptureManager(
             on_frame=self._on_hq_frame,
             cfg=self._capture_cfg(),
+            storage=getattr(self, "storage_protection", None),
             paused=_paused,
             governor=gov,
         )
@@ -1323,9 +1346,14 @@ class StreamRunner:
                     break
                 if self.clip_writer is not None:
                     self.clip_writer.drain()
-                    if time.time() >= next_cleanup:
+                if time.time() >= next_cleanup:
+                    if self.clip_writer is not None:
                         self.clip_writer.cleanup()
-                        next_cleanup = time.time() + 600.0
+                    try:
+                        self._storage_cleanup()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    next_cleanup = time.time() + 600.0
                 time.sleep(0.5)
         finally:
             stop.set()
@@ -1348,6 +1376,50 @@ class StreamRunner:
                 self.close_retro()
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                w = getattr(self, "inference_worker", None)
+                if w is not None and hasattr(w, "release_temp_resources"):
+                    w.release_temp_resources()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._storage_cleanup(final=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _storage_cleanup(self, *, final: bool = False) -> None:
+        """F14B: traza acotada (con rotación) y liberación de temporales."""
+        sp = getattr(self, "storage_protection", None)
+        if sp is None:
+            return
+        if not final:
+            try:
+                w = getattr(self, "inference_worker", None)
+                if w is not None and hasattr(w, "release_temp_resources"):
+                    w.release_temp_resources()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            base = os.path.join(self.project_root, "motor", "logs")
+            os.makedirs(base, exist_ok=True)
+            est = sp.estado()
+            disco = est.get("disco") or {}
+            mem = est.get("memoria") or {}
+            cola = est.get("cola") or {}
+            linea = json.dumps({
+                "ts": round(time.time(), 3),
+                "ok": bool(est.get("ok")),
+                "disco_nivel": disco.get("nivel"),
+                "disco_libre_gb": disco.get("free_gb"),
+                "mem_nivel": mem.get("nivel"),
+                "mem_disponible_gb": mem.get("disponible_gb"),
+                "cola_bloqueada": bool(cola.get("bloqueada")),
+                "final": bool(final),
+            }, ensure_ascii=False)
+            sp.escribir_diagnostico(
+                os.path.join(base, "storage_protection.jsonl"), linea)
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- consolidación automática ---------------------------------------
 

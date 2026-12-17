@@ -72,12 +72,16 @@ class HQCaptureManager:
         jpeg_quality: int = 92,
         logger=None,
         governor=None,
+        storage=None,
     ):
         self.on_frame = on_frame
         self.cfg = cfg
         self.clock = clock
         self.paused = paused or (lambda: False)
         self.governor = governor
+        # V3/F14B: protección de almacenamiento/memoria (opcional; None = sin
+        # cambio de comportamiento). Evita abrir/regar sesiones si no cabe.
+        self.storage = storage
         self.jpeg_quality = int(jpeg_quality)
         self.logger = logger
         self._opener = opener
@@ -115,6 +119,14 @@ class HQCaptureManager:
             return "disabled"
         if not url:
             return "no_url"
+        if self.storage is not None:
+            try:
+                chk = self.storage.puede_escribir(1, categoria="candidates")
+            except Exception:  # noqa: BLE001
+                chk = {"ok": True}
+            if not chk.get("ok"):
+                self.stats["storage_limited"] += 1
+                return "storage"
         gov = self.governor
         if gov is not None and not gov.permite_prioridad(5):
             self.stats["governor_limited"] += 1
@@ -240,6 +252,15 @@ class HQCaptureManager:
                 if now > sess.deadline:
                     self._last_close_reason = "idle_timeout"
                     break
+                if self.storage is not None:
+                    try:
+                        chk = self.storage.puede_escribir(
+                            1, categoria="candidates")
+                    except Exception:  # noqa: BLE001
+                        chk = {"ok": True}
+                    if not chk.get("ok"):
+                        self._last_close_reason = "storage_blocked"
+                        break
                 ok, frame, ts, _dropped = (
                     cap.read_latest(0.2) if hasattr(cap, "read_latest")
                     else (*cap.read(), self.clock(), 0))
