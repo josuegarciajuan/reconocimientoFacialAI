@@ -40,6 +40,22 @@ const AVIST_MAX_FOTO = 255;
 /** Estados válidos de un avistamiento (ENUM de la migración). */
 const AVIST_ESTADOS = ["asignado", "tentativo", "sin_rostro"];
 
+/**
+ * V3/F8: estados de EVIDENCIA (independientes de los estados internos de
+ * identificación y del ENUM legado `estado` de `avistamientos`).
+ */
+const AVIST_EVIDENCE_STATES = [
+    "DETECTED",
+    "CAPTURED_LOW_QUALITY",
+    "CAPTURED_VALID",
+    "PENDING_IMPROVEMENT",
+    "PENDING_CONSENSUS",
+    "CLASSIFIABLE",
+    "IDENTIFIED",
+    "UNIDENTIFIED",
+    "REJECTED_NON_FACE",
+];
+
 /** Fuentes válidas de `asignaciones_historial` (ENUM de la migración). */
 const AVIST_FUENTES = ["auto", "consolidacion", "qwen", "humano"];
 
@@ -109,6 +125,73 @@ function avist_bbox_norm(mixed $valor): ?array
 }
 
 /**
+ * V3/F8: interpreta el estado de EVIDENCIA de un sidecar/registro, aceptando
+ * los 9 estados nuevos o derivándolo de registros antiguos (sin campo nuevo).
+ * Nunca lanza; un valor desconocido cae a la derivación legada.
+ */
+function avist_evidencia_estado(array $s): string
+{
+    $rawState = $s["evidence_state"] ?? ($s["estado_evidencia"] ?? null);
+    if (is_string($rawState)) {
+        $up = strtoupper(str_replace(["-", " "], "_", trim($rawState)));
+        if (in_array($up, AVIST_EVIDENCE_STATES, true)) {
+            return $up;
+        }
+    }
+    $persona = avist_str_null($s["person"] ?? null, AVIST_MAX_PERSONA);
+    $estado = avist_str($s["estado"] ?? "", 16);
+    $reason = strtolower(avist_str($s["reason"] ?? "", AVIST_MAX_METODO));
+    $verdict = strtolower(avist_str($s["verdict"] ?? "", AVIST_MAX_METODO));
+    $side = avist_float_null($s["mejor_lado_px"] ?? null);
+
+    if ($persona !== null || $estado === "asignado" || $estado === "tentativo"
+        || in_array($verdict, ["match", "provisional", "reinforce", "late_new"], true)) {
+        if ($persona !== null || in_array($verdict, ["match", "provisional", "reinforce", "late_new"], true)) {
+            return "IDENTIFIED";
+        }
+    }
+    $nonFace = ["low_det_score", "low_faceness", "sin_cara", "no_face",
+                "non_face", "not_face", "false_positive", "falso_positivo"];
+    if (in_array($reason, $nonFace, true) || $verdict === "rejected_non_face") {
+        return "REJECTED_NON_FACE";
+    }
+    $blur = ["low_sharpness", "blurred_pending_improvement", "blur", "blurred",
+             "low_blur", "desenfoque"];
+    if (in_array($reason, $blur, true)) {
+        return ($side !== null && $side > 0 && $side < 16)
+            ? "CAPTURED_LOW_QUALITY" : "PENDING_IMPROVEMENT";
+    }
+    if ($reason === "small_face" || strpos($reason, "birth_") === 0) {
+        if ($side !== null && $side < 16) {
+            return "CAPTURED_LOW_QUALITY";
+        }
+        if ($side !== null && $side < 24) {
+            return "PENDING_IMPROVEMENT";
+        }
+        if ($side !== null && $side < 40) {
+            return "PENDING_CONSENSUS";
+        }
+        return "UNIDENTIFIED";
+    }
+    $pend = ["accumulating", "candidate_pending", "gray_pending", "profile_known",
+             "profile_cascade", "pose_calib_low", "birth_pending", "small_face_existing",
+             "reinforce_skipped"];
+    if (in_array($reason, $pend, true) || strpos($reason, "accumulating:") === 0) {
+        if ($side !== null && $side > 0 && $side < 24) {
+            return "PENDING_IMPROVEMENT";
+        }
+        return "PENDING_CONSENSUS";
+    }
+    if (in_array($reason, ["no_evidence", "expired"], true)) {
+        return "UNIDENTIFIED";
+    }
+    if ($estado === "sin_rostro") {
+        return "UNIDENTIFIED";
+    }
+    return $persona !== null ? "IDENTIFIED" : "UNIDENTIFIED";
+}
+
+/**
  * Normaliza y sanea el array del sidecar.
  *
  * Devuelve null si no es utilizable (sin `clave` ni `generation`+`session_key`).
@@ -117,7 +200,9 @@ function avist_bbox_norm(mixed $valor): ?array
  *  - si falta `estado`, se deduce: con persona -> asignado, sin persona ->
  *    sin_rostro (nunca se inventa una persona);
  *  - `tentativa` y `second_person` se conservan para que la ingesta decida
- *    persona tentativa / posible_duplicado_de.
+ *    persona tentativa / posible_duplicado_de;
+ *  - V3/F8: `evidence_state` (9 estados) se conserva o deriva de registros
+ *    antiguos; es independiente del `estado` legado.
  */
 function avist_normalizar_sidecar(array $raw): ?array
 {
@@ -141,7 +226,7 @@ function avist_normalizar_sidecar(array $raw): ?array
         $estado = "sin_rostro";
     }
 
-    return [
+    $out = [
         "clave" => $clave,
         "generation" => $generation,
         "session_key" => $sessionKey,
@@ -176,7 +261,16 @@ function avist_normalizar_sidecar(array $raw): ?array
         "body_track_key" => avist_str_null($raw["body_track_key"] ?? null, AVIST_MAX_TRACK),
         "face_bbox" => avist_bbox_norm($raw["face_bbox"] ?? null),
         "body_bbox" => avist_bbox_norm($raw["body_bbox"] ?? null),
+        // V3/F8: estado de evidencia y trazabilidad de conservación.
+        "evidence_state" => null,
+        "evidence_reason" => avist_str_null($raw["evidence_reason"] ?? null, AVIST_MAX_METODO),
+        "evidence_role" => avist_str_null($raw["evidence_role"] ?? null, 16),
+        "evidence_original_ref" => avist_str_null($raw["evidence_original_ref"] ?? null, AVIST_MAX_FOTO),
+        "evidence_track_key" => avist_str_null($raw["evidence_track_key"] ?? null, AVIST_MAX_TRACK),
+        "size_treatment" => avist_str_null($raw["size_treatment"] ?? null, 24),
     ];
+    $out["evidence_state"] = avist_evidencia_estado(array_merge($raw, $out));
+    return $out;
 }
 
 /**
@@ -268,6 +362,8 @@ function avist_plan(array $s): array
         "persona_estado" => $tentativa ? "tentativa" : "confirmada",
         "posible_duplicado_cod" => ($tentativa && $second !== null) ? $second : null,
         "estado_avistamiento" => $estado,
+        // V3/F8: estado de evidencia independiente del estado legado.
+        "evidence_state" => avist_evidencia_estado($s),
     ];
 }
 
