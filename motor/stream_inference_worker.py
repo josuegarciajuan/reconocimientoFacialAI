@@ -674,6 +674,8 @@ class InferenceWorker:
         on_sin_identidad=None,
         stage_profiler=None,
         resource_governor=None,
+        resource_budget=None,
+        storage_protection=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -802,6 +804,10 @@ class InferenceWorker:
                   else None))
         # V3/F2: gestor de recursos opcional (None si el flag está apagado).
         self.resource_governor = resource_governor
+        # V3/F14B: presupuesto global compartido y protección de almacenamiento
+        # (solo activos si el runner los inyecta; flags off por defecto).
+        self.resource_budget = resource_budget
+        self.storage_protection = storage_protection
         # V3/F5: conservación de resolución original (flag off por defecto).
         try:
             from motor.core.prefilter import preserve_native_resolution
@@ -812,7 +818,13 @@ class InferenceWorker:
         if self.preserve_native:
             try:
                 from motor.core.stream_buffer import ResolutionReferenceStore
-                self._native_store = ResolutionReferenceStore()
+                _pres = (self.resource_budget
+                         if self.resource_budget is not None
+                         else getattr(self.storage_protection, "presupuesto",
+                                      None))
+                self._native_store = ResolutionReferenceStore(
+                    presupuesto=_pres,
+                    owner_id=f"native:{int(local_id)}:{os.getpid()}")
             except Exception:  # noqa: BLE001
                 self._native_store = None
         # Admisión a galería (medición).
@@ -1050,6 +1062,14 @@ class InferenceWorker:
                                    if stage_profile_enabled() else None)
         if not hasattr(self, "resource_governor"):
             self.resource_governor = None
+        if not hasattr(self, "resource_budget"):
+            self.resource_budget = None
+        if not hasattr(self, "storage_protection"):
+            self.storage_protection = None
+        if not hasattr(self, "rescue_storage_rejected"):
+            self.rescue_storage_rejected = 0
+        if not hasattr(self, "hq_storage_rejected"):
+            self.hq_storage_rejected = 0
         if not hasattr(self, "preserve_native"):
             try:
                 from motor.core.prefilter import preserve_native_resolution
@@ -1229,6 +1249,31 @@ class InferenceWorker:
                     0, int(stats.get("n", 0) or 0) - 1)
         except Exception:  # noqa: BLE001
             pass
+
+    def _release_track_refs(self, session_key) -> dict:
+        """F14B: libera referencias y cachés temporales al cerrar una pista."""
+        key = str(session_key or "")
+        out = {"session_key": key, "hq": 0, "rescue_material": 0,
+               "native": {}}
+        if not key:
+            return out
+        try:
+            if self._hq_frames.pop(key, None) is not None:
+                out["hq"] = 1
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._rescue_material.pop(key, None) is not None:
+                out["rescue_material"] = 1
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            st = getattr(self, "_native_store", None)
+            if st is not None:
+                out["native"] = st.release_track(key)
+        except Exception:  # noqa: BLE001
+            pass
+        return out
 
     # -- V3/F10: restauración adaptativa (F10L) ------------------------
 
@@ -2396,6 +2441,11 @@ class InferenceWorker:
                     self._finalize_best_photo_track(clave)
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    # F14B: cerrar pista libera referencias/cachés temporales.
+                    self._release_track_refs(clave)
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _center(b):
             return ((float(b[0]) + float(b[2])) / 2.0,
@@ -2518,10 +2568,15 @@ class InferenceWorker:
                 "RF_RESCUE_MAX_RETRIES",
                 int(getattr(cfg, "rescue_max_retries", 1) or 0))
             max_age = float(getattr(cfg, "rescue_max_age_s", 30.0) or 0.0)
+            sp = getattr(self, "storage_protection", None)
+            pres = (getattr(self, "resource_budget", None)
+                    or getattr(sp, "presupuesto", None))
             q = RescueQueue(
                 max_queue=max_q, max_attempts=max(1, max_retries + 1),
                 max_age_s=max_age, clock=lambda: self._rescue_now(),
-                priority=7)
+                priority=7, storage=sp, presupuesto=pres,
+                owner_id=f"rescue:{int(getattr(self, 'local_id', 1) or 1)}:"
+                         f"{os.getpid()}")
             try:
                 self._rescue_queue = q
             except Exception:  # noqa: BLE001
@@ -2601,6 +2656,25 @@ class InferenceWorker:
             kk = kk.copy()
             kk[:, 0] -= x1
             kk[:, 1] -= y1
+            storage = getattr(self, "storage_protection", None)
+            if storage is not None:
+                en_uso = 0
+                for buckets in (self._rescue_material or {}).values():
+                    for item in buckets:
+                        try:
+                            en_uso += int(getattr(item[0], "nbytes", 0) or 0)
+                        except Exception:  # noqa: BLE001
+                            pass
+                try:
+                    chk = storage.puede_escribir(
+                        int(getattr(crop, "nbytes", 0) or 0),
+                        categoria="candidates", en_uso_bytes=en_uso)
+                except Exception:  # noqa: BLE001
+                    chk = {"ok": True}
+                if not chk.get("ok"):
+                    self.rescue_storage_rejected = int(
+                        getattr(self, "rescue_storage_rejected", 0)) + 1
+                    return
             bucket = self._rescue_material.setdefault(str(key), [])
             bucket.append((crop, kk, float(self._rescue_now())))
             del bucket[int(MAX_FRAMES):]
@@ -3103,6 +3177,23 @@ class InferenceWorker:
             person = str(rec.get("person") or "")
             foto_id = str(rec.get("foto_id") or "")
             root = self.review_root or PROYECTO
+            storage = getattr(self, "storage_protection", None)
+            if storage is not None:
+                estimado = 0
+                for item in frames:
+                    try:
+                        estimado += int(getattr(item[1], "nbytes", 0) or 0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    chk = storage.puede_escribir(estimado,
+                                                 categoria="candidates")
+                except Exception:  # noqa: BLE001
+                    chk = {"ok": True}
+                if not chk.get("ok"):
+                    self.hq_storage_rejected = int(
+                        getattr(self, "hq_storage_rejected", 0)) + 1
+                    return False
             out_dir = os.path.join(root, "motor", "caras", local, cam, person)
             out_path = os.path.join(
                 out_dir, album_filename(
@@ -4458,6 +4549,62 @@ class InferenceWorker:
             "publish_skipped_stale": int(self.publish_skipped_stale),
         }
 
+    def release_temp_resources(self) -> dict:
+        """F14B: libera referencias temporales, cachés, cola y presupuestos.
+
+        Idempotente; se invoca en el parado ordenado y también tras un cierre
+        inesperado del runner (sin esperar a que termine el bucle del worker).
+        """
+        out: dict = {}
+        try:
+            self._flush_stream_hq(force=True)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            st = getattr(self, "_native_store", None)
+            out["native"] = st.release_all() if st is not None else {}
+        except Exception:  # noqa: BLE001
+            out["native"] = {}
+        try:
+            hq = getattr(self, "_hq_frames", None) or {}
+            n_hq = len(hq)
+            hq.clear()
+            out["hq_frames"] = n_hq
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            rm = getattr(self, "_rescue_material", None)
+            n_rm = len(rm or {})
+            if rm is not None:
+                rm.clear()
+            out["rescue_material"] = n_rm
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            q = getattr(self, "_rescue_queue", None)
+            if q is not None:
+                q.clear()
+                out["rescue_queue"] = q.stats()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            ex = getattr(self, "_rescue_executor", None)
+            if ex is not None:
+                ex.shutdown(wait=False)
+                self._rescue_executor = None
+        except Exception:  # noqa: BLE001
+            pass
+        for attr in ("_tracks", "_pose_cache", "_sil_cache", "_torso_cache",
+                     "_object_cache", "_negativas", "_hq_pending",
+                     "_zones_models", "_zones_pending", "_zones_last_save"):
+            d = getattr(self, attr, None)
+            if isinstance(d, dict):
+                try:
+                    d.clear()
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
     def shutdown(self) -> None:
         """Vuelca sesiones abiertas y candidatos antes de terminar el proceso."""
         try:
@@ -4487,6 +4634,11 @@ class InferenceWorker:
         try:
             for key in list(getattr(self, "_best_photo_pools", {}) or {}):
                 self._finalize_best_photo_track(key)
+        except Exception:  # noqa: BLE001
+            pass
+        # F14B: liberar referencias/cachés temporales, cola diferida y F2.
+        try:
+            self.release_temp_resources()
         except Exception:  # noqa: BLE001
             pass
 

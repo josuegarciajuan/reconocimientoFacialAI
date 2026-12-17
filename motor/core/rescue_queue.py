@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import os
 import threading
 import time
 from typing import Any
@@ -60,6 +61,8 @@ class RescueJob:
     seq: int = 0
     last_error: str = ""
     payload: dict = dataclasses.field(default_factory=dict)
+    bytes_estimado: int = 0
+    reserva_bytes: int = 0
 
     @property
     def evidence_id(self) -> str:
@@ -135,7 +138,9 @@ class RescueQueue:
 
     def __init__(self, *, max_queue: int = 64, max_attempts: int = 2,
                  max_age_s: float = 30.0, clock=None, priority: int = 7,
-                 max_terminal: int = 2048) -> None:
+                 max_terminal: int = 2048, storage=None,
+                 presupuesto=None, owner_id: str | None = None,
+                 pid: int | None = None) -> None:
         self.max_queue = max(1, int(max_queue or 1))
         self.max_attempts = max(1, int(max_attempts or 1))
         try:
@@ -145,11 +150,20 @@ class RescueQueue:
         self.priority = int(priority)
         self._clock = clock if callable(clock) else time.time
         self._max_terminal = max(16, int(max_terminal or 2048))
+        # F14B: integración con protección de almacenamiento (disco/memoria,
+        # cola diferida) y presupuesto global F2 (categoría deferred).
+        self.storage = storage
+        self.presupuesto = (presupuesto if presupuesto is not None
+                            else getattr(storage, "presupuesto", None))
+        self.owner_id = str(owner_id or
+                            f"rescue:{os.getpid()}")
+        self.pid = int(pid if pid is not None else os.getpid())
         self._lock = threading.RLock()
         self._pending: dict[str, RescueJob] = {}
         self._running: dict[str, RescueJob] = {}
         self._terminal: collections.OrderedDict[str, str] = \
             collections.OrderedDict()
+        self._reserved: dict[str, int] = {}
         self._seq = 0
         self._manual_paused = False
         self._governor_paused = False
@@ -158,11 +172,13 @@ class RescueQueue:
             "enqueued": 0, "completed": 0, "expired": 0,
             "duplicates": 0, "dropped_full": 0, "rejected_ttl": 0,
             "retries": 0, "pause_transitions": 0,
+            "rejected_storage": 0, "rejected_budget": 0,
         }
         self._by_status: dict[str, int] = {
             "matched": 0, "rejected": 0, "deferred": 0,
         }
         self._rejected_causes: dict[str, int] = {}
+        self._enqueue_rejected_causes: dict[str, int] = {}
 
     # -- utilidades ------------------------------------------------------
 
@@ -243,6 +259,81 @@ class RescueQueue:
             self._governor_paused = new_paused
             return self.paused
 
+    # -- presupuesto / almacenamiento (F14B) -----------------------------
+    @staticmethod
+    def _bytes_solicitud(fields: dict) -> int:
+        """Estimación acotada de bytes del trabajo (material + meta)."""
+        total = 0
+        for item in fields.get("material") or []:
+            crop = None
+            if isinstance(item, (tuple, list)) and item:
+                crop = item[0]
+            else:
+                crop = getattr(item, "crop", None)
+            try:
+                total += int(getattr(crop, "nbytes", 0) or 0)
+            except Exception:  # noqa: BLE001
+                pass
+        meta = fields.get("meta") or {}
+        if isinstance(meta, dict):
+            for clave in ("crop_bytes", "frame_bytes"):
+                v = meta.get(clave)
+                if isinstance(v, (bytes, bytearray)):
+                    total += len(v)
+                elif v is not None:
+                    try:
+                        total += int(getattr(v, "nbytes", 0) or 0)
+                    except Exception:  # noqa: BLE001
+                        pass
+        obs = fields.get("obs")
+        emb = getattr(obs, "embedding", None) if obs is not None else None
+        if emb is not None:
+            try:
+                total += int(getattr(emb, "nbytes", 0) or 0)
+            except Exception:  # noqa: BLE001
+                pass
+        return max(0, int(total))
+
+    def _pending_bytes_locked(self) -> int:
+        return sum(int(getattr(j, "bytes_estimado", 0) or 0)
+                   for j in self._pending.values())
+
+    def _sync_storage_locked(self, now: float | None = None) -> None:
+        storage = getattr(self, "storage", None)
+        if storage is None:
+            return
+        try:
+            storage.registrar_cola(len(self._pending),
+                                   self._pending_bytes_locked(),
+                                   ahora=(self._now(now)
+                                          if now is not None else None))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _release_reserved_locked(self, job_or_eid) -> int:
+        eid = (job_or_eid.evidence_id
+               if hasattr(job_or_eid, "evidence_id")
+               else str(job_or_eid))
+        cantidad = int(self._reserved.pop(eid, 0) or 0)
+        if hasattr(job_or_eid, "reserva_bytes"):
+            try:
+                job_or_eid.reserva_bytes = 0
+            except Exception:  # noqa: BLE001
+                pass
+        if cantidad <= 0:
+            return 0
+        pres = getattr(self, "presupuesto", None)
+        if pres is not None:
+            try:
+                pres.liberar(self.owner_id, "deferred", cantidad)
+            except Exception:  # noqa: BLE001
+                pass
+        return cantidad
+
+    def _nota_rechazo_encolar(self, cause: str) -> None:
+        self._enqueue_rejected_causes[cause] = int(
+            self._enqueue_rejected_causes.get(cause, 0)) + 1
+
     # -- encolar ---------------------------------------------------------
 
     def enqueue(self, request: Any = None, *, now: float | None = None,
@@ -277,6 +368,37 @@ class RescueQueue:
             if len(self._pending) >= self.max_queue:
                 self._counters["dropped_full"] += 1
                 return EnqueueResult(False, "queue_full")
+            bytes_job = self._bytes_solicitud(fields)
+            # 1) Protección de almacenamiento: disco/reserva, cola diferida
+            #    bloqueada o presupuesto local de la categoría.
+            storage = getattr(self, "storage", None)
+            if storage is not None:
+                self._sync_storage_locked(current)
+                try:
+                    chk = storage.puede_escribir(
+                        bytes_job, categoria="deferred",
+                        en_uso_bytes=self._pending_bytes_locked())
+                except Exception:  # noqa: BLE001
+                    chk = {"ok": False, "motivo": "storage_no_disponible"}
+                if not chk.get("ok"):
+                    motivo = str(chk.get("motivo") or "storage_rechazo")
+                    self._counters["rejected_storage"] += 1
+                    self._nota_rechazo_encolar(motivo)
+                    return EnqueueResult(False, motivo)
+            # 2) Presupuesto global F2 (compartido, categoría deferred).
+            reservado = 0
+            pres = getattr(self, "presupuesto", None)
+            if pres is not None and bytes_job > 0:
+                try:
+                    r = pres.reservar(self.owner_id, "deferred", bytes_job,
+                                      pid=self.pid)
+                except Exception:  # noqa: BLE001
+                    r = {"ok": False, "motivo": "error_presupuesto"}
+                if not r.get("ok"):
+                    self._counters["rejected_budget"] += 1
+                    self._nota_rechazo_encolar("presupuesto_f2")
+                    return EnqueueResult(False, "presupuesto_f2")
+                reservado = bytes_job
             due = current if due_ts is None else max(0.0, float(due_ts))
             if due < current and due_ts is None:
                 due = current
@@ -294,8 +416,12 @@ class RescueQueue:
                 priority=(self.priority if priority is None else int(priority)),
                 attempts=0, max_attempts=self.max_attempts,
                 enqueued_at=current, expires_at=expires, status="queued",
-                seq=self._seq)
+                seq=self._seq, bytes_estimado=bytes_job,
+                reserva_bytes=reservado)
             self._pending[evidence_id] = job
+            if reservado > 0:
+                self._reserved[evidence_id] = reservado
+            self._sync_storage_locked(current)
             self._counters["enqueued"] += 1
             return EnqueueResult(True, "queued", job)
 
@@ -309,6 +435,7 @@ class RescueQueue:
         for eid, job in list(self._pending.items()):
             if job.expires_at > 0.0 and now > job.expires_at:
                 self._pending.pop(eid, None)
+                self._release_reserved_locked(job)
                 job.status = "deferred"
                 job.last_error = "ttl"
                 self._remember_terminal_locked(eid, "deferred")
@@ -318,6 +445,7 @@ class RescueQueue:
                 expired.append(job)
         if expired:
             self._expired_out.extend(expired)
+            self._sync_storage_locked(now)
         return expired
 
     def drain_expired(self, now: float | None = None) -> list[RescueJob]:
@@ -352,6 +480,7 @@ class RescueQueue:
             job.attempts = int(job.attempts) + 1
             job.status = "running"
             self._running[eid] = job
+            self._sync_storage_locked(current)
             return job
 
     pop_ready = pop
@@ -374,6 +503,7 @@ class RescueQueue:
             job.due_ts = current + max(0.0, float(delay_s or 0.0))
             job.last_error = str(error or "")
             self._pending[eid] = job
+            self._sync_storage_locked(current)
             self._counters["retries"] += 1
             return True
 
@@ -393,6 +523,8 @@ class RescueQueue:
             eid = job.evidence_id
             self._running.pop(eid, None)
             self._pending.pop(eid, None)
+            self._release_reserved_locked(job)
+            self._sync_storage_locked(now)
             job.status = status
             job.last_error = str(cause or "")
             if eid not in self._terminal:
@@ -435,10 +567,16 @@ class RescueQueue:
 
     def clear(self) -> None:
         with self._lock:
+            for job in list(self._pending.values()) + list(self._running.values()):
+                self._release_reserved_locked(job)
+            for eid in list(self._reserved):
+                self._release_reserved_locked(eid)
+            self._reserved.clear()
             self._pending.clear()
             self._running.clear()
             self._terminal.clear()
             self._expired_out.clear()
+            self._sync_storage_locked(None)
 
     def stats(self) -> dict:
         with self._lock:
@@ -449,6 +587,10 @@ class RescueQueue:
                 "pending": len(self._pending),
                 "running": len(self._running),
                 "size": len(self._pending) + len(self._running),
+                "bytes": self._pending_bytes_locked(),
+                "reservado_f2": sum(int(v) for v in self._reserved.values()),
+                "storage": self.storage is not None,
+                "presupuesto_f2": self.presupuesto is not None,
                 "paused": self.paused,
                 "pause_reason": self.pause_reason,
                 "enqueued": self._counters["enqueued"],
@@ -457,6 +599,10 @@ class RescueQueue:
                 "duplicates": self._counters["duplicates"],
                 "dropped_full": self._counters["dropped_full"],
                 "rejected_ttl": self._counters["rejected_ttl"],
+                "rejected_storage": self._counters["rejected_storage"],
+                "rejected_budget": self._counters["rejected_budget"],
+                "enqueue_rejected_causes": dict(
+                    self._enqueue_rejected_causes),
                 "retries": self._counters["retries"],
                 "pause_transitions": self._counters["pause_transitions"],
                 "terminal": len(self._terminal),

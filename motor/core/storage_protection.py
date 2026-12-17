@@ -35,8 +35,16 @@ import os
 import shutil
 import time
 
-from motor.core.resource_budget import (_cfg as _cfg_num, _cfg_bool,
+from motor.core.resource_budget import (CATEGORIAS as _RB_CATEGORIAS,
+                                        _cfg as _cfg_num, _cfg_bool,
                                         MB, GB, reserva_disco_gb)
+
+_CAT_FIELD = {
+    "buffer": "buffer_bytes",
+    "decoded": "decoded_bytes",
+    "candidates": "candidates_bytes",
+    "deferred": "deferred_bytes",
+}
 
 #: Orden estricto de liberación (1 = primero). Solo categorías temporales.
 POLITICA_LIBERACION = (
@@ -115,6 +123,46 @@ def presupuestos_desde_entorno() -> dict:
         "diag_max_bytes": int(_cfg_num("RF_DIAG_MAX_BYTES", 1024 * 1024)),
         "diag_max_archivos": int(_cfg_num("RF_DIAG_MAX_ARCHIVOS", 3)),
     }
+
+
+def presupuestos_efectivos(presupuesto=None) -> dict:
+    """Presupuestos vigentes (entorno/local) acotados por el global F2.
+
+    Si se pasa un ``PresupuestoGlobal`` (o compatible con ``.limites``), el
+    límite efectivo de cada categoría es ``min(local, global)`` para que F4/F11
+    nunca escriban por encima del techo compartido.
+    """
+    p = presupuestos_desde_entorno()
+    gl = getattr(presupuesto, "limites", None) if presupuesto is not None else None
+    if isinstance(gl, dict):
+        for cat, field in _CAT_FIELD.items():
+            try:
+                lim = int(gl.get(cat, 0) or 0)
+            except (TypeError, ValueError):
+                lim = 0
+            if lim > 0:
+                p[f"{cat}_global_bytes"] = lim
+                local = int(p.get(field, 0) or 0)
+                p[field] = min(local, lim) if local > 0 else lim
+    return p
+
+
+def controlar_memoria_procesos(procesos: dict, *,
+                               proc_root: str = "/proc") -> dict:
+    """Control de memoria por proceso: ``{pid/nombre: limite_kb}`` → estado."""
+    out = {}
+    ok_all = True
+    for nombre, limite_kb in (procesos or {}).items():
+        try:
+            pid = int(nombre)
+        except (TypeError, ValueError):
+            pid = None
+        r = comprobar_memoria_proceso(pid, int(limite_kb or 0),
+                                      proc_root=proc_root)
+        r["nombre"] = str(nombre)
+        ok_all = ok_all and bool(r.get("ok"))
+        out[str(nombre)] = r
+    return {"ok": ok_all, "procesos": out}
 
 
 def _leer_meminfo(proc_root: str = "/proc", lector=None) -> dict:
@@ -298,11 +346,27 @@ class StorageProtection:
 
     def __init__(self, ruta: str = ".", *, limites: dict | None = None,
                  disco_fn=None, lector_meminfo=None, proc_root: str = "/proc",
-                 reloj=time.time) -> None:
+                 reloj=time.time, presupuesto=None, owner_id: str | None = None,
+                 pid: int | None = None) -> None:
         self.ruta = ruta
         self.limites = dict(presupuestos_desde_entorno())
         if limites:
             self.limites.update(limites)
+        self.presupuesto = presupuesto
+        self.owner_id = str(owner_id or
+                            f"rf:storage:{int(pid if pid is not None else os.getpid())}")
+        self.pid = int(pid if pid is not None else os.getpid())
+        if presupuesto is not None and hasattr(presupuesto, "limites"):
+            gl = getattr(presupuesto, "limites", {}) or {}
+            for cat, field in _CAT_FIELD.items():
+                try:
+                    lim = int(gl.get(cat, 0) or 0)
+                except (TypeError, ValueError):
+                    lim = 0
+                if lim > 0:
+                    self.limites[f"{cat}_global_bytes"] = lim
+                    local = int(self.limites.get(field, 0) or 0)
+                    self.limites[field] = min(local, lim) if local > 0 else lim
         self._disco_fn = disco_fn or shutil.disk_usage
         self._lector = lector_meminfo
         self.proc_root = proc_root
@@ -360,9 +424,22 @@ class StorageProtection:
                 "buffer_bytes", "decoded_bytes", "candidates_bytes",
                 "deferred_bytes", "disk_reserve_bytes", "deferred_gb",
                 "disk_reserve_gb")},
+            "global": self._global_estado(),
             "ok": disco_nivel == "ok" and mem_nivel in ("ok", "desconocido")
             and not self._cola.get("bloqueada"),
         }
+
+    def _global_estado(self):
+        if self.presupuesto is None:
+            return None
+        try:
+            snap = self.presupuesto.snapshot()
+            return {"limites": dict(snap.get("limites") or {}),
+                    "usado": dict(snap.get("usado") or {}),
+                    "disponible": dict(snap.get("disponible") or {}),
+                    "propietarios": len(snap.get("propietarios") or {})}
+        except Exception:  # noqa: BLE001
+            return None
 
     # -- escritura / presupuestos ----------------------------------------
     def puede_escribir(self, bytes_nuevos: int, *, categoria: str = "buffer",
@@ -391,6 +468,20 @@ class StorageProtection:
         if categoria not in _CATEGORIA_PRESUPUESTO:
             return {"ok": False, "motivo": "categoria_invalida"}
         if not evidencia_definitiva:
+            # Presupuesto global F2 (compartido entre motores): comprobar el
+            # disponible real sin reservar (reservar_escritura reserva).
+            if self.presupuesto is not None and categoria in _RB_CATEGORIAS:
+                try:
+                    snap = self.presupuesto.snapshot()
+                    disp = int((snap.get("disponible") or {}).get(categoria,
+                                                                  0))
+                    if cantidad > disp:
+                        return {"ok": False, "motivo": "presupuesto_f2",
+                                "categoria": categoria,
+                                "disponible_global": disp,
+                                "solicitado": cantidad}
+                except Exception:  # noqa: BLE001
+                    pass
             campo = _CATEGORIA_PRESUPUESTO[categoria]
             limite = int(self.limites.get(campo.replace("_mb", "_bytes")
                                           .replace("_gb", "_bytes"), 0))
@@ -421,6 +512,50 @@ class StorageProtection:
                 return {"ok": False, "motivo": "memoria_critica",
                         "mem_disponible_gb": mem_gb}
         return {"ok": True, "motivo": ""}
+
+    def reservar_escritura(self, bytes_nuevos: int, *,
+                           categoria: str = "buffer",
+                           en_uso_bytes: int = 0,
+                           evidencia_definitiva: bool = False) -> dict:
+        """Comprueba y reserva en el presupuesto global F2 (si está inyectado).
+
+        Nunca reserva si falla disco/memoria/cola/límite. La liberación se hace
+        con :meth:`liberar_escritura` (idempotente si no había reserva).
+        """
+        chk = self.puede_escribir(bytes_nuevos, categoria=categoria,
+                                  en_uso_bytes=en_uso_bytes,
+                                  evidencia_definitiva=evidencia_definitiva)
+        if not chk.get("ok"):
+            return {**chk, "reservado": 0}
+        cantidad = max(0, int(bytes_nuevos or 0))
+        reservado = 0
+        if (self.presupuesto is not None and not evidencia_definitiva
+                and categoria in _RB_CATEGORIAS and cantidad > 0):
+            try:
+                r = self.presupuesto.reservar(
+                    self.owner_id, categoria, cantidad, pid=self.pid)
+            except Exception:  # noqa: BLE001
+                r = {"ok": False, "motivo": "error_presupuesto"}
+            if not r.get("ok"):
+                return {"ok": False, "motivo": "presupuesto_f2",
+                        "categoria": categoria, "reservado": 0,
+                        "detalle": r.get("motivo")}
+            reservado = cantidad
+        return {**chk, "ok": True, "reservado": reservado}
+
+    def liberar_escritura(self, cantidad: int, *, categoria: str = "buffer"
+                          ) -> dict:
+        cantidad = max(0, int(cantidad or 0))
+        if (self.presupuesto is None or cantidad <= 0
+                or categoria not in _RB_CATEGORIAS):
+            return {"liberado": 0, "categoria": categoria}
+        try:
+            r = self.presupuesto.liberar(self.owner_id, categoria, cantidad)
+            return {"liberado": int(r.get("liberado", 0) or 0),
+                    "categoria": categoria, "detalle": r}
+        except Exception:  # noqa: BLE001
+            return {"liberado": 0, "categoria": categoria,
+                    "error": "presupuesto_no_disponible"}
 
     # -- cola diferida ---------------------------------------------------
     def registrar_cola(self, pendiente: int, bytes_cola: int, *,
@@ -552,6 +687,21 @@ class StorageProtection:
             rotado = False
         return {"rotado": rotado, "max_bytes": max_bytes,
                 "max_archivos": max_archivos}
+
+    def rotar_trazas(self, rutas, *, max_bytes: int | None = None,
+                     max_archivos: int | None = None) -> dict:
+        """Rota una lista de trazas de diagnóstico (acotado, best-effort)."""
+        res = {}
+        for ruta in rutas or ():
+            try:
+                res[str(ruta)] = self.rotar_diagnostico(
+                    str(ruta), max_bytes=max_bytes,
+                    max_archivos=max_archivos)
+            except Exception:  # noqa: BLE001
+                res[str(ruta)] = {"rotado": False}
+        return {"rutas": res,
+                "rotadas": sum(1 for v in res.values()
+                               if isinstance(v, dict) and v.get("rotado"))}
 
     def escribir_diagnostico(self, path: str, linea: str) -> dict:
         """Añade una línea de traza respetando rotación y tamaño máximo."""
