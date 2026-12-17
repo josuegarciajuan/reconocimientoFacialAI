@@ -48,6 +48,11 @@ from motor.core.pipeline_contracts import (
 from motor.core.stream_buffer import StreamRingBuffer
 from motor.core.profiling import get_stage_profiler, stage_profile_enabled
 from motor.core.threads import effective_thread_limits
+from motor.core.resource_governor import (MuestreadorSistema, ResourceGovernor,
+                                          PRIORIDADES, governor_enabled)
+from motor.core.resource_budget import PresupuestoGlobal
+from motor.core.storage_protection import (StorageProtection,
+                                           protection_enabled)
 from motor.core.stream_crossings import (
     CameraCrossingTracker,
     CrossingWriter,
@@ -378,6 +383,8 @@ class StreamRunner:
         crossing_persist: Callable | None = None,
         crossing_writer: CrossingWriter | None = None,
         forced_local_id: int | None = None,
+        resource_governor: bool | None = None,
+        storage_protection: bool | None = None,
     ):
         if mode not in MODES:
             raise ValueError(f"modo inválido: {mode}")
@@ -452,6 +459,22 @@ class StreamRunner:
         # V3/F1: perfilado por etapas (wall+CPU) compartido en el proceso.
         self.stage_profiler = (get_stage_profiler("stream")
                                if stage_profile_enabled() else None)
+        # V3/F2+F14A: gestor dinámico de recursos y protección de almacenamiento.
+        # Flags apagados por defecto (RF_RESOURCE_GOVERNOR / RF_STORAGE_PROTECTION).
+        gov_on = governor_enabled() if resource_governor is None else bool(resource_governor)
+        prot_on = protection_enabled() if storage_protection is None else bool(storage_protection)
+        self.resource_governor = None
+        self._muestreador_sistema = None
+        self.resource_budget = None
+        if gov_on:
+            self.resource_governor = ResourceGovernor(enabled=True)
+            self._muestreador_sistema = MuestreadorSistema(self.project_root)
+            self.resource_budget = PresupuestoGlobal(
+                os.path.join(self.project_root, "motor", "logs",
+                             "resource_budget.json"))
+        self.storage_protection = (StorageProtection(self.project_root)
+                                   if prot_on else None)
+        self.governor_shed = 0
         self.reconnect_jitter = max(0.0, min(1.0, float(reconnect_jitter)))
         self.startup_spread_s = max(0.0, float(startup_spread_s))
         # Ritmo de JPEG de fotogramas no candidatos (búfer/clip).
@@ -845,6 +868,7 @@ class StreamRunner:
             candidates_path=os.path.join(
                 PROYECTO, "motor", "pending", "candidates", f"{local}.json"),
             stage_profiler=self.stage_profiler,
+            resource_governor=self.resource_governor,
         )
         # Candidatos sin identidad de la ejecución anterior: sobreviven al
         # reinicio del servicio (antes se perdían y el pase no se publicaba).
@@ -917,10 +941,20 @@ class StreamRunner:
                 pass
             return False
 
+        gov = getattr(self, "resource_governor", None)
+        if gov is not None:
+            _pausar_base = _paused
+
+            def _paused():  # noqa: F811 — incluye el estado del gestor
+                if not gov.permite_prioridad(PRIORIDADES["mejora_resolucion"]):
+                    return True
+                return _pausar_base()
+
         mgr = HQCaptureManager(
             on_frame=self._on_hq_frame,
             cfg=self._capture_cfg(),
             paused=_paused,
+            governor=gov,
         )
         self._hq_mgr = mgr
         self._hq_seq = 0
@@ -936,6 +970,11 @@ class StreamRunner:
                 return
             from motor.core.hq_capture import is_main, main_url
 
+            gov = getattr(self, "resource_governor", None)
+            if gov is not None and not gov.permite_prioridad(
+                    PRIORIDADES["mejora_resolucion"]):
+                self.governor_shed = int(getattr(self, "governor_shed", 0)) + 1
+                return
             if is_main(rt.spec.url):
                 # La cámara ya captura en main (p. ej. local 1): no hay HQ extra.
                 return
@@ -985,6 +1024,17 @@ class StreamRunner:
             rt.buffer.unpin(idx)
 
     def _on_candidate(self, worker: CameraWorker, candidate: FrameCandidate) -> None:
+        # V3/F2: bajo saturación el gestor de recursos reduce primero las
+        # mejoras opcionales (prioridad 5+) y conserva primeras capturas (1-4).
+        gov = getattr(self, "resource_governor", None)
+        if (gov is not None
+                and int(getattr(candidate, "priority", 0)) >
+                int(CandidatePriority.NEW_EVENT)
+                and not gov.permite_prioridad(
+                    PRIORIDADES["mejora_resolucion"])):
+            self.supervisor.drop_candidate(worker, candidate)
+            self.governor_shed = int(getattr(self, "governor_shed", 0)) + 1
+            return
         # Backpressure de origen: si la inferencia va muy retrasada se descartan
         # los fotogramas de mejora, nunca el primero de un evento. La evidencia
         # visual sigue garantizada por el clip del evento.
@@ -1255,6 +1305,55 @@ class StreamRunner:
             }
         return stats
 
+    def _resource_indicators(self) -> dict:
+        """Indicadores actuales para el gestor dinámico de recursos."""
+        pendiente, maximo = 0, 64
+        try:
+            pendiente = int(self.broker.pending())
+            maximo = int(getattr(self.broker, "max_items", 64) or 64)
+        except Exception:  # noqa: BLE001
+            pass
+        latencia = None
+        w = getattr(self, "inference_worker", None)
+        if w is not None:
+            vals = sorted(float(v) for v in list(
+                getattr(w, "_latency", ()) or ()))
+            if vals:
+                latencia = vals[min(len(vals) - 1,
+                                    int(round(0.95 * (len(vals) - 1))))]
+        if self._muestreador_sistema is None:
+            return {}
+        return self._muestreador_sistema.leer(
+            broker_pending=pendiente, broker_max=maximo,
+            latency_p95_s=latencia)
+
+    def _muestrear_recursos(self) -> None:
+        gov = getattr(self, "resource_governor", None)
+        if gov is None:
+            return
+        try:
+            gov.muestrear(self._resource_indicators())
+        except Exception:  # noqa: BLE001 — nunca romper el estado del runner
+            pass
+
+    def _resource_status(self) -> dict:
+        self._muestrear_recursos()
+        gov = getattr(self, "resource_governor", None)
+        out = {
+            "governor": (gov.snapshot() if gov is not None
+                         else {"enabled": False, "estado": "NORMAL"}),
+            "governor_shed": int(getattr(self, "governor_shed", 0)),
+        }
+        sp = getattr(self, "storage_protection", None)
+        out["storage"] = ({**sp.estado(), "enabled": True}
+                          if sp is not None else {"enabled": False})
+        if getattr(self, "resource_budget", None) is not None:
+            try:
+                out["budget"] = self.resource_budget.snapshot()
+            except Exception:  # noqa: BLE001
+                out["budget"] = {}
+        return out
+
     def _stage_profile_status(self) -> dict:
         """Estado del perfilado por etapa: compartido + hijos aislados."""
         prof = getattr(self, "stage_profiler", None)
@@ -1337,6 +1436,7 @@ class StreamRunner:
             # evidencia de límites efectivos de hilos del proceso.
             "stage_profile": self._stage_profile_status(),
             "threads": effective_thread_limits(),
+            "resources": self._resource_status(),
             "capture_max_fps": self.capture_max_fps,
             "ts": time.time(),
         }

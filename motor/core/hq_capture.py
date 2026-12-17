@@ -71,11 +71,13 @@ class HQCaptureManager:
         paused=None,
         jpeg_quality: int = 92,
         logger=None,
+        governor=None,
     ):
         self.on_frame = on_frame
         self.cfg = cfg
         self.clock = clock
         self.paused = paused or (lambda: False)
+        self.governor = governor
         self.jpeg_quality = int(jpeg_quality)
         self.logger = logger
         self._opener = opener
@@ -113,6 +115,10 @@ class HQCaptureManager:
             return "disabled"
         if not url:
             return "no_url"
+        gov = self.governor
+        if gov is not None and not gov.permite_prioridad(5):
+            self.stats["governor_limited"] += 1
+            return "governor"
         if self.paused():
             self.stats["paused"] += 1
             return "paused"
