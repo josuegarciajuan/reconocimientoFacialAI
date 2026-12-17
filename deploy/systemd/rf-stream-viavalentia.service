@@ -45,6 +45,9 @@ Environment=RF_MOTION_SEGURIDAD_S=0
 # V3/F7: rollback por regresión en producción (sin detecciones recuperadas y
 # saturación). A 0 hasta revisar asociación/presupuesto en condiciones reales.
 Environment=RF_MULTISCALE_DETECT=0
+# V3/F8 (activación): estados de evidencia V3 y conservación de baja calidad.
+Environment=RF_EVIDENCE_STATES_V3=1
+Environment=RF_KEEP_LOW_QUALITY=1
 # V3/F4B (piloto gradual): búfer circular comprimido solo en cámara hotel
 # 1080p (40) y hotel resolución superior (35). Resto sin cambios.
 Environment=RF_F4_RETRO_BUFFER=1
