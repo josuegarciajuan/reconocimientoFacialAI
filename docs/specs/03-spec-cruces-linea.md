@@ -124,6 +124,40 @@ ejecuta entonces sobre los fotogramas vivos con `motor/core/stream_crossings.py`
   `RF_CRUCE_TRACK_COOLDOWN` (60 s). Evita que una persona sentada o parada junto
   a la línea registre cruces repetidos por oscilación del bbox; un paso real
   llega con un track nuevo.
+- **Fase lógica (2026-12-17, detrás de flags; defaults = comportamiento
+  histórico)**:
+  - `RF_CRUCE_POINT` (`center` | `feet`, por defecto `center`): punto del
+    cuerpo usado para lado/histéresis/intersección y pertenencia al segmento.
+    `feet` usa el centro de la base inferior del bbox en el lienzo
+    (`y + 0.85·h`), útil cuando la línea está dibujada en el suelo y el torso
+    cruza desplazado fuera del segmento. El `bbox` del evento no cambia.
+  - `RF_CRUCE_TRAJECTORY_CONFIRM` (`0`): si el punto anterior y el actual están
+    en lados opuestos y ambos fuera de la histéresis, y la trayectoria entre
+    ellos corta el segmento, el cruce se acepta en esa misma lectura sin
+    esperar `RF_CRUCE_STABLE_CONFIRM` lecturas. La evidencia
+    (`pending_frame`) se mantiene coherente.
+  - `RF_CRUCE_CONFIRM_ON_DEATH` (`0`) y
+    `RF_CRUCE_CONFIRM_ON_DEATH_MIN_FRAMES` (`3`): al morir un track por TTL, si
+    tiene un cambio de lado pendiente (`pending_side`/`pending_n >= 1`), su
+    trayectoria desde el aviso hasta el último punto cruza el segmento y el
+    track observó al menos `MIN_FRAMES`, se emite el cruce con la misma lógica
+    normal (validaciones, cooldown, dedup, contadores).
+  - `RF_CRUCE_SEED_SIDE` (`0`): al nacer el track (primer fotograma) y cuando
+    `prev == 0`, fija el lado estable con el signo de `dist` aunque esté dentro
+    de la banda de histéresis (si `dist == 0` no fija). Evita perder el primer
+    cruce de quien nace sobre la línea; la banda sigue filtrando el rebote.
+  - `RF_CRUCE_COOLDOWN_MODE` (`track` | `directional`, por defecto `track`):
+    `track` mantiene el bloqueo total por 60 s. `directional` bloquea solo el
+    mismo sentido; el sentido contrario se permite antes si el punto del nuevo
+    cruce está a `RF_CRUCE_COOLDOWN_MOVE_FACTOR` (`2.0`, por defecto) ×
+    `person_width_px` del último cruce o si ya pasó `RF_CRUCE_TRACK_COOLDOWN`.
+  - **Banco sintético**: nuevos escenarios `sale_de_plano_tras_cruzar`,
+    `entra_se_para_y_sale_rapido`, `nace_en_la_linea`, `linea_suelo_torso` y
+    `hoja_puerta_ruido` (informativo), evaluados a 2,5 y 8 fps; la lista de fps
+    base incluye 2,5. `motor/eval_cruces_suite.py` admite `--point`,
+    `--trajectory-confirm`, `--confirm-on-death`,
+    `--confirm-death-min-frames`, `--seed-side`, `--cooldown-mode` y
+    `--cooldown-move-factor`.
 - **Tracking con pocos fps**: además del IoU, se asocia por distancia entre
   centroides y similitud de tamaño, con tolerancia proporcional al tiempo entre
   frames. Personas rápidas con cajas sin solape siguen siendo el mismo track.
