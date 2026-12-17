@@ -35,6 +35,8 @@ Environment=RF_STORAGE_PROTECTION=1
 # V3/F3 (activación): broker con prioridades 0-5, primer candidato protegido,
 # reparto justo entre cámaras y cola diferida.
 Environment=RF_BROKER_PRIORITY_V2=1
+# V3/F5 (activación): conserva la resolución nativa original (análisis aparte).
+Environment=RF_PRESERVE_NATIVE_RESOLUTION=1
 # V3/F1: 31 cámaras decodificaban ~23,5 fps cada una (~728 fps) para procesar
 # ~1 fps/cámara. Tope 8 fps = 3× menos decodificación; 0 = sin límite.
 Environment=RF_STREAM_CAPTURE_MAX_FPS=8
