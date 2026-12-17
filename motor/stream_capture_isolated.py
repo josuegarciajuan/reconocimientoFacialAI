@@ -82,15 +82,30 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
     """
     import numpy as np
 
+    # Topes de hilos ANTES de cargar OpenCV/FFmpeg (V3/F1): este proceso hijo
+    # decodifica UNA cámara; sin límites heredaría pools del tamaño de cores.
+    try:
+        from motor.core.threads import limit_threads
+
+        limit_threads(limit_torch=False)
+    except Exception:  # noqa: BLE001 — sin cv2 se sigue sin tope de runtime
+        pass
+
+    from motor.core.profiling import (get_stage_profiler,
+                                      stage_profile_enabled)
     from motor.core.stream_capture import LatestFrameCapture
 
     url = str(cfg.get("url") or "")
+    stage_prof = (get_stage_profiler(f"capture_child:{cfg.get('camera_id', '?')}")
+                  if stage_profile_enabled() else None)
     cap = LatestFrameCapture(
         url,
         open_timeout_ms=int(cfg.get("open_ms") or 5000),
         read_timeout_ms=int(cfg.get("read_ms") or 5000),
         rtsp_transport=str(cfg.get("transport") or "tcp"),
         n_threads=int(cfg.get("n_threads") or 0),
+        max_read_fps=float(cfg.get("max_read_fps") or 0.0),
+        stage_profiler=stage_prof,
         backoff_s=float(cfg.get("backoff_s") or 1.0),
         backoff_max_s=float(cfg.get("backoff_max_s") or 30.0),
         backoff_jitter=float(cfg.get("jitter") or 0.0),
@@ -396,6 +411,8 @@ class IsolatedFrameCapture:
         read_timeout_ms: int = 5000,
         rtsp_transport: str = "tcp",
         n_threads: int = 1,
+        max_read_fps: float = 0.0,
+        stage_profiler=None,
         backoff_s: float = 1.0,
         backoff_max_s: float = 30.0,
         backoff_jitter: float = 0.25,
@@ -416,6 +433,12 @@ class IsolatedFrameCapture:
         self.read_timeout_ms = max(1, int(read_timeout_ms))
         self.rtsp_transport = str(rtsp_transport or "tcp").lower()
         self.n_threads = max(0, int(n_threads or 0))
+        try:
+            self.max_read_fps = max(0.0, float(max_read_fps or 0.0))
+        except (TypeError, ValueError):
+            self.max_read_fps = 0.0
+        self.stage_profiler = stage_profiler
+        self._child_stage_profile = None
         self.backoff_s = max(0.0, float(backoff_s))
         self.backoff_max_s = max(self.backoff_s, float(backoff_max_s))
         self.backoff_jitter = max(0.0, min(1.0, float(backoff_jitter)))
@@ -528,6 +551,9 @@ class IsolatedFrameCapture:
             "reconnect_reasons": dict(snap.get("reconnect_reasons") or {}),
             "child_alive": bool(self._proc is not None and self._proc.is_alive()),
             "child_restarts": int(snap.get("child_restart_count") or 0),
+            "max_read_fps": self.max_read_fps,
+            **({"stage_profile": self._child_stage_profile}
+               if isinstance(self._child_stage_profile, dict) else {}),
             **snap,
         }
 
@@ -587,6 +613,7 @@ class IsolatedFrameCapture:
             "read_ms": self.read_timeout_ms,
             "transport": self.rtsp_transport,
             "n_threads": self.n_threads,
+            "max_read_fps": self.max_read_fps,
             "backoff_s": self.backoff_s,
             "backoff_max_s": self.backoff_max_s,
             "jitter": self.backoff_jitter,
@@ -787,6 +814,8 @@ class IsolatedFrameCapture:
             self._aplicar_frame(msg)
             return
         if tipo == "stats":
+            if isinstance(msg.get("stage_profile"), dict):
+                self._child_stage_profile = msg.get("stage_profile")
             self.metrics.merge_child_stats(msg)
             return
         if tipo == "error":

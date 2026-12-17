@@ -21,11 +21,25 @@ Environment=RF_STREAM_MODE=shadow
 # (ONNX intra-op = cores físicos por sesión, OpenCV y BLAS propios) dejaban el
 # proceso en ~550 % CPU con PSI alto y robaban turno a la inferencia.
 # `motor/core/threads.py` aplica estos topes al arrancar el runner.
-Environment=RF_ORT_THREADS=2
+# V3/F1: ONNX intra-op 1 (medido con 3 workers concurrentes: mismo throughput
+# y ~50 % menos CPU por operación que 2), inter-op 1, BLAS/OpenMP 1. El .env
+# sigue mandando sobre estas líneas (EnvironmentFile va después).
+Environment=RF_ORT_THREADS=1
+Environment=RF_ORT_INTEROP_THREADS=1
 Environment=RF_CV_THREADS=1
+Environment=RF_OMP_THREADS=1
+Environment=RF_BLAS_THREADS=1
+Environment=RF_STREAM_DECODER_THREADS=1
 Environment=OMP_NUM_THREADS=1
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+# Perfilado por etapas (wall+CPU): apagado por defecto (0); activar con 1.
+Environment=RF_STAGE_PROFILE=0
+# V3/F1: tope de lecturas/decodificaciones RTSP por segundo y cámara. El
+# consumidor procesa como máximo RF_STREAM_MAX_FPS (8); decodificar 25 fps solo
+# gasta CPU descartando. 0 = sin límite (rollback inmediato por .env).
+Environment=RF_STREAM_CAPTURE_MAX_FPS=8
 ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --local 1 --status-file /root/reconocimientoFacial/motor/logs/stream_status.json
 # Se reinicia también si el watchdog detiene el proceso por salud crítica
 # (sale con 0), pero con límite de intentos para no entrar en bucle si el
@@ -34,7 +48,11 @@ Restart=always
 RestartSec=15
 User=root
 Nice=10
-CPUAffinity=2-6
+# V3/F1 (estrategia 2, CPUs compartidas con pesos): sin afinidad fija para que
+# oficina pueda usar núcleos libres de viavalentia y viceversa; los pesos
+# (cpu.shares) reparten solo bajo contención. Antes: CPUAffinity=2-6.
+CPUAccounting=true
+CPUShares=1536
 # Dos modelos (640 y 1280) residentes: ~3 GB. 2G forzaba swap y ralentizaba
 # la carga en frío hasta minutos. Con captura aislada se añade el doble búfer
 # en memoria compartida de cada cámara (~0,2-0,3 GB para 11 cámaras).

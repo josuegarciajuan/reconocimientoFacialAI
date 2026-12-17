@@ -33,6 +33,7 @@ import numpy as np
 
 from motor.core.stream_cascade import StreamCascade
 from motor.core.camara_calib import ContextoCamara
+from motor.core.profiling import (get_stage_profiler, stage_profile_enabled)
 from motor.core.identity_service import (
     DEFER,
     DISCARD,
@@ -644,6 +645,7 @@ class InferenceWorker:
         candidates_path=None,
         profile_ms=None,
         on_sin_identidad=None,
+        stage_profiler=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -763,6 +765,13 @@ class InferenceWorker:
         self.profile_enabled = bool(getattr(cfg, "profile_enabled", False))
         self._prof: dict[str, tuple[float, int]] = {}
         self._prof_lock = threading.Lock()
+        # V3/F1: perfilado por etapa con wall+CPU y percentiles (RF_STAGE_PROFILE,
+        # off por defecto). Comparte el perfilador del proceso ("stream") si el
+        # runner lo inyecta; si no, se crea perezosamente cuando el flag está on.
+        self.stage_profiler = (
+            stage_profiler if stage_profiler is not None
+            else (get_stage_profiler("stream") if stage_profile_enabled()
+                  else None))
         # Admisión a galería (medición).
         self.admitted = 0
         self.admission_skipped = 0
@@ -895,6 +904,9 @@ class InferenceWorker:
                    "rescue_rejected", "body_redetected"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
+        if not hasattr(self, "stage_profiler"):
+            self.stage_profiler = (get_stage_profiler("stream")
+                                   if stage_profile_enabled() else None)
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -937,7 +949,11 @@ class InferenceWorker:
 
         faces = []
         try:
-            frame = self.buffer_for(candidate)
+            marca_buf = self._stage_t0()
+            try:
+                frame = self.buffer_for(candidate)
+            finally:
+                self._stage_t1("buffer_read", marca_buf)
             if frame is None:
                 return 0
             t_decode = self._prof_t0()
@@ -1023,6 +1039,14 @@ class InferenceWorker:
         }
 
     def _redetect_body(self, img, candidate) -> list:
+        """Wrapper con perfilado por etapa de ``_redetect_body_impl``."""
+        marca = self._stage_t0()
+        try:
+            return self._redetect_body_impl(img, candidate)
+        finally:
+            self._stage_t1("face_redetect", marca)
+
+    def _redetect_body_impl(self, img, candidate) -> list:
         """Reintenta la detección sobre la caja del cuerpo/ROI ampliada (C9).
 
         Conservador: como mucho 2 cajas por fotograma, ampliación topada por
@@ -1082,6 +1106,14 @@ class InferenceWorker:
         return out
 
     def _detect(self, img, camera_id: str, roi=None) -> list:
+        """Wrapper con perfilado por etapa de ``_detect_impl``."""
+        marca = self._stage_t0()
+        try:
+            return self._detect_impl(img, camera_id, roi=roi)
+        finally:
+            self._stage_t1("face_detect", marca)
+
+    def _detect_impl(self, img, camera_id: str, roi=None) -> list:
         """Detección en dos etapas sobre el frame completo (comportamiento
         actual) o, si la cámara tiene zona aprendida ``ready``, sobre un recorte
         NATIVO de la zona (con ampliación) para ver caras pequeñas.
@@ -1294,22 +1326,69 @@ class InferenceWorker:
 
     # -- perfilado por etapa (A3) ---------------------------------------
 
+    #: Alias de las etapas del profiler antiguo a los nombres canónicos V3.
+    _STAGE_CANON = {
+        "embed": "feature_extract",
+        "decide": "identity_lookup",
+        "publish": "evidence_publish",
+    }
+
+    def _stage_enabled(self) -> bool:
+        sp = getattr(self, "stage_profiler", None)
+        return bool(sp is not None and getattr(sp, "enabled", False))
+
+    def _stage_t0(self):
+        """Marca (wall, cpu) para el StageProfiler, o None si está apagado."""
+        if not self._stage_enabled():
+            return None
+        return (time.perf_counter(), time.process_time())
+
+    def _stage_t1(self, stage: str, t0) -> None:
+        if t0 is None:
+            return
+        sp = getattr(self, "stage_profiler", None)
+        if sp is None or not getattr(sp, "enabled", False):
+            return
+        wall = time.perf_counter() - t0[0]
+        cpu = time.process_time() - t0[1]
+        sp.add(stage, wall, cpu)
+        alias = self._STAGE_CANON.get(stage)
+        if alias:
+            sp.add(alias, wall, cpu)
+
     def _prof_t0(self):
-        """Marca de tiempo de la etapa, o None si el perfilado está apagado."""
-        return (time.perf_counter()
-                if getattr(self, "profile_enabled", False) else None)
+        """Marca de tiempo de la etapa, o None si el perfilado está apagado.
+
+        Activo con cualquiera de los dos flags: ``RF_PROFILE`` (A3, antiguo,
+        ``profile_ms``) o ``RF_STAGE_PROFILE`` (V3, ``stage_profile``).
+        """
+        if getattr(self, "profile_enabled", False) or self._stage_enabled():
+            return (time.perf_counter(), time.process_time())
+        return None
 
     def _prof_t1(self, stage: str, t0) -> None:
         if t0 is None:
             return
-        lock = getattr(self, "_prof_lock", None)
-        prof = getattr(self, "_prof", None)
-        if lock is None or prof is None:  # objeto construido sin __init__
-            return
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        with lock:
-            total, n = prof.get(stage, (0.0, 0))
-            prof[stage] = (total + dt_ms, n + 1)
+        if isinstance(t0, tuple):
+            wall0, cpu0 = t0
+        else:
+            wall0, cpu0 = t0, t0
+        wall = time.perf_counter() - wall0
+        cpu = time.process_time() - cpu0
+        if getattr(self, "profile_enabled", False):
+            lock = getattr(self, "_prof_lock", None)
+            prof = getattr(self, "_prof", None)
+            if lock is not None and prof is not None:
+                dt_ms = wall * 1000.0
+                with lock:
+                    total, n = prof.get(stage, (0.0, 0))
+                    prof[stage] = (total + dt_ms, n + 1)
+        sp = getattr(self, "stage_profiler", None)
+        if sp is not None and getattr(sp, "enabled", False):
+            sp.add(stage, wall, cpu)
+            alias = self._STAGE_CANON.get(stage)
+            if alias:
+                sp.add(alias, wall, cpu)
 
     def profile_stats(self) -> dict:
         """Media móvil simple (acumulada) por etapa y nº de muestras."""
@@ -1323,6 +1402,13 @@ class InferenceWorker:
             items = dict(prof)
         return {str(k): {"mean_ms": round(total / n, 3), "n": int(n)}
                 for k, (total, n) in items.items() if n > 0}
+
+    def stage_profile_stats(self) -> dict:
+        """Estadística por etapa (wall/CPU: media, P50, P95, máx, n)."""
+        sp = getattr(self, "stage_profiler", None)
+        if sp is None or not getattr(sp, "enabled", False):
+            return {}
+        return sp.snapshot()
 
     def _detect_in_roi(self, img, cam: str, model, roi):
         """Detecta sobre el recorte NATIVO de zona∩movimiento y MAPEA a nativo.
@@ -1792,6 +1878,7 @@ class InferenceWorker:
 
     def _rescue_task(self, obs, session_key, material, crop, frame, meta) -> None:
         """Doble embedding (original vs restaurado) y match conservador (F4/B7)."""
+        marca_restore = self._stage_t0()
         try:
             import numpy as np
             from motor.core.model import reembed_face
@@ -1916,6 +2003,7 @@ class InferenceWorker:
             self._rescue_fail_streak = int(
                 getattr(self, "_rescue_fail_streak", 0)) + 1
         finally:
+            self._stage_t1("restore", marca_restore)
             self.rescue_done = int(getattr(self, "rescue_done", 0)) + 1
             # Breaker: una racha larga de rechazos pausa el rescate un rato
             # (posible umbral laxo o galería incompatible).
@@ -3249,6 +3337,8 @@ class InferenceWorker:
             "low_negatives": self.low_negatives,
             # A3 (spec 34): medias por etapa; {} si RF_PROFILE está apagado.
             "profile_ms": self.profile_stats(),
+            # V3/F1: por etapa con wall+CPU (media/P50/P95/máx/n); {} si off.
+            "stage_profile": self.stage_profile_stats(),
             # F2: nº de detecciones en ROI y si la zona de cada cámara está lista.
             "detect_roi": int(self.detect_roi),
             # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).
