@@ -184,6 +184,61 @@ function accesos_ajuste_aforo(int $neto_anterior, int $neto_nuevo): int
     return $neto_nuevo - $neto_anterior;
 }
 
+/**
+ * Reconstruye la línea temporal del aforo de hoy a partir de los eventos del día.
+ *
+ * El aforo inicial se deduce por diferencia: inicial = aforo_actual - neto(eventos).
+ * Así, al reproducir los eventos en orden siempre se llega al aforo actual, aunque
+ * el día empezara con gente dentro o el aforo se haya fijado a mano.
+ *
+ * @param array $eventos eventos ordenados cronológicamente; cada uno debe traer
+ *                       al menos 'sentido' ('entrada'|'salida'); los demás campos
+ *                       se conservan tal cual.
+ * @param int $aforo_actual aforo vigente del local (locales.aforo_actual).
+ * @return array{inicial:int,final:int,entradas:int,salidas:int,aviso:string,eventos:array}
+ */
+function accesos_linea_tiempo(array $eventos, int $aforo_actual): array
+{
+    $neto = 0;
+    $entradas = 0;
+    $salidas = 0;
+    foreach ($eventos as $ev) {
+        $d = accesos_delta_sentido(isset($ev["sentido"]) ? (string)$ev["sentido"] : null);
+        $neto += $d;
+        if ($d > 0) {
+            $entradas++;
+        } elseif ($d < 0) {
+            $salidas++;
+        }
+    }
+    $inicial = $aforo_actual - $neto;
+    $aviso = "";
+    if ($inicial < 0) {
+        $aviso = "El aforo inicial calculado es negativo: el aforo se fijó a mano o hay movimientos sin registrar.";
+    }
+    $acum = $inicial;
+    $out = [];
+    foreach ($eventos as $ev) {
+        $d = accesos_delta_sentido(isset($ev["sentido"]) ? (string)$ev["sentido"] : null);
+        if ($d === 0) {
+            continue;
+        }
+        $acum += $d;
+        $out[] = array_merge($ev, [
+            "delta" => $d,
+            "aforo_tras" => $acum,
+        ]);
+    }
+    return [
+        "inicial" => $inicial,
+        "final" => $aforo_actual,
+        "entradas" => $entradas,
+        "salidas" => $salidas,
+        "aviso" => $aviso,
+        "eventos" => $out,
+    ];
+}
+
 /** Placeholders "?,?,?" para un IN seguro; null si la lista está vacía. */
 function accesos_in(array $ids): ?string
 {

@@ -237,68 +237,122 @@
   if (powerBtn) { powerBtn.addEventListener("click", dashPowerToggle); }
 
   /* ----------------------------------------------------------
-   * Modal «capturas de quien está dentro» (clic en el aforo)
+   * Modal «evolución del aforo de hoy» (clic en el aforo):
+   * línea temporal de entradas y salidas con foto y persona.
    * -------------------------------------------------------- */
   function dashAforoModalRender(data) {
     var body = document.getElementById("aforo-modal-body");
     var sub = document.getElementById("aforo-modal-sub");
     var tit = document.getElementById("aforo-modal-titulo");
+    var iniEl = document.getElementById("aforo-tl-inicial");
+    var finEl = document.getElementById("aforo-tl-final");
+    var aviEl = document.getElementById("aforo-tl-aviso");
     if (!body) { return; }
     body.innerHTML = "";
-    if (tit) {
-      tit.textContent = (data.modo === "lineas") ? "🚶 Últimas entradas (cruces)" : "🚶 Personas dentro";
-    }
-    var items = (data && data.items) ? data.items : [];
+    if (tit) { tit.textContent = "📈 Evolución del aforo de hoy"; }
+    var eventos = (data && data.eventos) ? data.eventos : [];
     if (sub) {
-      var txt = "Aforo actual: " + data.aforo + " · mostradas " + items.length;
-      if (items.length < data.aforo) {
-        txt += " — el resto no tiene captura o el aforo se fijó a mano";
-      }
-      sub.textContent = txt;
+      sub.textContent = "Entradas: " + (data.entradas || 0) + " · Salidas: " + (data.salidas || 0);
     }
-    if (!items.length) {
+    if (iniEl) { iniEl.textContent = (data.inicial != null) ? data.inicial : "—"; }
+    if (finEl) { finEl.textContent = (data.final != null) ? data.final : "—"; }
+    if (aviEl) {
+      if (data.aviso) {
+        aviEl.textContent = "⚠️ " + data.aviso;
+        aviEl.hidden = false;
+      } else {
+        aviEl.textContent = "";
+        aviEl.hidden = true;
+      }
+    }
+    if (!eventos.length) {
       var vacio = document.createElement("div");
       vacio.className = "empty-state";
-      vacio.textContent = "Nadie dentro ahora mismo.";
+      vacio.textContent = "Sin movimientos hoy.";
       body.appendChild(vacio);
       return;
     }
-    items.forEach(function (it) {
-      var card = document.createElement("div");
-      card.className = "aforo-modal__item";
+    var lista = document.createElement("ol");
+    lista.className = "aforo-tl__list";
+    eventos.forEach(function (ev) {
+      var esEntrada = ev.sentido === "entrada";
+      var row = document.createElement("li");
+      row.className = "aforo-tl__row " + (esEntrada ? "aforo-tl__row--in" : "aforo-tl__row--out");
 
-      var img = document.createElement("img");
-      img.className = "aforo-modal__img";
-      img.alt = "Captura de " + (it.titulo || "acceso");
-      img.loading = "lazy";
-      img.src = it.foto || "";
-      img.onerror = function () { card.classList.add("aforo-modal__item--sinfoto"); };
-      img.onclick = function () {
-        if (!it.foto) { return; }
-        if (window.verFoto) { window.verFoto(it.foto, it.titulo || "Captura"); }
-        else if (window.rfLightbox) { window.rfLightbox(it.foto, it.titulo || "Captura"); }
-      };
-      card.appendChild(img);
+      var dot = document.createElement("span");
+      dot.className = "aforo-tl__dot";
+      dot.setAttribute("aria-hidden", "true");
+      row.appendChild(dot);
 
-      var titulo = document.createElement("div");
-      titulo.className = "aforo-modal__titulo";
-      if (it.url) {
-        var a = document.createElement("a");
-        a.href = it.url;
-        a.textContent = it.titulo || "";
-        titulo.appendChild(a);
+      var hora = document.createElement("span");
+      hora.className = "aforo-tl__hora tnum";
+      hora.textContent = ev.hora || "";
+      row.appendChild(hora);
+
+      var badge = document.createElement("span");
+      badge.className = "aforo-tl__badge";
+      badge.textContent = esEntrada ? "▲ Entrada" : "▼ Salida";
+      row.appendChild(badge);
+
+      var delta = document.createElement("span");
+      delta.className = "aforo-tl__delta tnum";
+      delta.textContent = (ev.delta > 0 ? "+" : "") + ev.delta;
+      row.appendChild(delta);
+
+      var mini = document.createElement("img");
+      mini.className = "aforo-tl__thumb";
+      mini.alt = "Captura del " + (ev.hora || "acceso") + (ev.lugar ? " · " + ev.lugar : "");
+      mini.loading = "lazy";
+      if (ev.foto) {
+        mini.src = ev.foto;
+        mini.onerror = function () { mini.classList.add("aforo-tl__thumb--sinfoto"); };
+        mini.onclick = function () {
+          var t = (ev.persona && ev.persona.nombre) ? ev.persona.nombre : ("Acceso " + (ev.hora || ""));
+          if (window.verFoto) { window.verFoto(ev.foto, t); }
+          else if (window.rfLightbox) { window.rfLightbox(ev.foto, t); }
+        };
       } else {
-        titulo.textContent = it.titulo || "";
+        mini.classList.add("aforo-tl__thumb--sinfoto");
       }
-      card.appendChild(titulo);
+      row.appendChild(mini);
 
-      var s = document.createElement("div");
-      s.className = "aforo-modal__sub";
-      s.textContent = it.sub || "";
-      card.appendChild(s);
+      var info = document.createElement("span");
+      info.className = "aforo-tl__info";
+      if (ev.persona && ev.persona.url) {
+        var a = document.createElement("a");
+        a.className = "aforo-tl__nombre";
+        a.href = ev.persona.url;
+        a.textContent = ev.persona.nombre || "Persona";
+        info.appendChild(a);
+      } else if (ev.persona && ev.persona.nombre) {
+        var n = document.createElement("span");
+        n.className = "aforo-tl__nombre";
+        n.textContent = ev.persona.nombre;
+        info.appendChild(n);
+      } else {
+        var sin = document.createElement("span");
+        sin.className = "aforo-tl__chip";
+        sin.textContent = "Sin identificar";
+        info.appendChild(sin);
+      }
+      if (ev.lugar) {
+        var lug = document.createElement("span");
+        lug.className = "aforo-tl__lugar";
+        lug.textContent = ev.lugar;
+        info.appendChild(lug);
+      }
+      row.appendChild(info);
 
-      body.appendChild(card);
+      var tras = document.createElement("span");
+      tras.className = "aforo-tl__tras tnum";
+      tras.title = "Aforo tras este movimiento";
+      tras.textContent = ev.aforo_tras;
+      row.appendChild(tras);
+
+      lista.appendChild(row);
     });
+    body.appendChild(lista);
+    body.scrollTop = body.scrollHeight;
   }
 
   /* Abre el modal Midone por el mecanismo del panel (a[data-toggle="modal"]):
@@ -320,10 +374,10 @@
   function dashAbrirAforoModal() {
     dashAbrirModalMidone("aforo-modal");
     var body = document.getElementById("aforo-modal-body");
-    if (body) { body.innerHTML = '<div class="empty-state">Cargando capturas…</div>'; }
+    if (body) { body.innerHTML = '<div class="empty-state">Cargando movimientos…</div>'; }
     dashAjaxGet("accionesAjax.php?a=8", function (r) {
       if (!r || r.ok !== true) {
-        if (body) { body.innerHTML = '<div class="empty-state">No se han podido cargar las capturas.</div>'; }
+        if (body) { body.innerHTML = '<div class="empty-state">No se ha podido cargar la evolución del aforo.</div>'; }
         return;
       }
       dashAforoModalRender(r);
