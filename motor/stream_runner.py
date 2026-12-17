@@ -481,14 +481,21 @@ class StreamRunner:
             from motor.core.compressed_ring_buffer import retro_buffer_enabled
             from motor.core.hq_strategy import (HQStrategy,
                                                 retro_cameras_enabled)
-            from motor.core.hq_frame_provider import RetroRecoveryService
+            from motor.core.hq_frame_provider import (RetroRecoveryService,
+                                                       retro_async_enabled,
+                                                       retro_prioridad_governor)
             if retro_buffer_enabled():
                 activas = retro_cameras_enabled()
                 self.retro_service = RetroRecoveryService(
                     strategy=HQStrategy.desde_entorno(),
                     camaras_activas=activas,
                     presupuesto=getattr(self, "resource_budget", None),
-                    owner_id=f"retro:{self.instance}:{os.getpid()}")
+                    owner_id=f"retro:{self.instance}:{os.getpid()}",
+                    # F4B-FIX5: decode fuera de la ruta caliente, acotado.
+                    async_decode=retro_async_enabled(),
+                    max_pendientes=2,
+                    governor=getattr(self, "resource_governor", None),
+                    prioridad_governor=retro_prioridad_governor())
         except Exception:  # noqa: BLE001
             self.retro_service = None
         self.governor_shed = 0
@@ -603,7 +610,18 @@ class StreamRunner:
         except Exception:  # noqa: BLE001
             return
         if svc.decoder is None:
-            svc.decoder = decodificar_ventana_ffmpeg
+            # F4B-FIX5: timeout de decode configurable (por defecto 30 s). Bajo
+            # carga CRÍTICA (PSI alto) el tiempo de pared de un decode corto
+            # puede superar ampliamente el de CPU.
+            try:
+                _to = float(os.environ.get("RF_F4_RETRO_DECODE_TIMEOUT_S")
+                            or 30.0)
+            except (TypeError, ValueError):
+                _to = 30.0
+            _to = max(1.0, _to)
+            svc.decoder = (
+                lambda pkg, t0, t1, _t=_to: decodificar_ventana_ffmpeg(
+                    pkg, t0, t1, timeout_s=_t))
         activas = set(svc.camaras_activas)
         for spec in specs or []:
             cid = str(getattr(spec, "camera_id", ""))
@@ -894,8 +912,13 @@ class StreamRunner:
             if not svc.activa(cam):
                 return
             ts = float(candidate.frame_ts or 0.0)
-            svc.solicitar(cam, ts, ts, motion_ts=ts, trigger_ts=ts,
-                          local_id=candidate.local_id)
+            if getattr(svc, "async_decode", False):
+                # F4B-FIX5: no bloquear `_on_candidate` (ruta caliente).
+                svc.solicitar_async(cam, ts, ts, motion_ts=ts, trigger_ts=ts,
+                                    local_id=candidate.local_id)
+            else:
+                svc.solicitar(cam, ts, ts, motion_ts=ts, trigger_ts=ts,
+                              local_id=candidate.local_id)
         except Exception:  # noqa: BLE001 — HQ falla sin tumbar la captura
             pass
 

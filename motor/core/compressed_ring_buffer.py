@@ -35,9 +35,23 @@ GB = 1024 * 1024 * 1024
 DEFAULT_PRE_S = 4.0
 DEFAULT_POST_S = 3.0
 DEFAULT_WINDOW_S = 7.0
+DEFAULT_MAX_WINDOW_S = 60.0
 DEFAULT_BUDGET_MB = 512
 MAX_BUDGET_MB = 2048
 CODECS = ("h264", "h265")
+
+
+def _cfg_bool(nombre: str, defecto: bool) -> bool:
+    raw = os.environ.get(nombre)
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get(nombre)
+        except Exception:  # noqa: BLE001
+            raw = None
+    if raw is None or str(raw).strip() == "":
+        return bool(defecto)
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
 
 
 def _cfg_float(nombre: str, defecto: float) -> float:
@@ -75,9 +89,16 @@ def ventana_por_defecto() -> dict:
     post = max(0.0, _cfg_float("RF_F4_RETRO_POST_S", DEFAULT_POST_S))
     window = max(pre + post, _cfg_float("RF_F4_RETRO_WINDOW_S",
                                         DEFAULT_WINDOW_S))
+    # V3/F4B-FIX5: cuando el GOP real de la cámara es mayor que `window_s` la
+    # retención se dimensiona al GOP observado (hasta `max_window_s`) para
+    # conservar siempre un GOP decodificable (keyframe → evento).
+    auto_gop = _cfg_bool("RF_F4_RETRO_AUTO_GOP", True)
+    max_window = max(window, _cfg_float("RF_F4_RETRO_MAX_WINDOW_S",
+                                        DEFAULT_MAX_WINDOW_S))
     budget_mb = int(_cfg_float("RF_F4_RETRO_BUDGET_MB", DEFAULT_BUDGET_MB))
     budget_mb = max(1, min(MAX_BUDGET_MB, budget_mb))
     return {"pre_s": pre, "post_s": post, "window_s": window,
+            "max_window_s": max_window, "auto_gop": auto_gop,
             "budget_bytes": budget_mb * MB, "budget_mb": budget_mb}
 
 
@@ -144,6 +165,8 @@ class CompressedRingBuffer:
         reloj=time.time,
         permitir_sobre_presupuesto_un_gop: bool = False,
         permitir_reorder_s: float = 2.0,
+        auto_gop: bool | None = None,
+        max_window_s: float | None = None,
     ) -> None:
         cfg = ventana_por_defecto()
         self.pre_s = max(0.0, float(cfg["pre_s"] if pre_s is None else pre_s))
@@ -151,6 +174,16 @@ class CompressedRingBuffer:
         base = max(float(cfg["window_s"] if window_s is None else window_s),
                    self.pre_s + self.post_s)
         self.window_s = base
+        # F4B-FIX5: retención GOP-aware (ver `ventana_efectiva`).
+        self.auto_gop = bool(cfg["auto_gop"] if auto_gop is None
+                             else auto_gop)
+        self.max_window_s = max(
+            base, float(cfg["max_window_s"] if max_window_s is None
+                        else max_window_s))
+        self._gop_muestras: collections.deque = collections.deque(maxlen=8)
+        self._ultimo_kf_ts: float | None = None
+        self.gop_estimado_s = 0.0
+        self.gop_max_s = 0.0
         if budget_bytes is None:
             budget_bytes = int(cfg["budget_bytes"])
             if presupuesto is not None and hasattr(presupuesto, "limites"):
@@ -311,9 +344,26 @@ class CompressedRingBuffer:
         pkt = dataclasses.replace(packet, seq=seq)
         self._packets.append(pkt)
         self._bytes += pkt.size
+        prev_last_ts = self._last_ts
         self._last_ts = (pkt.ts if self._last_ts is None
                          else max(self._last_ts, pkt.ts))
         if pkt.keyframe:
+            # F4B-FIX5: estimar el GOP real por cámara con la distancia entre
+            # keyframes consecutivos (para dimensionar la retención).
+            # Un hueco de llegada (>2 s sin paquetes) es reconexión, no GOP.
+            hueco = (float(pkt.ts - prev_last_ts)
+                     if prev_last_ts is not None else None)
+            if (self._ultimo_kf_ts is not None
+                    and pkt.ts > self._ultimo_kf_ts
+                    and (hueco is None or hueco <= 2.0)):
+                delta = float(pkt.ts - self._ultimo_kf_ts)
+                # Ignorar huecos de reconexión (no son GOP reales).
+                if 0 < delta <= max(120.0, self.max_window_s * 2):
+                    self._gop_muestras.append(round(delta, 3))
+                    self.gop_max_s = round(max(self._gop_muestras), 3)
+                    self.gop_estimado_s = self.gop_max_s
+            if self._ultimo_kf_ts is None or pkt.ts > self._ultimo_kf_ts:
+                self._ultimo_kf_ts = float(pkt.ts)
             idx = len(self._keyframe_ts)
             # Inserción ordenada por timestamp (normalmente al final).
             pos = bisect.bisect_right(self._keyframe_ts, pkt.ts)
@@ -325,13 +375,30 @@ class CompressedRingBuffer:
 
         evicted = 0
         # 1) Ventana temporal: conservar desde el keyframe anterior al inicio
-        # de ventana (nunca dejar el búfer empezando en un no-keyframe).
-        evicted += self._evict_older_than(pkt.ts - self.window_s)
+        # de ventana (nunca dejar el búfer empezando en un no-keyframe). Con
+        # F4B-FIX5 la ventana efectiva cubre al menos un GOP completo.
+        evicted += self._evict_older_than(pkt.ts - self.ventana_efectiva())
         # 2) Presupuesto global: evictar GOPs completos desde el más antiguo.
         evicted += self._enforce_budget()
         return {"ok": True, "motivo": "", "seq": seq,
                 "bytes": self._bytes, "evicted": evicted,
                 "total_bytes": self._bytes}
+
+    # -- ventana GOP-aware (F4B-FIX5) ------------------------------------
+    def ventana_efectiva(self) -> float:
+        """Ventana de retención: al menos un GOP observado (acotada).
+
+        Si la cámara tiene GOP de 45 s y la ventana base es 7 s, retener solo
+        7 s deja el búfer sin keyframe la mayor parte del tiempo y toda
+        recuperación falla (`sin_keyframe_o_parametros`). La ventana efectiva
+        se dimensiona al GOP estimado con margen y se acota a ``max_window_s``;
+        el presupuesto global (``budget_bytes``/F2) sigue mandando.
+        """
+        base = float(self.window_s)
+        if not self.auto_gop or self.gop_estimado_s <= 0:
+            return base
+        gop = float(self.gop_estimado_s)
+        return float(min(self.max_window_s, max(base, gop * 1.1 + 0.5)))
 
     # -- evicción --------------------------------------------------------
     def _release_f2(self, cantidad: int) -> None:
@@ -393,9 +460,18 @@ class CompressedRingBuffer:
     def _evict_older_than(self, cutoff: float) -> int:
         liberado = 0
         while self._packets and self._packets[0].ts < cutoff:
+            # F4B-FIX5: nunca evictar por antigüedad el GOP más reciente. Si el
+            # GOP real es mayor que la ventana, quedarse sin keyframe deja el
+            # búfer inservible; se conserva el último GOP (acotado por el
+            # presupuesto, que sí puede descartarlo en `_enforce_budget`).
+            if sum(1 for p in self._packets if p.keyframe) <= 1:
+                break
             # Solo evicta si el paquete más antiguo pertenece a un GOP que
             # puede retirarse completo sin dejar el inicio sin keyframe.
-            liberado += self._evict_oldest_gop()
+            n = self._evict_oldest_gop()
+            if n <= 0:
+                break
+            liberado += n
         self.evicted_bytes += 0
         return liberado
 
@@ -544,6 +620,11 @@ class CompressedRingBuffer:
             "window_s": self.window_s,
             "pre_s": self.pre_s,
             "post_s": self.post_s,
+            "auto_gop": self.auto_gop,
+            "max_window_s": self.max_window_s,
+            "ventana_efectiva_s": round(self.ventana_efectiva(), 3),
+            "gop_estimado_s": self.gop_estimado_s,
+            "gop_max_s": self.gop_max_s,
             "budget_bytes": self.budget_bytes,
             "budget_mb": round(self.budget_bytes / MB, 1),
             "bytes": self._bytes,
