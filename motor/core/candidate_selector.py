@@ -103,6 +103,11 @@ class CandidateSelector:
         """Indica que el evento ya tiene una cara válida (baja la cadencia)."""
         self._face_found = True
 
+    @property
+    def face_found(self) -> bool:
+        """¿El evento activo ya tiene una cara válida? (F6: FPS adaptativos)."""
+        return bool(self._face_found)
+
     def offer(
         self,
         frame_idx: int,
@@ -167,6 +172,7 @@ class CandidateSelector:
                 # seguimiento; 1 = recuperación de persona sin rostro.
                 low_reasons = any("sin_rostro" in str(r).lower()
                                   or "recuper" in str(r).lower()
+                                  or "seguridad" in str(r).lower()
                                   for r in (reasons or ()))
                 jump = quality >= best_previo + float(
                     self.config.quality_jump)

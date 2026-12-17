@@ -107,6 +107,8 @@ class CameraWorker:
         buffer_fps: float = 2.0,
         capture_factory: Callable | None = None,
         early_motion_trigger: bool = True,
+        presupuesto_ok: Callable | None = None,
+        governor=None,
     ):
         self.local_id = int(local_id)
         self.camera_id = str(camera_id)
@@ -159,6 +161,47 @@ class CameraWorker:
         # los pases cortos desaparecían antes de llegar al detector facial.
         self.early_motion_trigger = bool(early_motion_trigger)
         self._last_enc_ts = 0.0
+
+        # V3/F6: disparo adaptativo (regiones/zonas/acumulación/iluminación/
+        # ruido), FPS de análisis adaptativos y muestreo de seguridad. Flags
+        # OFF por defecto: sin ellos el worker se comporta exactamente igual.
+        # Cada mecanismo es independiente: RF_MOTION_ADAPTIVE (detector),
+        # RF_ADAPTIVE_FPS (cadencia de análisis) y RF_MOTION_SEGURIDAD_S
+        # (comprobación periódica independiente del movimiento).
+        self.motion_adaptive = None
+        self.adaptive_fps = None
+        self._fps_adaptativo_on = False
+        self.seguridad_interval_s = 0.0
+        self.presupuesto_ok = presupuesto_ok
+        self.governor = governor
+        self.seguridad_eventos = 0
+        self.seguridad_candidatos = 0
+        self.fps_omitidos = 0
+        self._incipiente = False
+        self._evento_por_seguridad = False
+        try:
+            from motor.core.stream_sampling import (
+                AdaptiveFpsController, AdaptiveFpsPolicy,
+                adaptive_fps_enabled, seguridad_interval_s)
+            self._fps_adaptativo_on = bool(adaptive_fps_enabled())
+            self.seguridad_interval_s = seguridad_interval_s()
+            if self._fps_adaptativo_on or self.seguridad_interval_s > 0:
+                self.adaptive_fps = AdaptiveFpsController(
+                    AdaptiveFpsPolicy.desde_entorno(),
+                    fps_max=float(self.fps))
+        except Exception:  # noqa: BLE001 — nunca impedir la captura
+            self._fps_adaptativo_on = False
+            self.seguridad_interval_s = 0.0
+            self.adaptive_fps = None
+        try:
+            from motor.core.stream_sampling import (envolver,
+                                                    motion_adaptive_enabled)
+            if motion_adaptive_enabled():
+                self.motion = envolver(motion_detector, camera_id=camera_id)
+                if getattr(self.motion, "adaptativo", False):
+                    self.motion_adaptive = self.motion
+        except Exception:  # noqa: BLE001 — nunca impedir la captura
+            self.motion_adaptive = None
 
         # Si se inyecta, `run()` usa un capturador con hilo propio
         # (LatestFrameCapture) en lugar del bucle síncrono `cap.read()`.
@@ -214,8 +257,16 @@ class CameraWorker:
     def process_frame(self, frame, ts: float | None = None) -> list[FrameCandidate]:
         """Procesa un fotograma y devuelve los candidatos emitidos."""
         ts = self.clock() if ts is None else float(ts)
-        self.frames += 1
         self.last_frame_ts = ts
+        # V3/F6: FPS de ANÁLISIS adaptativo (procesamiento, no adquisición).
+        # En inactividad no se analiza movimiento/selector en cada fotograma;
+        # el capturador sigue entregando el último fotograma fresco.
+        adaptive = getattr(self, "adaptive_fps", None)
+        if adaptive is not None and getattr(self, "_fps_adaptativo_on", False):
+            if not adaptive.debe_procesar(ts, self._estado_adaptativo()):
+                self.fps_omitidos = int(getattr(self, "fps_omitidos", 0)) + 1
+                return []
+        self.frames += 1
         ahora = time.monotonic()
         self._proc_samples.append((ahora, self.frames))
         while len(self._proc_samples) > 2 and self._proc_samples[0][0] < ahora - 120.0:
@@ -223,13 +274,27 @@ class CameraWorker:
 
         motion_frame = self.resize(frame)
         motion, hay = self.motion.process(motion_frame)
+        self._incipiente = bool(getattr(self.motion, "incipiente", False))
+        # Muestreo de seguridad (F6.4): comprobación periódica independiente del
+        # movimiento, repartida en el tiempo entre cámaras (fase por camera_id)
+        # y sujeta al presupuesto (F2) si se inyecta `presupuesto_ok`.
+        seguridad = False
+        intervalo_seg = float(getattr(self, "seguridad_interval_s", 0.0) or 0.0)
+        if (intervalo_seg > 0 and adaptive is not None
+                and not self.event_open and self._hay_presupuesto()):
+            if adaptive.seguridad_due(self.camera_id, ts, intervalo_seg):
+                seguridad = True
+        if seguridad:
+            self.seguridad_eventos = int(
+                getattr(self, "seguridad_eventos", 0)) + 1
+            self._reasons.add("seguridad")
         # El JPEG solo hace falta para el búfer: fotograma del candidato y
         # evidencia del clip. Sin movimiento ni evento no se codifica nada. Con
         # movimiento/evento se codifica a `buffer_fps` (por defecto 2/s) y, si
         # el frame acaba siendo candidato, se recodifica a toda calidad justo
         # después (ver más abajo): así el coste de JPEG no compite con la
         # inferencia (a 10 fps x 11 cámaras eran varios núcleos).
-        interes = bool(hay or self.event_open)
+        interes = bool(hay or self.event_open or seguridad)
         if interes and self.buffer_fps > 0:
             need_bg = (ts - self._last_enc_ts) >= (1.0 / self.buffer_fps)
         else:
@@ -265,9 +330,15 @@ class CameraWorker:
         # Disparo temprano: un fotograma con movimiento abre ya el evento.
         # `hay` (porcentaje sobre la ventana) se conserva para la histeresis y
         # para el cierre; no para retrasar la primera evidencia.
-        primera_evidencia = bool(hay or (self.early_motion_trigger and motion == 1))
+        primera_evidencia = bool(hay or (self.early_motion_trigger and motion == 1)
+                                 or seguridad)
         if primera_evidencia and not self.event_open:
             self._open_event(ts)
+            # ¿El evento se abrió EXCLUSIVAMENTE por muestreo de seguridad?
+            self._evento_por_seguridad = bool(
+                seguridad and not (hay or eventos_cruce
+                                   or (self.early_motion_trigger
+                                       and motion == 1)))
 
         if (self.event_open and self.max_event_s > 0
                 and (ts - self._event_started_ts) > self.max_event_s):
@@ -318,6 +389,12 @@ class CameraWorker:
                 self.buffer.pin(candidate.frame_idx)
                 self._event_candidates.append(candidate)
                 emitted.append(candidate)
+                if ("seguridad" in self._reasons
+                        and getattr(self, "_evento_por_seguridad", False)):
+                    # F6.4: candidatos recuperados exclusivamente por el
+                    # muestreo de seguridad (se registran aparte).
+                    self.seguridad_candidatos = int(
+                        getattr(self, "seguridad_candidatos", 0)) + 1
                 self.on_candidate(candidate)
 
             if not hay and (ts - self.last_motion_ts) > self.event_end_grace_s:
@@ -325,6 +402,48 @@ class CameraWorker:
 
         self.frame_idx += 1
         return emitted
+
+    def _estado_adaptativo(self) -> str:
+        """Estado para la tabla de FPS de análisis adaptativos (F6.3)."""
+        if self.event_open:
+            face = False
+            try:
+                face = bool(getattr(self.selector, "face_found", False))
+            except Exception:  # noqa: BLE001
+                face = False
+            if face or "face" in self._reasons:
+                return "rostro_ok"
+            if ("cruce" in self._reasons or "crossing" in self._reasons
+                    or "alarm" in self._reasons or "alarma" in self._reasons):
+                return "evento"
+            return "evento_sin_rostro"
+        if self._incipiente:
+            return "incipiente"
+        return "inactividad"
+
+    def _hay_presupuesto(self) -> bool:
+        """Presupuesto disponible para el muestreo de seguridad (F2).
+
+        Orden: hook `presupuesto_ok()` inyectado (tests/runner) > `governor`
+        con `permite_prioridad(4)` (primera recuperación de persona sin rostro)
+        > sin restricción cuando no hay integración disponible.
+        """
+        fn = getattr(self, "presupuesto_ok", None)
+        if fn is not None:
+            try:
+                return bool(fn())
+            except Exception:  # noqa: BLE001 — ante duda, no gastar
+                return False
+        gov = getattr(self, "governor", None)
+        if gov is not None:
+            try:
+                permite = getattr(gov, "permite_prioridad", None)
+                if callable(permite):
+                    return bool(permite(4))
+                return bool(getattr(gov, "permite_prioridad", True))
+            except Exception:  # noqa: BLE001 — ante duda, no gastar
+                return False
+        return True
 
     def processed_fps(self, window_s: float = 60.0) -> float | None:
         """Frames procesados por segundo en la ventana (incluye cola ociosa).
@@ -379,6 +498,7 @@ class CameraWorker:
         self.last_motion_ts = ts
         self._event_started_ts = ts
         self._event_candidates = []
+        self._evento_por_seguridad = False
         # Las marcas (cara/cruce/alarma) NO se reinician al abrir: un cruce o
         # una alarma pueden haberse detectado justo antes del primer frame.
         self.selector.begin_event(self.event_id, self.local_id, self.camera_id, ts)
@@ -400,6 +520,7 @@ class CameraWorker:
         self._event_candidates = []
         self._keep_evidence = False
         self._reasons = set()
+        self._evento_por_seguridad = False
         self.on_event_closed(event)
 
     def release_candidate(self, candidate: FrameCandidate) -> None:
