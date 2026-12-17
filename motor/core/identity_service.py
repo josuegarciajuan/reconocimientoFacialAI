@@ -44,6 +44,7 @@ from motor.core.camara_calib import ContextoCamara
 from motor.core import matching
 from motor.core import combined_evidence as ce
 from motor.core import birth_gate as bg
+from motor.core import quality_gate as qg
 
 MATCH = "match"
 PROVISIONAL = "provisional"
@@ -339,6 +340,10 @@ class IdentityDecision:
     # `decide`, `birth_check` ni fusiones: solo sirve para que el panel muestre
     # "posible duplicado de X".
     posible_duplicado_de: str | None = None
+    # V3/F8: estado de EVIDENCIA independiente de la acción de identificación
+    # (DETECTED, CAPTURED_LOW_QUALITY, PENDING_IMPROVEMENT, ...).
+    evidence_state: str = ""
+    evidence_reason: str = ""
 
     @property
     def embeddings(self) -> list:
@@ -533,6 +538,11 @@ class _Session:
             # SOSTENIDA (más observaciones y más segundos de pista).
             rep0 = self.representative()
             if rep0 is not None:
+                if (bool(getattr(cfg, "evidence_states_v3", False))
+                        and float(rep0.face_side) < 24.0):
+                    # F8: 16-23 px es recuperación de mejor fotograma, no
+                    # nacimiento de identidad con evidencia débil.
+                    return False
                 min_side = float(getattr(cfg, "identity_birth_min_side", 40.0))
                 if float(rep0.face_side) < min_side:
                     need = max(2, int(getattr(cfg, "identity_birth_min_obs_small", 4)))
@@ -693,6 +703,8 @@ class AutonomousIdentityService:
         self.profile_confirmed = 0
         self.reverted = 0
         self.discard_reasons: dict[str, int] = {}
+        # V3/F8: contador de estados de evidencia observados.
+        self.evidence_states: dict[str, int] = {}
         # Decisiones tardías a publicar (sesión caducada/cerrada). El worker
         # las drena con `take_pending()`: ninguna cara utilizable se pierde.
         self.pending: list[IdentityDecision] = []
@@ -868,6 +880,35 @@ class AutonomousIdentityService:
         camera_id: str,
         session_key: str | None = None,
     ) -> IdentityDecision:
+        """Envuelve `_decide_impl` y adjunta el estado de EVIDENCIA F8."""
+        d = self._decide_impl(
+            obs, local_id=local_id, camera_id=camera_id,
+            session_key=session_key)
+        if d is not None and not getattr(d, "evidence_state", ""):
+            try:
+                cls = qg.classify_evidence_state(
+                    action=d.action, reason=d.reason, person=d.person,
+                    face_side_px=float(getattr(obs, "face_side", 0.0) or 0.0),
+                    sharpness=float(getattr(obs, "sharpness", 0.0) or 0.0),
+                    det_score=float(getattr(obs, "det_score", 1.0) or 0.0),
+                    is_face=True, cfg=self.cfg)
+                d = dataclasses.replace(
+                    d, evidence_state=cls.state.value,
+                    evidence_reason=cls.reason or str(d.reason or ""))
+                st = d.evidence_state
+                self.evidence_states[st] = self.evidence_states.get(st, 0) + 1
+            except Exception:  # noqa: BLE001 — la evidencia nunca rompe la decisión
+                pass
+        return d
+
+    def _decide_impl(
+        self,
+        obs: Observation,
+        *,
+        local_id: int,
+        camera_id: str,
+        session_key: str | None = None,
+    ) -> IdentityDecision:
         """Evalúa una observación y devuelve la acción a aplicar."""
         now = self.clock()
         self._expire(now, local_id=local_id)
@@ -878,6 +919,46 @@ class AutonomousIdentityService:
             # Las caras pequeñas NO se tiran: se conservan como evidencia de
             # baja calidad para acumular consenso/pase. Solo el piso absoluto
             # de resolubilidad (`identity_min_face_side`) sigue descartando.
+            cfg = self.cfg
+            states_v3 = bool(getattr(cfg, "evidence_states_v3", False))
+            keep_low = bool(getattr(cfg, "keep_low_quality", False)) or states_v3
+            min_det = float(getattr(cfg, "identity_min_det_score", 0.55))
+            min_norm = float(getattr(cfg, "identity_min_emb_norm", 0.0) or 0.0)
+            norm = getattr(obs, "emb_norm", None)
+            faceness_ok = True
+            if min_norm > 0 and norm is not None:
+                try:
+                    faceness_ok = float(norm) >= min_norm
+                except (TypeError, ValueError):
+                    faceness_ok = True
+
+            # F8.3: < 16 px -> evidencia contextual temporal sin identificación
+            # automática (cuando la detección es coherente, no un FP).
+            keep_context = (
+                states_v3 and reason == R_SMALL_FACE
+                and float(obs.det_score) >= min_det and faceness_ok
+                and 0.0 < float(obs.face_side) < float(getattr(
+                    cfg, "identity_hard_floor_side", 16.0) or 16.0))
+            if keep_context:
+                self._defer("contextual_low_side")
+                return IdentityDecision(
+                    DEFER, "contextual_low_side", session_key=key,
+                    observations=1, representative=obs)
+
+            # F8.4: baja nitidez con detección coherente NO se descarta de
+            # forma definitiva: queda pendiente de mejora (mejor fotograma,
+            # original retrospectivo, recuperación diferida) sin usar su
+            # embedding para match ni para crear identidad.
+            keep_blur = (
+                keep_low and reason == R_LOW_SHARPNESS
+                and float(obs.det_score) >= min_det and faceness_ok
+                and float(obs.face_side) > 0.0)
+            if keep_blur:
+                self._defer("blurred_pending_improvement")
+                return IdentityDecision(
+                    DEFER, "blurred_pending_improvement", session_key=key,
+                    observations=0, representative=obs)
+
             keep_small = (reason == R_SMALL_FACE
                           and bool(getattr(self.cfg, "identity_keep_small_faces",
                                            True))
@@ -2258,6 +2339,7 @@ class AutonomousIdentityService:
             "birth_tentative": self.birth_tentative,
             "birth_denied": self.birth_denied,
             "birth_by_path": dict(self.birth_by_path),
+            "evidence_states": dict(self.evidence_states),
         }
 
 

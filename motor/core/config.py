@@ -791,6 +791,14 @@ class Config:
     identity_gray_margin_publish: bool = False  # RF_IDENTITY_GRAY_MARGIN_PUBLISH
     # Conservar caras pequeñas como evidencia (no descartarlas al nacer).
     identity_keep_small_faces: bool = True     # RF_IDENTITY_KEEP_SMALL_FACES
+    # --- V3/F8: separación captura / conservación / identificación ---
+    # Estados de evidencia independientes de las acciones de identidad. OFF
+    # por defecto: sin flags el comportamiento previo queda intacto.
+    evidence_states_v3: bool = False           # RF_EVIDENCE_STATES_V3
+    keep_low_quality: bool = False             # RF_KEEP_LOW_QUALITY
+    evidence_max_alternatives: int = 3         # RF_EVIDENCE_MAX_ALTERNATIVES
+    evidence_max_derived: int = 1              # RF_EVIDENCE_MAX_DERIVED
+    evidence_retention_s: float = 30.0         # RF_EVIDENCE_RETENTION_S
     # Consenso multi-observación para match de cara pequeña al resolver sesión:
     # solo con N observaciones coherentes y score de consenso se asigna; una
     # sola cara pequeña nunca basta (era la fuente de infiltraciones).
@@ -1511,6 +1519,17 @@ class Config:
         cfg.identity_keep_small_faces = get_bool(
             ruta, "RF_IDENTITY_KEEP_SMALL_FACES",
             cfg.identity_keep_small_faces)
+        # V3/F8: estados de evidencia y política de conservación (OFF default).
+        cfg.evidence_states_v3 = get_bool(
+            ruta, "RF_EVIDENCE_STATES_V3", cfg.evidence_states_v3)
+        cfg.keep_low_quality = get_bool(
+            ruta, "RF_KEEP_LOW_QUALITY", cfg.keep_low_quality)
+        cfg.evidence_max_alternatives = get_int(
+            ruta, "RF_EVIDENCE_MAX_ALTERNATIVES", cfg.evidence_max_alternatives)
+        cfg.evidence_max_derived = get_int(
+            ruta, "RF_EVIDENCE_MAX_DERIVED", cfg.evidence_max_derived)
+        cfg.evidence_retention_s = get_float(
+            ruta, "RF_EVIDENCE_RETENTION_S", cfg.evidence_retention_s)
         cfg.identity_small_face_consensus_obs = get_int(
             ruta, "RF_SMALL_FACE_CONSENSUS_OBS",
             cfg.identity_small_face_consensus_obs)

@@ -34,6 +34,7 @@ import numpy as np
 from motor.core.stream_cascade import StreamCascade
 from motor.core.camara_calib import ContextoCamara
 from motor.core.profiling import (get_stage_profiler, stage_profile_enabled)
+from motor.core import quality_gate as qg
 from motor.core.identity_service import (
     DEFER,
     DISCARD,
@@ -480,6 +481,21 @@ def build_sidecar(d: dict) -> dict:
     clave = f"{generation}:{session_key}" if generation and session_key else ""
     ts = d.get("ts")
     side = d.get("face_side")
+    ev_state = str(d.get("evidence_state") or "").strip()
+    if not ev_state:
+        try:
+            ev_state = qg.legacy_evidence_state(
+                estado="sin_rostro" if sin_rostro else (
+                    "tentativo" if tentativa else "asignado"),
+                person=None if sin_rostro else person,
+                verdict=verdict, reason=d.get("reason"),
+                face_side_px=side).value
+        except Exception:  # noqa: BLE001
+            ev_state = ""
+    try:
+        size_treat = qg.size_treatment(float(side or 0.0)).treatment
+    except Exception:  # noqa: BLE001
+        size_treat = ""
     return {
         "clave": clave,
         "generation": generation,
@@ -502,6 +518,13 @@ def build_sidecar(d: dict) -> dict:
         "person": None if sin_rostro else (person or None),
         "verdict": verdict or None,
         "reason": d.get("reason"),
+        # V3/F8: estado de evidencia independiente del estado de identidad.
+        "evidence_state": ev_state or None,
+        "evidence_reason": d.get("evidence_reason") or d.get("reason"),
+        "evidence_role": d.get("evidence_role"),
+        "evidence_original_ref": d.get("evidence_original_ref"),
+        "evidence_track_key": d.get("evidence_track_key") or session_key or None,
+        "size_treatment": size_treat or None,
         # Spec 50: origen de la captura ("" = substream, "hq" = main, "rescue").
         "source": str(d.get("source") or ""),
         "p_fiable": d.get("p_fiable"),
@@ -824,6 +847,11 @@ class InferenceWorker:
         self.rescue_matched = 0
         self.rescue_rejected = 0
         self.body_redetected = 0
+        # V3/F8: estados de evidencia y política de conservación (OFF default).
+        self._evidence_policy = None
+        self.evidence_state_counts: dict[str, int] = {}
+        self.evidence_alternatives_removed = 0
+        self.evidence_tracks_closed = 0
         # V3/F7: detección multiescala escalonada (flags OFF por defecto).
         self.multiscale_config = None
         self.multiscale_budget_ok = None
@@ -929,6 +957,14 @@ class InferenceWorker:
                    "rescue_rejected", "body_redetected"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
+        if not hasattr(self, "_evidence_policy"):
+            self._evidence_policy = None
+        if not hasattr(self, "evidence_state_counts"):
+            self.evidence_state_counts = {}
+        if not hasattr(self, "evidence_alternatives_removed"):
+            self.evidence_alternatives_removed = 0
+        if not hasattr(self, "evidence_tracks_closed"):
+            self.evidence_tracks_closed = 0
         if not hasattr(self, "multiscale_config"):
             self.multiscale_config = None
         if not hasattr(self, "multiscale_budget_ok"):
@@ -954,6 +990,53 @@ class InferenceWorker:
         for _c in ("rescue_governor_skipped", "hq_governor_skipped"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
+
+    # -- V3/F8: estados de evidencia y conservación --------------------
+
+    def _f8_enabled(self) -> bool:
+        cfg = self.cfg
+        return bool(getattr(cfg, "evidence_states_v3", False)
+                    or getattr(cfg, "keep_low_quality", False))
+
+    def _evidence_policy_obj(self):
+        pol = getattr(self, "_evidence_policy", None)
+        if pol is None:
+            pol = qg.EvidenceConservationPolicy(self.cfg, clock=self.clock)
+            self._evidence_policy = pol
+        return pol
+
+    def _sync_evidence_policy_counters(self, pol) -> None:
+        if pol is None:
+            return
+        self.evidence_alternatives_removed = int(
+            getattr(pol, "alternatives_removed", 0) or 0)
+        self.evidence_tracks_closed = int(
+            getattr(pol, "tracks_closed", 0) or 0)
+
+    def _close_evidence_track(self, session_key: str) -> list:
+        pol = getattr(self, "_evidence_policy", None)
+        if pol is None:
+            return []
+        removed = pol.close(str(session_key))
+        self._sync_evidence_policy_counters(pol)
+        return removed
+
+    @staticmethod
+    def _evidence_quality(ctx: dict) -> float:
+        try:
+            side = float(ctx.get("side") or 0.0)
+        except (TypeError, ValueError):
+            side = 0.0
+        try:
+            sharp = float(ctx.get("sharpness") or 0.0)
+        except (TypeError, ValueError):
+            sharp = 0.0
+        try:
+            det = float(ctx.get("det_score") or 0.0)
+        except (TypeError, ValueError):
+            det = 0.0
+        # El tamaño manda en el ranking de "mejor candidata" (30 -> 60 px).
+        return float(side) + min(1.0, max(0.0, sharp / 100.0)) * 0.5 + det * 0.1
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -1889,6 +1972,11 @@ class InferenceWorker:
                 try:
                     self.identity.close(clave)
                 except Exception:  # noqa: BLE001 — nunca romper la inferencia
+                    pass
+                try:
+                    # F8.5: al cerrar el seguimiento se eliminan alternativas.
+                    self._close_evidence_track(clave)
+                except Exception:  # noqa: BLE001
                     pass
 
         def _center(b):
@@ -2847,14 +2935,25 @@ class InferenceWorker:
             return "disabled"
         if self.sink is None or not session_key:
             return "no_sink"
-        key = f"sin_rostro:{session_key}"
+        f8_on = self._f8_enabled()
+        if f8_on:
+            # F8.5: cada observación de la pista tiene su propia clave para
+            # poder conservar hasta 3 alternativas temporales; la política
+            # (EvidenceConservationPolicy) aplica el tope y la limpieza.
+            obs_key = str(getattr(obs, "key", "") or
+                          f"{getattr(candidate, 'event_id', '')}:"
+                          f"{getattr(candidate, 'frame_idx', 0)}:0")
+            key = f"sin_rostro:{session_key}:{obs_key}"
+        else:
+            key = f"sin_rostro:{session_key}"
         try:
             if hasattr(self.sink, "is_applied") and self.sink.is_applied(key):
                 return "duplicate"
             # Si el evento ya tiene una presencia sin cara (evt), no se duplica
             # el pase con el recorte de la cara descartada.
             event_id = str(getattr(candidate, "event_id", "") or "")
-            if event_id and self.sink.is_applied(f"sin_rostro:evt:{event_id}"):
+            if not f8_on and event_id and self.sink.is_applied(
+                    f"sin_rostro:evt:{event_id}"):
                 return "duplicate"
         except Exception:  # noqa: BLE001
             pass
@@ -2987,6 +3086,72 @@ class InferenceWorker:
 
         foto_id = uuid.uuid4().hex[:10]
         status = "error"
+        # V3/F8: estado de evidencia independiente del estado de identidad y
+        # política de conservación (1 principal + 3 alternativas + 1 derivado).
+        ev_state = str(getattr(decision, "evidence_state", "") or "")
+        ev_reason = str(getattr(decision, "evidence_reason", "") or
+                        getattr(decision, "reason", "") or "")
+        ev_role = None
+        ev_original_ref = None
+        ev_dropped = False
+        ev_track_key = str(ctx.get("session_key") or "")
+        try:
+            if not ev_state:
+                try:
+                    det_ev = float(ctx.get("det_score")
+                                   if ctx.get("det_score") is not None
+                                   else 1.0)
+                except (TypeError, ValueError):
+                    det_ev = 1.0
+                cls_ev = qg.classify_evidence_state(
+                    action=str(getattr(decision, "action", "") or ""),
+                    reason=str(getattr(decision, "reason", "") or ""),
+                    person=None if sin_rostro else person,
+                    face_side_px=float(ctx.get("side") or 0.0),
+                    sharpness=float(ctx.get("sharpness") or 0.0),
+                    det_score=det_ev, is_face=True, cfg=self.cfg)
+                ev_state = cls_ev.state.value
+                ev_reason = cls_ev.reason or ev_reason
+            else:
+                norm_ev = qg.normalize_evidence_state(ev_state)
+                if norm_ev is not None:
+                    ev_state = norm_ev.value
+            self.evidence_state_counts[ev_state] = int(
+                self.evidence_state_counts.get(ev_state, 0)) + 1
+            if self._f8_enabled() and ev_track_key:
+                pol = self._evidence_policy_obj()
+                pol.prune(now=float(ctx.get("ts") or self.clock()))
+                is_derived = (bool(ctx.get("derived"))
+                              or str(ctx.get("source") or "") == "rescue")
+                if ev_state in qg.EVIDENCE_CONSERVED_STATES:
+                    snap_prev = pol.snapshot(ev_track_key)
+                    item = pol.register(
+                        ev_track_key, foto_id, state=ev_state,
+                        reason=ev_reason,
+                        ts=float(ctx.get("ts") or self.clock()),
+                        quality=self._evidence_quality(ctx),
+                        is_derived=is_derived,
+                        meta={"camera_id": ctx.get("camera_id"),
+                              "side": ctx.get("side"),
+                              "source": ctx.get("source"),
+                              "late": bool(ctx.get("late"))})
+                    if item is not None:
+                        ev_role = item.kind
+                        ev_original_ref = item.original_ref
+                    elif snap_prev.get("principal") is not None:
+                        # Tope de alternativas/derivados alcanzado y la nueva
+                        # evidencia no mejora la peor: no se publica otra foto.
+                        ev_dropped = True
+                        ev_role = "dropped_cap"
+                else:
+                    ev_role = "rejected"
+                self._sync_evidence_policy_counters(pol)
+        except Exception:  # noqa: BLE001 — F8 nunca rompe la publicación
+            ev_role = ev_role or None
+        if not ev_state:
+            ev_state = None
+        if ev_dropped:
+            return "not_kept"
         t_pub = self._prof_t0()
         if self.sink is not None:
             status = self.sink.apply({
@@ -3036,6 +3201,14 @@ class InferenceWorker:
                 "apariencia_persona": ctx.get("apariencia_persona"),
                 "apariencia_cos": ctx.get("apariencia_cos"),
                 "profile_only": bool(ctx.get("profile_only")),
+                # V3/F8: estado de evidencia y trazabilidad de conservación.
+                "evidence_state": ev_state,
+                "evidence_reason": ev_reason,
+                "evidence_role": ev_role,
+                "evidence_original_ref": ev_original_ref,
+                "evidence_track_key": ev_track_key or None,
+                "size_treatment": qg.size_treatment(
+                    float(ctx.get("side") or 0.0)).treatment,
             })
         self._prof_t1("publish", t_pub)
         if status != "applied":
@@ -3463,6 +3636,13 @@ class InferenceWorker:
                         self._drain_pending()
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    pol = getattr(self, "_evidence_policy", None)
+                    if pol is not None:
+                        pol.prune(now=time.time())
+                        self._sync_evidence_policy_counters(pol)
+                except Exception:  # noqa: BLE001
+                    pass
             if persist_s > 0 and (now - last_persist) >= persist_s:
                 last_persist = now
                 self._persist_candidates()
@@ -3499,6 +3679,16 @@ class InferenceWorker:
         try:
             if self.evidence is not None:
                 self.evidence.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        # F8.5: al parar el servicio se cierran los seguimientos abiertos y se
+        # eliminan sus alternativas temporales.
+        try:
+            pol = getattr(self, "_evidence_policy", None)
+            if pol is not None:
+                for key in list(pol.active_tracks()):
+                    pol.close(key)
+                self._sync_evidence_policy_counters(pol)
         except Exception:  # noqa: BLE001
             pass
 
@@ -3573,6 +3763,12 @@ class InferenceWorker:
             "detect_roi": int(self.detect_roi),
             # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).
             "body_redetected": int(getattr(self, "body_redetected", 0)),
+            # V3/F8: estados de evidencia y conservación por seguimiento.
+            "evidence_states": dict(getattr(self, "evidence_state_counts", {})),
+            "evidence_conservation": (
+                self._evidence_policy.stats()
+                if getattr(self, "_evidence_policy", None) is not None
+                else {}),
             # V3/F7: detección multiescala/grupos.
             "multiscale": {
                 "enabled": bool(getattr(
