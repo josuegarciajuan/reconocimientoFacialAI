@@ -166,6 +166,44 @@ def priorizar_cercania(frames, objetivo_ts: float, *, max_frames: int = 8):
     return sorted(validos, key=lambda f: float(f["ts"]))
 
 
+def retro_async_enabled() -> bool:
+    """Decode retrospectivo asíncrono (`RF_F4_RETRO_ASYNC`, ON por defecto).
+
+    F4B-FIX5: la decodificación debe salir de la ruta caliente de captura
+    (`_on_candidate`) y acotarse con una cola pequeña.
+    """
+    raw = os.environ.get("RF_F4_RETRO_ASYNC")
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get("RF_F4_RETRO_ASYNC")
+        except Exception:  # noqa: BLE001
+            raw = None
+    if raw is None or str(raw).strip() == "":
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def retro_prioridad_governor() -> int:
+    """Prioridad F2 de la recuperación (`RF_F4_RETRO_PRIORIDAD`, def. 2).
+
+    2 = ``evidencia_minima``: las imágenes anteriores al disparo son evidencia
+    mínima del evento; con el governor CRÍTICO (permite <=2) se sigue
+    recuperando, pero con cola acotada y sin crecer.
+    """
+    raw = os.environ.get("RF_F4_RETRO_PRIORIDAD")
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get("RF_F4_RETRO_PRIORIDAD")
+        except Exception:  # noqa: BLE001
+            raw = None
+    try:
+        return int(float(raw)) if raw not in (None, "") else 2
+    except (TypeError, ValueError):
+        return 2
+
+
 class RetroRecoveryService:
     """Recuperación retrospectiva end-to-end (F4B).
 
@@ -201,6 +239,10 @@ class RetroRecoveryService:
         camaras_activas=None,
         reloj=None,
         liberar_frames: bool = True,
+        async_decode: bool = False,
+        max_pendientes: int = 2,
+        governor=None,
+        prioridad_governor: int | None = None,
     ) -> None:
         self.buffers: dict = dict(buffers or {})
         self.strategy = strategy
@@ -225,6 +267,22 @@ class RetroRecoveryService:
         self.frames_anteriores = 0
         self.ultimos_motivos: dict = {}
         self._seq = 0
+        # F4B-FIX5: decode retrospectivo asíncrono y acotado (fuera de la
+        # ruta caliente `_on_candidate`).
+        self.async_decode = bool(async_decode)
+        self.max_pendientes = max(1, int(max_pendientes or 1))
+        self.governor = governor
+        self.prioridad_governor = (int(prioridad_governor)
+                                   if prioridad_governor is not None else 2)
+        self.pendientes = 0
+        self.procesadas = 0
+        self.descartes_cola = 0
+        self.pausas_governor = 0
+        self.ultimo_descarte = ""
+        self._cola = None
+        self._worker = None
+        self._cerrando = threading.Event()
+        self._lock = threading.Lock()
 
     # -- activación ------------------------------------------------------
     def activar_camaras(self, camaras) -> None:
@@ -243,8 +301,8 @@ class RetroRecoveryService:
 
     # -- ingesta de paquetes comprimidos ---------------------------------
     def registrar_paquete(self, camera_id: str, packet, *, codec="h264",
-                          codec_params=None, pre_s=4.0, post_s=3.0,
-                          window_s=7.0, budget_bytes=None) -> dict:
+                          codec_params=None, pre_s=None, post_s=None,
+                          window_s=None, budget_bytes=None) -> dict:
         from motor.core.compressed_ring_buffer import (CodecParams,
                                                        CompressedRingBuffer)
         cid = str(camera_id)
@@ -292,6 +350,89 @@ class RetroRecoveryService:
         fn = self.decoders.get(str(camera_id))
         return fn or self.decoder
 
+    # -- encolado asíncrono acotado (F4B-FIX5) ---------------------------
+    def _asegurar_worker(self) -> None:
+        import queue
+        with self._lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            if self._cola is None:
+                self._cola = queue.Queue(maxsize=self.max_pendientes)
+            self._cerrando.clear()
+            self._worker = threading.Thread(
+                target=self._bucle_async, name=f"{self.owner_id}-decode",
+                daemon=True)
+            self._worker.start()
+
+    def _bucle_async(self) -> None:
+        q = self._cola
+        if q is None:
+            return
+        while not self._cerrando.is_set():
+            try:
+                item = q.get(timeout=0.5)
+            except Exception:  # noqa: BLE001 — queue.Empty
+                continue
+            if item is None:
+                break
+            try:
+                cid, event_start, event_end, kw = item
+                self.solicitar(cid, event_start, event_end, **kw)
+                self.procesadas += 1
+            except Exception:  # noqa: BLE001 — nunca tumba el worker
+                self.fallos += 1
+            finally:
+                with self._lock:
+                    self.pendientes = max(0, int(self.pendientes) - 1)
+
+    def solicitar_async(self, camera_id: str, event_start: float,
+                        event_end: float | None = None, **kw) -> dict:
+        """Encola la recuperación fuera de la ruta caliente de captura.
+
+        - Respeta el governor F2: si el estado no permite la prioridad de la
+          recuperación (``prioridad_governor``, por defecto 2 = evidencia
+          mínima) no se encola y se registra `pausas_governor`.
+        - Cola acotada (`max_pendientes`): si está llena se descarta con
+          motivo `cola_llena` (no crece ni bloquea la captura).
+        """
+        cid = str(camera_id)
+        try:
+            if not self.activa(cid):
+                return {"encolado": False, "motivo": "camara_no_activa"}
+            gov = self.governor
+            if gov is not None:
+                try:
+                    permitido = bool(gov.permite_prioridad(
+                        self.prioridad_governor))
+                    estado = str(getattr(gov, "estado", "") or "")
+                except Exception:  # noqa: BLE001
+                    permitido, estado = True, ""
+                if not permitido:
+                    self.pausas_governor += 1
+                    self.ultimo_descarte = f"governor_{estado or 'bloqueado'}"
+                    return {"encolado": False,
+                            "motivo": self.ultimo_descarte}
+            self._asegurar_worker()
+            if self._cola is None:
+                return {"encolado": False, "motivo": "cola_no_disponible"}
+            with self._lock:
+                pendientes = int(self.pendientes)
+            if pendientes >= self.max_pendientes:
+                self.descartes_cola += 1
+                self.ultimo_descarte = "cola_llena"
+                return {"encolado": False, "motivo": "cola_llena"}
+            try:
+                self._cola.put_nowait((cid, float(event_start), event_end, kw))
+            except Exception:  # noqa: BLE001 — queue.Full
+                self.descartes_cola += 1
+                self.ultimo_descarte = "cola_llena"
+                return {"encolado": False, "motivo": "cola_llena"}
+            with self._lock:
+                self.pendientes += 1
+            return {"encolado": True, "motivo": ""}
+        except Exception as exc:  # noqa: BLE001 — degradación segura
+            return {"encolado": False, "motivo": f"error:{type(exc).__name__}"}
+
     def solicitar(self, camera_id: str, event_start: float,
                   event_end: float | None = None, *,
                   motion_ts: float | None = None,
@@ -329,7 +470,17 @@ class RetroRecoveryService:
                 self.ultimos_motivos[cid] = resultado["motivo"]
                 self.fallos += 1
                 return resultado
-            paquete = ring.recover(inicio, fin)
+            # F4B-FIX5: no decodificar ventana posterior innecesaria cuando el
+            # disparo está al final del evento (se buscan imágenes ANTERIORES).
+            try:
+                post = float(getattr(ring, "post_s", 0.0) or 0.0)
+            except Exception:  # noqa: BLE001
+                post = 0.0
+            if trigger <= fin:
+                post_eff = min(post, max(0.0, trigger - fin) + 0.5)
+            else:
+                post_eff = post
+            paquete = ring.recover(inicio, fin, post_s=post_eff)
             if paquete is None:
                 resultado["motivo"] = "sin_keyframe_o_parametros"
                 self.ultimos_motivos[cid] = resultado["motivo"]
@@ -481,9 +632,36 @@ class RetroRecoveryService:
                       / max(1, self.frames_entregados), 4)
                 if self.frames_entregados else 0.0),
             "ultimos_motivos": dict(self.ultimos_motivos),
+            "async_decode": bool(self.async_decode),
+            "max_pendientes": int(self.max_pendientes),
+            "pendientes": int(self.pendientes),
+            "procesadas": int(self.procesadas),
+            "descartes_cola": int(self.descartes_cola),
+            "pausas_governor": int(self.pausas_governor),
+            "ultimo_descarte": self.ultimo_descarte,
+            "prioridad_governor": int(self.prioridad_governor),
+            "gop_por_camara": {
+                cid: round(float(getattr(r, "gop_estimado_s", 0.0) or 0.0), 3)
+                for cid, r in self.buffers.items()},
         }
 
     def close(self) -> None:
+        self._cerrando.set()
+        cola = self._cola
+        if cola is not None:
+            try:
+                cola.put_nowait(None)
+            except Exception:  # noqa: BLE001 — cola llena: el worker sale solo
+                pass
+        worker = self._worker
+        if (worker is not None and worker.is_alive()
+                and worker is not threading.current_thread()):
+            try:
+                worker.join(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+        self._worker = None
+        self._cola = None
         for ring in self.buffers.values():
             try:
                 ring.clear()
