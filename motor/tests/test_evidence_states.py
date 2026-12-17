@@ -525,6 +525,34 @@ def test_worker_falso_positivo_no_rostro_no_conserva_principal(tmp_path):
     assert w.identity.stats()["provisional_created"] == 0
 
 
+def test_config_f8_lee_os_environ_sobre_env(tmp_path, monkeypatch):
+    # Las units systemd activan por Environment= (os.environ) y deben mandar
+    # sobre un `.env` que diga 0 (mecanismo de ACTIVATE F8).
+    (tmp_path / ".env").write_text(
+        "RF_EVIDENCE_STATES_V3=0\nRF_KEEP_LOW_QUALITY=0\n", encoding="utf-8")
+    monkeypatch.setenv("RF_EVIDENCE_STATES_V3", "1")
+    monkeypatch.setenv("RF_KEEP_LOW_QUALITY", "1")
+    monkeypatch.setenv("RF_EVIDENCE_MAX_ALTERNATIVES", "2")
+    monkeypatch.setenv("RF_EVIDENCE_RETENTION_S", "12.5")
+    cfg = Config.from_env(str(tmp_path))
+    assert cfg.evidence_states_v3 is True
+    assert cfg.keep_low_quality is True
+    assert cfg.evidence_max_alternatives == 2
+    assert cfg.evidence_retention_s == 12.5
+    # Sin variable de entorno, manda `.env`.
+    monkeypatch.delenv("RF_EVIDENCE_STATES_V3", raising=False)
+    monkeypatch.delenv("RF_KEEP_LOW_QUALITY", raising=False)
+    (tmp_path / ".env").write_text(
+        "RF_EVIDENCE_STATES_V3=1\nRF_KEEP_LOW_QUALITY=1\n", encoding="utf-8")
+    cfg2 = Config.from_env(str(tmp_path))
+    assert cfg2.evidence_states_v3 is True and cfg2.keep_low_quality is True
+    monkeypatch.delenv("RF_EVIDENCE_STATES_V3", raising=False)
+    monkeypatch.delenv("RF_KEEP_LOW_QUALITY", raising=False)
+    (tmp_path / ".env").write_text("", encoding="utf-8")
+    cfg3 = Config.from_env(str(tmp_path))
+    assert cfg3.evidence_states_v3 is False and cfg3.keep_low_quality is False
+
+
 def test_sidecar_antiguo_sigue_siendo_interpretable():
     # Sidecar viejo sin evidence_state -> build_sidecar/PHP derivan legado.
     side = build_sidecar({

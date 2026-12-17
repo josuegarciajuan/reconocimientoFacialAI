@@ -11,9 +11,38 @@ son los acordados: cara=0.60, torso=0.15, llm=0.25 (la capa LLM agrupa vlm_local
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass, field
 
 from .env import get, get_bool, get_float, get_int
+
+
+def _env_pref_bool(ruta, nombre: str, defecto: bool) -> bool:
+    """Booleano de config: ``os.environ`` (units) > `.env` > default."""
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+    return get_bool(ruta, nombre, defecto)
+
+
+def _env_pref_int(ruta, nombre: str, defecto: int) -> int:
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return int(float(raw))
+        except (TypeError, ValueError):
+            pass
+    return get_int(ruta, nombre, defecto)
+
+
+def _env_pref_float(ruta, nombre: str, defecto: float) -> float:
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    return get_float(ruta, nombre, defecto)
 
 # ---------------------------------------------------------------------------
 # Parámetros de reconocimiento AJUSTABLES POR CÁMARA (docs/specs/31)
@@ -1520,15 +1549,17 @@ class Config:
             ruta, "RF_IDENTITY_KEEP_SMALL_FACES",
             cfg.identity_keep_small_faces)
         # V3/F8: estados de evidencia y política de conservación (OFF default).
-        cfg.evidence_states_v3 = get_bool(
+        # `os.environ` (Environment= de systemd) manda sobre `.env` porque las
+        # units versionadas son el mecanismo de activación.
+        cfg.evidence_states_v3 = _env_pref_bool(
             ruta, "RF_EVIDENCE_STATES_V3", cfg.evidence_states_v3)
-        cfg.keep_low_quality = get_bool(
+        cfg.keep_low_quality = _env_pref_bool(
             ruta, "RF_KEEP_LOW_QUALITY", cfg.keep_low_quality)
-        cfg.evidence_max_alternatives = get_int(
+        cfg.evidence_max_alternatives = _env_pref_int(
             ruta, "RF_EVIDENCE_MAX_ALTERNATIVES", cfg.evidence_max_alternatives)
-        cfg.evidence_max_derived = get_int(
+        cfg.evidence_max_derived = _env_pref_int(
             ruta, "RF_EVIDENCE_MAX_DERIVED", cfg.evidence_max_derived)
-        cfg.evidence_retention_s = get_float(
+        cfg.evidence_retention_s = _env_pref_float(
             ruta, "RF_EVIDENCE_RETENTION_S", cfg.evidence_retention_s)
         cfg.identity_small_face_consensus_obs = get_int(
             ruta, "RF_SMALL_FACE_CONSENSUS_OBS",
