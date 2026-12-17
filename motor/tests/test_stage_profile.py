@@ -671,6 +671,7 @@ def test_unidades_systemd_aplican_topos_y_afinidad_reversible():
         assert "Environment=RF_ORT_INTEROP_THREADS=1" in unido
         assert "Environment=RF_CV_THREADS=1" in unido
         assert "Environment=RF_BLAS_THREADS=1" in unido
+        assert "Environment=RF_STREAM_DECODER_THREADS=1" in unido
         assert "Environment=OMP_NUM_THREADS=1" in unido
         assert "Environment=RF_STREAM_CAPTURE_MAX_FPS=8" in unido
         assert "Environment=RF_STAGE_PROFILE=0" in unido
