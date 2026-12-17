@@ -53,11 +53,11 @@ def _ort_session_options():
     """
     import onnxruntime as ort
 
-    from .threads import ort_threads
+    from .threads import ort_interop_threads, ort_threads
 
     so = ort.SessionOptions()
     so.intra_op_num_threads = ort_threads()
-    so.inter_op_num_threads = 1
+    so.inter_op_num_threads = ort_interop_threads()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     # 3 = solo errores: silencia los avisos de forma dinámica del detector a 1280.
