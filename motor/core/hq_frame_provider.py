@@ -646,6 +646,128 @@ class TSDemuxer:
         return salida
 
 
+def _codec_desde_nal(nal: bytes) -> str | None:
+    try:
+        header = nal[4] if nal.startswith(b"\x00\x00\x00\x01") else nal[3]
+    except IndexError:
+        return None
+    t264 = header & 0x1F
+    t265 = (header >> 1) & 0x3F
+    if t265 in (32, 33, 34):
+        return "h265"
+    if t264 in (7, 8, 5, 1):
+        return "h264"
+    if t265 in (16, 17, 18, 19, 20, 21):
+        return "h265"
+    return None
+
+
+class AnnexBParser:
+    """Parte un flujo Annex-B en unidades de acceso (fotogramas) sin decode.
+
+    Usa el tipo de NAL del primer byte para detectar códec/keyframe/params y
+    agrupa por VCL: un VCL nuevo cierra el AU anterior (streams de 1 slice,
+    caso de las cámaras del piloto). Devuelve AUs (bytes Annex-B completos).
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.codec: str | None = None
+        self._prefix = bytearray()
+        self._au = bytearray()
+        self._au_vcl = False
+        self._au_kf = False
+        self._params: dict[str, bytearray] = {}
+        self.aus = 0
+
+    @staticmethod
+    def _vcl_y_kf(nal: bytes, codec: str):
+        header = nal[4] if nal.startswith(b"\x00\x00\x00\x01") else nal[3]
+        if codec == "h265":
+            tipo = (header >> 1) & 0x3F
+            return (tipo < 32, tipo in (16, 17, 18, 19, 20, 21),
+                    tipo in (32, 33, 34))
+        tipo = header & 0x1F
+        return (tipo in (1, 2, 3, 4, 5), tipo == 5, tipo in (7, 8))
+
+    def _emit(self, salida: list) -> None:
+        if not self._au:
+            return
+        self.aus += 1
+        salida.append({"data": bytes(self._au),
+                       "codec": self.codec or "h264",
+                       "keyframe": bool(self._au_kf),
+                       "params": [bytes(p) for p in self._params.get(
+                           self.codec or "h264", [])]})
+        self._au = bytearray()
+        self._au_vcl = False
+        self._au_kf = False
+
+    def feed(self, chunk: bytes) -> list[dict]:
+        self._buf.extend(chunk)
+        salida: list[dict] = []
+        while True:
+            data = bytes(self._buf)
+            nals = _iter_start_codes(data)
+            if len(nals) < 2:
+                break
+            # Conservar el último NAL incompleto en el búfer.
+            pos, _clen, nal = nals[0]
+            siguiente_pos = nals[1][0]
+            del self._buf[:siguiente_pos]
+            self._procesar_nal(nal, salida)
+        return salida
+
+    def _procesar_nal(self, nal: bytes, salida: list) -> None:
+        if not nal:
+            return
+        if self.codec is None:
+            self.codec = _codec_desde_nal(nal)
+        codec = self.codec or "h264"
+        es_vcl, kf, es_param = self._vcl_y_kf(nal, codec)
+        if es_param:
+            self._params.setdefault(codec, []) if isinstance(
+                self._params.get(codec), list) else None
+            # almacenar bytes únicos de parámetros
+            actual = self._params.get(codec)
+            if not isinstance(actual, bytearray):
+                actual = bytearray()
+                self._params[codec] = actual
+            if nal not in bytes(actual):
+                actual.extend(nal)
+            if not self._au_vcl:
+                self._prefix.extend(nal)
+                return
+            self._au.extend(nal)
+            return
+        if es_vcl:
+            if self._au_vcl:
+                self._emit(salida)
+            if self._prefix:
+                self._au.extend(self._prefix)
+                self._prefix = bytearray()
+            self._au.extend(nal)
+            self._au_vcl = True
+            if kf:
+                self._au_kf = True
+            return
+        # SEI/otros: prefijo antes del VCL o parte del AU actual
+        if self._au_vcl:
+            self._au.extend(nal)
+        else:
+            self._prefix.extend(nal)
+
+    def flush(self) -> list[dict]:
+        salida: list[dict] = []
+        # último NAL en búfer
+        nals = _iter_start_codes(bytes(self._buf))
+        if nals:
+            self._procesar_nal(nals[-1][2], salida)
+        self._emit(salida)
+        self._buf.clear()
+        return salida
+
+
 class FFmpegPacketTap:
     """Tap RTSP → paquetes H.264/H.265 vía ffmpeg demux `-c copy` (sin decode).
 
@@ -681,7 +803,10 @@ class FFmpegPacketTap:
                "-nostdin"]
         if self.url.lower().startswith("rtsp://"):
             cmd += ["-rtsp_transport", "tcp"]
-        cmd += ["-i", self.url, "-an", "-c", "copy", "-f", "mpegts",
+        # Salida Annex-B cruda: los NVR/RTSP sin PTS fallan al muxear
+        # mpegts ("first pts value must be set"); el parser Annex-B pone
+        # timestamp por llegada y detecta códec/keyframe/params.
+        cmd += ["-i", self.url, "-an", "-c", "copy", "-f", "h264",
                 "pipe:1"]
         return cmd
 
@@ -726,27 +851,23 @@ class FFmpegPacketTap:
         self._last_ts = ts
         return ts
 
-    def _procesar(self, demux: TSDemuxer, salida: list[dict]) -> None:
+    def _procesar(self, parser: AnnexBParser, salida: list[dict]) -> None:
         from motor.core.compressed_ring_buffer import (CodecParams,
                                                        CompressedPacket)
-        for item in salida:
-            data = item.get("data") or b""
+        base = float(self.recv_clock())
+        for i, item in enumerate(salida):
+            payload = item.get("data") or b""
             codec = item.get("codec")
-            if not data or codec not in ("h264", "h265"):
+            if not payload or codec not in ("h264", "h265"):
                 continue
-            # Saltar cabecera PES si viene incluida en el primer PES.
-            payload = data
-            if payload[:3] == b"\x00\x00\x01":
-                payload = _payload_pes(payload)
-            if not payload:
-                continue
-            info = inspeccionar_annexb(payload, codec)
-            for p in info["parametros"]:
+            for p in item.get("params") or []:
                 self._params.setdefault(codec, b"")
                 if p not in self._params[codec]:
                     self._params[codec] += p
-            ts = self._ts_para(item.get("pts"))
-            kf = bool(info["keyframe"])
+            ts = max(self._last_ts + 0.001 if self._last_ts else base,
+                     base + i * 0.04)
+            self._last_ts = ts
+            kf = bool(item.get("keyframe"))
             pkt = CompressedPacket(seq=0, ts=ts, data=payload,
                                    keyframe=kf, codec=codec)
             extradata = self._params.get(codec) or b""
@@ -763,7 +884,7 @@ class FFmpegPacketTap:
     def _loop(self) -> None:
         espera = self.reconnect_s
         while not self._stop.is_set():
-            demux = TSDemuxer()
+            parser = AnnexBParser()
             self._base_pts = None
             self._base_wall = None
             self._last_ts = 0.0
@@ -779,10 +900,10 @@ class FFmpegPacketTap:
                     chunk = proc.stdout.read(4096)
                     if not chunk:
                         break
-                    salida = demux.feed(chunk)
-                    self._procesar(demux, salida)
-                salida = demux.flush()
-                self._procesar(demux, salida)
+                    salida = parser.feed(chunk)
+                    self._procesar(parser, salida)
+                salida = parser.flush()
+                self._procesar(parser, salida)
                 if not self._stop.is_set():
                     self.stats["reinicios"] += 1
                     self.stats["ultimo_error"] = "eof_ffmpeg"
