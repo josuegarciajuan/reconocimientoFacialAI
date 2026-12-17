@@ -40,6 +40,11 @@ class SelectorConfig:
     # un pase corto podía depender de un único fotograma: si salía borroso o de
     # espaldas, los siguientes no se inferían hasta 8 s después. Vacío = apagado.
     burst_ms: tuple[int, ...] = ()
+    # V3/F3: nuevas prioridades 0-5 del broker (flag RF_BROKER_PRIORITY_V2).
+    #  0 primera evidencia del evento, 1 persona sin rostro recuperado,
+    #  2 original de mayor calidad, 3 segundo candidato del seguimiento,
+    #  4 mejora estética, 5 reprocesamiento histórico.
+    priority_v2: bool = False
 
 
 @dataclasses.dataclass(slots=True)
@@ -153,12 +158,32 @@ class CandidateSelector:
 
         if b is None:
             first = not self._buckets
+            best_previo = self._best_quality()
             b = _Bucket(idx=bucket, best_quality=quality)
             self._buckets[bucket] = b
-            priority = int(CandidatePriority.NEW_EVENT if first
-                           else CandidatePriority.POSSIBLE_NEW_PERSON)
+            if self.config.priority_v2:
+                # 0 = primera evidencia; 2 = original de mayor calidad si la
+                # calidad sube de forma clara; 3 = segundo candidato del
+                # seguimiento; 1 = recuperación de persona sin rostro.
+                low_reasons = any("sin_rostro" in str(r).lower()
+                                  or "recuper" in str(r).lower()
+                                  for r in (reasons or ()))
+                jump = quality >= best_previo + float(
+                    self.config.quality_jump)
+                if first:
+                    priority = 0
+                elif low_reasons:
+                    priority = 1
+                elif jump:
+                    priority = 2
+                else:
+                    priority = 3
+            else:
+                priority = int(CandidatePriority.NEW_EVENT if first
+                               else CandidatePriority.POSSIBLE_NEW_PERSON)
         else:
-            priority = int(CandidatePriority.QUALITY_IMPROVEMENT)
+            priority = (4 if self.config.priority_v2 else
+                        int(CandidatePriority.QUALITY_IMPROVEMENT))
 
         b.best_quality = max(b.best_quality, quality)
         b.emitted += 1

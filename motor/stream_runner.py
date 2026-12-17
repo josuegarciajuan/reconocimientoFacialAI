@@ -39,7 +39,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from motor.core.candidate_selector import CandidateSelector, SelectorConfig
 from motor.core.evidence_spool import EvidenceSpool, NullSpool
-from motor.core.inference_broker import CandidateBroker
+from motor.core.inference_broker import (CandidateBroker,
+                                         broker_priority_v2_enabled)
 from motor.core.pipeline_contracts import (
     CandidatePriority,
     FrameCandidate,
@@ -515,6 +516,7 @@ class StreamRunner:
                     "modo authority rechazado: hay procesos legacy del motor activos"
                 )
 
+        self.broker_v2 = broker_priority_v2_enabled()
         self.broker = CandidateBroker(
             max_items=broker_max_items,
             max_per_camera=self.broker_max_per_camera,
@@ -523,6 +525,12 @@ class StreamRunner:
             # Un candidato retirado (caducado o reemplazado) libera su fotograma
             # del búfer: sin esto los frames fijados se acumulan en memoria.
             on_evict=self._on_broker_evict,
+            # V3/F3: prioridades 0-5, primer candidato protegido y cola
+            # diferida (respeta el presupuesto global de F2 si está activo).
+            priority_v2=self.broker_v2,
+            presupuesto=getattr(self, "resource_budget", None),
+            owner_id=f"broker:{self.instance}:{os.getpid()}",
+            deferred_handler=self._on_deferred_reference,
         )
         if mode == "authority":
             root = spool_root or os.path.join(PROYECTO, "motor", "stream_spool")
@@ -585,7 +593,8 @@ class StreamRunner:
         )
         selector = CandidateSelector(SelectorConfig(
             min_gap_ms=self.selector_min_gap_ms,
-            burst_ms=self.selector_burst_ms))
+            burst_ms=self.selector_burst_ms,
+            priority_v2=getattr(self, "broker_v2", False)))
         # La ventana de movimiento debe usar el fps REAL de procesado, no el
         # fps nominal de la cámara: con `fps=15` y `max_fps=8` la ventana de
         # 3 s abarcaba 5,6 s y exigía 36 fotogramas con movimiento (~4,5 s).
@@ -795,6 +804,15 @@ class StreamRunner:
         rt = self._runtime_for(candidate.camera_id)
         if rt is not None:
             rt.worker.release_candidate(candidate)
+
+    def _on_deferred_reference(self, candidate, reason: str = "") -> None:
+        """Referencia de primer candidato transferida a la cola diferida (F3)."""
+        self._deferred_refs = int(getattr(self, "_deferred_refs", 0)) + 1
+        self._last_deferred_ref = {
+            "candidate_id": getattr(candidate, "candidate_id", ""),
+            "camera_id": getattr(candidate, "camera_id", ""),
+            "reason": reason,
+        }
 
     def _on_broker_evict(self, candidate, reason: str = "") -> None:
         """El broker retiró un candidato: liberar su frame y contarlo.
@@ -1006,7 +1024,8 @@ class StreamRunner:
             bucket_idx=0,
             quality=0.0,
             motion_ratio=0.0,
-            priority=int(CandidatePriority.QUALITY_IMPROVEMENT),
+            priority=(2 if getattr(self, "broker_v2", False)
+                      else int(CandidatePriority.QUALITY_IMPROVEMENT)),
             keep_evidence=False,
             reasons=("hq",),
             roi=tuple(roi) if roi is not None else None,

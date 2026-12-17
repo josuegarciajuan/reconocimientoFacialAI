@@ -418,6 +418,14 @@ def test_presupuesto_limites_desde_entorno_y_ampliacion(monkeypatch):
 def test_runner_expone_governor_y_storage_en_status(tmp_path, monkeypatch):
     monkeypatch.delenv("RF_STORAGE_PROTECTION", raising=False)
     from motor.stream_runner import StreamRunner
+    from motor.core.resource_governor import MuestreadorSistema
+
+    # Indicadores sanos inyectados: la prueba no depende de la carga real de
+    # la máquina de desarrollo (p. ej. memoria disponible baja puntual).
+    monkeypatch.setattr(MuestreadorSistema, "leer", lambda self, **kw: {
+        "cpu_pct": 10.0, "psi_cpu_pct": 1.0, "latency_p95_s": 0.5,
+        "broker_ratio": 0.1, "mem_available_gb": 16.0,
+        "disk_free_gb": 100.0, "disk_reserve_gb": 30.0})
 
     r = StreamRunner([], mode="shadow", inference=False, prewarm=False,
                      project_root=str(tmp_path), resource_governor=True,
