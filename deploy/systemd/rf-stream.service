@@ -36,6 +36,10 @@ Environment=MKL_NUM_THREADS=1
 Environment=NUMEXPR_NUM_THREADS=1
 # Perfilado por etapas (wall+CPU): apagado por defecto (0); activar con 1.
 Environment=RF_STAGE_PROFILE=0
+# V3/F2+F14A (activación): gestor dinámico de recursos y protección de
+# almacenamiento/memoria. El .env de producción (EnvironmentFile) va después.
+Environment=RF_RESOURCE_GOVERNOR=1
+Environment=RF_STORAGE_PROTECTION=1
 # V3/F1: tope de lecturas/decodificaciones RTSP por segundo y cámara. El
 # consumidor procesa como máximo RF_STREAM_MAX_FPS (8); decodificar 25 fps solo
 # gasta CPU descartando. 0 = sin límite (rollback inmediato por .env).

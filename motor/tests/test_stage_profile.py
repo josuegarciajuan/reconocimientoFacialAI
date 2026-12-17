@@ -675,6 +675,8 @@ def test_unidades_systemd_aplican_topos_y_afinidad_reversible():
         assert "Environment=OMP_NUM_THREADS=1" in unido
         assert "Environment=RF_STREAM_CAPTURE_MAX_FPS=8" in unido
         assert "Environment=RF_STAGE_PROFILE=0" in unido
+        assert "Environment=RF_RESOURCE_GOVERNOR=1" in unido
+        assert "Environment=RF_STORAGE_PROTECTION=1" in unido
         # Estrategia 2: CPUs compartidas con pesos (sin afinidad fija).
         assert "CPUAccounting=true" in unido
         assert "CPUShares=" in unido
