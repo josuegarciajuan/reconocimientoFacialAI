@@ -18,11 +18,11 @@
  * 3D ven siempre lo mismo.
  */
 
-require_once __DIR__ . "/../../../config/rutas.php";
-require_once __DIR__ . "/../../../libs/db.php";
-require_once __DIR__ . "/../../../libs/trayectos.php";
-require_once __DIR__ . "/../../../libs/senderos_rutas.php";
-require_once __DIR__ . "/../../../libs/plano3d.php";
+require_once __DIR__ . "/../../../../config/rutas.php";
+require_once __DIR__ . "/../../../../libs/db.php";
+require_once __DIR__ . "/../../../../libs/trayectos.php";
+require_once __DIR__ . "/../../../../libs/senderos_rutas.php";
+require_once __DIR__ . "/../../../../libs/plano3d.php";
 
 @session_start();
 header("Content-Type: application/json; charset=utf-8");
