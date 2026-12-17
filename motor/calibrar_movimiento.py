@@ -103,7 +103,17 @@ def _frames(path: str, resize: float, max_frames: int):
     cap.release()
 
 
-def evaluar_positivos(paths, combos: list[tuple[float, MotionConfig]], max_frames) -> dict:
+def crear_detector(cfg: MotionConfig, adaptativo: bool = False):
+    """Crea el detector del barrido (MotionDetector o AdaptiveMotionDetector)."""
+    if not adaptativo:
+        return MotionDetector(cfg)
+    from motor.core.stream_sampling import (AdaptiveMotionConfig,
+                                            AdaptiveMotionDetector)
+    return AdaptiveMotionDetector(AdaptiveMotionConfig.desde_entorno(cfg))
+
+
+def evaluar_positivos(paths, combos: list[tuple[float, MotionConfig]], max_frames,
+                      adaptativo: bool = False) -> dict:
     """Por índice de combo: {trigger, ttt_sum, n, dur_sum} (ttt en segundos)."""
     res = [{"trigger": 0, "ttt_sum": 0.0, "n": 0, "dur_sum": 0.0} for _ in combos]
     for path in paths:
@@ -112,7 +122,7 @@ def evaluar_positivos(paths, combos: list[tuple[float, MotionConfig]], max_frame
             if gen is None:
                 print(f"  ! no se pudo abrir positivo: {path}", flush=True)
                 continue
-            det = MotionDetector(cfg)
+            det = crear_detector(cfg, adaptativo)
             ttt = None
             idx = 0
             dur = 0.0
@@ -134,7 +144,8 @@ def evaluar_positivos(paths, combos: list[tuple[float, MotionConfig]], max_frame
     return res
 
 
-def evaluar_negativos(paths, combos: list[tuple[float, MotionConfig]], max_frames) -> dict:
+def evaluar_negativos(paths, combos: list[tuple[float, MotionConfig]], max_frames,
+                      adaptativo: bool = False) -> dict:
     """Por índice de combo: {transiciones, dur_h} (falsos disparos por hora)."""
     res = [{"transiciones": 0, "dur_h": 0.0} for _ in combos]
     for path in paths:
@@ -143,7 +154,7 @@ def evaluar_negativos(paths, combos: list[tuple[float, MotionConfig]], max_frame
             if gen is None:
                 print(f"  ! no se pudo abrir negativo: {path}", flush=True)
                 continue
-            det = MotionDetector(cfg)
+            det = crear_detector(cfg, adaptativo)
             prev_hay = False
             dur = 0.0
             for frame in gen:
@@ -176,6 +187,9 @@ def main() -> int:
                     help="si >0, escribe la recomendación en motor/calibrador/recomendaciones/<camara>.json")
     ap.add_argument("--ruta", default=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     ap.add_argument("--out", default="")
+    ap.add_argument("--adaptativo", action="store_true",
+                    help="evalúa también/usa el detector F6 (regiones, acumulación, "
+                         "persistencia, iluminación y ruido)")
     args = ap.parse_args()
 
     if args.resize is not None:
@@ -196,8 +210,10 @@ def main() -> int:
         print("ERROR: se necesitan al menos 1 positivo y 1 negativo (.mp4/.avi)")
         return 1
 
-    pos = evaluar_positivos(pos_paths, combos_l, args.max_frames)
-    neg = evaluar_negativos(neg_paths, combos_l, args.max_frames)
+    pos = evaluar_positivos(pos_paths, combos_l, args.max_frames,
+                            adaptativo=bool(args.adaptativo))
+    neg = evaluar_negativos(neg_paths, combos_l, args.max_frames,
+                            adaptativo=bool(args.adaptativo))
 
     filas = []
     for i, (rp, cfg) in enumerate(combos_l):
