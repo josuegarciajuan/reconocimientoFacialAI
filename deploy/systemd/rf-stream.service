@@ -58,6 +58,10 @@ Environment=RF_EVIDENCE_STATES_V3=1
 Environment=RF_KEEP_LOW_QUALITY=1
 # V3/F9 (activación): selección de la mejor fotografía del recorrido.
 Environment=RF_BEST_PHOTO_V3=1
+# V3/F10 (activación gradual, sombra): restauración adaptativa evaluada y
+# registrada sin aplicar derivados; se pasa a aplicar solo tras verificar.
+Environment=RF_AE_ENABLED=1
+Environment=RF_AE_SHADOW=1
 # V3/F4B (piloto gradual): búfer circular comprimido solo en la cámara piloto
 # de oficina (local 1: cam 14). Resto sin cambios.
 Environment=RF_F4_RETRO_BUFFER=1
