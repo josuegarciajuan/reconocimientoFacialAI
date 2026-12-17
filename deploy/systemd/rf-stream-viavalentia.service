@@ -15,19 +15,32 @@ WorkingDirectory=/root/reconocimientoFacial
 EnvironmentFile=-/root/reconocimientoFacial/.env
 Environment=PYTHONPATH=/root/reconocimientoFacial
 Environment=RF_STREAM_MODE=shadow
-# Topes de hilos (igual que rf-stream.service).
-Environment=RF_ORT_THREADS=2
+# Topes de hilos (igual que rf-stream.service). V3/F1: intra-op 1, inter-op 1,
+# BLAS/OpenMP 1; el .env manda sobre estas líneas.
+Environment=RF_ORT_THREADS=1
+Environment=RF_ORT_INTEROP_THREADS=1
 Environment=RF_CV_THREADS=1
+Environment=RF_OMP_THREADS=1
+Environment=RF_BLAS_THREADS=1
 Environment=OMP_NUM_THREADS=1
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+Environment=RF_STAGE_PROFILE=0
+# V3/F1: 31 cámaras decodificaban ~23,5 fps cada una (~728 fps) para procesar
+# ~1 fps/cámara. Tope 8 fps = 3× menos decodificación; 0 = sin límite.
+Environment=RF_STREAM_CAPTURE_MAX_FPS=8
 ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --local-name viavalentia --status-file /root/reconocimientoFacial/motor/logs/stream_status_viavalentia.json
 Restart=always
 RestartSec=15
 User=root
 Nice=10
-# Cores 8-9: la captura de oficina queda en 2-7 (rf-stream.service).
-CPUAffinity=7-9
+# V3/F1 (estrategia 2): CPUs compartidas con pesos en lugar de CPUAffinity=7-9.
+# Medido en producción: viavalentia 287 % CPU en 3 cores y oficina 481 % en 5;
+# ambos saturados. Compartir 0-9 con pesos evita bloquear a uno cuando el otro
+# tiene hueco; los pesos solo actúan bajo contención.
+CPUAccounting=true
+CPUShares=1024
 
 [Install]
 WantedBy=multi-user.target

@@ -14,6 +14,9 @@ User=root
 Nice=10
 # Comparte cores con el capturador (2-9), fuera de los 0-1 reservados a web/DB/OS.
 CPUAffinity=0-1
+# V3/F1: peso bajo frente a los motores de captura (CPUShares 1536/1024).
+CPUAccounting=true
+CPUShares=256
 # I/O IDLE (C): la escritura de los PNG de cola y del `.hq` cede el disco a
 # autotube/mysql; el worker HQ es diferible y no debe competir por I/O.
 IOSchedulingClass=idle

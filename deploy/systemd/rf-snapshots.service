@@ -8,4 +8,10 @@ User=www-data
 Group=www-data
 WorkingDirectory=/root/reconocimientoFacial
 EnvironmentFile=-/root/reconocimientoFacial/.env
+# V3/F1: refresco de miniaturas diferible; no debe robar CPU a la captura.
+Nice=15
+CPUAffinity=0-1
+CPUAccounting=true
+CPUShares=128
+IOSchedulingClass=idle
 ExecStart=/usr/bin/php /root/reconocimientoFacial/tools/snapshots_refresh.php
