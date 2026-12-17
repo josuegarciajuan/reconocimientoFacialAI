@@ -824,6 +824,15 @@ class InferenceWorker:
         self.rescue_matched = 0
         self.rescue_rejected = 0
         self.body_redetected = 0
+        # V3/F7: detección multiescala escalonada (flags OFF por defecto).
+        self.multiscale_config = None
+        self.multiscale_budget_ok = None
+        self.multiscale_detected = 0
+        self.multiscale_regions = 0
+        self.multiscale_tiles = 0
+        self.multiscale_adaptive = 0
+        self.multiscale_duplicates = 0
+        self.multiscale_calls = 0
         self._hq_pending: dict[str, dict] = {}
         self.hq_queued = 0
         self.cascade = None
@@ -920,6 +929,15 @@ class InferenceWorker:
                    "rescue_rejected", "body_redetected"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
+        if not hasattr(self, "multiscale_config"):
+            self.multiscale_config = None
+        if not hasattr(self, "multiscale_budget_ok"):
+            self.multiscale_budget_ok = None
+        for _c in ("multiscale_detected", "multiscale_regions",
+                   "multiscale_tiles", "multiscale_adaptive",
+                   "multiscale_duplicates", "multiscale_calls"):
+            if not hasattr(self, _c):
+                setattr(self, _c, 0)
         if not hasattr(self, "stage_profiler"):
             self.stage_profiler = (get_stage_profiler("stream")
                                    if stage_profile_enabled() else None)
@@ -1013,7 +1031,12 @@ class InferenceWorker:
             with self.usar_camara(candidate.camera_id):
                 faces = self._detect(img, candidate.camera_id,
                                      roi=getattr(candidate, "roi", None))
-                if not faces:
+                f7_cfg = self._multiscale_cfg()
+                if f7_cfg is not None and bool(getattr(f7_cfg, "enabled", False)):
+                    # V3/F7: asociación cara-región y búsqueda escalonada
+                    # (movimiento/cuerpo sin cara, multiescala, adaptativo).
+                    faces = self._detect_multiscale_staged(img, candidate, faces)
+                elif not faces:
                     # Spec 50, Fase 1 (C9): segunda pasada sobre el cuerpo.
                     # Si el detector no ve la cara en el frame completo, se
                     # amplía la caja del cuerpo/ROI y se reintenta.
@@ -1097,6 +1120,111 @@ class InferenceWorker:
             "max": round(vals[-1], 3),
             "avg": round(statistics.fmean(vals), 3),
         }
+
+    # -- V3/F7: detección multiescala / asociación cara-cuerpo --------
+
+    def _multiscale_cfg(self):
+        """Config F7 (``RF_MULTISCALE_DETECT`` y knobs); OFF = None/disabled.
+
+        Se cachea por instancia para no leer `.env` en cada candidato.
+        """
+        cfg = getattr(self, "multiscale_config", None)
+        if cfg is not None:
+            return cfg
+        if hasattr(self, "_multiscale_cfg_cache"):
+            return self._multiscale_cfg_cache
+        try:
+            from motor.core.multiscale_detector import MultiscaleConfig
+            cfg = MultiscaleConfig.desde_entorno()
+        except Exception:  # noqa: BLE001 — nunca romper la inferencia
+            cfg = None
+        self._multiscale_cfg_cache = cfg
+        return cfg
+
+    def _multiscale_budget(self, prioridad: int) -> bool:
+        """Presupuesto F2 para etapas adicionales de F7."""
+        fn = getattr(self, "multiscale_budget_ok", None)
+        if fn is not None:
+            try:
+                return bool(fn(int(prioridad)))
+            except Exception:  # noqa: BLE001
+                return False
+        gov = getattr(self, "resource_governor", None)
+        if gov is None:
+            return True
+        try:
+            permite = getattr(gov, "permite_prioridad", None)
+            if callable(permite):
+                return bool(permite(int(prioridad)))
+            return True
+        except Exception:  # noqa: BLE001 — ante duda no gastar
+            return False
+
+    def _detect_multiscale_staged(self, img, candidate, faces) -> list:
+        """Ejecuta las etapas 2-5 de F7 sobre regiones no resueltas.
+
+        Sustituye la regla «si no hay cara → reintento» por asociación
+        cara↔región: cada región corporal/movimiento sin cara recibe búsqueda
+        adicional; nunca se inventan personas si no hay regiones.
+        """
+        cfg_ms = self._multiscale_cfg()
+        if cfg_ms is None or not bool(getattr(cfg_ms, "enabled", False)):
+            return faces
+        try:
+            from motor.core.face_body_association import (
+                select_person_regions)
+            from motor.core.multiscale_detector import (
+                StagedMultiscalePipeline)
+        except Exception:  # noqa: BLE001
+            return faces
+        try:
+            h, w = img.shape[:2]
+        except (AttributeError, ValueError):
+            return faces
+        if h <= 0 or w <= 0:
+            return faces
+        regions = select_person_regions(
+            getattr(candidate, "body_tracks", ()) or (),
+            getattr(candidate, "roi", None), (h, w),
+            max_regions=int(getattr(cfg_ms, "max_regions", 4) or 4))
+
+        def _det_low(im):
+            self.multiscale_calls = int(
+                getattr(self, "multiscale_calls", 0) or 0) + 1
+            return list(self.analyze_low(im) or [])
+
+        def _det_high(im):
+            self.multiscale_calls = int(
+                getattr(self, "multiscale_calls", 0) or 0) + 1
+            return list(self.analyze_low(im) or [])
+
+        inicial = list(faces or [])
+        pipe = StagedMultiscalePipeline(
+            _det_low, cfg_ms, detector_high=_det_high,
+            budget=self._multiscale_budget)
+        res = pipe.run(img, initial_faces=inicial, regions=regions)
+        out = list(res.faces or [])
+        added = max(0, len(out) - len(inicial))
+        self.multiscale_detected = int(
+            getattr(self, "multiscale_detected", 0) or 0) + added
+        self.multiscale_regions = int(
+            getattr(self, "multiscale_regions", 0) or 0) + int(
+                res.regions_searched)
+        self.multiscale_tiles = int(
+            getattr(self, "multiscale_tiles", 0) or 0) + int(res.tiles_used)
+        if res.adaptive_used:
+            self.multiscale_adaptive = int(
+                getattr(self, "multiscale_adaptive", 0) or 0) + 1
+        self.multiscale_duplicates = int(
+            getattr(self, "multiscale_duplicates", 0) or 0) + int(
+                res.duplicates_removed)
+        # Compatibilidad de métrica antigua: recuperación con región corporal
+        # cuando la detección inicial no vio ninguna cara.
+        if not inicial and out and any(
+                getattr(r, "kind", "") == "body" for r in regions):
+            self.body_redetected = int(
+                getattr(self, "body_redetected", 0) or 0) + 1
+        return out
 
     def _redetect_body(self, img, candidate) -> list:
         """Wrapper con perfilado por etapa de ``_redetect_body_impl``."""
@@ -3445,6 +3573,20 @@ class InferenceWorker:
             "detect_roi": int(self.detect_roi),
             # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).
             "body_redetected": int(getattr(self, "body_redetected", 0)),
+            # V3/F7: detección multiescala/grupos.
+            "multiscale": {
+                "enabled": bool(getattr(
+                    self._multiscale_cfg(), "enabled", False)),
+                "detected": int(getattr(self, "multiscale_detected", 0)),
+                "regions_searched": int(getattr(
+                    self, "multiscale_regions", 0)),
+                "tiles_used": int(getattr(self, "multiscale_tiles", 0)),
+                "adaptive_calls": int(getattr(
+                    self, "multiscale_adaptive", 0)),
+                "duplicates_removed": int(getattr(
+                    self, "multiscale_duplicates", 0)),
+                "calls": int(getattr(self, "multiscale_calls", 0)),
+            },
             "calidad_fiable_accepts": int(getattr(
                 getattr(self, "identity", None), "calidad_fiable_accepts", 0)),
             "apariencia_hits": int(getattr(self, "apariencia_hits", 0)),
