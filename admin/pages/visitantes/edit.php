@@ -8,7 +8,7 @@ require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/avatars.php";
 require_once __DIR__ . "/../../../libs/fotos.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
-require_once __DIR__ . "/../../../includes/brand.php";
+require_once __DIR__ . "/../../includes/brand.php";
 
 $local_id = (int)($_SESSION["local_id"] ?? 0);
 $persona_id = (int)($_GET["id"] ?? 0);
