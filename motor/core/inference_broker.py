@@ -24,11 +24,43 @@ import collections
 import dataclasses
 import enum
 import heapq
+import os
 import threading
 import time
 from typing import Callable
 
-from motor.core.pipeline_contracts import FrameCandidate
+from motor.core.pipeline_contracts import (CandidatePriority, FrameCandidate)
+
+
+def broker_priority_v2_enabled() -> bool:
+    """Flag de activación del broker V2 (`RF_BROKER_PRIORITY_V2`, off por defecto).
+
+    ``os.environ`` (systemd/EnvironmentFile) > ``.env`` > default seguro (0).
+    """
+    raw = os.environ.get("RF_BROKER_PRIORITY_V2")
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get("RF_BROKER_PRIORITY_V2")
+        except Exception:  # noqa: BLE001
+            raw = None
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+
+
+#: Factores de caducidad por prioridad V2 (<=1: nunca alarga la antigüedad).
+TTL_FACTOR_V2 = {0: 1.0, 1: 1.0, 2: 0.9, 3: 0.75, 4: 0.5, 5: 0.25}
+
+#: Motivos de prioridad V2 (nueva escala 0-5).
+PRIORIDAD_V2 = {
+    "primera_evidencia": 0,
+    "persona_sin_rostro": 1,
+    "original_mayor_calidad": 2,
+    "segundo_seguimiento": 3,
+    "mejora_estetica": 4,
+    "reprocesamiento_historico": 5,
+}
 
 
 class SubmitResult(str, enum.Enum):
@@ -47,6 +79,9 @@ class _Queued:
     seq: int
     candidate: FrameCandidate = dataclasses.field(compare=False)
     submitted_at: float = dataclasses.field(default=0.0, compare=False)
+    is_first: bool = dataclasses.field(default=False, compare=False)
+    priority_v2: int | None = dataclasses.field(default=None, compare=False)
+    track_key: str = dataclasses.field(default="", compare=False)
 
 
 class CandidateBroker:
@@ -64,6 +99,16 @@ class CandidateBroker:
         overflow_handler: Callable[[FrameCandidate], None] | None = None,
         on_evict: Callable[[FrameCandidate, str], None] | None = None,
         clock: Callable[[], float] = time.time,
+        priority_v2: bool | None = None,
+        deferred_handler: Callable[[FrameCandidate, str], None] | None = None,
+        deferred_max: int = 512,
+        deferred_bytes: int = 64 * 1024,
+        presupuesto=None,
+        owner_id: str | None = None,
+        deferred_max_age_s: float = 600.0,
+        near_duplicate_s: float = 0.05,
+        max_skips_por_camara: int = 16,
+        ttl_factores: dict[int, float] | None = None,
     ):
         self.max_items = max(1, int(max_items))
         self.max_per_camera = max(1, int(max_per_camera))
@@ -100,6 +145,50 @@ class CandidateBroker:
         # Rechazado para no vaciar de candidatos otro evento/pase pendiente.
         self.dropped_protected = 0
         self.last_pop_wait_s = 0.0
+
+        # --- V3/F3: broker de prioridades 0-5 + cola diferida --------------
+        self.priority_v2 = (broker_priority_v2_enabled()
+                            if priority_v2 is None else bool(priority_v2))
+        self.deferred_handler = deferred_handler
+        self.deferred_max = max(1, int(deferred_max or 512))
+        self.deferred_bytes = max(0, int(deferred_bytes or 0))
+        self.presupuesto = presupuesto
+        self.owner_id = owner_id or f"broker:{os.getpid()}"
+        self.deferred_max_age_s = max(0.0, float(deferred_max_age_s or 0.0))
+        self.near_duplicate_s = max(0.0, float(near_duplicate_s or 0.0))
+        self.max_skips_por_camara = max(1, int(max_skips_por_camara or 16))
+        self.ttl_factores = dict(TTL_FACTOR_V2)
+        if ttl_factores:
+            self.ttl_factores.update({int(k): float(v) for k, v in
+                                      ttl_factores.items() if float(v) <= 1.0})
+        self.first_candidate_created = 0
+        self.first_candidate_processed = 0
+        self.first_candidate_expired = 0
+        self.first_candidate_deferred = 0
+        self.first_candidate_replaced = 0
+        self.improvement_replaced = 0
+        self.improvement_dropped = 0
+        self.camera_starvation = 0
+        self.event_without_inference = 0
+        self.deferred_rejected = 0
+        self.deferred_budget_denied = 0
+        self.drop_reasons: collections.Counter = collections.Counter()
+        self.eviction_reasons: collections.Counter = collections.Counter()
+        self._event_first: dict[str, str] = {}
+        self._first_ids: dict[str, str] = {}
+        self._event_active: dict[str, int] = {}
+        self._event_processed: set[str] = set()
+        self._event_deferred: set[str] = set()
+        self._event_lost: set[str] = set()
+        self._event_created: set[str] = set()
+        self._improvement_by_track: dict[str, _Queued] = {}
+        self._served_camera: collections.Counter = collections.Counter()
+        self._skips_camera: dict[str, int] = {}
+        self._deferred: collections.deque = collections.deque()
+        self._deferred_reserved: dict[str, tuple[str, int]] = {}
+        self._cid_meta: dict[str, dict] = {}
+        self._pending_defer: list[tuple[FrameCandidate, str]] = []
+        self._pending_events_deferred: list[str] = []
 
     # -- frescura -------------------------------------------------------
 
@@ -143,13 +232,212 @@ class CandidateBroker:
         heapq.heapify(self._heap)
         return True
 
+    # -- V3/F3: broker de prioridades 0-5 ------------------------------
+
+    def _track_key_v2(self, candidate: FrameCandidate) -> str:
+        cam = str(candidate.camera_id)
+        ev = str(candidate.event_id or "")
+        return f"{cam}:{ev}" if ev else f"{cam}:{candidate.candidate_id}"
+
+    def _priority_v2(self, candidate: FrameCandidate) -> int:
+        """Prioridad V2 (0-5) del candidato."""
+        src = str(getattr(candidate, "source", "") or "").lower()
+        reasons = tuple(str(r).lower()
+                        for r in (getattr(candidate, "reasons", ()) or ()))
+        if src in ("reprocesa", "reproceso", "historico", "historical",
+                   "reprocess") or any(
+                "histor" in r or "reproces" in r for r in reasons):
+            return 5
+        if any("sin_rostro" in r or "recuper" in r for r in reasons) or \
+                src in ("recovery", "recuperacion", "recuperar"):
+            return 1
+        if src == "hq" or any("hq" in r or "mejor_calidad" in r
+                              or "original" in r for r in reasons):
+            return 2
+        try:
+            p = int(getattr(candidate, "priority", 4) or 0)
+        except (TypeError, ValueError):
+            p = 4
+        return max(0, min(5, p))
+
+    @staticmethod
+    def _is_first_eligible_v2(candidate: FrameCandidate, event_id: str,
+                              events_first: dict) -> bool:
+        if not event_id or event_id in events_first:
+            return False
+        src = str(getattr(candidate, "source", "") or "").lower()
+        reasons = tuple(str(r).lower()
+                        for r in (getattr(candidate, "reasons", ()) or ()))
+        if src in ("hq", "reprocesa", "reproceso", "historico",
+                   "historical", "reprocess", "recovery"):
+            return False
+        return not any("hq" in r or "histor" in r or "reproces" in r
+                       for r in reasons)
+
+    def _effective_max_age_v2(self, candidate: FrameCandidate,
+                              prioridad: int) -> float:
+        if self.max_frame_age_s <= 0.0:
+            return 0.0
+        factor = self.ttl_factores.get(int(prioridad), 1.0)
+        factor = min(1.0, max(0.0, float(factor)))
+        return self.max_frame_age_s * factor
+
+    def _is_stale_v2(self, candidate: FrameCandidate, prioridad: int,
+                     now: float) -> bool:
+        max_age = self._effective_max_age_v2(candidate, prioridad)
+        if max_age <= 0.0:
+            return False
+        return self.frame_age_s(candidate, now) > max_age
+
+    def _mark_drop_locked(self, reason: str) -> None:
+        self.drop_reasons[reason] += 1
+
+    def _item_by_cid_locked(self, cid: str | None) -> _Queued | None:
+        if not cid:
+            return None
+        for it in self._heap:
+            if it.candidate.candidate_id == cid:
+                return it
+        return None
+
+    def _dec_active_locked(self, event_id: str) -> None:
+        if not event_id:
+            return
+        self._event_active[event_id] = max(
+            0, self._event_active.get(event_id, 0) - 1)
+
+    def _update_lost_locked(self, event_id: str) -> None:
+        if (not event_id or event_id not in self._event_created
+                or event_id in self._event_processed
+                or event_id in self._event_deferred
+                or event_id in self._event_lost):
+            return
+        if self._event_active.get(event_id, 0) <= 0:
+            self._event_lost.add(event_id)
+            self.event_without_inference += 1
+
+    def _unregister_item_locked(self, item: _Queued) -> None:
+        if item.track_key and self._improvement_by_track.get(
+                item.track_key) is item:
+            self._improvement_by_track.pop(item.track_key, None)
+
+    def _victim_v2_locked(self, pool: list[_Queued],
+                          new_prioridad: int) -> _Queued | None:
+        """Víctima V2: nunca un primer candidato protegido."""
+        candidatos = [it for it in pool
+                      if not it.is_first
+                      and int(it.priority_v2 if it.priority_v2 is not None
+                              else it.priority) >= int(new_prioridad)]
+        if not candidatos:
+            return None
+        return min(candidatos, key=lambda it: (
+            -int(it.priority_v2 if it.priority_v2 is not None
+                 else it.priority), it.submitted_at, it.seq))
+
+    def _make_room_v2_locked(self, cam: str, new_prio: int, evictions: list) -> bool:
+        same_cam = [it for it in self._heap
+                    if str(it.candidate.camera_id) == cam]
+        if len(same_cam) >= self.max_per_camera:
+            victim = self._victim_v2_locked(same_cam, new_prio)
+            if victim is None:
+                return False
+            ev = str(victim.candidate.event_id or "")
+            self._remove_locked(victim)
+            self._unregister_item_locked(victim)
+            self.dropped_replaced += 1
+            self.eviction_reasons["replaced"] += 1
+            evictions.append((victim.candidate, "replaced"))
+            self._dec_active_locked(ev)
+        if len(self._heap) >= self.max_items:
+            victim = self._victim_v2_locked(self._heap, new_prio)
+            if victim is None:
+                return False
+            ev = str(victim.candidate.event_id or "")
+            self._remove_locked(victim)
+            self._unregister_item_locked(victim)
+            self.dropped_replaced += 1
+            self.eviction_reasons["replaced"] += 1
+            evictions.append((victim.candidate, "replaced"))
+            self._dec_active_locked(ev)
+        return True
+
+    def _defer_first_locked(self, candidate: FrameCandidate, reason: str,
+                            event_id: str, now: float) -> bool:
+        if len(self._deferred) >= self.deferred_max:
+            self.deferred_rejected += 1
+            self.drop_reasons["deferred_capacity"] += 1
+            return False
+        reserved = False
+        owner = self.owner_id
+        cantidad = self.deferred_bytes
+        if self.presupuesto is not None and cantidad > 0:
+            try:
+                r = self.presupuesto.reservar(owner, "deferred", cantidad)
+            except Exception:  # noqa: BLE001 — presupuesto nunca rompe el broker
+                r = {"ok": False}
+            if not r.get("ok"):
+                self.deferred_budget_denied += 1
+                self.drop_reasons["deferred_presupuesto"] += 1
+                return False
+            reserved = True
+        entry = {
+            "candidate": candidate,
+            "candidate_id": candidate.candidate_id,
+            "event_id": event_id,
+            "camera_id": str(candidate.camera_id),
+            "frame_ts": float(candidate.frame_ts or 0.0),
+            "quality": float(candidate.quality or 0.0),
+            "reason": reason,
+            "queued_at": now,
+            "bytes": cantidad,
+        }
+        self._deferred.append(entry)
+        if reserved:
+            self._deferred_reserved[candidate.candidate_id] = (owner, cantidad)
+        self.first_candidate_deferred += 1
+        if event_id:
+            self._event_deferred.add(event_id)
+        if self.deferred_handler is not None:
+            try:
+                self.deferred_handler(candidate, reason)
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def _flush_deferrals(self) -> None:
+        pend = self._pending_defer
+        self._pending_defer = []
+        for candidate, reason in pend:
+            now = self.clock()
+            ev = str(candidate.event_id or "")
+            with self._lock:
+                self._defer_first_locked(candidate, reason, ev, now)
+                self._update_lost_locked(ev)
+
     def _prune_locked(self, now: float) -> list[tuple[FrameCandidate, str]]:
         """Retira de la cola los candidatos caducados (fuera del lock, se notifican)."""
         out: list[tuple[FrameCandidate, str]] = []
         if self.max_frame_age_s <= 0.0:
             return out
         for item in list(self._heap):
-            if self._is_stale(item.candidate, now):
+            if self.priority_v2:
+                prio = int(item.priority_v2 if item.priority_v2 is not None
+                           else item.priority)
+                stale = self._is_stale_v2(item.candidate, prio, now)
+                if stale and self._remove_locked(item):
+                    self.dropped_stale += 1
+                    reason = "first_expired" if item.is_first else "expired"
+                    self.eviction_reasons[reason] += 1
+                    ev = str(item.candidate.event_id or "")
+                    self._unregister_item_locked(item)
+                    self._dec_active_locked(ev)
+                    if item.is_first:
+                        self.first_candidate_expired += 1
+                        self._first_ids.pop(item.candidate.candidate_id, None)
+                        self._cid_meta.pop(item.candidate.candidate_id, None)
+                        self._pending_defer.append((item.candidate, reason))
+                    out.append((item.candidate, reason))
+            elif self._is_stale(item.candidate, now):
                 if self._remove_locked(item):
                     self.dropped_stale += 1
                     out.append((item.candidate, "stale"))
@@ -189,8 +477,175 @@ class CandidateBroker:
             return None
         return min(candidates, key=lambda it: (it.submitted_at, it.seq))
 
+    def _submit_v2(self, candidate: FrameCandidate, now: float) -> SubmitResult:
+        ev = str(candidate.event_id or "")
+        cam = str(candidate.camera_id)
+        evictions: list[tuple[FrameCandidate, str]] = []
+        is_first = self._is_first_eligible_v2(candidate, ev, self._event_first)
+        prio = 0 if is_first else self._priority_v2(candidate)
+
+        # Caducidad POR PRIORIDAD (nunca alarga el máximo global).
+        if self._is_stale_v2(candidate, prio, now):
+            with self._lock:
+                self.dropped_stale += 1
+                self._mark_drop_locked("stale_submit")
+                if is_first and ev:
+                    self._event_created.add(ev)
+                    self._event_first[ev] = candidate.candidate_id
+                    self.first_candidate_created += 1
+                    self.first_candidate_expired += 1
+                    self._pending_defer.append((candidate, "stale_submit"))
+            self._flush_deferrals()
+            return SubmitResult.STALE
+
+        result = SubmitResult.ACCEPTED
+        with self._lock:
+            evictions.extend(self._prune_locked(now))
+            if self._is_duplicate(candidate.candidate_id, now):
+                self.duplicates += 1
+                self._mark_drop_locked("duplicate")
+                result = SubmitResult.DUPLICATE
+            elif is_first:
+                self._event_created.add(ev)
+                if self._make_room_v2_locked(cam, 0, evictions):
+                    self._seq += 1
+                    item = _Queued(0, self._seq, candidate, now, True, 0,
+                                   self._track_key_v2(candidate))
+                    heapq.heappush(self._heap, item)
+                    self._remember(candidate.candidate_id, now)
+                    self._event_first[ev] = candidate.candidate_id
+                    self._first_ids[candidate.candidate_id] = ev
+                    self._event_active[ev] = self._event_active.get(ev, 0) + 1
+                    self._cid_meta[candidate.candidate_id] = {
+                        "event": ev, "camera": cam, "is_first": True,
+                        "track": item.track_key}
+                    self.first_candidate_created += 1
+                    self.accepted += 1
+                else:
+                    self.first_candidate_created += 1
+                    self._event_first[ev] = candidate.candidate_id
+                    self._mark_drop_locked("first_no_capacity")
+                    self._pending_defer.append((candidate,
+                                                "first_no_capacity"))
+                    result = SubmitResult.FULL
+            else:
+                track = self._track_key_v2(candidate)
+                drop_reason = ""
+                existing = self._improvement_by_track.get(track)
+                if existing is not None:
+                    ex_c = existing.candidate
+                    if (int(ex_c.frame_idx) == int(candidate.frame_idx)
+                            or abs(float(ex_c.frame_ts or 0.0)
+                                   - float(candidate.frame_ts or 0.0))
+                            <= self.near_duplicate_s):
+                        drop_reason = "near_duplicate"
+                    else:
+                        ex_p = int(existing.priority_v2
+                                   if existing.priority_v2 is not None
+                                   else existing.priority)
+                        new_better = (prio < ex_p or (
+                            prio == ex_p
+                            and float(candidate.quality or 0.0)
+                            > float(ex_c.quality or 0.0) + 1e-6))
+                        if new_better:
+                            ev_old = str(ex_c.event_id or "")
+                            self._remove_locked(existing)
+                            self._unregister_item_locked(existing)
+                            self.improvement_replaced += 1
+                            self.eviction_reasons["improvement_replaced"] += 1
+                            evictions.append((ex_c, "improvement_replaced"))
+                            self._dec_active_locked(ev_old)
+                        else:
+                            drop_reason = "worse_improvement"
+                if drop_reason:
+                    self.improvement_dropped += 1
+                    self._mark_drop_locked(drop_reason)
+                    result = SubmitResult.DROPPED
+                else:
+                    # Sustituir el primer candidato protegido por otro mejor
+                    # del mismo evento SOLO si aún no ha empezado su análisis.
+                    first_id = self._event_first.get(ev)
+                    first_item = self._item_by_cid_locked(first_id)
+                    replaced_first = False
+                    if (first_item is not None and first_item.is_first
+                            and str(first_item.candidate.candidate_id)
+                            not in self._inflight):
+                        q_new = float(candidate.quality or 0.0)
+                        q_old = float(first_item.candidate.quality or 0.0)
+                        if q_new > q_old + 1e-6:
+                            self._remove_locked(first_item)
+                            self._first_ids.pop(first_id, None)
+                            self._cid_meta.pop(first_id, None)
+                            self._dec_active_locked(ev)
+                            self.first_candidate_replaced += 1
+                            self.eviction_reasons[
+                                "first_replaced_better"] += 1
+                            evictions.append((first_item.candidate,
+                                              "first_replaced_better"))
+                            self._event_first.pop(ev, None)
+                            replaced_first = True
+                    if replaced_first:
+                        is_first = True
+                        prio = 0
+                        if not self._make_room_v2_locked(cam, 0, evictions):
+                            self._pending_defer.append(
+                                (candidate, "first_no_capacity"))
+                            self._mark_drop_locked("first_no_capacity")
+                            result = SubmitResult.FULL
+                        else:
+                            self._seq += 1
+                            item = _Queued(0, self._seq, candidate, now,
+                                           True, 0,
+                                           self._track_key_v2(candidate))
+                            heapq.heappush(self._heap, item)
+                            self._remember(candidate.candidate_id, now)
+                            self._event_first[ev] = candidate.candidate_id
+                            self._first_ids[candidate.candidate_id] = ev
+                            self._event_active[ev] = max(
+                                0, self._event_active.get(ev, 0)) + 1
+                            self._cid_meta[candidate.candidate_id] = {
+                                "event": ev, "camera": cam,
+                                "is_first": True, "track": item.track_key}
+                            self.accepted += 1
+                    elif not self._make_room_v2_locked(cam, prio, evictions):
+                        self.improvement_dropped += 1
+                        self._mark_drop_locked("capacity_improvement")
+                        result = SubmitResult.DROPPED
+                    else:
+                        self._seq += 1
+                        item = _Queued(prio, self._seq, candidate, now,
+                                       False, prio,
+                                       self._track_key_v2(candidate))
+                        heapq.heappush(self._heap, item)
+                        self._remember(candidate.candidate_id, now)
+                        self._event_active[ev] = self._event_active.get(ev, 0) + 1
+                        self._event_created.add(ev)
+                        self._improvement_by_track[track] = item
+                        self._cid_meta[candidate.candidate_id] = {
+                            "event": ev, "camera": cam, "is_first": False,
+                            "track": track}
+                        self.accepted += 1
+        self._notify(evictions)
+        self._flush_deferrals()
+        if result is SubmitResult.FULL:
+            with self._lock:
+                too_old = (self.overflow_spool_age_s > 0.0
+                           and self.frame_age_s(candidate, now)
+                           > self.overflow_spool_age_s)
+                if too_old:
+                    self.dropped_stale += 1
+                    result = SubmitResult.STALE
+                else:
+                    self.overflows += 1
+            if result is not SubmitResult.STALE and \
+                    self.overflow_handler is not None:
+                self.overflow_handler(candidate)
+        return result
+
     def submit(self, candidate: FrameCandidate) -> SubmitResult:
         now = self.clock()
+        if self.priority_v2:
+            return self._submit_v2(candidate, now)
         evictions: list[tuple[FrameCandidate, str]] = []
 
         if self._is_stale(candidate, now):
@@ -273,6 +728,60 @@ class CandidateBroker:
 
     # -- consumo --------------------------------------------------------
 
+    def _pick_v2_locked(self, now: float) -> _Queued | None:
+        """Reparto justo entre cámaras con prioridades 0-5 (V2).
+
+        - Urgentes (prioridad 0/1) se atienden antes, repartiendo entre cámaras
+          por turnos servidos.
+        - El resto se reparte por turnos servidos entre cámaras (una cámara con
+          el 80 % del trabajo no monopoliza).
+        - Guarda de inanición: una cámara con trabajo pendiente no espera más
+          de ``max_skips_por_camara`` turnos (`camera_starvation`).
+        """
+        por_cam: dict[str, tuple[tuple[int, int], _Queued]] = {}
+        for it in self._heap:
+            cam = str(it.candidate.camera_id)
+            if cam in self._inflight_cameras:
+                continue
+            p = int(it.priority_v2 if it.priority_v2 is not None
+                    else it.priority)
+            clave = (p, it.seq)
+            best = por_cam.get(cam)
+            if best is None or clave < best[0]:
+                por_cam[cam] = (clave, it)
+        if not por_cam:
+            return None
+        todas = {str(it.candidate.camera_id) for it in self._heap}
+        for c in list(self._skips_camera):
+            if c not in todas:
+                self._skips_camera[c] = 0
+        starved = [c for c in por_cam
+                   if self._skips_camera.get(c, 0)
+                   >= self.max_skips_por_camara]
+        if starved:
+            self.camera_starvation += 1
+            cam = min(starved, key=lambda c: (
+                self._served_camera.get(c, 0), por_cam[c][0][0], c))
+        else:
+            urgentes = [c for c in por_cam if por_cam[c][0][0] <= 1]
+            pool = urgentes or list(por_cam)
+            cam = min(pool, key=lambda c: (
+                self._served_camera.get(c, 0), por_cam[c][0][0], c))
+        item = por_cam[cam][1]
+        if not self._remove_locked(item):
+            return None
+        self._inflight.add(item.candidate.candidate_id)
+        self._inflight_cameras.add(cam)
+        self._served_camera[cam] += 1
+        self._skips_camera[cam] = 0
+        for c in por_cam:
+            if c != cam:
+                self._skips_camera[c] = self._skips_camera.get(c, 0) + 1
+        if not item.is_first and \
+                self._improvement_by_track.get(item.track_key) is item:
+            self._improvement_by_track.pop(item.track_key, None)
+        return item
+
     def pop_with_meta(self) -> tuple[FrameCandidate | None, float]:
         """Saca el mejor candidato cuya cámara no tenga ya una inferencia en vuelo.
 
@@ -286,16 +795,20 @@ class CandidateBroker:
         picked: _Queued | None = None
         with self._lock:
             evictions.extend(self._prune_locked(now))
-            for item in sorted(self._heap):
-                cam = str(item.candidate.camera_id)
-                if cam in self._inflight_cameras:
-                    continue
-                if self._remove_locked(item):
-                    self._inflight.add(item.candidate.candidate_id)
-                    self._inflight_cameras.add(cam)
-                    picked = item
-                break
+            if self.priority_v2:
+                picked = self._pick_v2_locked(now)
+            else:
+                for item in sorted(self._heap):
+                    cam = str(item.candidate.camera_id)
+                    if cam in self._inflight_cameras:
+                        continue
+                    if self._remove_locked(item):
+                        self._inflight.add(item.candidate.candidate_id)
+                        self._inflight_cameras.add(cam)
+                        picked = item
+                    break
         self._notify(evictions)
+        self._flush_deferrals()
         if picked is None:
             self.last_pop_wait_s = 0.0
             return None, 0.0
@@ -319,10 +832,21 @@ class CandidateBroker:
                     idx = 0
                 self._last_done[cam] = max(self._last_done.get(cam, idx), idx)
             # Si aún estaba en la cola (p. ej. modo sombra sin consumidor), se quita.
-            if any(item.candidate.candidate_id == cid for item in self._heap):
-                self._heap = [it for it in self._heap
-                              if it.candidate.candidate_id != cid]
-                heapq.heapify(self._heap)
+            item = self._item_by_cid_locked(cid)
+            if item is not None:
+                self._remove_locked(item)
+                if self.priority_v2:
+                    self._unregister_item_locked(item)
+            if self.priority_v2:
+                meta = self._cid_meta.pop(cid, None)
+                if meta is not None:
+                    ev = str(meta.get("event") or "")
+                    self._dec_active_locked(ev)
+                    if meta.get("is_first"):
+                        self.first_candidate_processed += 1
+                        self._first_ids.pop(cid, None)
+                    if ev:
+                        self._event_processed.add(ev)
             self.completed += 1
 
     def requeue(self, candidate: FrameCandidate, *, priority: int | None = None) -> None:
@@ -333,9 +857,36 @@ class CandidateBroker:
             self._inflight.discard(cid)
             self._inflight_cameras.discard(str(candidate.camera_id))
             self._seq += 1
-            heapq.heappush(self._heap, _Queued(prio, self._seq, candidate, self.clock()))
+            if self.priority_v2:
+                meta = self._cid_meta.get(cid) or {}
+                is_first = bool(meta.get("is_first"))
+                pv2 = 0 if is_first else (prio if priority is not None
+                                          else self._priority_v2(candidate))
+                track = self._track_key_v2(candidate)
+                item = _Queued(pv2, self._seq, candidate, self.clock(),
+                               is_first, pv2, track)
+                heapq.heappush(self._heap, item)
+                if not is_first:
+                    self._improvement_by_track[track] = item
+                if cid not in self._cid_meta:
+                    ev = str(candidate.event_id or "")
+                    self._cid_meta[cid] = {
+                        "event": ev, "camera": str(candidate.camera_id),
+                        "is_first": is_first, "track": track}
+                    self._event_active[ev] = self._event_active.get(ev, 0) + 1
+            else:
+                heapq.heappush(self._heap, _Queued(prio, self._seq, candidate, self.clock()))
 
     # -- estado ---------------------------------------------------------
+
+    def prune(self, now: float | None = None) -> list[tuple[str, str]]:
+        """Retira caducados (según prioridad si V2) y devuelve (cid, motivo)."""
+        now = float(self.clock() if now is None else now)
+        with self._lock:
+            evictions = self._prune_locked(now)
+        self._notify(evictions)
+        self._flush_deferrals()
+        return [(c.candidate_id, r) for c, r in evictions]
 
     def pending(self) -> int:
         return len(self._heap)
@@ -384,6 +935,7 @@ class CandidateBroker:
                 cam = str(item.candidate.camera_id)
                 by_cam[cam] = by_cam.get(cam, 0) + 1
         return {
+            "priority_v2": bool(self.priority_v2),
             "pending": pending,
             "in_flight": in_flight,
             "in_flight_cameras": len(self._inflight_cameras),
@@ -402,10 +954,65 @@ class CandidateBroker:
             "oldest_pending_s": round(self.oldest_pending_age_s(), 2),
             "oldest_frame_age_s": round(self.oldest_frame_age_s(), 2),
             "pending_by_camera": by_cam,
+            # V3/F3: contadores de prioridades y cola diferida.
+            "first_candidate_created": int(self.first_candidate_created),
+            "first_candidate_processed": int(self.first_candidate_processed),
+            "first_candidate_expired": int(self.first_candidate_expired),
+            "first_candidate_deferred": int(self.first_candidate_deferred),
+            "first_candidate_replaced": int(self.first_candidate_replaced),
+            "improvement_replaced": int(self.improvement_replaced),
+            "improvement_dropped": int(self.improvement_dropped),
+            "camera_starvation": int(self.camera_starvation),
+            "event_without_inference": int(self.event_without_inference),
+            "events_created": len(self._event_created),
+            "events_processed": len(self._event_processed),
+            "events_with_inference": len(self._event_processed
+                                        | self._event_deferred),
+            "deferred_pending": len(self._deferred),
+            "deferred_rejected": int(self.deferred_rejected),
+            "deferred_budget_denied": int(self.deferred_budget_denied),
+            "eviction_reasons": dict(self.eviction_reasons),
+            "drop_reasons": dict(self.drop_reasons),
+            "camera_served": dict(self._served_camera),
         }
+
+    # -- cola diferida ---------------------------------------------------
+    def pop_deferred(self, *, ahora: float | None = None) -> dict | None:
+        """Saca una referencia de primer candidato transferida a la cola diferida."""
+        now = float(self.clock() if ahora is None else ahora)
+        while True:
+            with self._lock:
+                if not self._deferred:
+                    return None
+                entry = self._deferred.popleft()
+                self._release_deferred_budget_locked(
+                    str(entry.get("candidate_id") or ""))
+                edad = now - float(entry.get("queued_at") or now)
+                if (self.deferred_max_age_s > 0
+                        and edad > self.deferred_max_age_s):
+                    continue
+            return dict(entry)
+
+    def _release_deferred_budget_locked(self, cid: str) -> None:
+        reserva = self._deferred_reserved.pop(cid, None)
+        if reserva is not None and self.presupuesto is not None:
+            owner, cantidad = reserva
+            try:
+                self.presupuesto.liberar(owner, "deferred", cantidad)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def deferred_snapshot(self) -> list[dict]:
+        with self._lock:
+            return [{k: v for k, v in e.items() if k != "candidate"}
+                    for e in self._deferred]
 
     def clear(self) -> None:
         with self._lock:
             self._heap.clear()
             self._inflight.clear()
             self._inflight_cameras.clear()
+            self._improvement_by_track.clear()
+            self._cid_meta.clear()
+            self._skips_camera.clear()
+            self._pending_defer.clear()
