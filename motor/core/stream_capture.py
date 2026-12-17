@@ -128,6 +128,8 @@ class LatestFrameCapture:
         stable_reset_s: float = 30.0,
         startup_delay_s: float = 0.0,
         n_threads: int = 0,
+        max_read_fps: float = 0.0,
+        stage_profiler=None,
         metrics: CaptureMetrics | None = None,
         rng: random.Random | None = None,
         autostart: bool = True,
@@ -139,6 +141,16 @@ class LatestFrameCapture:
         self.rtsp_transport = str(rtsp_transport or "tcp").lower()
         self.timeout_us = max(0, int(timeout_us))
         self.n_threads = max(0, int(n_threads or 0))
+        # Tope opcional de lecturas/decodificaciones por segundo (V3/F1).
+        # 0 = sin límite (comportamiento histórico). Si el consumidor procesa
+        # como máximo `max_fps` (default 8), leer/decodificar 25 fps solo gasta
+        # CPU descartando frames: con 8 fps se conserva el último fotograma
+        # con edad < 0,2 s y se decodifica ~3× menos.
+        try:
+            self.max_read_fps = max(0.0, float(max_read_fps or 0.0))
+        except (TypeError, ValueError):
+            self.max_read_fps = 0.0
+        self.stage_profiler = stage_profiler
 
         # Sólo gestionamos la variable de entorno cuando usamos el opener real:
         # en tests (opener inyectado) no tocamos el proceso global.
@@ -182,6 +194,7 @@ class LatestFrameCapture:
         self._frame_ts = 0.0
         self._has_new = False
         self._thread: threading.Thread | None = None
+        self._ultimo_inicio_lectura = 0.0
 
         # Entorno FFmpeg: se fija UNA vez por proceso.
         self._env_restored = False
@@ -252,6 +265,8 @@ class LatestFrameCapture:
                     self._sleep(self.startup_delay_s)
             while not self._stop.is_set():
                 try:
+                    if self.max_read_fps > 0:
+                        self._esperar_intervalo_lectura()
                     self._step()
                 except Exception as exc:  # noqa: BLE001 — nunca matar el hilo
                     self._mark_error(exc)
@@ -272,6 +287,39 @@ class LatestFrameCapture:
         self.metrics.error(self.last_error)
         self.last_error_category = self.metrics.last_error_category
 
+    def _esperar_intervalo_lectura(self) -> None:
+        """Throttle opcional de lecturas (V3/F1) para no decodificar de más.
+
+        Mantiene la separación mínima de ``1/max_read_fps`` entre inicios de
+        lectura. Es interrumpible por ``stop()`` y usa el reloj inyectado
+        (determinista en tests).
+        """
+        intervalo = 1.0 / self.max_read_fps
+        ahora = float(self._clock())
+        if self._ultimo_inicio_lectura > 0.0:
+            espera = intervalo - (ahora - self._ultimo_inicio_lectura)
+            if espera > 0 and not self._stop.is_set():
+                if self._sleep is time.sleep:
+                    self._stop.wait(espera)
+                else:
+                    self._sleep(espera)
+        self._ultimo_inicio_lectura = float(self._clock())
+
+    def _prof_marca(self):
+        """Marca (wall, cpu, profiler) o ``None`` si el perfilado está apagado."""
+        prof = self.stage_profiler
+        if prof is None or not getattr(prof, "enabled", False):
+            return None
+        return (time.perf_counter(), time.process_time(), prof)
+
+    @staticmethod
+    def _prof_fin(marca, stage: str) -> None:
+        if marca is None:
+            return
+        t_wall, t_cpu, prof = marca
+        prof.add(stage, time.perf_counter() - t_wall,
+                 time.process_time() - t_cpu)
+
     def _step(self) -> bool:
         """Ejecuta UN ciclo de lectura. Devuelve True si publicó un fotograma.
 
@@ -284,11 +332,14 @@ class LatestFrameCapture:
         if self._cap is None and not self._open():
             return False
 
+        marca = self._prof_marca()
         try:
             ok, frame = self._cap.read()
         except Exception as exc:  # noqa: BLE001
             ok, frame = False, None
             self._mark_error(exc)
+        finally:
+            self._prof_fin(marca, "rtsp_read")
 
         if not ok or frame is None:
             if not self.last_error:
@@ -313,6 +364,7 @@ class LatestFrameCapture:
         self._apply_env()
         self.metrics.open_attempt()
         cap = None
+        marca = self._prof_marca()
         try:
             cap = self._opener(
                 self.url, self.open_timeout_ms, self.read_timeout_ms)
@@ -335,6 +387,8 @@ class LatestFrameCapture:
                     pass
             self._wait_backoff()
             return False
+        finally:
+            self._prof_fin(marca, "rtsp_open")
         self._cap = cap
         self.last_error = ""
         self.last_error_category = ""
@@ -440,8 +494,12 @@ class LatestFrameCapture:
             "capture_lag_s": round(float(self.capture_lag_s), 3),
             "transport": self.rtsp_transport,
             "decoder_threads": self.n_threads,
+            "max_read_fps": self.max_read_fps,
             "reconnect_reasons": dict(sorted(self.reconnect_reasons.items())),
         }
+        prof = self.stage_profiler
+        if prof is not None and getattr(prof, "enabled", False):
+            base["stage_profile"] = prof.snapshot()
         try:
             base.update(self.metrics.snapshot())
         except Exception:  # noqa: BLE001 — el estado nunca debe romper el lector

@@ -46,6 +46,8 @@ from motor.core.pipeline_contracts import (
     new_run_generation,
 )
 from motor.core.stream_buffer import StreamRingBuffer
+from motor.core.profiling import get_stage_profiler, stage_profile_enabled
+from motor.core.threads import effective_thread_limits
 from motor.core.stream_crossings import (
     CameraCrossingTracker,
     CrossingWriter,
@@ -59,6 +61,82 @@ from motor.stream_service import StreamSupervisor
 
 PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODES = ("shadow", "authority")
+
+
+def _wrap_perfil(prof, stage: str, fn):
+    """Envuelve ``fn`` midiendo reloj+CPU en ``stage`` si el perfilado está on."""
+    if prof is None or not getattr(prof, "enabled", False):
+        return fn
+
+    def _llamada(*args, **kwargs):
+        t_wall = time.perf_counter()
+        t_cpu = time.process_time()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            prof.add(stage, time.perf_counter() - t_wall,
+                     time.process_time() - t_cpu)
+
+    _llamada.__name__ = "perfilada_" + getattr(fn, "__name__", "fn")
+    return _llamada
+
+
+class _MotionPerfilado:
+    """Proxy de detector de movimiento que mide la etapa ``motion_detect``."""
+
+    def __init__(self, interno, prof):
+        self._interno = interno
+        self._prof = prof
+
+    def process(self, frame):
+        prof = self._prof
+        if prof is None or not getattr(prof, "enabled", False):
+            return self._interno.process(frame)
+        t_wall = time.perf_counter()
+        t_cpu = time.process_time()
+        try:
+            return self._interno.process(frame)
+        finally:
+            prof.add("motion_detect", time.perf_counter() - t_wall,
+                     time.process_time() - t_cpu)
+
+    def __getattr__(self, nombre):
+        return getattr(self._interno, nombre)
+
+
+class _BufferPerfilado:
+    """Proxy de StreamRingBuffer: mide escritura (push) y lectura (get)."""
+
+    def __init__(self, interno, prof):
+        self._interno = interno
+        self._prof = prof
+
+    def push(self, *args, **kwargs):
+        prof = self._prof
+        if prof is None or not getattr(prof, "enabled", False):
+            return self._interno.push(*args, **kwargs)
+        t_wall = time.perf_counter()
+        t_cpu = time.process_time()
+        try:
+            return self._interno.push(*args, **kwargs)
+        finally:
+            prof.add("buffer_write", time.perf_counter() - t_wall,
+                     time.process_time() - t_cpu)
+
+    def get(self, *args, **kwargs):
+        prof = self._prof
+        if prof is None or not getattr(prof, "enabled", False):
+            return self._interno.get(*args, **kwargs)
+        t_wall = time.perf_counter()
+        t_cpu = time.process_time()
+        try:
+            return self._interno.get(*args, **kwargs)
+        finally:
+            prof.add("buffer_read", time.perf_counter() - t_wall,
+                     time.process_time() - t_cpu)
+
+    def __getattr__(self, nombre):
+        return getattr(self._interno, nombre)
 
 
 @dataclass(frozen=True)
@@ -241,6 +319,7 @@ class StreamRunner:
         capture_backend: str = "thread",
         isolated_cameras: Sequence[str] | None = None,
         decoder_threads: int = 1,
+        capture_max_fps: float = 0.0,
         reconnect_jitter: float = 0.25,
         startup_spread_s: float = 5.0,
         buffer_fps: float | None = None,
@@ -321,6 +400,13 @@ class StreamRunner:
         # Hilos del decoder por captura: con 11 cámaras, el pool por defecto de
         # OpenCV saturaba la CPU (145 hilos medidos). 0 = criterio de OpenCV.
         self.decoder_threads = max(0, int(decoder_threads or 0))
+        try:
+            self.capture_max_fps = max(0.0, float(capture_max_fps or 0.0))
+        except (TypeError, ValueError):
+            self.capture_max_fps = 0.0
+        # V3/F1: perfilado por etapas (wall+CPU) compartido en el proceso.
+        self.stage_profiler = (get_stage_profiler("stream")
+                               if stage_profile_enabled() else None)
         self.reconnect_jitter = max(0.0, min(1.0, float(reconnect_jitter)))
         self.startup_spread_s = max(0.0, float(startup_spread_s))
         # Ritmo de JPEG de fotogramas no candidatos (búfer/clip).
@@ -465,29 +551,72 @@ class StreamRunner:
             except Exception:  # noqa: BLE001 — sin cv2 se sigue con calidad 0
                 quality_fn = None
         holder: dict[str, CameraWorker] = {}
-        worker = CameraWorker(
-            local_id=spec.local_id,
-            camera_id=spec.camera_id,
-            url=spec.url,
-            buffer=buffer,
-            selector=selector,
-            on_candidate=lambda c: self._on_candidate(holder["w"], c),
-            on_event_closed=lambda e: self._on_event_closed(holder["w"], e),
-            motion_detector=motion,
-            resize_scale=self.resize,
-            fps=int(round(eff_fps)),
-            early_motion_trigger=self.early_motion_trigger,
-            max_event_s=self.max_event_s,
-            crossing_tracker=tracker,
-            capture_factory=self._make_capture_factory(spec),
-            buffer_fps=self.buffer_fps,
-            candidate_jpeg_quality=cand_q,
-            quality_fn=quality_fn,
-            on_crossing=(
-                (lambda evs, frame, ts, cam=spec.camera_id:
-                 self._on_crossings(cam, evs, frame, ts))
-                if tracker is not None else None),
-        )
+        prof = self.stage_profiler
+        prof_on = bool(prof is not None and getattr(prof, "enabled", False))
+        kwargs_worker = {}
+        scw = None
+        orig_default_encoder = None
+        if prof_on:
+            def _resize_perfilada(frame, _scale=self.resize, _prof=prof):
+                import cv2
+
+                t_wall = time.perf_counter()
+                t_cpu = time.process_time()
+                try:
+                    return cv2.resize(frame, None, fx=_scale, fy=_scale)
+                finally:
+                    _prof.add("resize", time.perf_counter() - t_wall,
+                              time.process_time() - t_cpu)
+
+            kwargs_worker["resize"] = _resize_perfilada
+            kwargs_worker["motion_detector"] = _MotionPerfilado(motion, prof)
+            kwargs_worker["buffer"] = _BufferPerfilado(buffer, prof)
+            try:
+                import motor.stream_camera_worker as _scw
+
+                scw = _scw
+                orig_default_encoder = scw._default_encoder
+
+                def _encoder_perfilado(q=80, _orig=orig_default_encoder,
+                                       _prof=prof):
+                    return _wrap_perfil(_prof, "jpeg_encode", _orig(q))
+
+                scw._default_encoder = _encoder_perfilado
+            except Exception:  # noqa: BLE001 — sin perfilado no se rompe nada
+                scw = None
+                orig_default_encoder = None
+        try:
+            worker = CameraWorker(
+                local_id=spec.local_id,
+                camera_id=spec.camera_id,
+                url=spec.url,
+                buffer=kwargs_worker.get("buffer", buffer),
+                selector=selector,
+                on_candidate=lambda c: self._on_candidate(holder["w"], c),
+                on_event_closed=lambda e: self._on_event_closed(holder["w"], e),
+                motion_detector=kwargs_worker.get(
+                    "motion_detector", motion),
+                resize=kwargs_worker.get("resize"),
+                resize_scale=self.resize,
+                fps=int(round(eff_fps)),
+                early_motion_trigger=self.early_motion_trigger,
+                max_event_s=self.max_event_s,
+                crossing_tracker=tracker,
+                capture_factory=self._make_capture_factory(spec),
+                buffer_fps=self.buffer_fps,
+                candidate_jpeg_quality=cand_q,
+                quality_fn=quality_fn,
+                on_crossing=(
+                    (lambda evs, frame, ts, cam=spec.camera_id:
+                     self._on_crossings(cam, evs, frame, ts))
+                    if tracker is not None else None),
+            )
+        finally:
+            if scw is not None and orig_default_encoder is not None:
+                try:
+                    scw._default_encoder = orig_default_encoder
+                except Exception:  # noqa: BLE001
+                    pass
         holder["w"] = worker
         return CameraRuntime(spec=spec, worker=worker, buffer=buffer,
                              crossing_tracker=tracker)
@@ -542,6 +671,8 @@ class StreamRunner:
                     url, camera_id=spec.camera_id,
                     open_timeout_ms=open_ms, read_timeout_ms=read_ms,
                     rtsp_transport=transport, n_threads=self.decoder_threads,
+                    max_read_fps=self.capture_max_fps,
+                    stage_profiler=self.stage_profiler,
                     backoff_jitter=self.reconnect_jitter,
                     startup_delay_s=offset, metrics=metrics,
                 )
@@ -550,6 +681,8 @@ class StreamRunner:
             return LatestFrameCapture(
                 url, open_timeout_ms=open_ms, read_timeout_ms=read_ms,
                 rtsp_transport=transport, n_threads=self.decoder_threads,
+                max_read_fps=self.capture_max_fps,
+                stage_profiler=self.stage_profiler,
                 backoff_jitter=self.reconnect_jitter,
                 startup_delay_s=offset, metrics=metrics,
             )
@@ -666,6 +799,7 @@ class StreamRunner:
             max_frame_age_s=self.max_frame_age_s,
             candidates_path=os.path.join(
                 PROYECTO, "motor", "pending", "candidates", f"{local}.json"),
+            stage_profiler=self.stage_profiler,
         )
         # Candidatos sin identidad de la ejecución anterior: sobreviven al
         # reinicio del servicio (antes se perdían y el pase no se publicaba).
@@ -1076,6 +1210,23 @@ class StreamRunner:
             }
         return stats
 
+    def _stage_profile_status(self) -> dict:
+        """Estado del perfilado por etapa: compartido + hijos aislados."""
+        prof = getattr(self, "stage_profiler", None)
+        enabled = bool(prof is not None and getattr(prof, "enabled", False))
+        out: dict = {"enabled": enabled,
+                     "stages": prof.snapshot() if enabled else {}}
+        if enabled:
+            hijos: dict[str, dict] = {}
+            for rt in getattr(self, "runtimes", []) or []:
+                sp = (getattr(rt.worker, "capture_stats", None) or {}).get(
+                    "stage_profile")
+                if isinstance(sp, dict) and sp:
+                    hijos[str(rt.spec.camera_id)] = sp
+            if hijos:
+                out["capture_children"] = hijos
+        return out
+
     def status(self) -> dict:
         cameras = []
         now = time.time()
@@ -1137,6 +1288,11 @@ class StreamRunner:
                 "bytes": spool_stats.bytes_total,
                 "usage_pct": spool_stats.usage_pct,
             },
+            # V3/F1: perfilado por etapa (wall+CPU, media/P50/P95/máx/n) y
+            # evidencia de límites efectivos de hilos del proceso.
+            "stage_profile": self._stage_profile_status(),
+            "threads": effective_thread_limits(),
+            "capture_max_fps": self.capture_max_fps,
             "ts": time.time(),
         }
         status["health"] = evaluate_health(status, warmup_s=self.warmup_s)
@@ -1230,6 +1386,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--decoder-threads", type=int,
                     default=_gi(None, "RF_STREAM_DECODER_THREADS", 1),
                     help="hilos del decoder por cámara (0 = criterio de OpenCV)")
+    ap.add_argument("--capture-max-fps", type=float,
+                    default=_gf(None, "RF_STREAM_CAPTURE_MAX_FPS", 0.0),
+                    help="tope de lecturas/decodificaciones RTSP por segundo "
+                         "y cámara (0 = sin límite; recomendado 8 con max-fps 8)")
     ap.add_argument("--reconnect-jitter", type=float,
                     default=_gf(None, "RF_STREAM_RECONNECT_JITTER", 0.25),
                     help="jitter relativo del backoff de reconexión (0 = sin jitter)")
@@ -1316,6 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
             isolated_cameras=[c.strip() for c in
                               (args.isolated_cameras or "").split(",") if c.strip()],
             decoder_threads=args.decoder_threads,
+            capture_max_fps=args.capture_max_fps,
             reconnect_jitter=args.reconnect_jitter,
             startup_spread_s=args.startup_spread,
             buffer_fps=args.buffer_fps,
