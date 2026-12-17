@@ -20,6 +20,9 @@ en la capa que lo consuma.
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import threading
 import time
 from typing import Protocol, runtime_checkable
 
@@ -454,3 +457,422 @@ class RetroRecoveryService:
             except Exception:  # noqa: BLE001
                 pass
         self.buffers.clear()
+
+
+
+# ---------------------------------------------------------------------------
+# V3/F4B-fix: fuente REAL de paquetes comprimidos (ffmpeg demux -c copy)
+# ---------------------------------------------------------------------------
+
+_TS_PACKET = 188
+
+
+def _pts_desde_pes(data: bytes) -> float | None:
+    try:
+        if len(data) < 9 or data[0:3] != b"\x00\x00\x01":
+            return None
+        flags = data[7]
+        if not (flags & 0x80):  # PTS presente
+            return None
+        p = data[9:14]
+        if len(p) < 5:
+            return None
+        pts = (((p[0] >> 1) & 0x07) << 30) | (p[1] << 22)
+        pts |= ((p[2] >> 1) << 15) | (p[3] << 7) | (p[4] >> 1)
+        return pts / 90000.0
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _payload_pes(data: bytes) -> bytes:
+    try:
+        if len(data) < 9 or data[0:3] != b"\x00\x00\x01":
+            return b""
+        hlen = data[8]
+        return data[9 + hlen:]
+    except (IndexError, TypeError, ValueError):
+        return b""
+
+
+def _iter_start_codes(data: bytes):
+    """Devuelve (start, code_len, nal_bytes) de cada NAL Annex-B."""
+    i = 0
+    n = len(data)
+    salidas = []
+    while i + 3 < n:
+        if data[i] == 0 and data[i + 1] == 0:
+            if data[i + 2] == 1:
+                salidas.append((i, 3))
+                i += 3
+                continue
+            if i + 3 < n and data[i + 2] == 0 and data[i + 3] == 1:
+                salidas.append((i, 4))
+                i += 4
+                continue
+        i += 1
+    out = []
+    for k, (pos, clen) in enumerate(salidas):
+        fin = salidas[k + 1][0] if k + 1 < len(salidas) else len(data)
+        out.append((pos, clen, data[pos:fin]))
+    return out
+
+
+def inspeccionar_annexb(data: bytes, codec: str) -> dict:
+    """Inspecciona un PES Annex-B: keyframe y NALs de parámetros."""
+    codec = str(codec or "h264").lower()
+    kf = False
+    parametros = []
+    for _pos, _clen, nal in _iter_start_codes(data or b""):
+        if len(nal) < 5:
+            continue
+        header = nal[4] if nal.startswith(b"\x00\x00\x00\x01") else nal[3]
+        if codec in ("h265", "hevc"):
+            tipo = (header >> 1) & 0x3F
+            if tipo in (16, 17, 18, 19, 20, 21):
+                kf = True
+            if tipo in (32, 33, 34):
+                parametros.append(nal)
+        else:
+            tipo = header & 0x1F
+            if tipo == 5:  # IDR
+                kf = True
+            if tipo in (7, 8):  # SPS/PPS
+                parametros.append(nal)
+    return {"keyframe": kf, "parametros": parametros}
+
+
+class TSDemuxer:
+    """Demuxer mínimo MPEG-TS → payloads PES de vídeo con PTS y códec."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.pmt_pid: int | None = None
+        self.video_pid: int | None = None
+        self.codec: str | None = None
+        self._pes: dict[int, bytearray] = {}
+        self._pts: dict[int, float | None] = {}
+        self.paquetes = 0
+        self.errores = 0
+
+    def _parse_psi(self, payload: bytes, pid: int) -> None:
+        if not payload:
+            return
+        # pointer_field
+        ptr = payload[0]
+        seccion = payload[1 + ptr:]
+        if len(seccion) < 8:
+            return
+        tabla = seccion[0]
+        seclen = ((seccion[1] & 0x0F) << 8) | seccion[2]
+        fin = min(len(seccion), 3 + seclen - 4)
+        if tabla == 0x00 and self.pmt_pid is None:
+            pos = 8
+            while pos + 4 <= fin:
+                prog = (seccion[pos] << 8) | seccion[pos + 1]
+                pidp = ((seccion[pos + 2] & 0x1F) << 8) | seccion[pos + 3]
+                if prog != 0:
+                    self.pmt_pid = pidp
+                    break
+                pos += 4
+        elif tabla == 0x02 and pid == self.pmt_pid and self.video_pid is None:
+            if len(seccion) < 12:
+                return
+            info_len = ((seccion[10] & 0x0F) << 8) | seccion[11]
+            pos = 12 + info_len
+            while pos + 5 <= fin:
+                stype = seccion[pos]
+                vpid = ((seccion[pos + 1] & 0x1F) << 8) | seccion[pos + 2]
+                es_len = ((seccion[pos + 3] & 0x0F) << 8) | seccion[pos + 4]
+                if stype == 0x1B:
+                    self.video_pid, self.codec = vpid, "h264"
+                    return
+                if stype == 0x24:
+                    self.video_pid, self.codec = vpid, "h265"
+                    return
+                pos += 5 + es_len
+
+    def feed(self, chunk: bytes) -> list[dict]:
+        self._buf.extend(chunk)
+        salida: list[dict] = []
+        while len(self._buf) >= _TS_PACKET:
+            pkt = bytes(self._buf[:_TS_PACKET])
+            del self._buf[:_TS_PACKET]
+            if pkt[0] != 0x47:
+                self.errores += 1
+                continue
+            self.paquetes += 1
+            pusi = bool(pkt[1] & 0x40)
+            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+            afc = (pkt[3] >> 4) & 0x03
+            off = 4
+            if afc in (2, 3):
+                if off >= len(pkt):
+                    continue
+                off += 1 + pkt[off]
+            if afc in (0, 2) or off >= len(pkt):
+                continue
+            payload = pkt[off:]
+            if pid in (0, self.pmt_pid) and pusi:
+                self._parse_psi(payload, pid)
+                continue
+            if self.video_pid is None or pid != self.video_pid:
+                continue
+            if pusi:
+                prev = self._pes.pop(pid, None)
+                prev_pts = self._pts.pop(pid, None)
+                if prev:
+                    salida.append({"data": bytes(prev), "pts": prev_pts,
+                                   "codec": self.codec})
+                buf = bytearray(payload)
+                # PES header may start in this payload
+                if buf[:3] == b"\x00\x00\x01" and len(buf) >= 9:
+                    self._pts[pid] = _pts_desde_pes(bytes(buf))
+                else:
+                    self._pts[pid] = None
+                # Guardar payload completo; se trocea en flush (payload PES)
+                self._pes[pid] = bytearray(payload)
+            else:
+                if pid in self._pes:
+                    self._pes[pid].extend(payload)
+        return salida
+
+    def flush(self) -> list[dict]:
+        salida = []
+        for pid, data in self._pes.items():
+            salida.append({"data": bytes(data), "pts": self._pts.get(pid),
+                           "codec": self.codec})
+        self._pes.clear()
+        self._pts.clear()
+        return salida
+
+
+class FFmpegPacketTap:
+    """Tap RTSP → paquetes H.264/H.265 vía ffmpeg demux `-c copy` (sin decode).
+
+    Una conexión extra por cámara (solo cámaras del piloto); el tap no
+    decodifica: escribe PES Annex-B con PTS/keyframe/parámetros en el búfer.
+    Aislado por cámara y con degradación segura si ffmpeg falla.
+    """
+
+    def __init__(self, url: str, on_packet, *, ffmpeg_bin: str = "ffmpeg",
+                 recv_clock=None, reconnect_s: float = 2.0,
+                 name: str = "retro-tap", max_reconnect_s: float = 60.0,
+                 timeout_s: float | None = None) -> None:
+        self.url = str(url)
+        self.on_packet = on_packet
+        self.ffmpeg_bin = str(ffmpeg_bin or "ffmpeg")
+        self.recv_clock = recv_clock or time.time
+        self.reconnect_s = max(0.1, float(reconnect_s))
+        self.max_reconnect_s = max(self.reconnect_s, float(max_reconnect_s))
+        self.name = name
+        self.timeout_s = timeout_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen | None = None
+        self.stats = {"reinicios": 0, "paquetes": 0, "keyframes": 0,
+                      "errores": 0, "ultimo_error": ""}
+        self._base_pts: float | None = None
+        self._base_wall: float | None = None
+        self._last_ts = 0.0
+        self._params: dict[str, bytes] = {}
+
+    def _cmd(self) -> list[str]:
+        cmd = [self.ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+               "-nostdin"]
+        if self.url.lower().startswith("rtsp://"):
+            cmd += ["-rtsp_transport", "tcp"]
+        cmd += ["-i", self.url, "-an", "-c", "copy", "-f", "mpegts",
+                "pipe:1"]
+        return cmd
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop,
+                                        name=f"{self.name}-tap", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=3.0)
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        self._proc = None
+
+    def _ts_para(self, pts: float | None) -> float:
+        ahora = float(self.recv_clock())
+        if pts is None:
+            ts = self._last_ts + 0.04 if self._last_ts else ahora
+        else:
+            if self._base_pts is None:
+                self._base_pts = pts
+                self._base_wall = ahora
+            ts = (self._base_wall or ahora) + (pts - self._base_pts)
+        if ts <= self._last_ts:
+            ts = self._last_ts + 0.001
+        self._last_ts = ts
+        return ts
+
+    def _procesar(self, demux: TSDemuxer, salida: list[dict]) -> None:
+        from motor.core.compressed_ring_buffer import (CodecParams,
+                                                       CompressedPacket)
+        for item in salida:
+            data = item.get("data") or b""
+            codec = item.get("codec")
+            if not data or codec not in ("h264", "h265"):
+                continue
+            # Saltar cabecera PES si viene incluida en el primer PES.
+            payload = data
+            if payload[:3] == b"\x00\x00\x01":
+                payload = _payload_pes(payload)
+            if not payload:
+                continue
+            info = inspeccionar_annexb(payload, codec)
+            for p in info["parametros"]:
+                self._params.setdefault(codec, b"")
+                if p not in self._params[codec]:
+                    self._params[codec] += p
+            ts = self._ts_para(item.get("pts"))
+            kf = bool(info["keyframe"])
+            pkt = CompressedPacket(seq=0, ts=ts, data=payload,
+                                   keyframe=kf, codec=codec)
+            extradata = self._params.get(codec) or b""
+            params = (CodecParams(codec, 0, 0, extradata)
+                      if extradata else None)
+            self.stats["paquetes"] += 1
+            if kf:
+                self.stats["keyframes"] += 1
+            try:
+                self.on_packet(pkt, codec, params)
+            except Exception:  # noqa: BLE001
+                self.stats["errores"] += 1
+
+    def _loop(self) -> None:
+        espera = self.reconnect_s
+        while not self._stop.is_set():
+            demux = TSDemuxer()
+            self._base_pts = None
+            self._base_wall = None
+            self._last_ts = 0.0
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    self._cmd(), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                    bufsize=0)
+                self._proc = proc
+                assert proc.stdout is not None
+                while not self._stop.is_set():
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    salida = demux.feed(chunk)
+                    self._procesar(demux, salida)
+                salida = demux.flush()
+                self._procesar(demux, salida)
+                if not self._stop.is_set():
+                    self.stats["reinicios"] += 1
+                    self.stats["ultimo_error"] = "eof_ffmpeg"
+            except Exception as exc:  # noqa: BLE001 — aislado por cámara
+                self.stats["errores"] += 1
+                self.stats["ultimo_error"] = type(exc).__name__
+            finally:
+                try:
+                    if proc is not None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                except Exception:  # noqa: BLE001
+                    try:
+                        if proc is not None:
+                            proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._proc = None
+            if self._stop.is_set():
+                break
+            self._stop.wait(min(espera, self.max_reconnect_s))
+            espera = min(self.max_reconnect_s, espera * 1.5)
+
+
+def _jpeg_frames(data: bytes) -> list[bytes]:
+    out = []
+    i = 0
+    while True:
+        s = data.find(b"\xff\xd8", i)
+        if s < 0:
+            break
+        e = data.find(b"\xff\xd9", s + 2)
+        if e < 0:
+            break
+        out.append(data[s:e + 2])
+        i = e + 2
+    return out
+
+
+def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
+                              ffmpeg_bin: str = "ffmpeg",
+                              timeout_s: float = 10.0) -> list[dict]:
+    """Decoder REAL de una ventana retrospectiva con ffmpeg (H.264/H.265).
+
+    Escribe SOLO el paquete recuperado (keyframe → fin de ventana) a ffmpeg y
+    devuelve fotogramas JPEG decodificados con timestamp. No se usa para el
+    tap ni para decodificación permanente.
+    """
+    packets = pkg.get("packets") or []
+    if not packets:
+        return []
+    codec = str(pkg.get("codec") or "h264").lower()
+    params = pkg.get("codec_params")
+    data = b"".join(getattr(p, "data", b"") or b"" for p in packets)
+    extradata = getattr(params, "extradata", b"") if params is not None else b""
+    if extradata and extradata not in data[:4096]:
+        data = extradata + data
+    fmt = "hevc" if codec in ("h265", "hevc") else "h264"
+    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-f", fmt, "-i", "pipe:0", "-vsync", "0", "-f", "image2pipe",
+           "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
+    proc = subprocess.run(cmd, input=data, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout_s)
+    if proc.returncode != 0 and not proc.stdout:
+        raise RuntimeError("ffmpeg_decode_failed")
+    jpegs = _jpeg_frames(proc.stdout or b"")
+    if not jpegs:
+        return []
+    tss = [float(getattr(p, "ts", 0.0) or 0.0) for p in packets]
+    if len(jpegs) == len(tss):
+        tiempos = tss
+    else:
+        a = tss[0] if tss else float(t0)
+        b = tss[-1] if tss else float(t1)
+        if len(jpegs) <= 1:
+            tiempos = [a]
+        else:
+            paso = (b - a) / (len(jpegs) - 1)
+            tiempos = [a + i * paso for i in range(len(jpegs))]
+    out = []
+    for jpg, ts in zip(jpegs, tiempos):
+        frame = jpg
+        try:
+            import cv2
+            import numpy as np
+            arr = cv2.imdecode(np.frombuffer(jpg, np.uint8),
+                               cv2.IMREAD_COLOR)
+            if arr is not None:
+                frame = arr
+        except Exception:  # noqa: BLE001
+            pass
+        out.append({"ts": float(ts), "frame": frame})
+    return out
