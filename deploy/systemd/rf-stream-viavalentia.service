@@ -53,6 +53,9 @@ Environment=RF_BEST_PHOTO_V3=1
 # V3/F10: rollback temporal por regresión en producción (health=degraded por
 # latencia p95 al aplicar derivados). A 0 hasta revisar coste/latencia.
 Environment=RF_AE_ENABLED=0
+# V3/F11B: rollback temporal por regresión en producción (health=degraded/
+# latencia p95 y governor CRITICO/shed en la ventana). A 0 hasta revisar.
+Environment=RF_RESCUE=0
 # V3/F4B (piloto gradual): búfer circular comprimido solo en cámara hotel
 # 1080p (40) y hotel resolución superior (35). Resto sin cambios.
 Environment=RF_F4_RETRO_BUFFER=1
