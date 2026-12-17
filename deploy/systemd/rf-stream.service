@@ -45,6 +45,10 @@ Environment=RF_STORAGE_PROTECTION=1
 Environment=RF_BROKER_PRIORITY_V2=1
 # V3/F5 (activación): conserva la resolución nativa original (análisis aparte).
 Environment=RF_PRESERVE_NATIVE_RESOLUTION=1
+# V3/F4B (piloto gradual): búfer circular comprimido solo en la cámara piloto
+# de oficina (local 1: cam 14). Resto sin cambios.
+Environment=RF_F4_RETRO_BUFFER=1
+Environment=RF_F4_RETRO_CAMERAS=14
 # V3/F1: tope de lecturas/decodificaciones RTSP por segundo y cámara. El
 # consumidor procesa como máximo RF_STREAM_MAX_FPS (8); decodificar 25 fps solo
 # gasta CPU descartando. 0 = sin límite (rollback inmediato por .env).
