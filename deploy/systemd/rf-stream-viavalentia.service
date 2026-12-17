@@ -50,11 +50,9 @@ Environment=RF_EVIDENCE_STATES_V3=1
 Environment=RF_KEEP_LOW_QUALITY=1
 # V3/F9 (activación): selección de la mejor fotografía del recorrido.
 Environment=RF_BEST_PHOTO_V3=1
-# V3/F10 (activación): restauración adaptativa; evalúa y aplica solo derivados
-# compatibles con el embedding original y con mejora del scorer. La identidad
-# se decide siempre con la observación original.
-Environment=RF_AE_ENABLED=1
-Environment=RF_AE_SHADOW=0
+# V3/F10: rollback temporal por regresión en producción (health=degraded por
+# latencia p95 al aplicar derivados). A 0 hasta revisar coste/latencia.
+Environment=RF_AE_ENABLED=0
 # V3/F4B (piloto gradual): búfer circular comprimido solo en cámara hotel
 # 1080p (40) y hotel resolución superior (35). Resto sin cambios.
 Environment=RF_F4_RETRO_BUFFER=1
