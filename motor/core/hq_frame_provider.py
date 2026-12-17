@@ -21,6 +21,7 @@ en la capa que lo consuma.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 import time
@@ -257,10 +258,29 @@ class RetroRecoveryService:
                 presupuesto=self.presupuesto,
                 owner_id=f"{self.owner_id}:{cid}")
             self.buffers[cid] = ring
-        if codec_params is not None and ring.codec_params is None:
+        if codec_params is not None:
             if isinstance(codec_params, dict):
                 codec_params = CodecParams(**codec_params)
-            ring.configurar_codec(codec_params)
+            if ring.codec_params is None:
+                ring.configurar_codec(codec_params)
+            else:
+                # F4B-FIX4: los parámetros pueden llegar incompletos (SPS y
+                # después PPS) o el tap puede reconectar y verlos de nuevo. Se
+                # actualizan si el extradata nuevo es Annex-B y contiene al
+                # anterior (superset). Nunca se degrada a un extradata peor.
+                extra = getattr(codec_params, "extradata", b"") or b""
+                actual = getattr(ring.codec_params, "extradata", b"") or b""
+                if (extra and extra != actual and actual in extra
+                        and b"\x00\x00\x01" in extra):
+                    try:
+                        ring.configurar_codec(CodecParams(
+                            ring.codec_params.codec,
+                            ring.codec_params.width or codec_params.width,
+                            ring.codec_params.height or codec_params.height,
+                            extra,
+                            ring.codec_params.nal_length_size))
+                    except Exception:  # noqa: BLE001 — nunca rompe la captura
+                        pass
         try:
             return ring.append(packet)
         except Exception as exc:  # noqa: BLE001 — nunca rompe la captura
@@ -342,6 +362,14 @@ class RetroRecoveryService:
                                    "camera_id": cid, "source": "retro",
                                    "codec": paquete.get("codec")})
             frames = [f for f in frames if t0 - 1e-6 <= f["ts"] <= t1 + 1e-6]
+            if not frames:
+                # F4B-FIX4: una ventana que no produce ninguna imagen no es una
+                # recuperación; se declara como fallo diagnosticable (antes
+                # contaba como `recuperada` con 0 frames).
+                resultado["motivo"] = "sin_frames_decodificados"
+                self.ultimos_motivos[cid] = resultado["motivo"]
+                self.fallos += 1
+                return resultado
             objetivo = float(motion_ts if motion_ts is not None
                              else (inicio + fin) / 2.0)
             seleccion = priorizar_cercania(frames, objetivo,
@@ -416,7 +444,12 @@ class RetroRecoveryService:
             self.recuperadas += 1
         except Exception as exc:  # noqa: BLE001 — degradación segura
             resultado["ok"] = False
-            resultado["motivo"] = f"error:{type(exc).__name__}"
+            detalle = str(exc)
+            if detalle:
+                resultado["motivo"] = (
+                    f"error:{type(exc).__name__}:{detalle[:160]}")
+            else:
+                resultado["motivo"] = f"error:{type(exc).__name__}"
             resultado["degradado"] = True
             self.fallos += 1
             self.ultimos_motivos[cid] = resultado["motivo"]
@@ -465,6 +498,7 @@ class RetroRecoveryService:
 # ---------------------------------------------------------------------------
 
 _TS_PACKET = 188
+_MAX_EXTRADATA = 16384  # tope de SPS/PPS/VPS acumulados por códec (bytes)
 
 
 def _pts_desde_pes(data: bytes) -> float | None:
@@ -646,19 +680,43 @@ class TSDemuxer:
         return salida
 
 
-def _codec_desde_nal(nal: bytes) -> str | None:
-    try:
-        header = nal[4] if nal.startswith(b"\x00\x00\x00\x01") else nal[3]
-    except IndexError:
+def _cabecera_nal(nal: bytes) -> tuple[int, int] | None:
+    """Devuelve (byte0, byte1) de la cabecera NAL (tras el start code)."""
+    if not nal:
         return None
-    t264 = header & 0x1F
-    t265 = (header >> 1) & 0x3F
-    if t265 in (32, 33, 34):
+    off = 4 if nal.startswith(b"\x00\x00\x00\x01") else (
+        3 if nal.startswith(b"\x00\x00\x01") else 0)
+    if len(nal) <= off + 1:
+        return None
+    return nal[off], nal[off + 1]
+
+
+def _codec_desde_nal(nal: bytes) -> str | None:
+    """Detecta h264/h265 por la cabecera NAL sin confundir slices H.264.
+
+    Un slice H.264 no-IDR con ``nal_ref_idc=2`` tiene primer byte ``0x41``,
+    que interpretado como H.265 parece ``VPS`` (tipo 32): la detección antigua
+    devolvía ``h265`` y el parser trataba todo el flujo H.264 como H.265
+    (parámetros basura, keyframes perdidos). En H.265 la cabecera son 2 bytes
+    con ``nuh_layer_id=0`` y ``nuh_temporal_id_plus1=1`` (segundo byte
+    ``0x01``) y el primer byte es par; un slice H.264 es impar o tiene
+    profile/slice header distinto de ``0x01``.
+    """
+    hdr = _cabecera_nal(nal)
+    if hdr is None:
+        return None
+    h0, h1 = hdr
+    if h0 & 0x80:  # forbidden_zero_bit
+        return None
+    t264 = h0 & 0x1F
+    t265 = (h0 >> 1) & 0x3F
+    if (h0 & 1) == 0 and h1 == 0x01 and t265 in (
+            0, 1, 2, 3, 16, 17, 18, 19, 20, 21, 32, 33, 34):
         return "h265"
-    if t264 in (7, 8, 5, 1):
+    if h0 & 1 and t264 in (1, 2, 3, 4, 5, 7):
         return "h264"
-    if t265 in (16, 17, 18, 19, 20, 21):
-        return "h265"
+    if t264 == 8 and h0 in (0x08, 0x28, 0x48, 0x68) and h1 != 0x01:
+        return "h264"  # PPS H.264 (cabecera NAL par, no confundir con H.265)
     return None
 
 
@@ -677,7 +735,10 @@ class AnnexBParser:
         self._au = bytearray()
         self._au_vcl = False
         self._au_kf = False
-        self._params: dict[str, bytearray] = {}
+        # F4B-FIX4: lista de NALs de parámetros (bytes), no bytearray: el
+        # código anterior hacía ``bytes(p)`` sobre enteros del bytearray y
+        # generaba extradata de ceros (SPS/PPS perdidos → ffmpeg sin formato).
+        self._params: dict[str, list[bytes]] = {}
         self.aus = 0
 
     @staticmethod
@@ -697,8 +758,8 @@ class AnnexBParser:
         salida.append({"data": bytes(self._au),
                        "codec": self.codec or "h264",
                        "keyframe": bool(self._au_kf),
-                       "params": [bytes(p) for p in self._params.get(
-                           self.codec or "h264", [])]})
+                       "params": list(self._params.get(
+                           self.codec or "h264", []))})
         self._au = bytearray()
         self._au_vcl = False
         self._au_kf = False
@@ -722,19 +783,19 @@ class AnnexBParser:
         if not nal:
             return
         if self.codec is None:
-            self.codec = _codec_desde_nal(nal)
+            detectado = _codec_desde_nal(nal)
+            if detectado is None:
+                # Sin evidencia suficiente de códec: no se adivina; se retiene
+                # como prefijo hasta detectarlo (evita clasificar mal el flujo).
+                self._prefix.extend(nal)
+                return
+            self.codec = detectado
         codec = self.codec or "h264"
         es_vcl, kf, es_param = self._vcl_y_kf(nal, codec)
         if es_param:
-            self._params.setdefault(codec, []) if isinstance(
-                self._params.get(codec), list) else None
-            # almacenar bytes únicos de parámetros
-            actual = self._params.get(codec)
-            if not isinstance(actual, bytearray):
-                actual = bytearray()
-                self._params[codec] = actual
-            if nal not in bytes(actual):
-                actual.extend(nal)
+            lista = self._params.setdefault(codec, [])
+            if nal not in lista:
+                lista.append(nal)
             if not self._au_vcl:
                 self._prefix.extend(nal)
                 return
@@ -860,10 +921,13 @@ class FFmpegPacketTap:
             codec = item.get("codec")
             if not payload or codec not in ("h264", "h265"):
                 continue
+            actual = self._params.get(codec, b"")
             for p in item.get("params") or []:
-                self._params.setdefault(codec, b"")
-                if p not in self._params[codec]:
-                    self._params[codec] += p
+                if (p and p not in actual
+                        and len(actual) + len(p) <= _MAX_EXTRADATA):
+                    actual += p
+            if actual:
+                self._params[codec] = actual
             ts = max(self._last_ts + 0.001 if self._last_ts else base,
                      base + i * 0.04)
             self._last_ts = ts
@@ -943,46 +1007,198 @@ def _jpeg_frames(data: bytes) -> list[bytes]:
     return out
 
 
+def _sanitizar_stderr(text, max_len: int = 220) -> str:
+    """Acota y limpia el stderr de ffmpeg: sin URLs RTSP ni credenciales."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "replace")
+    text = str(text or "")
+    text = re.sub(r"(?i)\b(rtsps?|https?|tcp)://\S+", r"\1://***", text)
+    text = re.sub(r"(?i)\b(user|pass|password|pwd|token|secret)=\S+",
+                  r"\1=***", text)
+    lineas = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    errores = [ln for ln in lineas if re.search(
+        r"(?i)error|invalid|cannot|unable|fail|no frame|corrupt|unsupported",
+        ln)]
+    elegido = " | ".join(errores[-3:]) if errores else (
+        " | ".join(lineas[-2:]) if lineas else "")
+    return " ".join(elegido.split())[-max_len:]
+
+
+def _pts_de_showinfo(stderr) -> list[float]:
+    """Extrae los ``pts_time`` (orden de presentación) de ``-vf showinfo``."""
+    if isinstance(stderr, (bytes, bytearray)):
+        stderr = bytes(stderr).decode("utf-8", "replace")
+    salida = []
+    for m in re.finditer(r"Parsed_showinfo\S*.*?pts_time:\s*(-?[0-9.]+)",
+                         str(stderr or "")):
+        try:
+            salida.append(float(m.group(1)))
+        except ValueError:
+            continue
+    return salida
+
+
+def _parametros_validos(extradata: bytes, fmt: str) -> bool:
+    """¿El extradata contiene SPS+PPS (H.264) o SPS+PPS (H.265) Annex-B?"""
+    if not extradata or len(extradata) < 8 or b"\x00\x00\x01" not in extradata:
+        return False
+    tipos = set()
+    for _pos, _clen, nal in _iter_start_codes(extradata):
+        hdr = _cabecera_nal(nal)
+        if hdr is None:
+            continue
+        h0, h1 = hdr
+        if fmt == "hevc":
+            if (h0 & 1) == 0 and h1 == 0x01:
+                tipos.add((h0 >> 1) & 0x3F)
+        elif not ((h0 & 1) == 0 and h1 == 0x01
+                  and ((h0 >> 1) & 0x3F) in (32, 33, 34)):
+            tipos.add(h0 & 0x1F)
+    if fmt == "hevc":
+        return 33 in tipos and 34 in tipos
+    return 7 in tipos and 8 in tipos
+
+
+def _detectar_codec_annexb(data: bytes) -> str | None:
+    """Vota h264/h265 por cabeceras NAL de los primeros bytes del flujo."""
+    votos = {"h264": 0, "h265": 0}
+    for _pos, _clen, nal in _iter_start_codes((data or b"")[:65536]):
+        c = _codec_desde_nal(nal)
+        if c in votos:
+            votos[c] += 1
+        if votos["h264"] + votos["h265"] >= 24:
+            break
+    if votos["h264"] == votos["h265"] == 0:
+        return None
+    return "h265" if votos["h265"] > votos["h264"] else "h264"
+
+
+def _probar_decode(ffmpeg_bin: str, data: bytes, fmt: str, *,
+                   timeout_s: float, extra_in=(), vsync: str = "vsync",
+                   showinfo: bool = False):
+    """Ejecuta una variante de decode; devuelve (jpegs, pts, rc, stderr)."""
+    cmd = [ffmpeg_bin, "-hide_banner",
+           "-loglevel", "info" if showinfo else "error", "-nostdin",
+           "-f", fmt, *extra_in, "-i", "pipe:0"]
+    if vsync == "vsync":
+        cmd += ["-vsync", "0"]
+    elif vsync == "fps_mode":
+        cmd += ["-fps_mode", "passthrough"]
+    if showinfo:
+        cmd += ["-vf", "showinfo"]
+    cmd += ["-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
+    try:
+        proc = subprocess.run(cmd, input=data, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return [], [], -9, b"timeout_ffmpeg_decode"
+    return (_jpeg_frames(proc.stdout or b""),
+            _pts_de_showinfo(proc.stderr or b""),
+            proc.returncode, proc.stderr or b"")
+
+
+def _decodificar_con_fallbacks(ffmpeg_bin: str, data: bytes, fmt: str, *,
+                               timeout_s: float):
+    """Decodifica probando variantes (vsync, tolerancia a errores, formato).
+
+    Devuelve ``(jpegs, pts, stderr_detalle)``. Si ffmpeg falla en todas las
+    variantes sin producir nada, lanza ``RuntimeError`` con el stderr real
+    saneado (sin URLs) para diagnóstico en producción.
+    """
+    alterno = "hevc" if fmt == "h264" else "h264"
+    intentos = [
+        (fmt, (), "vsync", True),
+        (fmt, ("-err_detect", "ignore_err",
+               "-fflags", "+genpts+discardcorrupt"), "vsync", False),
+        (fmt, ("-err_detect", "ignore_err"), "fps_mode", False),
+        (fmt, ("-err_detect", "ignore_err"), "none", False),
+        (alterno, ("-err_detect", "ignore_err"), "none", False),
+    ]
+    detalle = ""
+    hubo_rc0 = False
+    for f, extra, vsync, show in intentos:
+        jpegs, pts, rc, stderr = _probar_decode(
+            ffmpeg_bin, data, f, timeout_s=timeout_s, extra_in=extra,
+            vsync=vsync, showinfo=show)
+        if jpegs:
+            return jpegs, pts, ""
+        if rc == 0:
+            hubo_rc0 = True
+            continue
+        if not detalle:
+            err = (stderr.decode("utf-8", "replace")
+                   if isinstance(stderr, (bytes, bytearray)) else str(stderr))
+            if ("Unrecognized option" not in err
+                    and "Option not found" not in err):
+                detalle = _sanitizar_stderr(stderr)
+    if hubo_rc0:
+        return [], [], ""
+    raise RuntimeError(f"ffmpeg_decode_failed:{detalle or 'sin_detalle'}")
+
+
+def _asignar_tiempos(jpegs, pts, tss, t0: float, t1: float) -> list[float]:
+    """Timestamps de presentación para cada JPEG decodificado."""
+    a = float(tss[0]) if tss else float(t0)
+    b = float(tss[-1]) if tss else float(t1)
+    if b < a:
+        b = a
+    if pts and len(pts) == len(jpegs):
+        pmin, pmax = min(pts), max(pts)
+        if len(jpegs) == 1:
+            return [a]
+        if pmax > pmin and b > a:
+            escala = (b - a) / (pmax - pmin)
+            return [a + (p - pmin) * escala for p in pts]
+    if len(jpegs) == len(tss):
+        return list(tss)
+    if len(jpegs) <= 1:
+        return [a]
+    paso = (b - a) / (len(jpegs) - 1)
+    return [a + i * paso for i in range(len(jpegs))]
+
+
 def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
                               ffmpeg_bin: str = "ffmpeg",
                               timeout_s: float = 10.0) -> list[dict]:
     """Decoder REAL de una ventana retrospectiva con ffmpeg (H.264/H.265).
 
-    Escribe SOLO el paquete recuperado (keyframe → fin de ventana) a ffmpeg y
-    devuelve fotogramas JPEG decodificados con timestamp. No se usa para el
-    tap ni para decodificación permanente.
+    - Rechaza explícitamente ventanas sin keyframe inicial (no gasta ffmpeg).
+    - Ensambla Annex-B con el extradata REAL (SPS/PPS/VPS) y detecta el códec
+      del propio flujo (no confía ciegamente en la etiqueta del búfer).
+    - Decodifica solo la ventana recuperada, con variantes (vsync, tolerancia a
+      errores, formato) y diagnóstico de stderr saneado si falla.
+    - Ordena los timestamps por presentación (``showinfo``) para B-frames.
+    - No se usa para el tap ni para decodificación permanente.
     """
     packets = pkg.get("packets") or []
     if not packets:
         return []
+    if not bool(getattr(packets[0], "keyframe", True)):
+        raise RuntimeError("ventana_sin_keyframe")
     codec = str(pkg.get("codec") or "h264").lower()
-    params = pkg.get("codec_params")
-    data = b"".join(getattr(p, "data", b"") or b"" for p in packets)
-    extradata = getattr(params, "extradata", b"") if params is not None else b""
-    if extradata and extradata not in data[:4096]:
-        data = extradata + data
     fmt = "hevc" if codec in ("h265", "hevc") else "h264"
-    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
-           "-f", fmt, "-i", "pipe:0", "-vsync", "0", "-f", "image2pipe",
-           "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
-    proc = subprocess.run(cmd, input=data, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=timeout_s)
-    if proc.returncode != 0 and not proc.stdout:
-        raise RuntimeError("ffmpeg_decode_failed")
-    jpegs = _jpeg_frames(proc.stdout or b"")
+    data = b"".join(getattr(p, "data", b"") or b"" for p in packets)
+    if not data:
+        return []
+    params = pkg.get("codec_params")
+    extradata = (getattr(params, "extradata", b"") if params is not None
+                 else b"") or b""
+    if extradata and not _parametros_validos(extradata, fmt):
+        # Extradata inválido (p. ej. ceros del bug FIX3): se descarta.
+        extradata = b""
+    detectado = _detectar_codec_annexb(data)
+    if detectado is not None:
+        fmt = "hevc" if detectado == "h265" else "h264"
+        if extradata and not _parametros_validos(extradata, fmt):
+            extradata = b""
+    if extradata and extradata not in data[:8192]:
+        data = extradata + data
+    jpegs, pts, _detalle = _decodificar_con_fallbacks(
+        ffmpeg_bin, data, fmt, timeout_s=timeout_s)
     if not jpegs:
         return []
     tss = [float(getattr(p, "ts", 0.0) or 0.0) for p in packets]
-    if len(jpegs) == len(tss):
-        tiempos = tss
-    else:
-        a = tss[0] if tss else float(t0)
-        b = tss[-1] if tss else float(t1)
-        if len(jpegs) <= 1:
-            tiempos = [a]
-        else:
-            paso = (b - a) / (len(jpegs) - 1)
-            tiempos = [a + i * paso for i in range(len(jpegs))]
+    tiempos = _asignar_tiempos(jpegs, pts, tss, t0, t1)
     out = []
     for jpg, ts in zip(jpegs, tiempos):
         frame = jpg

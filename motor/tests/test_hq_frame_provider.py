@@ -489,3 +489,278 @@ def test_runner_taps_solo_camaras_piloto(monkeypatch, tmp_path):
     assert r.status()["retro"]["taps"].get("14") is not None
     r.close_retro()
     assert r._retro_taps == {}
+
+
+# ---------------------------------------------------------------------------
+# FIX F4B (intento 4): decoder robusto + diagnóstico de stderr
+# ---------------------------------------------------------------------------
+
+
+def test_codec_desde_nal_no_confunde_slice_h264_con_h265():
+    """Un slice H.264 (p. ej. 0x41) no debe detectarse como H.265 VPS."""
+    from motor.core.hq_frame_provider import AnnexBParser, _codec_desde_nal
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x41\x9a\x00\x00") == "h264"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x01\x9a\x00\x00") == "h264"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x67\xf4\x00\x1e") == "h264"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x68\xce\x0f\x19") == "h264"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x48\xce\x0f\x19") == "h264"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x65\x88\x84\x00") == "h264"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x40\x01\x0c\x01") == "h265"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x42\x01\x01\x01") == "h265"
+    assert _codec_desde_nal(b"\x00\x00\x00\x01\x26\x01\xaf\x06") == "h265"
+    # Flujo que arranca en mitad de GOP (primer NAL un slice 0x41):
+    # antes se detectaba h265 y se perdían todos los keyframes.
+    raw = (b"\x00\x00\x00\x01\x41\x9a\x01\x02"
+           b"\x00\x00\x00\x01\x41\x9a\x03\x04"
+           b"\x00\x00\x00\x01\x65\x88\x84\x21\xa0"
+           b"\x00\x00\x00\x01\x41\x9a\x05\x06")
+    p = AnnexBParser()
+    aus = p.feed(raw) + p.flush()
+    assert p.codec == "h264"
+    assert any(a["keyframe"] for a in aus)
+    assert all(a["codec"] == "h264" for a in aus)
+
+
+def test_annexb_parser_params_son_nals_reales_no_ceros():
+    """Regresión FIX4: ``params`` debe llevar los NALs SPS/PPS reales."""
+    from motor.core.hq_frame_provider import AnnexBParser
+    sps = b"\x00\x00\x00\x01\x67\xf4\x00\x1e"
+    pps = b"\x00\x00\x00\x01\x68\xce\x0f\x19"
+    idr = b"\x00\x00\x00\x01\x65\x88\x84\x21\xa0\x11\x22"
+    pnal = b"\x00\x00\x00\x01\x41\x9a\x01\x02\x03\x04"
+    p = AnnexBParser()
+    aus = p.feed(sps + pps + idr + pnal) + p.flush()
+    assert p.codec == "h264"
+    assert len(aus) >= 2
+    assert aus[0]["keyframe"] is True and aus[1]["keyframe"] is False
+    for au in aus:
+        assert au["params"] == [sps, pps]
+        assert all(x.startswith(b"\x00\x00\x00\x01") for x in au["params"])
+    # El AU del keyframe conserva SPS/PPS in-band.
+    assert aus[0]["data"].startswith(sps + pps)
+
+
+def test_detectar_codec_annexb_y_parametros_validos():
+    from motor.core.hq_frame_provider import (_detectar_codec_annexb,
+                                              _parametros_validos)
+    h264 = b"\x00\x00\x00\x01\x67\xf4\x00\x1e\x00\x00\x00\x01\x68\xce\x0f" \
+           b"\x00\x00\x00\x01\x65\x88\x84\x21"
+    h265 = b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x00\x00\x00\x01" \
+           b"\x42\x01\x01\x01\x60\x00\x00\x00\x01\x44\x01\xc1" \
+           b"\x00\x00\x00\x01\x26\x01\xaf\x06"
+    assert _detectar_codec_annexb(h264) == "h264"
+    assert _detectar_codec_annexb(h265) == "h265"
+    assert _parametros_validos(b"\x00\x00\x00\x01\x67\xf4\x00\x1e"
+                               b"\x00\x00\x00\x01\x68\xce\x0f", "h264")
+    assert not _parametros_validos(b"\x00" * 40, "h264")
+    assert not _parametros_validos(b"", "h264")
+    assert not _parametros_validos(b"\x00\x00\x00\x01\x67\xf4\x00\x1e",
+                                   "hevc")
+
+
+def test_sanitizar_stderr_sin_urls_ni_credenciales():
+    from motor.core.hq_frame_provider import _sanitizar_stderr
+    txt = (b"[rtsp @ 0x1] Error abriendo rtsp://user:secreta@10.0.0.5:554/"
+           b"cam?token=abc123: Connection refused\n"
+           b"Invalid data found when processing input")
+    limpio = _sanitizar_stderr(txt)
+    assert "rtsp://***" in limpio
+    assert "secreta" not in limpio and "abc123" not in limpio
+    assert "10.0.0.5" not in limpio
+    assert "Invalid data" in limpio
+
+
+def test_decodificar_rechaza_ventana_sin_keyframe_y_diagnostica():
+    from motor.core.hq_frame_provider import decodificar_ventana_ffmpeg
+    params = CodecParams("h264", 320, 240, b"\x00\x00\x00\x01\x67\xf4\x00"
+                         b"\x00\x00\x00\x01\x68\xce\x0f")
+    sin_kf = {"codec": "h264", "codec_params": params,
+              "packets": [CompressedPacket(0, 1.0, b"\x00\x00\x00\x01\x41"
+                                           b"\x9a\x01\x02", False, "h264")]}
+    with pytest.raises(RuntimeError, match="ventana_sin_keyframe"):
+        decodificar_ventana_ffmpeg(sin_kf, 1.0, 2.0)
+
+
+@need_ffmpeg
+def test_decodificar_diagnostica_stderr_real_sin_urls():
+    from motor.core.hq_frame_provider import decodificar_ventana_ffmpeg
+    params = CodecParams("h264", 320, 240, b"\x00\x00\x00\x01\x67\xf4\x00"
+                         b"\x00\x00\x00\x01\x68\xce\x0f")
+    basura = {"codec": "h264", "codec_params": params,
+              "packets": [CompressedPacket(0, 1.0, b"\x12\x34\x56\x78" * 40,
+                                           True, "h264")]}
+    with pytest.raises(RuntimeError) as exc:
+        decodificar_ventana_ffmpeg(basura, 1.0, 2.0)
+    msg = str(exc.value)
+    assert msg.startswith("ffmpeg_decode_failed:")
+    assert "sin_detalle" not in msg
+    assert "Cannot determine format" in msg or "Invalid data" in msg
+
+
+@need_ffmpeg
+def test_decodificar_ventana_sin_sps_inband_usa_extradata_real(tmp_path):
+    """Regresión del fallo en producción: ventana cuyo keyframe no repite
+    SPS/PPS in-band (cámara que solo los envía al inicio). Antes el extradata
+    del tap eran ceros y ffmpeg fallaba con ``Cannot determine format``."""
+    from motor.core.hq_frame_provider import (AnnexBParser,
+                                              decodificar_ventana_ffmpeg)
+    ruta = tmp_path / "cam.264"
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10", "-t", "3",
+           "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+           "-bf", "2", "-g", "10", "-f", "h264", str(ruta)]
+    r = _sub.run(cmd, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not ruta.exists():
+        pytest.skip("ffmpeg no puede codificar h264")
+    raw = ruta.read_bytes()
+    parser = AnnexBParser()
+    aus = parser.feed(raw) + parser.flush()
+    assert parser.codec == "h264" and len(aus) >= 8
+    kfs = [i for i, a in enumerate(aus) if a["keyframe"]]
+    assert len(kfs) >= 2
+    extradata = b"".join(aus[0]["params"])
+    assert extradata.startswith(b"\x00\x00\x00\x01\x67") or \
+        extradata.startswith(b"\x00\x00\x01\x67")
+    params = CodecParams("h264", 160, 120, extradata)
+    # Quitar SPS/PPS in-band de los AUs posteriores al primero.
+    from motor.core.hq_frame_provider import _cabecera_nal, _iter_start_codes
+    limpios = []
+    for i, a in enumerate(aus):
+        data = a["data"]
+        if i > 0:
+            out = bytearray()
+            for _pos, _c, nal in _iter_start_codes(data):
+                hdr = _cabecera_nal(nal)
+                if hdr is not None and (hdr[0] & 0x1F) in (7, 8):
+                    continue
+                out.extend(nal)
+            data = bytes(out)
+        limpios.append(CompressedPacket(0, 1000.0 + i * 0.1, data,
+                                        bool(a["keyframe"]), "h264"))
+    ring = CompressedRingBuffer(codec="h264", pre_s=0.5, post_s=0.5,
+                                window_s=7, budget_bytes=10 * MB)
+    ring.configurar_codec(params)
+    for pkt in limpios:
+        assert ring.append(pkt)["ok"] is True
+    kf_ts = 1000.0 + kfs[1] * 0.1
+    # Evento posterior al keyframe sin cabeceras para que recover() elija ese
+    # keyframe (si no, el fallback usaría el primer keyframe del búfer).
+    rec = ring.recover(kf_ts + 0.6, kf_ts + 0.7)
+    assert rec is not None and rec["packets"][0].keyframe is True
+    assert abs(rec["packets"][0].ts - kf_ts) < 1e-6
+    # El keyframe posterior NO lleva SPS/PPS in-band: el decoder debe usar
+    # el extradata real del búfer.
+    assert b"\x00\x00\x00\x01\x67" not in rec["packets"][0].data[:8]
+    frames = decodificar_ventana_ffmpeg(rec, rec["first_ts"], rec["last_ts"])
+    assert len(frames) >= 1
+    assert all(f["frame"] is not None for f in frames)
+
+
+@need_ffmpeg
+def test_decodificar_h265_con_bframes_real(tmp_path):
+    from motor.core.hq_frame_provider import (AnnexBParser,
+                                              decodificar_ventana_ffmpeg)
+    ruta = tmp_path / "cam.265"
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10", "-t", "2",
+           "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+           "-bf", "2", "-x265-params", "keyint=10:min-keyint=10:scenecut=0:"
+           "log-level=error", "-f", "hevc", str(ruta)]
+    r = _sub.run(cmd, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not ruta.exists():
+        pytest.skip("ffmpeg no puede codificar h265")
+    parser = AnnexBParser()
+    aus = parser.feed(ruta.read_bytes()) + parser.flush()
+    if parser.codec != "h265":
+        pytest.skip("libx265 no disponible")
+    assert len(aus) >= 5 and any(a["keyframe"] for a in aus)
+    extradata = b"".join(aus[0]["params"])
+    params = CodecParams("h265", 160, 120, extradata)
+    ring = CompressedRingBuffer(codec="h265", pre_s=4, post_s=3, window_s=7,
+                                budget_bytes=10 * MB)
+    ring.configurar_codec(params)
+    for i, a in enumerate(aus):
+        assert ring.append(CompressedPacket(
+            0, 2000.0 + i * 0.1, a["data"], bool(a["keyframe"]),
+            "h265"))["ok"] is True
+    rec = ring.recover(2000.2, 2000.5)
+    assert rec is not None
+    frames = decodificar_ventana_ffmpeg(rec, rec["first_ts"], rec["last_ts"])
+    assert len(frames) >= 1
+    # Con B-frames los timestamps de presentación son monótonos.
+    tss = [f["ts"] for f in frames]
+    assert tss == sorted(tss)
+
+
+def test_tap_extradata_real_y_no_ceros_tras_parcial():
+    """El tap acumula parámetros reales (no ceros) y los acota."""
+    from motor.core.hq_frame_provider import FFmpegPacketTap
+    tap = FFmpegPacketTap("rtsp://127.0.0.1:1/x", lambda *a: None)
+    class _P:
+        def __init__(self, d):
+            self.data = d
+    sps = b"\x00\x00\x00\x01\x67\xf4\x00\x1e"
+    pps = b"\x00\x00\x00\x01\x68\xce\x0f\x19"
+    visto = []
+    tap.on_packet = lambda pkt, codec, params: visto.append(
+        (pkt, codec, params))
+    item = {"data": b"\x00\x00\x00\x01\x65\x88\x84\x21", "codec": "h264",
+            "keyframe": True, "params": [sps, pps]}
+    tap._procesar(None, [item])
+    assert visto and visto[0][1] == "h264"
+    assert visto[0][0].keyframe is True
+    assert visto[0][2] is not None
+    assert visto[0][2].extradata == sps + pps
+    assert not visto[0][2].extradata.startswith(b"\x00\x00\x00\x00")
+    # Repetir el mismo paquete no duplica el extradata.
+    tap._procesar(None, [item])
+    assert visitado_extradata(tap) == sps + pps
+
+
+def visitado_extradata(tap):
+    return tap._params.get("h264", b"")
+
+
+def test_servicio_registra_fallo_explicito_sin_frames():
+    """Ventana que no decodifica nada → fallo con motivo, no 'recuperada'."""
+    def decoder_vacio(pkg, t0, t1):
+        return []
+    svc, _ = _svc(decoder=decoder_vacio)
+    _alimentar(svc, "14", 0.0, 6.0, fps=2.0, kf_every=2.0)
+    res = svc.solicitar("14", 3.0, 3.5, motion_ts=3.2, trigger_ts=3.5)
+    assert res["ok"] is False
+    assert res["motivo"] == "sin_frames_decodificados"
+    st = svc.stats()
+    assert st["recuperadas"] == 0 and st["fallos"] >= 1
+    assert st["ultimos_motivos"]["14"] == "sin_frames_decodificados"
+
+
+def test_servicio_expone_detalle_de_error_del_decoder():
+    def decoder_roto_detallado(pkg, t0, t1):
+        raise RuntimeError("ffmpeg_decode_failed:Cannot determine format")
+    svc, _ = _svc(decoder=decoder_roto_detallado)
+    _alimentar(svc, "14", 0.0, 6.0, fps=2.0, kf_every=2.0)
+    res = svc.solicitar("14", 3.0, 3.5, motion_ts=3.2, trigger_ts=3.5)
+    assert res["ok"] is False
+    assert res["motivo"].startswith("error:RuntimeError:ffmpeg_decode_failed")
+    assert "Cannot determine format" in res["motivo"]
+
+
+def test_registrar_paquete_actualiza_extradata_superconjunto():
+    """Si los SPS/PPS llegan en dos pasos, el búfer conserva los completos."""
+    svc, _ = _svc()
+    sps = b"\x00\x00\x00\x01\x67\xf4\x00\x1e"
+    pps = b"\x00\x00\x00\x01\x68\xce\x0f\x19"
+    svc.registrar_paquete(
+        "14", _pkt(0.0, keyframe=True), codec="h264",
+        codec_params=CodecParams("h264", 1920, 1080, sps))
+    svc.registrar_paquete(
+        "14", _pkt(0.5, keyframe=False), codec="h264",
+        codec_params=CodecParams("h264", 1920, 1080, sps + pps))
+    ring = svc.buffers["14"]
+    assert ring.codec_params.extradata == sps + pps
+    # Un extradata peor (subconjunto o ceros) no degrada el existente.
+    svc.registrar_paquete(
+        "14", _pkt(1.0, keyframe=False), codec="h264",
+        codec_params=CodecParams("h264", 1920, 1080, b"\x00" * 16))
+    assert ring.codec_params.extradata == sps + pps
