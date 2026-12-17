@@ -646,6 +646,7 @@ class InferenceWorker:
         profile_ms=None,
         on_sin_identidad=None,
         stage_profiler=None,
+        resource_governor=None,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -772,6 +773,8 @@ class InferenceWorker:
             stage_profiler if stage_profiler is not None
             else (get_stage_profiler("stream") if stage_profile_enabled()
                   else None))
+        # V3/F2: gestor de recursos opcional (None si el flag está apagado).
+        self.resource_governor = resource_governor
         # Admisión a galería (medición).
         self.admitted = 0
         self.admission_skipped = 0
@@ -907,6 +910,11 @@ class InferenceWorker:
         if not hasattr(self, "stage_profiler"):
             self.stage_profiler = (get_stage_profiler("stream")
                                    if stage_profile_enabled() else None)
+        if not hasattr(self, "resource_governor"):
+            self.resource_governor = None
+        for _c in ("rescue_governor_skipped", "hq_governor_skipped"):
+            if not hasattr(self, _c):
+                setattr(self, _c, 0)
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -1824,6 +1832,11 @@ class InferenceWorker:
                       camera_id, local_id, event_id, frame_idx, bbox, ts,
                       face_shape=None) -> None:
         """Encola un rescate asíncrono si la cara cayó por calidad (F4)."""
+        gov = getattr(self, "resource_governor", None)
+        if gov is not None and not gov.permite_prioridad(7):
+            self.rescue_governor_skipped = int(
+                getattr(self, "rescue_governor_skipped", 0)) + 1
+            return
         try:
             cfg = self.cfg
             if not bool(getattr(cfg, "rescue_enabled", True)):
@@ -2026,6 +2039,11 @@ class InferenceWorker:
         `_flush_stream_hq` la vuelca cuando hay >=2 frames o vence el plazo;
         así MF-SR recibe varios fotogramas cuando la pista los tiene.
         """
+        gov = getattr(self, "resource_governor", None)
+        if gov is not None and not gov.permite_prioridad(5):
+            self.hq_governor_skipped = int(
+                getattr(self, "hq_governor_skipped", 0)) + 1
+            return
         try:
             if not getattr(self.cfg, "stream_hq_enabled", True):
                 return
