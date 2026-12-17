@@ -158,6 +158,115 @@ def select_best_pair_index(pairs, cfg: Config | None = None) -> int:
         return 0
 
 
+def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
+                               shadow: bool | None = None,
+                               embedding_fn=None, scorer=None,
+                               saturated: bool = False):
+    """V3/F10: evalúa F10L sobre el recorte de la mejor pareja del job.
+
+    Devuelve ``(pairs_out, meta)``. Con el flag OFF devuelve ``(pairs, None)``
+    sin invocar la librería. En modo sombra (default seguro) solo evalúa y
+    registra; con `RF_AE_SHADOW=0` un derivado recomendado (compatible por
+    embedding inyectado + mejora del scorer) sustituye solo la región facial
+    del frame para la foto HQ derivada; el original y el JPEG publicado no se
+    tocan. Nunca lanza (F10 nunca rompe el worker).
+    """
+    try:
+        from motor.core import adaptive_enhancement as ae
+        from motor.core import prefilter as _pf
+        from motor.core import quality as _q
+        if not _pf.adaptive_enhancement_enabled():
+            return pairs, None
+        sh = _pf.adaptive_enhancement_shadow() if shadow is None else bool(shadow)
+        if not pairs:
+            return pairs, None
+        idx = select_best_pair_index(pairs, cfg)
+        img, bbox = pairs[idx]
+        if img is None or bbox is None or len(bbox) != 4:
+            return pairs, None
+        arr = np.asarray(img)
+        h, w = arr.shape[:2]
+        x1 = max(0, min(w, int(round(float(bbox[0])))))
+        y1 = max(0, min(h, int(round(float(bbox[1])))))
+        x2 = max(x1, min(w, int(round(float(bbox[2])))))
+        y2 = max(y1, min(h, int(round(float(bbox[3])))))
+        if (x2 - x1) < 8 or (y2 - y1) < 8:
+            crop = arr
+            x1 = y1 = 0
+        else:
+            crop = arr[y1:y2, x1:x2]
+        crop = np.ascontiguousarray(crop)
+        side = max(1.0, float(max(x2 - x1, y2 - y1)))
+        cfg_ae = _pf.adaptive_enhancement_config()
+        if scorer is None:
+            import types
+
+            def _sc(im):
+                try:
+                    hh, ww = np.asarray(im).shape[:2]
+                    fake = types.SimpleNamespace(
+                        bbox=(0, 0, int(ww), int(hh)), det_score=1.0,
+                        pose=(0.0, 0.0, 0.0), kps=None)
+                    return float(_q.score_face_photo(
+                        im, fake, native_side_px=side,
+                        upscale_factor=1.0).score)
+                except Exception:  # noqa: BLE001
+                    return 0.0
+            scorer = _sc
+        res = ae.enhance(
+            crop, config=cfg_ae, embedding_fn=embedding_fn, scorer=scorer,
+            saturated=bool(saturated), temporal_frames=None,
+            aligned_frames=False)
+        labels = [d.label for d in res.derivatives]
+        applied = []
+        pairs_out = list(pairs)
+        if (not sh) and res.chosen and res.chosen in labels:
+            d = next(x for x in res.derivatives
+                     if x.label == res.chosen and x.recommended)
+            if d.image is not None:
+                out_img = np.asarray(d.image)
+                if out_img.shape[:2] != crop.shape[:2]:
+                    out_img = cv2.resize(
+                        out_img, (crop.shape[1], crop.shape[0]),
+                        interpolation=cv2.INTER_LINEAR)
+                new_img = arr.copy()
+                if crop.shape == arr.shape:
+                    new_img = out_img.copy()
+                else:
+                    new_img[y1:y2, x1:x2] = out_img
+                pairs_out[idx] = (new_img, bbox)
+                applied = [res.chosen]
+        meta = {
+            "method": "adaptive_enhancement_v1",
+            "frames_considered": int(len(pairs)),
+            "shadow": bool(sh),
+            "saturated": bool(res.plan.saturated),
+            "good_enough": bool(res.plan.good_enough),
+            "planned": [s.name for s in res.plan.steps],
+            "treatments_derived": labels,
+            "treatments_applied": applied,
+            "chosen": res.chosen,
+            "reason": "; ".join(res.plan.reasons or ()),
+            "skipped": dict(res.plan.skipped or {}),
+            "artifacts": list(res.plan.artifacts or ()),
+            "derivatives": [{
+                "label": d.label, "steps": list(d.steps or ()),
+                "identity_cos": (round(float(d.identity_cos), 4)
+                                 if d.identity_cos is not None else None),
+                "identity_compatible": d.identity_compatible,
+                "score_original": d.score_original,
+                "score_derivative": d.score_derivative,
+                "recommended": bool(d.recommended),
+                "evaluation_only": bool(d.evaluation_only),
+                "reason": str(d.reason or ""),
+            } for d in res.derivatives],
+            "original_preserved": True,
+        }
+        return pairs_out, meta
+    except Exception:  # noqa: BLE001 — F10 nunca rompe el worker
+        return pairs, None
+
+
 def compute_hq(pairs, cfg: Config, *, restore: bool = True):
     """Calcula la imagen HQ: MF-SR si hay >=2 frames y está activo, si no SR simple.
 
@@ -234,14 +343,16 @@ def _process_job(job_path: str, cfg: Config) -> None:
         _discard_job(job_path)
         return
     t0 = time.time()
-    img_hq = compute_hq(pairs, cfg)
-    # Control de identidad: si GFPGAN desvía la cara, se guarda solo SR.
+    # V3/F10: restauración adaptativa clásica antes de SR (flag OFF -> igual).
     i_ref = select_best_pair_index(pairs, cfg)
+    pairs_ae, _ae_meta = apply_adaptive_enhancement(pairs, cfg)
+    img_hq = compute_hq(pairs_ae, cfg)
+    # Control de identidad: si GFPGAN desvía la cara, se guarda solo SR.
     if getattr(cfg, "photo_identity_check", True) and not _identity_consistent(
             pairs[i_ref][0], img_hq, cfg):
         print("[photo-worker] restauración no fiel a la identidad; usando SR-only",
               flush=True)
-        img_hq = compute_hq(pairs, cfg, restore=False)
+        img_hq = compute_hq(pairs_ae, cfg, restore=False)
     hq_path = out + ".hq"
     # Se escribe a un .jpg temporal y se renombra de forma atómica: el contrato
     # con clasificadorV2.php es solo el NOMBRE del fichero (*.jpg.hq).
