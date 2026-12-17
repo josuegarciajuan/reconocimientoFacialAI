@@ -41,8 +41,34 @@ class Person:
     # Oscilación opcional en x (para personas paradas/jitter): x += amp*sin(...)
     osc_amp: float = 0.0
     osc_hz: float = 0.0
+    # Trayectoria por tramos `(t, x, y)` (interpolación lineal). Si se define,
+    # sustituye a `(x0,y0) + v*t`; útil para parar/arrancar o cambiar de carril.
+    keyframes: list[tuple[float, float, float]] | None = None
+    # Ventana de visibilidad en segundos (fuera de ella no se dibuja).
+    visible_from: float = -1e12
+    visible_until: float = 1e12
 
     def center(self, t: float) -> tuple[float, float]:
+        if self.keyframes:
+            kf = self.keyframes
+            if t <= kf[0][0]:
+                x, y = kf[0][1], kf[0][2]
+            elif t >= kf[-1][0]:
+                x, y = kf[-1][1], kf[-1][2]
+            else:
+                x, y = kf[-1][1], kf[-1][2]
+                for (t0, x0, y0), (t1, x1, y1) in zip(kf, kf[1:]):
+                    if t0 <= t <= t1:
+                        if t1 <= t0:
+                            x, y = x1, y1
+                        else:
+                            a = (t - t0) / (t1 - t0)
+                            x = x0 + (x1 - x0) * a
+                            y = y0 + (y1 - y0) * a
+                        break
+            if self.osc_amp:
+                x += self.osc_amp * math.sin(2.0 * math.pi * self.osc_hz * t)
+            return (x, y)
         x = self.x0 + self.vx * t
         if self.osc_amp:
             x += self.osc_amp * math.sin(2.0 * math.pi * self.osc_hz * t)
@@ -94,6 +120,8 @@ def _background(width: int, height: int, rng: np.random.Generator,
 
 
 def _draw_person(frame: np.ndarray, p: Person, t: float) -> None:
+    if t < p.visible_from or t > p.visible_until:
+        return
     cx, cy = p.center(t)
     hw, hh = p.width / 2.0, p.height / 2.0
     h, w = frame.shape[:2]

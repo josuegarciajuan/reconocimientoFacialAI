@@ -25,7 +25,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
+import cv2
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -36,7 +38,9 @@ from motor.tests.synth_cruces import (  # noqa: E402
     person_crossing_line,
 )
 
-FPS_LIST = (1, 2, 3, 8)
+FPS_LIST = (1, 2, 2.5, 3, 8)
+# Escenarios nuevos que reproducen el sitio real: se validan a 2,5 y 8 fps.
+NEW_FPS = (2.5, 8)
 PIXELS_PER_METER = 200.0
 SPEED = 150.0            # 0.75 m/s (margen para fps bajos en frames de 750 px)
 CROSS_T = 1.2
@@ -48,11 +52,18 @@ LINE = Line(375.0, 120.0, 375.0, 440.0, "L1")
 class Case:
     name: str
     people: list[Person]
-    expected: int | None                 # None = informativo (no asserta)
+    expected: int | None                 # None = no se asserta en la suite base
     expected_dirs: dict[int, int] | None = None
     flash: tuple[float, float, float] | None = None
     duration_s: float = 3.0
     description: str = ""
+    # Escenarios nuevos (detrás de flags): `expected` queda en None para no
+    # romper el assert histórico de la suite base; `target` fija el objetivo y
+    # `_evaluate` lo usa para reportar OK/FAIL en el informe.
+    target: int | None = None
+    line: Line | None = None
+    fps: tuple[float, ...] | None = None
+    frame_hook: object | None = None
 
 
 def _fragmented_body() -> list[Person]:
@@ -71,6 +82,65 @@ def _static_oscillating() -> list[Person]:
         LINE.x1 + 40.0, (LINE.y1 + LINE.y2) / 2.0, 0.0, 0.0,
         width=40.0, height=80.0, osc_amp=12.0, osc_hz=1.0,
     )]
+
+
+def _sale_de_plano_tras_cruzar() -> list[Person]:
+    """Cruza y desaparece justo tras la primera lectura al otro lado.
+
+    A 2,5 fps y 8 fps la última lectura queda fuera de la banda de histéresis
+    en el lado nuevo y no hay segunda lectura que confirme `stable_confirm=2`.
+    """
+    # x(t) = 87.5 + 200 t; cruza x=375 en t=1.4375 (entre frames a 8 fps).
+    return [Person(
+        87.5, 280.0, 200.0, 0.0, width=40.0, height=80.0,
+        visible_until=1.61,
+    )]
+
+
+def _entra_se_para_y_sale_rapido() -> list[Person]:
+    """Entra, se queda ~4 s dentro (desplazada a lo largo) y sale: 2 cruces."""
+    kf = [
+        (0.0, 200.0, 200.0),
+        (1.0, 375.0, 200.0),   # entrada (lado + -> -) en y=200
+        (1.4, 475.0, 200.0),
+        (2.4, 475.0, 360.0),   # se desplaza por dentro a lo largo de la línea
+        (6.2, 475.0, 360.0),   # ~3,8 s quieta (balanceo leve)
+        (7.0, 375.0, 360.0),   # salida (lado - -> +) en y=360 (160 px)
+        (7.4, 275.0, 360.0),
+    ]
+    return [Person(
+        0.0, 0.0, 0.0, 0.0, width=40.0, height=80.0, keyframes=kf,
+        # Ligero balanceo mientras espera agachada: mantiene el foreground vivo
+        # (MOG2 absorbe un objeto totalmente estático) y el mismo track.
+        osc_amp=8.0, osc_hz=0.75,
+    )]
+
+
+def _nace_en_la_linea() -> list[Person]:
+    """El primer fotograma cae dentro de la banda; luego cruza al otro lado."""
+    return [Person(
+        380.0, 280.0, -150.0, 0.0, width=40.0, height=80.0,
+    )]
+
+
+def _linea_suelo_torso() -> list[Person]:
+    """Persona alta: el centro (torso) cruza fuera del segmento, los pies no."""
+    # Línea vertical y∈[120,440]; centro y=100 (fuera), pies y≈149 (dentro).
+    return [person_crossing_line(
+        LINE, lane_px=-180.0, cross_t=CROSS_T, speed=SPEED,
+        width=40.0, height=140.0,
+    )]
+
+
+def _door_leaf_hook(t: float, frame) -> None:
+    """Hoja de puerta/panel que barre la línea (ruido sin forma de persona)."""
+    if t < 0.4 or t > 2.4:
+        return
+    # Barrido horizontal continuo de un panel ancho (aspecto dentro de filtros).
+    cx = 150.0 + (t - 0.4) * 300.0
+    x1 = int(round(cx - 70.0))
+    x2 = int(round(cx + 70.0))
+    cv2.rectangle(frame, (x1, 240), (x2, 280), (235, 235, 235), -1)
 
 
 def build_cases() -> list[Case]:
@@ -160,32 +230,83 @@ def build_cases() -> list[Case]:
             expected=None,
             description="persona ancha sola -> informativo (1 con split; n con group)",
         ),
+        # --- Escenarios nuevos (reproducen el sitio real; flags nuevos) ---
+        Case(
+            "sale_de_plano_tras_cruzar",
+            _sale_de_plano_tras_cruzar(),
+            expected=None,
+            target=1,
+            duration_s=6.0,
+            fps=NEW_FPS,
+            description="cruza y sale de plano sin 2ª lectura -> 1 (confirm_on_death o trajectory)",
+        ),
+        Case(
+            "entra_se_para_y_sale_rapido",
+            _entra_se_para_y_sale_rapido(),
+            expected=None,
+            target=2,
+            expected_dirs={1: 1, 2: 1},
+            duration_s=9.5,
+            fps=NEW_FPS,
+            description="entra, espera ~4 s dentro y sale -> 1 entrada + 1 salida (cooldown directional)",
+        ),
+        Case(
+            "nace_en_la_linea",
+            _nace_en_la_linea(),
+            expected=None,
+            target=1,
+            duration_s=4.0,
+            fps=NEW_FPS,
+            description="primer fotograma dentro de la banda y cruza -> 1 (seed_side)",
+        ),
+        Case(
+            "linea_suelo_torso",
+            _linea_suelo_torso(),
+            expected=None,
+            target=1,
+            duration_s=3.0,
+            fps=NEW_FPS,
+            description="torso cruza fuera del segmento, pies dentro -> 1 (point=feet)",
+        ),
+        Case(
+            "hoja_puerta_ruido",
+            [],
+            expected=None,
+            target=None,
+            duration_s=3.0,
+            fps=NEW_FPS,
+            frame_hook=_door_leaf_hook,
+            description="panel/hoja barriendo la línea sin forma de persona -> informativo",
+        ),
     ]
 
 
 def run_case(case: Case, fps: float, dedup_mode: str, **cfg_overrides) -> dict:
+    line = getattr(case, "line", None) or LINE
     cfg = CrossingConfig(dedup_mode=dedup_mode, **cfg_overrides)
-    engine = CrossingEngine([LINE], cfg)
+    engine = CrossingEngine([line], cfg)
     events = []
     for frame, ts in iter_sequence(
-        LINE, case.people, fps=fps, duration_s=case.duration_s,
+        line, case.people, fps=fps, duration_s=case.duration_s,
         warmup_s=2.0, noise=5.0, seed=17, flash=case.flash,
+        frame_hook=getattr(case, "frame_hook", None),
     ):
         events.extend(engine.process(frame, ts))
     total = len(events)
     dirs = {1: 0, 2: 0}
     for ev in events:
         dirs[int(ev.direction)] = dirs.get(int(ev.direction), 0) + 1
+    target = getattr(case, "target", None)
     return {
         "name": case.name,
         "fps": fps,
         "mode": dedup_mode,
         "detected": total,
-        "expected": case.expected,
+        "expected": case.expected if case.expected is not None else target,
         "by_direction": dirs,
         "events": events,
         "stats": engine.stats(),
-        "informative": case.expected is None,
+        "informative": (case.expected is None and target is None),
     }
 
 
@@ -193,7 +314,9 @@ def _evaluate(case: Case, result: dict) -> tuple[bool, int, int, int, str]:
     """Devuelve (ok, detectados, faltan, sobran, error_neto)."""
     total = result["detected"]
     dirs = result["by_direction"]
-    if case.expected is None:
+    target = getattr(case, "target", None)
+    ref = case.expected if case.expected is not None else target
+    if ref is None:
         return True, total, 0, 0, total
     if case.expected_dirs is not None:
         esperados = sum(case.expected_dirs.values())
@@ -204,9 +327,9 @@ def _evaluate(case: Case, result: dict) -> tuple[bool, int, int, int, str]:
         ok = faltan == 0 and sobran == 0
         error = total - esperados
         return ok, total, faltan, sobran, error
-    faltan = max(0, case.expected - total)
-    sobran = max(0, total - case.expected)
-    return total == case.expected, total, faltan, sobran, total - case.expected
+    faltan = max(0, ref - total)
+    sobran = max(0, total - ref)
+    return total == ref, total, faltan, sobran, total - ref
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -226,6 +349,20 @@ def main(argv: list[str] | None = None) -> int:
                     help="estimar n cruces en blob ancho (Fase 2.4)")
     ap.add_argument("--group-max", type=int, default=None,
                     help="tope de n estimado")
+    ap.add_argument("--point", choices=("center", "feet"), default=None,
+                    help="punto de decisión del cuerpo (RF_CRUCE_POINT)")
+    ap.add_argument("--trajectory-confirm", action="store_true",
+                    help="confirmar por trayectoria sin stable_confirm")
+    ap.add_argument("--confirm-on-death", action="store_true",
+                    help="confirmar pendiente al morir el track")
+    ap.add_argument("--confirm-death-min-frames", type=int, default=None,
+                    help="frames mínimos para confirmar al morir")
+    ap.add_argument("--seed-side", action="store_true",
+                    help="fijar lado al nacer dentro de la banda")
+    ap.add_argument("--cooldown-mode", choices=("track", "directional"),
+                    default=None, help="modo de cooldown por track")
+    ap.add_argument("--cooldown-move-factor", type=float, default=None,
+                    help="desplazamiento mínimo (× ancho) para sentido contrario")
     args = ap.parse_args(argv)
 
     overrides: dict = {}
@@ -241,6 +378,20 @@ def main(argv: list[str] | None = None) -> int:
         overrides["group_count"] = True
     if args.group_max is not None:
         overrides["group_max"] = args.group_max
+    if args.point is not None:
+        overrides["point_mode"] = args.point
+    if args.trajectory_confirm:
+        overrides["trajectory_confirm"] = True
+    if args.confirm_on_death:
+        overrides["confirm_on_death"] = True
+    if args.confirm_death_min_frames is not None:
+        overrides["confirm_on_death_min_frames"] = args.confirm_death_min_frames
+    if args.seed_side:
+        overrides["seed_side"] = True
+    if args.cooldown_mode is not None:
+        overrides["cooldown_mode"] = args.cooldown_mode
+    if args.cooldown_move_factor is not None:
+        overrides["cooldown_move_factor"] = args.cooldown_move_factor
 
     modes = ["time", "spatial"] if args.mode == "both" else [args.mode]
     cases = build_cases()
@@ -251,10 +402,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{'caso':<26}{'fps':>4} {'det':>5} {'esp':>5} "
               f"{'falt':>5} {'sobr':>5} {'neto':>5}  estado  detalle")
         for case in cases:
-            for fps in FPS_LIST:
+            fps_values = case.fps if case.fps else FPS_LIST
+            for fps in fps_values:
                 res = run_case(case, fps, mode, **overrides)
                 ok, det, faltan, sobran, neto = _evaluate(case, res)
-                if case.expected is None:
+                ref = case.expected if case.expected is not None else case.target
+                if ref is None:
                     estado = "INFO"
                     detalle = f"dirs={res['by_direction']}"
                 elif ok:
@@ -264,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
                     estado = "FAIL"
                     any_fail = True
                     detalle = f"dirs={res['by_direction']} stats={res['stats']}"
-                esp = "-" if case.expected is None else str(case.expected)
+                esp = "-" if ref is None else str(ref)
                 print(f"{case.name:<26}{fps:>4} {det:>5} {esp:>5} "
                       f"{faltan:>5} {sobran:>5} {neto:>5}  {estado:<6}  {detalle}")
 
