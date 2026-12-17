@@ -356,3 +356,89 @@ def cargar_estrategia(camaras=None, **kwargs) -> HQStrategy:
         if hasattr(strat, k):
             setattr(strat, k, v)
     return strat
+
+
+
+# ---------------------------------------------------------------------------
+# V3/F4B: activación gradual por lista de cámaras + plan de escalado
+# ---------------------------------------------------------------------------
+
+PLAN_ESCALADO = (
+    {"fase": 1, "grupo": 3,
+     "criterio": "1 cámara hotel 1080p + 1 cámara hotel resolución superior + "
+                 "1 cámara de oficina que ya trabaja en principal",
+     "objetivo": "validar correspondencia temporal, red y CPU con 3 cámaras"},
+    {"fase": 2, "grupo": 4,
+     "criterio": "ampliar al grupo de 4 cámaras del mismo NVR/local",
+     "objetivo": "medir consumo agregado y backpressure"},
+    {"fase": 3, "grupo": 8,
+     "criterio": "segundo grupo de 8 cámaras con perfiles validados",
+     "objetivo": "medir PSI/CPU/RAM y ajustar presupuesto"},
+    {"fase": 4, "grupo": None,
+     "criterio": "resto por tandas manteniendo protecciones de consumo",
+     "objetivo": "escalado progresivo hasta cobertura completa"},
+)
+
+
+def _parse_lista_camaras(raw) -> set[str]:
+    if raw is None or str(raw).strip() == "":
+        return set()
+    return {x.strip() for x in str(raw).replace(";", ",").split(",")
+            if x.strip()}
+
+
+def retro_cameras_enabled() -> set[str]:
+    """Cámaras con captura retrospectiva activa (`RF_F4_RETRO_CAMERAS`).
+
+    Requiere el flag global `RF_F4_RETRO_BUFFER=1`; default vacío (nada activo).
+    Acepta lista ``"14,35,40"`` o JSON/lista; también ``RF_F4_RETRO_CAMERAS``
+    por cámara no expande nada si está vacío.
+    """
+    try:
+        from motor.core.compressed_ring_buffer import retro_buffer_enabled
+    except Exception:  # noqa: BLE001
+        retro_buffer_enabled = lambda: False  # noqa: E731
+    if not (retro_buffer_enabled() or _env_bool("RF_F4_RETRO_CAMERAS_FORZAR",
+                                                False)):
+        return set()
+    crudo = _env_get("RF_F4_RETRO_CAMERAS")
+    if crudo is None:
+        return set()
+    texto = str(crudo).strip()
+    if texto.startswith("["):
+        try:
+            data = json.loads(texto)
+            if isinstance(data, list):
+                return {str(x).strip() for x in data if str(x).strip()}
+        except (TypeError, ValueError):
+            pass
+    return _parse_lista_camaras(texto)
+
+
+def plan_escalado(camaras=None) -> dict:
+    """Plan de escalado gradual por tandas (sin activar todo globalmente)."""
+    cams = [str(c if not isinstance(c, dict) else c.get("camera_id", ""))
+            for c in (camaras or [])]
+    cams = [c for c in cams if c]
+    sugeridas: list[list[str]] = []
+    idx = 0
+    for etapa in PLAN_ESCALADO:
+        grupo = etapa["grupo"]
+        if grupo is None:
+            resto = cams[idx:]
+            if resto:
+                sugeridas.append(resto)
+            idx = len(cams)
+        else:
+            bloque = cams[idx:idx + grupo]
+            if bloque:
+                sugeridas.append(bloque)
+            idx += grupo
+    return {
+        "etapas": [dict(e, camaras=sugeridas[i] if i < len(sugeridas) else [])
+                   for i, e in enumerate(PLAN_ESCALADO)],
+        "orden_sugerido": [c for bloque in sugeridas for c in bloque],
+        "total_camaras": len(cams),
+        "nota": "activación por lotes con RF_F4_RETRO_CAMERAS y métricas de "
+                "red/CPU/RAM/PSI por etapa; nunca todo global de una vez",
+    }
