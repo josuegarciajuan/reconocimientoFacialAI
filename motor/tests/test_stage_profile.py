@@ -681,3 +681,37 @@ def test_unidades_systemd_aplican_topos_y_afinidad_reversible():
         assert not any(ln.startswith("CPUAffinity=") for ln in activas)
     assert "CPUAffinity=0-1" in photo and "CPUShares=256" in photo
     assert "CPUAffinity=0-1" in snaps and "Nice=15" in snaps
+
+
+def test_flag_capture_max_fps_lee_entorno_systemd_y_fallback_dotenv(monkeypatch):
+    from motor.stream_runner import _env_flag_float
+
+    monkeypatch.setenv("RF_STREAM_CAPTURE_MAX_FPS", "8")
+    assert _env_flag_float("RF_STREAM_CAPTURE_MAX_FPS", 0.0) == 8.0
+    monkeypatch.delenv("RF_STREAM_CAPTURE_MAX_FPS", raising=False)
+    monkeypatch.setattr("motor.core.env.get_float",
+                        lambda ruta, clave, defecto: 3.5)
+    assert _env_flag_float("RF_STREAM_CAPTURE_MAX_FPS", 0.0) == 3.5
+    monkeypatch.setattr("motor.core.env.get_float",
+                        lambda ruta, clave, defecto: defecto)
+    assert _env_flag_float("RF_STREAM_CAPTURE_MAX_FPS", 0.0) == 0.0
+
+
+def test_flags_stream_resuelven_entorno_sobre_dotenv(monkeypatch):
+    from motor.stream_runner import (_env_flag_float, _env_flag_int)
+
+    monkeypatch.setenv("RF_STREAM_DECODER_THREADS", "1")
+    monkeypatch.setenv("RF_STREAM_MAX_FPS", "6")
+    assert _env_flag_int("RF_STREAM_DECODER_THREADS", 3) == 1
+    assert _env_flag_float("RF_STREAM_MAX_FPS", 8.0) == 6.0
+    monkeypatch.delenv("RF_STREAM_MAX_FPS", raising=False)
+    monkeypatch.setattr("motor.core.env.get_float",
+                        lambda ruta, clave, defecto: 4.0)
+    assert _env_flag_float("RF_STREAM_MAX_FPS", 8.0) == 4.0
+    monkeypatch.delenv("RF_STREAM_DECODER_THREADS", raising=False)
+    monkeypatch.setattr("motor.core.env.get_int",
+                        lambda ruta, clave, defecto: 2)
+    assert _env_flag_int("RF_STREAM_DECODER_THREADS", 3) == 2
+    monkeypatch.setattr("motor.core.env.get_int",
+                        lambda ruta, clave, defecto: defecto)
+    assert _env_flag_int("RF_STREAM_DECODER_THREADS", 3) == 3

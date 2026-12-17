@@ -63,6 +63,51 @@ PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODES = ("shadow", "authority")
 
 
+def _env_flag_float(nombre: str, defecto: float) -> float:
+    """Flag numérico: primero el entorno del proceso (systemd/EnvironmentFile)
+    y solo si no está, el `.env` del proyecto.
+
+    `motor.core.env.get_float` lee únicamente el fichero `.env`; un valor
+    puesto con `Environment=` en la unit systemd (p. ej.
+    `RF_STREAM_CAPTURE_MAX_FPS=8`) no llegaba al default del CLI y la mejora
+    quedaba desactivada aunque estuviera configurada en la unit.
+    """
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    try:
+        from motor.core.env import get_float
+
+        return float(get_float(None, nombre, defecto))
+    except Exception:  # noqa: BLE001
+        try:
+            return float(defecto)
+        except (TypeError, ValueError):
+            return 0.0
+
+
+def _env_flag_int(nombre: str, defecto: int) -> int:
+    """Igual que ``_env_flag_float`` para flags enteros (entorno > .env)."""
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return int(float(raw))
+        except (TypeError, ValueError):
+            pass
+    try:
+        from motor.core.env import get_int
+
+        return int(get_int(None, nombre, int(defecto)))
+    except Exception:  # noqa: BLE001
+        try:
+            return int(defecto)
+        except (TypeError, ValueError):
+            return 0
+
+
 def _wrap_perfil(prof, stage: str, fn):
     """Envuelve ``fn`` midiendo reloj+CPU en ``stage`` si el perfilado está on."""
     if prof is None or not getattr(prof, "enabled", False):
@@ -1351,7 +1396,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--clip-root", default=None)
     ap.add_argument("--clip-retention-days", type=float, default=7.0)
     ap.add_argument("--clip-frames", type=int,
-                    default=_gi(None, "RF_STREAM_CLIP_FRAMES", 12),
+                    default=_env_flag_int("RF_STREAM_CLIP_FRAMES", 12),
                     help="fotogramas JPEG por clip para el oráculo de pases (0 = off)")
     ap.add_argument("--status-file", default=os.path.join(PROYECTO, "motor/logs/stream_status.json"))
     ap.add_argument("--status-every", type=float, default=15.0)
@@ -1366,12 +1411,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--inf-workers", type=int, default=3,
                     help="hilos de inferencia en authority")
     ap.add_argument("--max-fps", type=float,
-                    default=_gf(None, "RF_STREAM_MAX_FPS", 8.0),
+                    default=_env_flag_float("RF_STREAM_MAX_FPS", 8.0),
                     help="tope de fps de decodificación/proceso por cámara (0 = sin "
                          "tope). Debe alinearse con el fps configurado en la cámara: "
                          "procesar por encima del fps real no añade frames y gasta CPU.")
     ap.add_argument("--buffer-fps", type=float,
-                    default=_gf(None, "RF_STREAM_BUFFER_FPS", 2.0),
+                    default=_env_flag_float("RF_STREAM_BUFFER_FPS", 2.0),
                     help="fps de JPEG de fotogramas no candidatos (búfer/clip)")
     ap.add_argument("--capture-tcp", type=int, choices=(0, 1), default=1,
                     help="transporte RTSP del capturador: 1=TCP (defecto, evita frames "
@@ -1384,39 +1429,39 @@ def main(argv: list[str] | None = None) -> int:
                     default=_env_str("RF_STREAM_ISOLATED_CAMERAS", ""),
                     help="ids separados por coma que usan captura aislada en hybrid")
     ap.add_argument("--decoder-threads", type=int,
-                    default=_gi(None, "RF_STREAM_DECODER_THREADS", 1),
+                    default=_env_flag_int("RF_STREAM_DECODER_THREADS", 1),
                     help="hilos del decoder por cámara (0 = criterio de OpenCV)")
     ap.add_argument("--capture-max-fps", type=float,
-                    default=_gf(None, "RF_STREAM_CAPTURE_MAX_FPS", 0.0),
+                    default=_env_flag_float("RF_STREAM_CAPTURE_MAX_FPS", 0.0),
                     help="tope de lecturas/decodificaciones RTSP por segundo "
                          "y cámara (0 = sin límite; recomendado 8 con max-fps 8)")
     ap.add_argument("--reconnect-jitter", type=float,
-                    default=_gf(None, "RF_STREAM_RECONNECT_JITTER", 0.25),
+                    default=_env_flag_float("RF_STREAM_RECONNECT_JITTER", 0.25),
                     help="jitter relativo del backoff de reconexión (0 = sin jitter)")
     ap.add_argument("--startup-spread", type=float,
-                    default=_gf(None, "RF_STREAM_STARTUP_SPREAD_S", 5.0),
+                    default=_env_flag_float("RF_STREAM_STARTUP_SPREAD_S", 5.0),
                     help="segundos de reparto al abrir cámaras tras un reinicio")
     ap.add_argument("--max-event-s", type=float, default=180.0,
                     help="duración máxima de un evento antes de cerrarlo")
     ap.add_argument("--early-motion", type=int, choices=(0, 1),
-                    default=_gi(None, "RF_STREAM_EARLY_MOTION", 1),
+                    default=_env_flag_int("RF_STREAM_EARLY_MOTION", 1),
                     help="abrir evento con el primer fotograma con movimiento "
                          "(1=defecto; evita perder pases cortos/lejanos)")
     ap.add_argument("--shed-above", type=int,
-                    default=_gi(None, "RF_STREAM_SHED_ABOVE", 150),
+                    default=_env_flag_int("RF_STREAM_SHED_ABOVE", 150),
                     help="cola a partir de la cual se descartan mejoras (0 = nunca)")
     ap.add_argument("--broker-max", type=int,
-                    default=_gi(None, "RF_STREAM_BROKER_MAX", 64),
+                    default=_env_flag_int("RF_STREAM_BROKER_MAX", 64),
                     help="tope global de candidatos pendientes de inferencia")
     ap.add_argument("--broker-per-cam", type=int,
-                    default=_gi(None, "RF_STREAM_BROKER_PER_CAM", 2),
+                    default=_env_flag_int("RF_STREAM_BROKER_PER_CAM", 2),
                     help="tope de candidatos pendientes por cámara (freshness)")
     ap.add_argument("--max-frame-age", type=float,
-                    default=_gf(None, "RF_STREAM_MAX_FRAME_AGE_S", 30.0),
+                    default=_env_flag_float("RF_STREAM_MAX_FRAME_AGE_S", 30.0),
                     help="edad máxima (s) de un fotograma para inferirse; "
                          "más viejo se descarta (0 = sin caducidad)")
     ap.add_argument("--min-gap-ms", type=int,
-                    default=_gi(None, "RF_STREAM_MIN_GAP_MS", 2000),
+                    default=_env_flag_int("RF_STREAM_MIN_GAP_MS", 2000),
                     help="ritmo máximo por cámara entre candidatos (0 = sin tope)")
     ap.add_argument("--burst-ms", default=_env_str(
                     "RF_STREAM_BURST_MS", "0,500,1200,2500"),
