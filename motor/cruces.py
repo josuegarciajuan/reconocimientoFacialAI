@@ -139,6 +139,27 @@ class CrossingConfig:
     width_state_path: str = ""            # vacío = solo memoria
     width_window: int = 200
     width_min_samples: int = 20
+    # Fase lógica (sintético + sitio real):
+    # Punto de decisión del cuerpo: "center" (centro del bbox) o "feet"
+    # (centro de la base inferior del bbox, aprox. donde pisa en el suelo).
+    point_mode: str = "center"
+    # Aceptar el cambio de lado en la misma lectura si el punto anterior y el
+    # actual están en lados opuestos y fuera de la banda de histéresis, y la
+    # trayectoria entre ambos corta el segmento de la línea.
+    trajectory_confirm: bool = False
+    # Al morir un track (TTL) confirmar un cambio de lado pendiente si su
+    # trayectoria cruza el segmento y el track tiene frames suficientes.
+    confirm_on_death: bool = False
+    confirm_on_death_min_frames: int = 3
+    # Fijar el lado estable al nacer con el signo de `dist` aunque esté dentro
+    # de la banda de histéresis (si dist == 0 no se fija).
+    seed_side: bool = False
+    # Cooldown por track: "track" = bloqueo total (histórico);
+    # "directional" = solo bloquea el mismo sentido y permite el contrario si
+    # el track se desplazó `cooldown_move_factor * person_width_px` desde su
+    # último cruce (o ya pasó `track_cooldown_s`).
+    cooldown_mode: str = "track"
+    cooldown_move_factor: float = 2.0
 
     @classmethod
     def from_env(cls, ruta: str | None = None) -> "CrossingConfig":
@@ -173,6 +194,24 @@ class CrossingConfig:
         cfg.group_max = max(1, get_int(ruta, "RF_CRUCE_GROUP_MAX", cfg.group_max))
         cfg.width_state_path = (get(ruta, "RF_CRUCE_WIDTH_STATE",
                                     cfg.width_state_path) or "").strip()
+        punto = (get(ruta, "RF_CRUCE_POINT", cfg.point_mode) or "").strip().lower()
+        if punto in ("center", "feet"):
+            cfg.point_mode = punto
+        cfg.trajectory_confirm = get_bool(
+            ruta, "RF_CRUCE_TRAJECTORY_CONFIRM", cfg.trajectory_confirm)
+        cfg.confirm_on_death = get_bool(
+            ruta, "RF_CRUCE_CONFIRM_ON_DEATH", cfg.confirm_on_death)
+        cfg.confirm_on_death_min_frames = max(1, get_int(
+            ruta, "RF_CRUCE_CONFIRM_ON_DEATH_MIN_FRAMES",
+            cfg.confirm_on_death_min_frames))
+        cfg.seed_side = get_bool(
+            ruta, "RF_CRUCE_SEED_SIDE", cfg.seed_side)
+        cooldown_mode = (get(ruta, "RF_CRUCE_COOLDOWN_MODE",
+                             cfg.cooldown_mode) or "").strip().lower()
+        if cooldown_mode in ("track", "directional"):
+            cfg.cooldown_mode = cooldown_mode
+        cfg.cooldown_move_factor = get_float(
+            ruta, "RF_CRUCE_COOLDOWN_MOVE_FACTOR", cfg.cooldown_move_factor)
         return cfg
 
 
@@ -311,7 +350,8 @@ def bbox_near_line(bbox: tuple[float, float, float, float], line: Line,
 class _Track:
     __slots__ = ("tid", "bbox", "centroid", "prev_canvas", "prev_ts",
                  "origin_canvas", "frames", "stale", "last_ts", "stable",
-                 "last_cross", "pending_side", "pending_n", "pending_frame")
+                 "last_cross", "pending_side", "pending_n", "pending_frame",
+                 "pending_from", "last_cross_dir", "last_cross_point")
 
     def __init__(self, tid, bbox, centroid, ts: float, prev_canvas=None):
         self.tid = tid
@@ -331,6 +371,13 @@ class _Track:
         # (imagen, es_anterior). Es el que se guarda como evidencia si el
         # cruce se confirma, para que la persona salga sobre la línea.
         self.pending_frame: dict[str, tuple] = {}
+        # Punto anterior al primer aviso del cambio de lado (para confirmar la
+        # trayectoria si el track muere antes de `stable_confirm`).
+        self.pending_from: dict[str, tuple | None] = {}
+        # Último cruce por línea: sentido y punto (lienzo) para el cooldown
+        # direccional.
+        self.last_cross_dir: dict[str, int] = {}
+        self.last_cross_point: dict[str, tuple[float, float]] = {}
 
 
 class PersonDetector:
@@ -782,31 +829,52 @@ class CrossingEngine:
 
     # -- evaluación de líneas ------------------------------------------
 
+    def _decision_point(self, bbox, centroid) -> tuple[float, float]:
+        """Punto del cuerpo usado para lado/histéresis/intersección (lienzo).
+
+        Con `point_mode="feet"` se usa el centro de la base inferior del bbox
+        (donde pisa el cuerpo en el suelo); con "center" el centroide.
+        """
+        sx, sy = self.coord_scale
+        if self.cfg.point_mode == "feet" and bbox is not None:
+            x, y, w, h = (float(v) for v in bbox)
+            return ((x + w / 2.0) / sx, (y + 0.85 * h) / sy)
+        return (centroid[0] / sx, centroid[1] / sy)
+
+    def _clear_pending(self, track: _Track, lid: str, side: int | None = None) -> None:
+        if side is not None:
+            track.stable[lid] = side
+        track.pending_side.pop(lid, None)
+        track.pending_n.pop(lid, None)
+        track.pending_frame.pop(lid, None)
+        track.pending_from.pop(lid, None)
+
     def _eval_line(self, track: _Track, line: Line, frame, ts: float,
                    punto: tuple[float, float],
                    events: list[CrossingEvent],
                    prev_frame=None) -> None:
         lid = line.line_id
         dist = signed_distance(line, punto)
+        prev = track.stable.get(lid, 0)
         if dist >= self.cfg.hysteresis:
             side = 1
         elif dist <= -self.cfg.hysteresis:
             side = -1
         else:
-            # Dentro de la franja: el candidato pendiente se descarta.
-            track.pending_side.pop(lid, None)
-            track.pending_n.pop(lid, None)
-            track.pending_frame.pop(lid, None)
+            # Dentro de la franja: el candidato pendiente se descarta. Con
+            # `seed_side`, un track que nace dentro de la banda fija su lado
+            # con el signo de `dist` para no perder el primer cruce real.
+            if self.cfg.seed_side and prev == 0 and dist != 0:
+                track.stable[lid] = 1 if dist > 0 else -1
+                return
+            self._clear_pending(track, lid)
             return
 
-        prev = track.stable.get(lid, 0)
         if prev == 0:
             track.stable[lid] = side
             return
         if side == prev:
-            track.pending_side.pop(lid, None)
-            track.pending_n.pop(lid, None)
-            track.pending_frame.pop(lid, None)
+            self._clear_pending(track, lid)
             return
 
         # Cambio de lado: exigir `stable_confirm` lecturas seguidas para que un
@@ -826,8 +894,23 @@ class CrossingEngine:
                 track.pending_frame[lid] = (prev_frame, True, track.prev_ts)
             else:
                 track.pending_frame[lid] = (frame, False, ts)
-        if n < max(1, self.cfg.stable_confirm):
+            track.pending_from[lid] = track.prev_canvas
+
+        traj_ok = False
+        if self.cfg.trajectory_confirm and track.prev_canvas is not None:
+            d_prev = signed_distance(line, track.prev_canvas)
+            # Ambos puntos fuera de la banda y en lados opuestos: la trayectoria
+            # cruza la recta en esta misma lectura.
+            if (abs(d_prev) >= self.cfg.hysteresis
+                    and abs(dist) >= self.cfg.hysteresis
+                    and ((d_prev > 0) != (dist > 0))):
+                inter = segment_intersection(track.prev_canvas, punto, line)
+                if inter is not None and 0.0 <= inter[2] <= 1.0:
+                    traj_ok = True
+        if not traj_ok and n < max(1, self.cfg.stable_confirm):
             return
+        if traj_ok:
+            track.pending_n[lid] = max(n, max(1, self.cfg.stable_confirm))
 
         # Cambio de lado estable: el punto válido es donde la TRAYECTORIA
         # (frame anterior -> actual) corta la línea, no el centroide actual.
@@ -840,32 +923,62 @@ class CrossingEngine:
                 punto_cruce = (inter[0], inter[1])
 
         def _accept() -> None:
-            track.stable[lid] = side
-            track.pending_side.pop(lid, None)
-            track.pending_n.pop(lid, None)
-            track.pending_frame.pop(lid, None)
+            self._clear_pending(track, lid, side)
 
+        ev_frame, is_prev, ev_ts = track.pending_frame.get(
+            lid, (frame, False, ts))
+        self._confirm_crossing(
+            track, line, ts, punto, punto_cruce, prev, side, events,
+            ev_frame, is_prev, ev_ts, _accept)
+
+    def _confirm_crossing(
+        self, track: _Track, line: Line, ts: float,
+        punto: tuple[float, float], punto_cruce: tuple[float, float],
+        prev: int, side: int, events: list[CrossingEvent],
+        ev_frame, is_prev: bool, ev_ts: float, accept,
+    ) -> None:
+        """Valida, deduplica y emite un cruce ya confirmado (lógica común)."""
+        lid = line.line_id
         t = project_param(line, punto_cruce)
         length = math.hypot(line.x2 - line.x1, line.y2 - line.y1) or 1.0
         margen = self.cfg.segment_margin_px / length
         if not (-margen <= t <= 1.0 + margen):
             self.rejected_outside_segment += 1
-            _accept()
+            accept()
             return
 
         if track.frames < self.cfg.min_track_frames:
             self.rejected_short_track += 1
-            _accept()
+            accept()
             return
+
+        # Compatibilidad con el panel/legacy: dirección 1 = de distancia
+        # positiva a negativa (A -> B en el sentido del trazado).
+        direction = 1 if (prev > 0 > side) else 2
 
         # Objeto estático junto a la línea (persona sentada/parada): su bbox
         # oscila y vuelve a cruzar una y otra vez. Un paso real llega con un
         # track nuevo, así que el cooldown por track no cuesta recall.
         last = track.last_cross.get(lid, -float("inf"))
-        if ts - last < max(self.cfg.dedup_seconds, self.cfg.track_cooldown_s):
-            self.rejected_static += 1
-            _accept()
-            return
+        cooldown = max(self.cfg.dedup_seconds, self.cfg.track_cooldown_s)
+        if ts - last < cooldown:
+            blocked = True
+            if (self.cfg.cooldown_mode == "directional"
+                    and last != -float("inf")):
+                last_dir = track.last_cross_dir.get(lid)
+                if last_dir is not None and last_dir != direction:
+                    last_pt = track.last_cross_point.get(lid)
+                    moved = (math.hypot(punto_cruce[0] - last_pt[0],
+                                        punto_cruce[1] - last_pt[1])
+                             if last_pt is not None else float("inf"))
+                    min_move = (self.cfg.cooldown_move_factor
+                                * self._effective_person_width(lid))
+                    if moved >= min_move or ts - last >= self.cfg.track_cooldown_s:
+                        blocked = False
+            if blocked:
+                self.rejected_static += 1
+                accept()
+                return
 
         # Dedup temporal: fragmentos del mismo objeto (y su reflejo) generan
         # varios tracks que cruzan la misma línea en el mismo instante.
@@ -885,7 +998,7 @@ class CrossingEngine:
                 if dup:
                     self.rejected_dedup += 1
                     self.rejected_dedup_space += 1
-                    _accept()
+                    accept()
                     return
             else:
                 for c in recientes:
@@ -897,14 +1010,10 @@ class CrossingEngine:
                         self._recent[lid] = recientes
                         self.rejected_dedup += 1
                         self.rejected_dedup_time += 1
-                        _accept()
+                        accept()
                         return
                 self._recent[lid] = recientes
 
-        # Compatibilidad con el panel/legacy: dirección 1 = de distancia
-        # positiva a negativa (A -> B en el sentido del trazado).
-        direction = 1 if (prev > 0 > side) else 2
-        ev_frame, is_prev, ev_ts = track.pending_frame.get(lid, (frame, False, ts))
         ev_bbox = (tuple(float(v) for v in track.bbox)
                    if track.bbox is not None else None)
         width_eff = self._effective_person_width(lid)
@@ -946,8 +1055,11 @@ class CrossingEngine:
             self.group_crossings += group_n
             self.by_line[lid] = self.by_line.get(lid, 0) + group_n
             track.last_cross[lid] = ts
+            track.last_cross_dir[lid] = direction
+            track.last_cross_point[lid] = (float(punto_cruce[0]),
+                                           float(punto_cruce[1]))
             self._last_cross[lid] = ts
-            _accept()
+            accept()
             return
 
         events.append(CrossingEvent(
@@ -963,6 +1075,9 @@ class CrossingEngine:
         self.crossings += 1
         self.by_line[lid] = self.by_line.get(lid, 0) + 1
         track.last_cross[lid] = ts
+        track.last_cross_dir[lid] = direction
+        track.last_cross_point[lid] = (float(punto_cruce[0]),
+                                       float(punto_cruce[1]))
         self._last_cross[lid] = ts
         self._recent.setdefault(lid, []).append(
             (ts, punto_cruce[0], punto_cruce[1], t, bbox_canvas, win))
@@ -972,7 +1087,47 @@ class CrossingEngine:
                 and w_proj <= 1.5 * width_eff
                 and self._is_isolated_track(track, line, w_proj)):
             self._record_width_sample(lid, w_proj)
-        _accept()
+        accept()
+
+    def _confirm_pending_on_death(
+        self, track: _Track, frame, ts: float,
+        events: list[CrossingEvent], prev_frame=None,
+    ) -> None:
+        """Confirma al morir el track un cambio de lado pendiente válido."""
+        if track.frames < max(1, int(self.cfg.confirm_on_death_min_frames)):
+            return
+        for line in self.lines:
+            lid = line.line_id
+            side = track.pending_side.get(lid)
+            if side is None or track.pending_n.get(lid, 0) < 1:
+                continue
+            prev = track.stable.get(lid, 0)
+            if prev == 0 or prev == side:
+                continue
+            last_point = track.prev_canvas
+            from_point = track.pending_from.get(lid)
+            if last_point is None or from_point is None:
+                continue
+            inter = segment_intersection(from_point, last_point, line)
+            if inter is None or not (0.0 <= inter[2] <= 1.0):
+                continue
+            d_last = signed_distance(line, last_point)
+            d_from = signed_distance(line, from_point)
+            if d_last * side < 0 or d_from * prev < 0:
+                continue
+            punto_cruce = (inter[0], inter[1])
+            ev_frame, is_prev, ev_ts = track.pending_frame.get(
+                lid,
+                (prev_frame if prev_frame is not None else frame,
+                 prev_frame is not None, track.last_ts),
+            )
+
+            def _accept(lid=lid, side=side, track=track) -> None:
+                self._clear_pending(track, lid, side)
+
+            self._confirm_crossing(
+                track, line, ts, last_point, punto_cruce, prev, side, events,
+                ev_frame, is_prev, ev_ts, _accept)
 
     def _is_isolated_track(self, track: _Track, line: Line,
                            w_proj: float) -> bool:
@@ -1062,7 +1217,7 @@ class CrossingEngine:
             t.centroid = centroid
             t.frames += 1
             t.last_ts = ts
-            punto = (centroid[0] / sx, centroid[1] / sy)
+            punto = self._decision_point(bb, centroid)
             for line in self.lines:
                 self._eval_line(t, line, frame, ts, punto, events,
                                 prev_frame=prev_frame)
@@ -1071,16 +1226,31 @@ class CrossingEngine:
 
         for i, (bb, centroid) in enumerate(cands):
             if i not in matched:
-                punto = (centroid[0] / sx, centroid[1] / sy)
-                self.tracks.append(_Track(self._next_id, bb, centroid, ts,
-                                          prev_canvas=punto))
+                punto = self._decision_point(bb, centroid)
+                track = _Track(self._next_id, bb, centroid, ts,
+                               prev_canvas=punto)
+                if self.cfg.seed_side:
+                    # Semilla de lado en el PRIMER fotograma observado: si
+                    # nace dentro de la banda (o cerca de la línea), fija el
+                    # lado con el signo de `dist` para no perder el paso real.
+                    for line in self.lines:
+                        d = signed_distance(line, punto)
+                        if d != 0:
+                            track.stable[line.line_id] = 1 if d > 0 else -1
+                self.tracks.append(track)
                 self._next_id += 1
 
-        self.tracks = [
-            t for t in self.tracks
-            if t.stale <= self.cfg.track_ttl
-            and (ts - t.last_ts) <= max(0.0, self.cfg.track_ttl_s)
-        ]
+        alive: list[_Track] = []
+        for t in self.tracks:
+            dead = (t.stale > self.cfg.track_ttl
+                    or (ts - t.last_ts) > max(0.0, self.cfg.track_ttl_s))
+            if dead:
+                if self.cfg.confirm_on_death and t.pending_side:
+                    self._confirm_pending_on_death(t, frame, ts, events,
+                                                   prev_frame=prev_frame)
+                continue
+            alive.append(t)
+        self.tracks = alive
         return events
 
     def snapshot_tracks(self) -> list[dict]:
