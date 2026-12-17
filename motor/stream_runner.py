@@ -587,6 +587,60 @@ class StreamRunner:
         self.events = 0
         self.events_kept = 0
         self.started_at = 0.0
+        self._retro_taps: dict = {}
+        self._iniciar_retro_taps(specs)
+
+    def _iniciar_retro_taps(self, specs) -> None:
+        """Conecta la fuente REAL de paquetes comprimidos (ffmpeg demux) solo
+        para las cámaras de `RF_F4_RETRO_CAMERAS` (piloto gradual)."""
+        svc = getattr(self, "retro_service", None)
+        if svc is None or not getattr(svc, "camaras_activas", None):
+            return
+        try:
+            from motor.core.hq_capture import is_main, main_url
+            from motor.core.hq_frame_provider import (FFmpegPacketTap,
+                                                       decodificar_ventana_ffmpeg)
+        except Exception:  # noqa: BLE001
+            return
+        if svc.decoder is None:
+            svc.decoder = decodificar_ventana_ffmpeg
+        activas = set(svc.camaras_activas)
+        for spec in specs or []:
+            cid = str(getattr(spec, "camera_id", ""))
+            if cid not in activas:
+                continue
+            url = str(getattr(spec, "url", "") or "")
+            if not url:
+                continue
+            if not is_main(url):
+                url = main_url(url)
+            if not url.lower().startswith("rtsp://"):
+                continue
+
+            def _on_packet(pkt, codec, params, cam=cid, _svc=svc):
+                try:
+                    _svc.registrar_paquete(cam, pkt, codec=codec,
+                                           codec_params=params)
+                except Exception:  # noqa: BLE001 — tap aislado por cámara
+                    pass
+
+            tap = FFmpegPacketTap(url, _on_packet, name=f"retro-{cid}")
+            tap.start()
+            self._retro_taps[cid] = tap
+
+    def close_retro(self) -> None:
+        for tap in list(getattr(self, "_retro_taps", {}).values()):
+            try:
+                tap.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self._retro_taps = {}
+        svc = getattr(self, "retro_service", None)
+        if svc is not None:
+            try:
+                svc.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     # -- construcción ---------------------------------------------------
 
@@ -1260,6 +1314,10 @@ class StreamRunner:
                     mgr.stop()
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                self.close_retro()
+            except Exception:  # noqa: BLE001
+                pass
 
     # -- consolidación automática ---------------------------------------
 
@@ -1499,9 +1557,13 @@ class StreamRunner:
             "stage_profile": self._stage_profile_status(),
             "threads": effective_thread_limits(),
             "resources": self._resource_status(),
-            "retro": ({"enabled": True, **self.retro_service.stats()}
-                      if getattr(self, "retro_service", None) is not None
-                      else {"enabled": False}),
+            "retro": ({
+                "enabled": True,
+                **self.retro_service.stats(),
+                "taps": {cid: dict(getattr(t, "stats", {}) or {})
+                         for cid, t in getattr(self, "_retro_taps", {}).items()},
+            } if getattr(self, "retro_service", None) is not None
+                else {"enabled": False}),
             "capture_max_fps": self.capture_max_fps,
             "ts": time.time(),
         }
