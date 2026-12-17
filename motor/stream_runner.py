@@ -1136,6 +1136,15 @@ class StreamRunner:
             hq_stats["other"] += 1
             rt.buffer.unpin(idx)
 
+    @staticmethod
+    def _es_primer_candidato(candidate) -> bool:
+        """Primera evidencia del evento: V1 NEW_EVENT(1) o broker V2 (0)."""
+        try:
+            p = int(getattr(candidate, "priority", -1))
+        except (TypeError, ValueError):
+            return False
+        return p in (0, int(CandidatePriority.NEW_EVENT))
+
     def _on_candidate(self, worker: CameraWorker, candidate: FrameCandidate) -> None:
         # V3/F2: bajo saturación el gestor de recursos reduce primero las
         # mejoras opcionales (prioridad 5+) y conserva primeras capturas (1-4).
@@ -1162,14 +1171,12 @@ class StreamRunner:
         # sesión del stream principal (caliente) para captar la cara con más
         # píxeles reales.
         try:
-            if (int(getattr(candidate, "priority", -1)) ==
-                    int(CandidatePriority.NEW_EVENT)):
+            if self._es_primer_candidato(candidate):
                 self._hq_request(candidate.camera_id,
                                  getattr(candidate, "roi", None))
         except Exception:  # noqa: BLE001
             pass
-        if (int(getattr(candidate, "priority", -1)) ==
-                int(CandidatePriority.NEW_EVENT)):
+        if (self._es_primer_candidato(candidate)):
             self._retro_on_event(candidate)
         res = self.supervisor.submit(worker, candidate)
         name = getattr(res, "value", str(res))
