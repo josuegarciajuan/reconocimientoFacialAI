@@ -297,6 +297,13 @@ def test_provider_basico_y_servicio_en_runner(monkeypatch, tmp_path):
     cand = SimpleNamespace(camera_id="14", frame_ts=1.0, local_id=1,
                            priority=1)
     r_on._retro_on_event(cand)
+    # Con F3/V2 la primera evidencia tiene prioridad 0 (no NEW_EVENT=1):
+    # el trigger debe reconocerla igualmente.
+    assert r_on._es_primer_candidato(SimpleNamespace(priority=0)) is True
+    assert r_on._es_primer_candidato(SimpleNamespace(priority=1)) is True
+    assert r_on._es_primer_candidato(SimpleNamespace(priority=4)) is False
+    r_on._retro_on_event(SimpleNamespace(camera_id="14", frame_ts=2.0,
+                                         local_id=1, priority=0))
     # El runner sigue respondiendo (captura principal intacta).
     st2 = r_on.status()
     assert st2["retro"]["enabled"] is True and st2["retro"]["fallos"] >= 1
