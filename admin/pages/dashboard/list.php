@@ -808,15 +808,25 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
 </div>
 
 <!-- ================================================================
-     🚶 CAPTURAS DE QUIEN ESTÁ DENTRO (modal del aforo)
+     📈 LÍNEA TEMPORAL DEL AFORO DE HOY (modal del aforo)
      ================================================================ -->
 <div class="modal" id="aforo-modal" role="dialog" aria-modal="true" aria-labelledby="aforo-modal-titulo">
     <div class="modal__content box p-5 modal__content--xl">
         <div class="flex items-center mb-1">
-            <h3 id="aforo-modal-titulo" class="media-modal__title mr-auto truncate">🚶 Personas dentro</h3>
+            <h3 id="aforo-modal-titulo" class="media-modal__title mr-auto truncate">📈 Evolución del aforo de hoy</h3>
             <a href="javascript:;" data-dismiss="modal" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>
         </div>
-        <p class="text-xs text-gray-500 dark:text-gray-600 mb-4" id="aforo-modal-sub"></p>
-        <div id="aforo-modal-body" class="aforo-modal__grid"></div>
+        <p class="text-xs text-gray-500 dark:text-gray-600 mb-3" id="aforo-modal-sub"></p>
+        <div class="aforo-tl">
+            <div class="aforo-tl__fija aforo-tl__fija--top">
+                <span>Inicio del día</span>
+                <b id="aforo-tl-inicial" class="tnum">—</b>
+            </div>
+            <div id="aforo-modal-body" class="aforo-tl__body" aria-live="polite"></div>
+            <div class="aforo-tl__fija aforo-tl__fija--foot">
+                <span>Aforo actual <b id="aforo-tl-final" class="tnum">—</b></span>
+                <span id="aforo-tl-aviso" class="aforo-tl__aviso" hidden></span>
+            </div>
+        </div>
     </div>
 </div>

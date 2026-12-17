@@ -40,91 +40,81 @@ switch ($_GET["a"] ?? "") {
         alarma_marcar_leidas($local_id);
         echo "ok";
         break;
-    case "8": // dashboard: capturas de quien está dentro (según modo de acceso)
+    case "8": // dashboard: línea temporal del aforo de hoy (entradas/salidas con foto y persona)
         header("Content-Type: application/json; charset=utf-8");
         $aforo = dash_aforo($local_id);
         $loc = DB::selectOne("SELECT modo_acceso FROM locales WHERE id = ?", [$local_id]);
         $modo = (string)($loc["modo_acceso"] ?? "camaras");
-        $items = [];
+        $hoy = date("Y-m-d") . " 00:00:00";
 
-        if ($modo === "lineas") {
-            // Modo líneas: no hace falta persona; mostramos la imagen de los últimos
-            // N cruces de entrada (N = aforo actual), como en la sección Cruces.
-            $n = max(0, (int)$aforo["actual"]);
-            if ($n > 0) {
-                $rows = DB::select(
-                    "SELECT cl.id, cl.linea_id, cl.identificador,
-                            l.nombre AS linea_nombre, c.descripcion AS camara,
-                            COALESCE(cl.capture_ts, cl.fecha) AS instante
-                     FROM cruces_lineas cl
-                     JOIN lineas l ON l.id = cl.linea_id
-                     JOIN camaras c ON c.id = l.camara_id
-                     JOIN acceso_lineas al ON al.linea_id = cl.linea_id AND al.local_id = c.local_id
-                     WHERE c.local_id = ? AND cl.direccion = al.direccion_entrada
-                     ORDER BY instante DESC, cl.id DESC
-                     LIMIT " . $n,
-                    [$local_id]
-                );
-                foreach ($rows as $r) {
-                    $items[] = [
-                        "tipo"   => "cruce",
-                        "titulo" => (string)($r["linea_nombre"] ?? "Línea"),
-                        "sub"    => dash_tiempo_relativo((string)$r["instante"]) . " · " . (string)($r["camara"] ?? ""),
-                        "foto"   => "../motor/fotos_lineas/" . (int)$r["linea_id"] . "/" . (string)$r["identificador"] . ".jpg",
-                        "url"    => "",
-                    ];
-                }
+        $rows = DB::select(
+            "SELECT v.fuente, v.fuente_id, v.sentido, v.instante, v.persona_id,
+                    v.camara_id, v.linea_id,
+                    c.descripcion AS camara,
+                    l.nombre AS linea_nombre,
+                    cl.identificador,
+                    p.nombre, p.cod_interno
+             FROM v_acceso_eventos v
+             LEFT JOIN camaras c ON c.id = v.camara_id
+             LEFT JOIN lineas l ON l.id = v.linea_id
+             LEFT JOIN cruces_lineas cl ON v.fuente = 'cruce' AND cl.id = v.fuente_id
+             LEFT JOIN personas p ON p.id = v.persona_id
+             WHERE v.local_id = ? AND v.instante >= ?
+             ORDER BY v.instante ASC, v.fuente_id ASC",
+            [$local_id, $hoy]
+        );
+
+        $eventos_sql = [];
+        foreach ($rows as $r) {
+            $fuente = (string)$r["fuente"];
+            $fid = (int)$r["fuente_id"];
+            $sentido = (string)($r["sentido"] ?? "");
+            if (!in_array($sentido, ACCESO_SENTIDOS, true)) {
+                continue;
             }
-        } else {
-            // Modo cámaras: personas identificadas dentro y la captura de su última entrada.
-            $dentro = dash_almas_dentro($local_id);
-            if ($dentro) {
-                $ev = DB::select(
-                    "SELECT v.persona_id, v.fuente, v.fuente_id, v.instante, c.descripcion AS camara
-                     FROM v_acceso_eventos v
-                     JOIN (
-                         SELECT v2.persona_id, MAX(v2.instante) AS inst
-                         FROM v_acceso_eventos v2
-                         WHERE v2.local_id = ? AND v2.sentido = 'entrada' AND v2.persona_id IS NOT NULL
-                         GROUP BY v2.persona_id
-                     ) m ON m.persona_id = v.persona_id AND m.inst = v.instante
-                     LEFT JOIN camaras c ON c.id = v.camara_id
-                     WHERE v.local_id = ? AND v.sentido = 'entrada'",
-                    [$local_id, $local_id]
-                );
-                $evmap = [];
-                foreach ($ev as $r) {
-                    $pid = (int)$r["persona_id"];
-                    if (!isset($evmap[$pid])) { $evmap[$pid] = $r; }
+            $foto = "";
+            $lugar = "";
+            if ($fuente === "cruce") {
+                $lid = (int)$r["linea_id"];
+                $ident = (string)($r["identificador"] ?? "");
+                if ($lid > 0 && $ident !== "") {
+                    $foto = "../motor/fotos_lineas/" . $lid . "/" . $ident . ".jpg";
                 }
-                foreach ($dentro as $p) {
-                    $pid = (int)$p["id"];
-                    $foto = "";
-                    $camara = "";
-                    if (isset($evmap[$pid])) {
-                        $foto = accesos_foto_url((string)$evmap[$pid]["fuente"], (int)$evmap[$pid]["fuente_id"]);
-                        $camara = (string)($evmap[$pid]["camara"] ?? "");
-                    }
-                    if ($foto === "" && (int)$p["foto_id"] > 0) {
-                        $foto = "./caras_procesadas/" . (int)$p["foto_id"] . ".jpg";
-                    }
-                    $items[] = [
-                        "tipo"   => "persona",
-                        "titulo" => persona_label($p["nombre"], $p["cod_interno"]),
-                        "sub"    => dash_tiempo_relativo((string)$p["ult_entrada"]) . ($camara !== "" ? " · " . $camara : ""),
-                        "foto"   => $foto,
-                        "url"    => "?page=visitantes&mode=editar&id=" . $pid,
-                    ];
-                }
+                $lugar = (string)($r["linea_nombre"] ?? "");
+            } else {
+                $foto = accesos_foto_url("estancia", $fid);
+                $lugar = (string)($r["camara"] ?? "");
             }
+            $pid = (int)($r["persona_id"] ?? 0);
+            $persona = null;
+            if ($pid > 0) {
+                $persona = [
+                    "nombre" => persona_label((string)($r["nombre"] ?? ""), (string)($r["cod_interno"] ?? "")),
+                    "url"    => "?page=visitantes&mode=editar&id=" . $pid,
+                ];
+            }
+            $ts = strtotime((string)$r["instante"]);
+            $eventos_sql[] = [
+                "sentido" => $sentido,
+                "hora"    => $ts ? date("H:i", $ts) : (string)$r["instante"],
+                "foto"    => $foto,
+                "lugar"   => $lugar,
+                "persona" => $persona,
+            ];
         }
 
+        $tl = accesos_linea_tiempo($eventos_sql, (int)$aforo["actual"]);
         echo json_encode([
             "ok"       => true,
             "modo"     => $modo,
             "aforo"    => (int)$aforo["actual"],
-            "total"    => count($items),
-            "items"    => $items,
+            "inicial"  => (int)$tl["inicial"],
+            "final"    => (int)$tl["final"],
+            "entradas" => (int)$tl["entradas"],
+            "salidas"  => (int)$tl["salidas"],
+            "aviso"    => (string)$tl["aviso"],
+            "total"    => count($tl["eventos"]),
+            "eventos"  => $tl["eventos"],
         ], JSON_UNESCAPED_UNICODE);
         break;
 

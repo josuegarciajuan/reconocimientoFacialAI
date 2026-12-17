@@ -1145,7 +1145,7 @@
   }
 }
 
-/* ---------- Modal de capturas de aforo (clic en el número) ---------- */
+/* ---------- Modal línea temporal del aforo (clic en el número) ---------- */
 .aforo-clickable {
   cursor: pointer;
 }
@@ -1155,48 +1155,173 @@
   text-underline-offset: 3px;
   outline: none;
 }
-.aforo-modal__grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-  gap: 12px;
-  max-height: 65vh;
-  overflow-y: auto;
+.aforo-tl {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
-.aforo-modal__item {
-  border: 1px solid rgba(255, 255, 255, 0.08);
+.aforo-tl__fija {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
   border-radius: 10px;
-  overflow: hidden;
-  background: rgba(0, 0, 0, 0.15);
-  padding-bottom: 8px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--mordor-ceniza, #e5e0d8);
+  background: rgba(201, 162, 39, 0.08);
+  border: 1px solid rgba(201, 162, 39, 0.22);
 }
-.aforo-modal__img {
-  display: block;
-  width: 100%;
-  aspect-ratio: 4 / 3;
+.aforo-tl__fija b {
+  font-size: 1.05rem;
+  color: #f0d78c;
+}
+.aforo-tl__fija--foot {
+  flex-wrap: wrap;
+}
+.aforo-tl__aviso {
+  flex-basis: 100%;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: #ffb48a;
+}
+.aforo-tl__body {
+  max-height: 55vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.aforo-tl__list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 14px;
+  position: relative;
+}
+.aforo-tl__list::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: rgba(201, 162, 39, 0.25);
+}
+.aforo-tl__row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 2px;
+  border-bottom: 1px dashed rgba(201, 162, 39, 0.12);
+  font-size: 0.78rem;
+  min-width: 0;
+}
+.aforo-tl__row:last-child { border-bottom: 0; }
+.aforo-tl__dot {
+  position: absolute;
+  left: -14px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  border: 2px solid var(--mordor-carbon-2, #14110f);
+  background: #8a8078;
+}
+.aforo-tl__row--in .aforo-tl__dot { background: #7fa86b; }
+.aforo-tl__row--out .aforo-tl__dot { background: #e5484d; }
+.aforo-tl__hora {
+  flex: none;
+  width: 3rem;
+  font-weight: 700;
+  color: var(--mordor-ceniza, #e5e0d8);
+}
+.aforo-tl__badge {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.aforo-tl__row--in .aforo-tl__badge {
+  background: rgba(127, 168, 107, 0.16);
+  border: 1px solid rgba(127, 168, 107, 0.4);
+  color: #a8cc93;
+}
+.aforo-tl__row--out .aforo-tl__badge {
+  background: rgba(229, 72, 77, 0.14);
+  border: 1px solid rgba(229, 72, 77, 0.4);
+  color: #ff9a9d;
+}
+.aforo-tl__delta {
+  flex: none;
+  width: 1.8rem;
+  text-align: right;
+  font-weight: 800;
+}
+.aforo-tl__row--in .aforo-tl__delta { color: #a8cc93; }
+.aforo-tl__row--out .aforo-tl__delta { color: #ff9a9d; }
+.aforo-tl__thumb {
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
   object-fit: cover;
   cursor: zoom-in;
   background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(201, 162, 39, 0.25);
 }
-.aforo-modal__item--sinfoto .aforo-modal__img {
+.aforo-tl__thumb--sinfoto {
   visibility: hidden;
 }
-.aforo-modal__titulo {
-  font-size: 0.85rem;
+.aforo-tl__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.aforo-tl__nombre {
   font-weight: 600;
-  padding: 6px 8px 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.aforo-modal__titulo a {
-  color: inherit;
+  color: var(--mordor-ceniza, #e5e0d8);
   text-decoration: underline;
-}
-.aforo-modal__sub {
-  font-size: 0.72rem;
-  opacity: 0.75;
-  padding: 2px 8px 0;
-  white-space: nowrap;
+  text-underline-offset: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+span.aforo-tl__nombre { text-decoration: none; }
+.aforo-tl__chip {
+  align-self: flex-start;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-size: 0.66rem;
+  color: var(--mordor-humo, #9a8f84);
+  background: rgba(138, 128, 120, 0.12);
+  border: 1px solid rgba(138, 128, 120, 0.25);
+}
+.aforo-tl__lugar {
+  font-size: 0.68rem;
+  color: var(--mordor-humo, #9a8f84);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aforo-tl__tras {
+  flex: none;
+  min-width: 2rem;
+  text-align: center;
+  padding: 3px 8px;
+  border-radius: 8px;
+  font-weight: 800;
+  color: #f0d78c;
+  background: rgba(201, 162, 39, 0.08);
+  border: 1px solid rgba(201, 162, 39, 0.18);
+}
+@media (max-width: 640px) {
+  .aforo-tl__body { max-height: 50vh; }
+  .aforo-tl__row { flex-wrap: wrap; }
+  .aforo-tl__tras { margin-left: auto; }
 }

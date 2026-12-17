@@ -74,5 +74,36 @@ ok(accesos_ajuste_aforo(4, 4) === 0, "mismo neto => ajuste 0");
 // IN seguro
 ok(accesos_in([]) === null && accesos_in([1, 2, 3]) === "?,?,?", "IN sin lista vacía");
 
+// Línea temporal del aforo de hoy
+$tl = accesos_linea_tiempo([], 7);
+ok($tl["inicial"] === 7 && $tl["final"] === 7 && $tl["eventos"] === []
+    && $tl["entradas"] === 0 && $tl["salidas"] === 0 && $tl["aviso"] === "", "sin eventos: inicial = actual");
+
+$evs = [
+    ["sentido" => "entrada", "hora" => "09:00", "id" => 1],
+    ["sentido" => "entrada", "hora" => "09:10", "id" => 2],
+    ["sentido" => "salida",  "hora" => "09:20", "id" => 3],
+];
+$tl = accesos_linea_tiempo($evs, 1);
+ok($tl["inicial"] === 0 && $tl["final"] === 1, "inicial por diferencia: neto +1 => inicial 0");
+ok(array_column($tl["eventos"], "delta") === [1, 1, -1], "delta por sentido");
+ok(array_column($tl["eventos"], "aforo_tras") === [1, 2, 1], "aforo acumulado 1, 2, 1");
+ok($tl["eventos"][0]["hora"] === "09:00" && $tl["eventos"][0]["id"] === 1, "conserva campos del evento");
+ok($tl["entradas"] === 2 && $tl["salidas"] === 1, "cuenta entradas y salidas");
+
+$tl = accesos_linea_tiempo([["sentido" => "entrada"], ["sentido" => "salida"]], 3);
+ok($tl["inicial"] === 3 && $tl["final"] === 3, "día empezando con 3 dentro: inicial 3");
+
+$tl = accesos_linea_tiempo([["sentido" => "entrada"], ["sentido" => "entrada"]], 0);
+ok($tl["inicial"] === -2 && $tl["aviso"] !== "", "inicial negativo => aviso");
+
+$tl = accesos_linea_tiempo([
+    ["sentido" => "entrada"],
+    ["sentido" => "desconocido"],
+    ["sentido" => null],
+    ["sentido" => "salida"],
+], 2);
+ok(count($tl["eventos"]) === 2 && $tl["entradas"] === 1 && $tl["salidas"] === 1, "ignora sentidos nulos/desconocidos");
+
 echo "\n$total tests, $fallos fallos\n";
 exit($fallos > 0 ? 1 : 0);
