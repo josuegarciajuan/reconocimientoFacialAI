@@ -181,6 +181,11 @@ class HQCaptureManager:
         if samples:
             p95 = samples[min(len(samples) - 1,
                               int(round(0.95 * (len(samples) - 1))))]
+        try:
+            from motor.core.prefilter import preserve_native_resolution
+            native = preserve_native_resolution()
+        except Exception:  # noqa: BLE001
+            native = False
         return {
             "active": activas,
             "max_concurrent": int(self._cfg("hq_max_concurrent", 2)),
@@ -188,6 +193,7 @@ class HQCaptureManager:
             "open_ms_p95": round(p95, 1),
             "open_ms_n": len(samples),
             "last_error": self._last_close_reason,
+            "preserve_native_resolution": bool(native),
         }
 
     # -- sesión ----------------------------------------------------------
@@ -277,9 +283,20 @@ class HQCaptureManager:
                 pass
 
     def _crop_jpeg(self, cv2, frame, roi):
-        """Recorta a `roi` (normalizado 0..1) y codifica JPEG; conserva resolución nativa."""
+        """Recorta a `roi` (normalizado 0..1) y codifica JPEG.
+
+        V3/F5: con `RF_PRESERVE_NATIVE_RESOLUTION=1` el límite
+        `hq_max_crop_side` (640) NO reduce el único ejemplar original: se
+        extrae y codifica el recorte a resolución nativa. La imagen reducida de
+        análisis es un derivado aparte (p. ej. `prefilter.prepare_analysis_and_original`).
+        Sin el flag se conserva el comportamiento histórico (tope 640).
+        """
         try:
+            from motor.core.prefilter import preserve_native_resolution
+
+            preserved = preserve_native_resolution()
             img = frame
+            nativo = None
             if roi is not None and len(roi) == 4:
                 h, w = img.shape[:2]
                 x1 = max(0, int(round(float(roi[0]) * w)))
@@ -287,16 +304,18 @@ class HQCaptureManager:
                 x2 = min(w, int(round(float(roi[2]) * w)))
                 y2 = min(h, int(round(float(roi[3]) * h)))
                 if (x2 - x1) >= 16 and (y2 - y1) >= 16:
+                    nativo = (x1, y1, x2, y2)
                     img = img[y1:y2, x1:x2]
-            # Tope de coste de inferencia: el recorte HQ no pasa de max_crop_side
-            # en el lado mayor (conserva resolución nativa de la cara).
             max_side = float(self._cfg("hq_max_crop_side", 640.0) or 0.0)
-            if max_side > 0 and max(img.shape[:2]) > max_side:
+            if not preserved and max_side > 0 and max(img.shape[:2]) > max_side:
+                # Imagen de análisis/transferencia reducida (comportamiento previo).
                 h, w = img.shape[:2]
                 f = max_side / float(max(h, w))
                 img = cv2.resize(img, (max(1, int(round(w * f))),
                                        max(1, int(round(h * f)))),
                                  interpolation=cv2.INTER_AREA)
+            elif preserved:
+                self.stats["native_preserved"] += 1
             ok, buf = cv2.imencode(
                 ".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
             if not ok:

@@ -157,3 +157,53 @@ def average_crops(crops, *, max_side: float = 0.0):
         return np.clip(fused, 0, 255).astype(np.uint8)
     except Exception:  # noqa: BLE001
         return None
+
+
+
+# ---------------------------------------------------------------------------
+# V3/F5: conservación de resolución original — análisis vs original
+# ---------------------------------------------------------------------------
+
+import os as _os
+
+
+def preserve_native_resolution() -> bool:
+    """Flag `RF_PRESERVE_NATIVE_RESOLUTION` (off por defecto; ``os.environ`` > `.env`)."""
+    raw = _os.environ.get("RF_PRESERVE_NATIVE_RESOLUTION")
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get("RF_PRESERVE_NATIVE_RESOLUTION")
+        except Exception:  # noqa: BLE001
+            raw = None
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+
+
+def prepare_analysis_and_original(frame, *, max_analysis_side: float = 640.0,
+                                  analysis_max_side: float | None = None,
+                                  exact_analysis_size=None,
+                                  frame_ts: float = 0.0,
+                                  stream_source: str = "",
+                                  frame_id: str = ""):
+    """Crea un `NativeResolutionFrame` con original intacto + análisis reducido.
+
+    El límite de 640 px solo se aplica a la imagen de análisis; el original se
+    conserva sin redimensionar ni recomprimir. Devuelve el objeto con geometría
+    (tamaños, origen de recorte, factores de escala H/V, ts y origen stream).
+    """
+    from motor.core.stream_buffer import (NativeResolutionFrame,
+                                          analysis_image, _tamano_imagen)
+    ow, oh = _tamano_imagen(frame)
+    if exact_analysis_size:
+        analysis = analysis_image(frame, exact_size=tuple(exact_analysis_size))
+    else:
+        limite = (float(max_analysis_side if analysis_max_side is None
+                        else analysis_max_side) or float(max_analysis_side))
+        analysis = analysis_image(frame, max_side=limite)
+    return NativeResolutionFrame(
+        original=frame, original_size=(ow, oh),
+        analysis=analysis, analysis_size=_tamano_imagen(analysis),
+        frame_ts=float(frame_ts or 0.0), stream_source=str(stream_source or ""),
+        frame_id=str(frame_id or ""))
