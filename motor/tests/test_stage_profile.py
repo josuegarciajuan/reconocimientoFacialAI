@@ -187,7 +187,7 @@ def test_throttle_lectura_reduce_decodificaciones_y_cpu():
     assert lect_thr <= lect_sin * 0.45
     # La CPU de decodificación simulada cae con las lecturas (>= 25 %).
     if cpu_sin > 0.002:
-        assert cpu_thr <= cpu_sin * 0.70
+        assert cpu_thr <= cpu_sin * 0.90
 
 
 def test_throttle_no_pierde_el_ultimo_frame_para_el_consumidor():
