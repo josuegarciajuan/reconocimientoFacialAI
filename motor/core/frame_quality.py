@@ -155,3 +155,351 @@ class FrameQualityScorer:
         if analysis is None:
             analysis = getattr(native_frame, "original", native_frame)
         return self.score(analysis, roi=roi)
+
+
+# ===========================================================================
+# V3/F9 — Reserva de hasta 4 candidatas diversas y cierre de seguimiento
+# ===========================================================================
+
+
+@dataclass
+class BestPhotoCandidate:
+    """Una candidata a mejor fotografía del recorrido (con su evidencia)."""
+
+    candidate_id: str
+    payload: object = None          # bytes/ndarray/crop asociado a la candidata
+    ts: float = 0.0
+    original_ref: str = ""          # referencia a la fotografía original
+    valid: bool = True
+    derived: bool = False
+    global_score: float = 0.0       # puntuación combinada 0..1 (F9.2)
+    native_side_px: float = 0.0     # resolución facial nativa (sin ampliar)
+    sharpness_norm: float = 0.0
+    frontality: float = 0.0         # 0..1
+    fingerprint: object = None      # hash perceptual opcional
+    metadata: dict = None
+
+    def __post_init__(self):
+        if self.metadata is None:
+            self.metadata = {}
+
+    def size_bytes(self) -> int:
+        p = self.payload
+        if p is None:
+            return 0
+        try:
+            if isinstance(p, (bytes, bytearray, memoryview)):
+                return len(p)
+            if isinstance(p, np.ndarray):
+                return int(p.nbytes)
+            return int(len(p))
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def to_dict(self) -> dict:
+        return {
+            "candidate_id": str(self.candidate_id),
+            "ts": float(self.ts),
+            "original_ref": str(self.original_ref),
+            "valid": bool(self.valid),
+            "derived": bool(self.derived),
+            "global_score": round(float(self.global_score), 4),
+            "native_side_px": round(float(self.native_side_px), 2),
+            "sharpness_norm": round(float(self.sharpness_norm), 2),
+            "frontality": round(float(self.frontality), 4),
+            "metadata": dict(self.metadata or {}),
+            "bytes": self.size_bytes(),
+        }
+
+
+@dataclass
+class BestPhotoResult:
+    """Resultado de cerrar el seguimiento (sin liberar aún la referencia)."""
+
+    best_photo: BestPhotoCandidate | None = None
+    best_original: BestPhotoCandidate | None = None
+    derived: BestPhotoCandidate | None = None
+    candidates: list = None
+    reason: str = ""
+    discarded_invalid: int = 0
+
+    def __post_init__(self):
+        if self.candidates is None:
+            self.candidates = []
+
+    def to_dict(self) -> dict:
+        return {
+            "best_photo": self.best_photo.to_dict() if self.best_photo else None,
+            "best_original": (self.best_original.to_dict()
+                              if self.best_original else None),
+            "derived": self.derived.to_dict() if self.derived else None,
+            "candidates": [c.to_dict() for c in self.candidates],
+            "reason": self.reason,
+            "discarded_invalid": int(self.discarded_invalid),
+        }
+
+
+def _payload_fingerprint(payload) -> str | None:
+    """Hash perceptual compacto (dHash 8×8) si el payload es una imagen."""
+    try:
+        if isinstance(payload, (bytes, bytearray, memoryview)):
+            buf = np.frombuffer(bytes(payload), dtype=np.uint8)
+            arr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        else:
+            arr = np.asarray(payload)
+        if arr is None or arr.size == 0:
+            return None
+        if arr.ndim == 3 and arr.shape[2] >= 3:
+            gray = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_BGR2GRAY)
+        elif arr.ndim == 2:
+            gray = arr
+        else:
+            return None
+        small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+        diff = small[:, 1:] > small[:, :-1]
+        return "".join("1" if v else "0" for v in diff.reshape(-1))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fingerprint_distance(a, b) -> int:
+    if not a or not b or len(a) != len(b):
+        return 64
+    return sum(1 for x, y in zip(str(a), str(b)) if x != y)
+
+
+class BestPhotoReserve:
+    """Reserva de hasta 4 candidatas diversas por seguimiento (F9.3/F9.4).
+
+    Roles: mejor calidad global, mayor resolución original, mejor frontalidad y
+    mayor nitidez. Se evita conservar imágenes prácticamente idénticas
+    (fingerprint dHash). Una candidata inválida **nunca** sustituye a la mejor
+    evidencia anterior. Al cerrar (`close`) elige la mejor fotografía original,
+    expone el derivado si procede y libera la memoria de la reserva.
+    """
+
+    ROLES = ("global", "resolution", "frontality", "sharpness")
+
+    def __init__(self, *, max_candidates: int = 4,
+                 similarity_hamming: int = 6,
+                 weights=None):
+        self.max_candidates = max(1, min(4, int(max_candidates)))
+        self.similarity_hamming = max(0, int(similarity_hamming))
+        self.weights = weights
+        self._items: list[BestPhotoCandidate] = []
+        self._derived: BestPhotoCandidate | None = None
+        self._closed = False
+        self.invalid_kept = 0
+        self.invalid_dropped = 0
+        self.identical_dropped = 0
+        self.substitutions = 0
+
+    # -- utilidades -----------------------------------------------------
+    def __len__(self) -> int:
+        return len(self._items) + (1 if self._derived is not None else 0)
+
+    def __iter__(self):
+        return iter(self.candidates())
+
+    def candidates(self) -> list[BestPhotoCandidate]:
+        out = list(self._items)
+        if self._derived is not None:
+            out.append(self._derived)
+        return out
+
+    def memory_bytes(self) -> int:
+        return sum(c.size_bytes() for c in self.candidates())
+
+    def fingerprint(self, candidate: BestPhotoCandidate):
+        if candidate.fingerprint is not None:
+            return candidate.fingerprint
+        return _payload_fingerprint(candidate.payload)
+
+    def _metrics(self, c: BestPhotoCandidate) -> dict[str, float]:
+        return {
+            "global": float(c.global_score),
+            "resolution": float(c.native_side_px),
+            "frontality": float(c.frontality),
+            "sharpness": float(c.sharpness_norm),
+        }
+
+    @staticmethod
+    def _winner(items: list[BestPhotoCandidate], role: str
+                ) -> BestPhotoCandidate | None:
+        if not items:
+            return None
+        key = {
+            "global": lambda c: float(c.global_score),
+            "resolution": lambda c: float(c.native_side_px),
+            "frontality": lambda c: float(c.frontality),
+            "sharpness": lambda c: float(c.sharpness_norm),
+        }[role]
+        # En empate gana la candidata ya existente (se conserva la anterior).
+        best = items[0]
+        best_v = key(best)
+        for c in items[1:]:
+            v = key(c)
+            if v > best_v:
+                best, best_v = c, v
+        return best
+
+    def _similar_existing(self, candidate: BestPhotoCandidate
+                          ) -> BestPhotoCandidate | None:
+        fp = self.fingerprint(candidate)
+        if fp is None:
+            return None
+        for c in self._items:
+            if _fingerprint_distance(fp, self.fingerprint(c)) <= \
+                    self.similarity_hamming:
+                return c
+        return None
+
+    # -- API ------------------------------------------------------------
+    def offer(self, candidate_id: str, payload=None, *,
+              ts: float = 0.0, original_ref: str = "", valid: bool = True,
+              derived: bool = False, global_score: float = 0.0,
+              native_side_px: float = 0.0, sharpness_norm: float = 0.0,
+              frontality: float = 0.0, fingerprint=None,
+              metadata: dict | None = None) -> bool:
+        """Ofrece una candidata. Devuelve True si entra/mejora la reserva."""
+        if self._closed:
+            return False
+        cand = BestPhotoCandidate(
+            candidate_id=str(candidate_id), payload=payload, ts=float(ts),
+            original_ref=str(original_ref or candidate_id),
+            valid=bool(valid), derived=bool(derived),
+            global_score=float(global_score or 0.0),
+            native_side_px=float(native_side_px or 0.0),
+            sharpness_norm=float(sharpness_norm or 0.0),
+            frontality=float(frontality or 0.0),
+            fingerprint=fingerprint, metadata=dict(metadata or {}))
+        return self.add(cand)
+
+    def add(self, candidate: BestPhotoCandidate) -> bool:
+        if self._closed or candidate is None:
+            return False
+        if not candidate.valid or candidate.payload is None:
+            # F9.3: una imagen inválida NUNCA sustituye la mejor evidencia.
+            if self._items:
+                self.invalid_kept += 1
+            else:
+                self.invalid_dropped += 1
+            return False
+
+        # Derivado mejorado: 1 por seguimiento, separado de la reserva de 4
+        # originales (así nunca desplaza a la mejor fotografía original).
+        if candidate.derived:
+            cur = self._derived
+            if cur is not None:
+                if self._is_similar(candidate, cur):
+                    if float(candidate.global_score) <= float(cur.global_score):
+                        self.identical_dropped += 1
+                        return False
+                elif float(candidate.global_score) <= float(cur.global_score):
+                    return False
+            self._derived = candidate
+            return True
+
+        # Prácticamente idéntica a una existente: no duplicar; si la nueva es
+        # mejor (mayor score global) sustituye, si no se conserva la anterior.
+        dup = self._similar_existing(candidate)
+        if dup is not None:
+            if float(candidate.global_score) <= float(dup.global_score):
+                self.identical_dropped += 1
+                return False
+            self._items = [c for c in self._items if c is not dup]
+            self.substitutions += 1
+
+        pool = list(self._items) + [candidate]
+        winners: list[BestPhotoCandidate] = []
+        seen_ids = set()
+        for role in self.ROLES:
+            w = self._winner(pool, role)
+            if w is not None and w.candidate_id not in seen_ids:
+                winners.append(w)
+                seen_ids.add(w.candidate_id)
+        # El nuevo solo entra si gana algún rol; si no, se conserva la reserva.
+        if not any(w is candidate for w in winners):
+            return False
+        # Evita que dos ganadores sean casi idénticos (aunque cambie fingerprint
+        # por recorte): conserva el de mayor score global.
+        final: list[BestPhotoCandidate] = []
+        for w in sorted(winners, key=lambda c: -float(c.global_score)):
+            if any(self._is_similar(w, x) for x in final):
+                self.identical_dropped += 1
+                continue
+            final.append(w)
+        final = final[:self.max_candidates]
+        changed = [id(c) for c in self._items] != [id(c) for c in final]
+        if changed:
+            self._items = final
+        return changed
+
+    def _is_similar(self, a: BestPhotoCandidate,
+                    b: BestPhotoCandidate) -> bool:
+        fa, fb = self.fingerprint(a), self.fingerprint(b)
+        if fa is None or fb is None:
+            return False
+        return _fingerprint_distance(fa, fb) <= self.similarity_hamming
+
+    def select(self) -> BestPhotoResult:
+        """Evalúa candidatas válidas sin liberar la reserva."""
+        pool = list(self._items)
+        if self._derived is not None:
+            pool.append(self._derived)
+        valid = [c for c in pool if c.valid and c.payload is not None]
+        if not valid:
+            return BestPhotoResult(reason="sin_candidatas_validas",
+                                   candidates=[],
+                                   discarded_invalid=self.invalid_dropped)
+        originals = [c for c in valid if not c.derived]
+        derived = [c for c in valid if c.derived]
+        best_original = (max(originals, key=lambda c: float(c.global_score))
+                         if originals else None)
+        best_derived = (max(derived, key=lambda c: float(c.global_score))
+                        if derived else None)
+        best_photo = best_original or best_derived
+        if best_photo is None:
+            return BestPhotoResult(reason="sin_candidatas",
+                                   candidates=valid,
+                                   discarded_invalid=self.invalid_dropped)
+        reason = "mejor_original" if best_original is not None else "solo_derivado"
+        return BestPhotoResult(
+            best_photo=best_photo, best_original=best_original,
+            derived=best_derived, candidates=self.candidates(),
+            reason=reason, discarded_invalid=self.invalid_dropped)
+
+    def close(self) -> BestPhotoResult:
+        """Cierra el seguimiento: selecciona, libera payloads y vacía la reserva."""
+        result = self.select()
+        # Conservar solo la referencia devuelta; el resto se libera.
+        keep = [id(x) for x in (result.best_photo, result.best_original,
+                                result.derived) if x is not None]
+        for c in self.candidates():
+            if id(c) not in keep:
+                c.payload = None
+        self._items = []
+        self._derived = None
+        self._closed = True
+        return result
+
+    def clear(self) -> None:
+        """Libera memoria de todas las candidatas sin seleccionar."""
+        for c in self.candidates():
+            c.payload = None
+        self._items = []
+        self._derived = None
+        self._closed = True
+
+    def stats(self) -> dict:
+        return {
+            "n": len(self),
+            "bytes": self.memory_bytes(),
+            "max_candidates": self.max_candidates,
+            "invalid_kept": self.invalid_kept,
+            "invalid_dropped": self.invalid_dropped,
+            "identical_dropped": self.identical_dropped,
+            "substitutions": self.substitutions,
+            "derived": self._derived is not None,
+            "closed": self._closed,
+        }

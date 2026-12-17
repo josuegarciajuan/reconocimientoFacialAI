@@ -852,6 +852,15 @@ class InferenceWorker:
         self.evidence_state_counts: dict[str, int] = {}
         self.evidence_alternatives_removed = 0
         self.evidence_tracks_closed = 0
+        # V3/F9: reserva de mejores fotografías por seguimiento (OFF default).
+        self._best_photo_pools: dict[str, object] = {}
+        self._best_photo_weights = None
+        self.best_photo_offered = 0
+        self.best_photo_selected = 0
+        self.best_photo_alternatives = 0
+        self.best_photo_invalid_kept = 0
+        self.best_photo_released_bytes = 0
+        self._best_photo_last: dict = {}
         # V3/F7: detección multiescala escalonada (flags OFF por defecto).
         self.multiscale_config = None
         self.multiscale_budget_ok = None
@@ -965,6 +974,17 @@ class InferenceWorker:
             self.evidence_alternatives_removed = 0
         if not hasattr(self, "evidence_tracks_closed"):
             self.evidence_tracks_closed = 0
+        if not hasattr(self, "_best_photo_pools"):
+            self._best_photo_pools = {}
+        if not hasattr(self, "_best_photo_weights"):
+            self._best_photo_weights = None
+        for _c in ("best_photo_offered", "best_photo_selected",
+                   "best_photo_alternatives", "best_photo_invalid_kept",
+                   "best_photo_released_bytes"):
+            if not hasattr(self, _c):
+                setattr(self, _c, 0)
+        if not hasattr(self, "_best_photo_last"):
+            self._best_photo_last = {}
         if not hasattr(self, "multiscale_config"):
             self.multiscale_config = None
         if not hasattr(self, "multiscale_budget_ok"):
@@ -1037,6 +1057,127 @@ class InferenceWorker:
             det = 0.0
         # El tamaño manda en el ranking de "mejor candidata" (30 -> 60 px).
         return float(side) + min(1.0, max(0.0, sharp / 100.0)) * 0.5 + det * 0.1
+
+    # -- V3/F9: mejor fotografía del recorrido -------------------------
+
+    def _f9_enabled(self) -> bool:
+        try:
+            from motor.core.quality import best_photo_enabled
+            return bool(best_photo_enabled())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _f9_weights(self):
+        if getattr(self, "_best_photo_weights", None) is None:
+            try:
+                from motor.core.quality import BestPhotoWeights
+                self._best_photo_weights = BestPhotoWeights.desde_entorno()
+            except Exception:  # noqa: BLE001
+                self._best_photo_weights = None
+        return self._best_photo_weights
+
+    def _offer_best_photo(self, session_key, img, face, bbox, obs) -> None:
+        """Registra una candidata F9 en la reserva de su seguimiento."""
+        if not self._f9_enabled() or not session_key:
+            return
+        try:
+            from motor.core import quality as _q
+            from motor.core.frame_quality import BestPhotoReserve
+            side = float(getattr(obs, "face_side", 0.0) or 0.0)
+            if side <= 0.0 and bbox is not None:
+                try:
+                    side = max(abs(float(bbox[2]) - float(bbox[0])),
+                               abs(float(bbox[3]) - float(bbox[1])))
+                except (TypeError, ValueError, IndexError):
+                    side = 0.0
+            shar = getattr(obs, "sharpness_norm", None)
+            if shar is None:
+                shar = float(getattr(obs, "sharpness", 0.0) or 0.0)
+            feat = _q.extract_photo_features(
+                img, face, native_side_px=side, upscale_factor=1.0,
+                sharpness_norm=float(shar))
+            ps = _q.score_photo_features(feat, weights=self._f9_weights())
+            pools = self._best_photo_pools
+            pool = pools.get(str(session_key))
+            if pool is None:
+                pool = BestPhotoReserve(weights=self._f9_weights())
+                pools[str(session_key)] = pool
+            payload = None
+            try:
+                payload = self.crop(img, face)
+            except Exception:  # noqa: BLE001
+                payload = None
+            if payload is not None and hasattr(payload, "copy"):
+                try:
+                    payload = payload.copy()
+                except Exception:  # noqa: BLE001
+                    pass
+            cid = str(getattr(obs, "key", "") or
+                      f"{session_key}:{int(getattr(obs, 'ts', 0.0) or 0.0)}")
+            ok = pool.offer(
+                cid, payload=payload,
+                ts=float(getattr(obs, "ts", 0.0) or 0.0),
+                original_ref=str(session_key),
+                valid=True, global_score=ps.score,
+                native_side_px=side, sharpness_norm=float(shar),
+                frontality=float(ps.features.get("frontality", 0.0)),
+                metadata={"camera_id": str(getattr(obs, "camera_id", "")),
+                          "features": dict(ps.features),
+                          "effective_native_side_px":
+                              ps.effective_native_side_px})
+            self.best_photo_offered = int(
+                getattr(self, "best_photo_offered", 0)) + 1
+            if not ok:
+                self.best_photo_invalid_kept = int(
+                    getattr(self, "best_photo_invalid_kept", 0)) + int(
+                        getattr(pool, "invalid_kept", 0) or 0)
+            if len(pools) > 256:
+                # Límite de memoria: cierra el seguimiento más antiguo.
+                old = next(iter(pools))
+                self._finalize_best_photo_track(old)
+        except Exception:  # noqa: BLE001 — F9 nunca rompe la captura
+            pass
+
+    def _finalize_best_photo_track(self, session_key) -> None:
+        """Cierra la reserva F9 de una pista (elige y libera memoria)."""
+        pools = getattr(self, "_best_photo_pools", None)
+        if not pools:
+            return
+        pool = pools.pop(str(session_key), None)
+        if pool is None:
+            return
+        try:
+            stats = pool.stats()
+            res = pool.close()
+            self.best_photo_released_bytes = int(
+                getattr(self, "best_photo_released_bytes", 0)) + int(
+                    stats.get("bytes", 0) or 0)
+            if res.best_photo is not None:
+                self.best_photo_selected = int(
+                    getattr(self, "best_photo_selected", 0)) + 1
+                self._best_photo_last = {
+                    "session_key": str(session_key),
+                    "best_photo": res.best_photo.to_dict(),
+                    "reason": res.reason,
+                }
+                # Actualiza la evidencia HQ pendiente (misma foto_id/out path,
+                # sin crear un avistamiento nuevo) si existe un job abierto.
+                try:
+                    pending = [r for r in (self._hq_pending or {}).values()
+                               if r.get("session_key") == str(session_key)]
+                    if pending and getattr(res.best_photo, "payload", None) is not None:
+                        fb = (res.best_photo.metadata or {}).get("hq_bbox")
+                        if fb is not None:
+                            self._hq_frames[str(session_key)] = [(
+                                float(res.best_photo.global_score),
+                                res.best_photo.payload, list(fb))]
+                except Exception:  # noqa: BLE001
+                    pass
+            self.best_photo_alternatives = int(
+                getattr(self, "best_photo_alternatives", 0)) + max(
+                    0, int(stats.get("n", 0) or 0) - 1)
+        except Exception:  # noqa: BLE001
+            pass
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -1978,6 +2119,12 @@ class InferenceWorker:
                     self._close_evidence_track(clave)
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    # F9.4: al cerrar el seguimiento se elige la mejor foto y
+                    # se libera la reserva de candidatas.
+                    self._finalize_best_photo_track(clave)
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _center(b):
             return ((float(b[0]) + float(b[2])) / 2.0,
@@ -2659,6 +2806,7 @@ class InferenceWorker:
             tid = self._track_for(camera_id, bbox, frame_idx, ts)
             session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
             self._remember_hq_frame(session_key, img, face, bbox)
+            self._offer_best_photo(session_key, img, face, bbox, obs)
             t_decide = self._prof_t0()
             decision = self.identity.decide(
                 obs, local_id=int(candidate.local_id),
@@ -3691,6 +3839,12 @@ class InferenceWorker:
                 self._sync_evidence_policy_counters(pol)
         except Exception:  # noqa: BLE001
             pass
+        # F9.4: cerrar reservas de mejor fotografía y liberar memoria.
+        try:
+            for key in list(getattr(self, "_best_photo_pools", {}) or {}):
+                self._finalize_best_photo_track(key)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _persist_candidates(self) -> None:
         """Guarda los candidatos en disco (sobreviven a un reinicio)."""
@@ -3763,6 +3917,22 @@ class InferenceWorker:
             "detect_roi": int(self.detect_roi),
             # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).
             "body_redetected": int(getattr(self, "body_redetected", 0)),
+            # V3/F9: mejor fotografía del recorrido.
+            "best_photo": {
+                "enabled": bool(self._f9_enabled()),
+                "offered": int(getattr(self, "best_photo_offered", 0)),
+                "selected": int(getattr(self, "best_photo_selected", 0)),
+                "alternatives": int(getattr(self, "best_photo_alternatives", 0)),
+                "invalid_kept": int(getattr(self, "best_photo_invalid_kept", 0)),
+                "released_bytes": int(getattr(
+                    self, "best_photo_released_bytes", 0)),
+                "active_pools": len(getattr(self, "_best_photo_pools", {}) or {}),
+                "pools_bytes": sum(
+                    int(p.memory_bytes())
+                    for p in (getattr(self, "_best_photo_pools", {}) or {}).values()
+                    if hasattr(p, "memory_bytes")),
+                "last": dict(getattr(self, "_best_photo_last", {}) or {}),
+            },
             # V3/F8: estados de evidencia y conservación por seguimiento.
             "evidence_states": dict(getattr(self, "evidence_state_counts", {})),
             "evidence_conservation": (
