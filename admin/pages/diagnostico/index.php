@@ -150,3 +150,4 @@ if (is_readable($diagBirthPath)) {
 }
 
 require __DIR__ . "/list.php";
+require __DIR__ . "/f13.php";
