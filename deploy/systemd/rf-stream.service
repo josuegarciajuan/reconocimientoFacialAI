@@ -40,6 +40,9 @@ Environment=RF_STAGE_PROFILE=0
 # almacenamiento/memoria. El .env de producción (EnvironmentFile) va después.
 Environment=RF_RESOURCE_GOVERNOR=1
 Environment=RF_STORAGE_PROTECTION=1
+# V3/F3 (activación): broker con prioridades 0-5, primer candidato protegido,
+# reparto justo entre cámaras y cola diferida.
+Environment=RF_BROKER_PRIORITY_V2=1
 # V3/F1: tope de lecturas/decodificaciones RTSP por segundo y cámara. El
 # consumidor procesa como máximo RF_STREAM_MAX_FPS (8); decodificar 25 fps solo
 # gasta CPU descartando. 0 = sin límite (rollback inmediato por .env).

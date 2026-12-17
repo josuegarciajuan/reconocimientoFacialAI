@@ -32,6 +32,9 @@ Environment=RF_STAGE_PROFILE=0
 # almacenamiento/memoria. El .env de producción (EnvironmentFile) va después.
 Environment=RF_RESOURCE_GOVERNOR=1
 Environment=RF_STORAGE_PROTECTION=1
+# V3/F3 (activación): broker con prioridades 0-5, primer candidato protegido,
+# reparto justo entre cámaras y cola diferida.
+Environment=RF_BROKER_PRIORITY_V2=1
 # V3/F1: 31 cámaras decodificaban ~23,5 fps cada una (~728 fps) para procesar
 # ~1 fps/cámara. Tope 8 fps = 3× menos decodificación; 0 = sin límite.
 Environment=RF_STREAM_CAPTURE_MAX_FPS=8
