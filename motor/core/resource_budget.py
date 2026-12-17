@@ -186,6 +186,25 @@ class PresupuestoGlobal:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
+    def limite_efectivo(self, categoria: str,
+                        solicitado: int | None = None) -> int:
+        """Límite efectivo de una categoría (``min(global, solicitado)``).
+
+        F14B: las features que ya tienen presupuesto local (F4 búfer, F5
+        referencias decodificadas) lo acotan al techo global compartido F2.
+        """
+        try:
+            global_ = int(self.limites.get(categoria, 0) or 0)
+        except (TypeError, ValueError):
+            global_ = 0
+        try:
+            local = int(solicitado or 0)
+        except (TypeError, ValueError):
+            local = 0
+        if global_ > 0 and local > 0:
+            return min(global_, local)
+        return global_ or max(0, local)
+
     # -- depuración de reservas caducadas / procesos muertos -------------
     def _purgar(self, estado: dict) -> dict:
         ahora = float(self.reloj())

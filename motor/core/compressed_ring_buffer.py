@@ -186,14 +186,18 @@ class CompressedRingBuffer:
         self.gop_max_s = 0.0
         if budget_bytes is None:
             budget_bytes = int(cfg["budget_bytes"])
-            if presupuesto is not None and hasattr(presupuesto, "limites"):
-                try:
-                    lim = int(presupuesto.limites.get("buffer", 0) or 0)
-                    if lim > 0 and budget_bytes <= 0:
-                        budget_bytes = lim
-                except Exception:  # noqa: BLE001
-                    pass
-        self.budget_bytes = max(0, int(budget_bytes))
+        budget_bytes = max(0, int(budget_bytes))
+        # F14B: el presupuesto global F2 (si se inyecta) acota SIEMPRE el
+        # búfer local, aunque el presupuesto local por defecto sea > 0.
+        if presupuesto is not None and hasattr(presupuesto, "limites"):
+            try:
+                lim = int(presupuesto.limites.get("buffer", 0) or 0)
+                if lim > 0:
+                    budget_bytes = (min(budget_bytes, lim)
+                                    if budget_bytes > 0 else lim)
+            except Exception:  # noqa: BLE001
+                pass
+        self.budget_bytes = budget_bytes
         codec = str(codec or "h264").lower()
         if codec not in CODECS:
             raise ValueError(f"códec no soportado: {codec}")
@@ -317,8 +321,8 @@ class CompressedRingBuffer:
         # Presupuesto F2 explícito (si se inyectó): reservar delta antes.
         if self.presupuesto is not None and packet.size > 0:
             try:
-                r = self.presupuesto.reservar(self.owner_id, "buffer",
-                                              packet.size)
+                r = self.presupuesto.reservar(
+                    self.owner_id, "buffer", packet.size, pid=os.getpid())
             except Exception:  # noqa: BLE001
                 r = {"ok": False}
             if not r.get("ok"):
@@ -329,8 +333,9 @@ class CompressedRingBuffer:
                     return {"ok": False, "motivo": "presupuesto_f2",
                             "evicted": 0, "bytes": self._bytes}
                 try:
-                    r = self.presupuesto.reservar(self.owner_id, "buffer",
-                                                  packet.size)
+                    r = self.presupuesto.reservar(
+                        self.owner_id, "buffer", packet.size,
+                        pid=os.getpid())
                 except Exception:  # noqa: BLE001
                     r = {"ok": False}
                 if not r.get("ok"):
@@ -638,6 +643,7 @@ class CompressedRingBuffer:
             "desplazados_sin_keyframe": self.desplazados_sin_keyframe,
             "indice": idx,
             "reservado_f2": self._reservado_f2,
+            "presupuesto_f2": self.presupuesto is not None,
             "sobre_presupuesto": bool(self.budget_bytes
                                       and self._bytes > self.budget_bytes),
         }

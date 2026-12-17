@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import os
 
 
 @dataclasses.dataclass(slots=True)
@@ -566,6 +567,16 @@ class ResolutionReferenceStore:
         self.max_bytes = int(max_bytes or 0)
         self.presupuesto = presupuesto
         self.owner_id = str(owner_id)
+        # F14B: el presupuesto global F2 (categoría decoded) acota también el
+        # límite local aunque se haya pasado un max_bytes explícito.
+        if presupuesto is not None and hasattr(presupuesto, "limites"):
+            try:
+                gl = int((presupuesto.limites or {}).get("decoded", 0) or 0)
+                if gl > 0:
+                    self.max_bytes = (min(self.max_bytes, gl)
+                                      if self.max_bytes > 0 else gl)
+            except Exception:  # noqa: BLE001
+                pass
         self._frames: dict[str, dict] = {}
         self._reserved: dict[str, int] = {}
         self.rechazos = 0
@@ -588,7 +599,8 @@ class ResolutionReferenceStore:
         return sum(int(r.get("bytes", 0)) for r in self._frames.values())
 
     def add(self, frame_id: str, frame: NativeResolutionFrame, *,
-            event_id: str = "", bytes_: int | None = None) -> bool:
+            event_id: str = "", track_id: str = "",
+            bytes_: int | None = None) -> bool:
         fid = str(frame_id)
         if fid in self._frames:
             self.release(fid)
@@ -598,7 +610,8 @@ class ResolutionReferenceStore:
             return False
         if self.presupuesto is not None and nbytes > 0:
             try:
-                r = self.presupuesto.reservar(self.owner_id, "decoded", nbytes)
+                r = self.presupuesto.reservar(
+                    self.owner_id, "decoded", nbytes, pid=os.getpid())
             except Exception:  # noqa: BLE001
                 r = {"ok": False}
             if not r.get("ok"):
@@ -606,6 +619,7 @@ class ResolutionReferenceStore:
                 return False
             self._reserved[fid] = nbytes
         self._frames[fid] = {"frame": frame, "event_id": str(event_id or ""),
+                             "track_id": str(track_id or ""),
                              "bytes": nbytes}
         return True
 
@@ -641,6 +655,17 @@ class ResolutionReferenceStore:
             bytes_lib += self.release(fid)["bytes"]
         return {"liberadas": len(ids), "bytes_liberados": bytes_lib}
 
+    def release_track(self, track_id: str) -> dict:
+        """Libera todas las referencias de una pista (cierre de seguimiento)."""
+        key = str(track_id)
+        ids = [fid for fid, rec in self._frames.items()
+               if str(rec.get("track_id") or "") == key
+               or str(rec.get("event_id") or "") == key]
+        bytes_lib = 0
+        for fid in ids:
+            bytes_lib += self.release(fid)["bytes"]
+        return {"liberadas": len(ids), "bytes_liberados": bytes_lib}
+
     def release_all(self) -> dict:
         ids = list(self._frames)
         bytes_lib = sum(self.release(fid)["bytes"] for fid in ids)
@@ -656,6 +681,7 @@ class ResolutionReferenceStore:
             "max_bytes": self.max_bytes,
             "rechazos": self.rechazos,
             "liberadas": self.liberadas,
+            "presupuesto_f2": self.presupuesto is not None,
             "eventos": sorted({r["event_id"] for r in self._frames.values()
                                if r.get("event_id")}),
         }
