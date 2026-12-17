@@ -42,6 +42,8 @@ Environment=RF_PRESERVE_NATIVE_RESOLUTION=1
 Environment=RF_MOTION_ADAPTIVE=0
 Environment=RF_ADAPTIVE_FPS=0
 Environment=RF_MOTION_SEGURIDAD_S=0
+# V3/F7 (activación): detección multiescala y recuperación de grupos.
+Environment=RF_MULTISCALE_DETECT=1
 # V3/F4B (piloto gradual): búfer circular comprimido solo en cámara hotel
 # 1080p (40) y hotel resolución superior (35). Resto sin cambios.
 Environment=RF_F4_RETRO_BUFFER=1
