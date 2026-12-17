@@ -543,6 +543,10 @@ def build_sidecar(d: dict) -> dict:
         "body_track_key": d.get("body_track_key"),
         "body_bbox": d.get("body_bbox"),
         "face_bbox": d.get("face_bbox"),
+        # V3/F10: restauración adaptativa (tratamientos, método, motivo,
+        # frames considerados y derivados evaluados). Compatible con sidecars
+        # antiguos: la clave solo aparece cuando F10 está activo.
+        "enhancement": d.get("enhancement"),
     }
 
 
@@ -861,6 +865,15 @@ class InferenceWorker:
         self.best_photo_invalid_kept = 0
         self.best_photo_released_bytes = 0
         self._best_photo_last: dict = {}
+        # V3/F10: restauración adaptativa (F10L) tras flags; default OFF/sombra.
+        self.ae_embedding_fn = None
+        self.ae_scorer = None
+        self.ae_saturated_fn = None
+        self.ae_counters: dict = {
+            "planned": 0, "derivatives": 0, "applied": 0,
+            "shadow": 0, "good_enough": 0, "saturated": 0,
+            "chosen": {}, "rejected": {}, "artifacts": {},
+        }
         # V3/F7: detección multiescala escalonada (flags OFF por defecto).
         self.multiscale_config = None
         self.multiscale_budget_ok = None
@@ -985,6 +998,18 @@ class InferenceWorker:
                 setattr(self, _c, 0)
         if not hasattr(self, "_best_photo_last"):
             self._best_photo_last = {}
+        if not hasattr(self, "ae_embedding_fn"):
+            self.ae_embedding_fn = None
+        if not hasattr(self, "ae_scorer"):
+            self.ae_scorer = None
+        if not hasattr(self, "ae_saturated_fn"):
+            self.ae_saturated_fn = None
+        if not hasattr(self, "ae_counters"):
+            self.ae_counters = {
+                "planned": 0, "derivatives": 0, "applied": 0,
+                "shadow": 0, "good_enough": 0, "saturated": 0,
+                "chosen": {}, "rejected": {}, "artifacts": {},
+            }
         if not hasattr(self, "multiscale_config"):
             self.multiscale_config = None
         if not hasattr(self, "multiscale_budget_ok"):
@@ -1178,6 +1203,219 @@ class InferenceWorker:
                     0, int(stats.get("n", 0) or 0) - 1)
         except Exception:  # noqa: BLE001
             pass
+
+    # -- V3/F10: restauración adaptativa (F10L) ------------------------
+
+    def _ae_enabled(self) -> bool:
+        try:
+            from motor.core.prefilter import adaptive_enhancement_enabled
+            return bool(adaptive_enhancement_enabled())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _ae_shadow(self) -> bool:
+        try:
+            from motor.core.prefilter import adaptive_enhancement_shadow
+            return bool(adaptive_enhancement_shadow())
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _ae_saturated(self) -> bool:
+        """Estado de saturación F2/F10 inyectado (broker/gobernador)."""
+        fn = getattr(self, "ae_saturated_fn", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:  # noqa: BLE001
+                return True
+        try:
+            br = getattr(self, "broker", None)
+            if br is not None:
+                try:
+                    st = br.stats() if callable(getattr(br, "stats", None)) else None
+                    if isinstance(st, dict) and st.get("saturated"):
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    if bool(getattr(br, "saturated", False)):
+                        return True
+                    pend = int(br.pending()) if callable(getattr(br, "pending", None)) else 0
+                    mx = int(getattr(br, "max_items", 0) or 0)
+                    if mx > 0 and pend >= mx:
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            gov = getattr(self, "resource_governor", None)
+            if gov is not None:
+                permite = getattr(gov, "permite_prioridad", None)
+                if callable(permite) and not bool(permite(5)):
+                    return True
+                if str(getattr(gov, "estado", "") or "").upper() in (
+                        "ALTO", "CRITICO"):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _ae_embedding_for(self, face, bbox):
+        fn = getattr(self, "ae_embedding_fn", None)
+        if callable(fn):
+            return lambda im: fn(im)
+        kps = getattr(face, "kps", None)
+        if kps is None:
+            return None
+        try:
+            arr = np.asarray(kps, dtype=np.float32).reshape(-1, 2).copy()
+            x1 = max(0, int(round(float(bbox[0]))))
+            y1 = max(0, int(round(float(bbox[1]))))
+            arr[:, 0] -= x1
+            arr[:, 1] -= y1
+        except Exception:  # noqa: BLE001
+            return None
+
+        def _emb(im):
+            try:
+                from motor.core.model import reembed_face
+                return reembed_face(im, arr)
+            except Exception:  # noqa: BLE001
+                return None
+        return _emb
+
+    def _ae_scorer_for(self, obs, native_side: float):
+        fn = getattr(self, "ae_scorer", None)
+        if callable(fn):
+            return lambda im: float(fn(im))
+        try:
+            from motor.core import quality as _q
+            import types as _types
+            yaw = float(getattr(obs, "yaw", 0.0) or 0.0)
+            pitch = float(getattr(obs, "pitch", 0.0) or 0.0)
+            det = float(getattr(obs, "det_score", 0.9) or 0.9)
+            side0 = float(native_side or 1.0)
+
+            def _score(im):
+                try:
+                    h, w = np.asarray(im).shape[:2]
+                    fake = _types.SimpleNamespace(
+                        bbox=(0, 0, int(w), int(h)), det_score=det,
+                        pose=(yaw, pitch, 0.0), kps=None)
+                    return float(_q.score_face_photo(
+                        im, fake, native_side_px=side0,
+                        upscale_factor=1.0).score)
+                except Exception:  # noqa: BLE001
+                    return 0.0
+            return _score
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _ae_evaluate(self, crop, face, bbox, obs):
+        """Evalúa F10L sobre el recorte; devuelve (meta_sidecar, img_a_aplicar)."""
+        if not self._ae_enabled():
+            return None, None
+        try:
+            from motor.core import adaptive_enhancement as ae
+            from motor.core import prefilter as _pf
+            arr = crop if isinstance(crop, np.ndarray) else np.asarray(crop)
+            if arr is None or arr.size == 0 or arr.ndim not in (2, 3):
+                return None, None
+            if arr.ndim == 2:
+                import cv2
+                arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+            elif arr.shape[2] == 4:
+                import cv2
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+            arr = np.ascontiguousarray(arr)
+            cfg_ae = _pf.adaptive_enhancement_config()
+            shadow = self._ae_shadow()
+            saturated = self._ae_saturated()
+            yaw = float(getattr(obs, "yaw", 0.0) or 0.0)
+            pitch = float(getattr(obs, "pitch", 0.0) or 0.0)
+            side = float(getattr(obs, "face_side", 0.0) or 0.0)
+            res = ae.enhance(
+                arr, config=cfg_ae,
+                embedding_fn=self._ae_embedding_for(face, bbox),
+                scorer=self._ae_scorer_for(obs, side),
+                saturated=saturated,
+                temporal_frames=None, aligned_frames=False,
+                yaw=yaw, pitch=pitch)
+            labels = [d.label for d in res.derivatives]
+            applied_img = None
+            applied_labels = []
+            if (not shadow) and res.chosen and res.chosen in labels:
+                d = next(x for x in res.derivatives if x.label == res.chosen)
+                if d.image is not None and getattr(d, "recommended", False):
+                    # Solo derivados recomendados (compatibles + mejora); nunca
+                    # toca la decisión de identidad ni el frame original.
+                    applied_img = np.ascontiguousarray(d.image)
+                    applied_labels = [res.chosen]
+            artifacts = list(res.plan.artifacts or ())
+            reasons = list(res.plan.reasons or ())
+            derivs = []
+            for d in res.derivatives:
+                derivs.append({
+                    "label": d.label,
+                    "steps": list(d.steps or ()),
+                    "identity_cos": (round(float(d.identity_cos), 4)
+                                     if d.identity_cos is not None else None),
+                    "identity_compatible": d.identity_compatible,
+                    "score_original": (round(float(d.score_original), 4)
+                                       if d.score_original is not None else None),
+                    "score_derivative": (round(float(d.score_derivative), 4)
+                                         if d.score_derivative is not None else None),
+                    "recommended": bool(d.recommended),
+                    "evaluation_only": bool(d.evaluation_only),
+                    "reason": str(d.reason or ""),
+                })
+            meta = {
+                "method": "adaptive_enhancement_v1",
+                "frames_considered": 1,
+                "enabled": True,
+                "shadow": bool(shadow),
+                "saturated": bool(saturated),
+                "good_enough": bool(res.plan.good_enough),
+                "planned": [s.name for s in res.plan.steps],
+                "treatments_derived": labels,
+                "treatments_applied": applied_labels,
+                "chosen": res.chosen,
+                "reason": "; ".join(reasons),
+                "reasons": reasons,
+                "skipped": dict(res.plan.skipped or {}),
+                "artifacts": artifacts,
+                "derivatives": derivs,
+                "original_preserved": True,
+                "identity_used_original": True,
+            }
+            # Contadores del worker (métricas opcionales de panel).
+            c = self.ae_counters
+            c["planned"] = int(c.get("planned", 0)) + len(res.plan.steps)
+            c["derivatives"] = int(c.get("derivatives", 0)) + len(labels)
+            if res.plan.good_enough:
+                c["good_enough"] = int(c.get("good_enough", 0)) + 1
+            if shadow:
+                c["shadow"] = int(c.get("shadow", 0)) + 1
+            if saturated:
+                c["saturated"] = int(c.get("saturated", 0)) + 1
+            if applied_labels:
+                c["applied"] = int(c.get("applied", 0)) + len(applied_labels)
+                for lb in applied_labels:
+                    ch = c.setdefault("chosen", {})
+                    ch[lb] = int(ch.get(lb, 0)) + 1
+            for d in res.derivatives:
+                if d.reason in ("identity_incompatible", "no_improvement",
+                                "embedding_error", "unverified",
+                                "evaluation_only", "no_identity_check"):
+                    rj = c.setdefault("rejected", {})
+                    rj[d.reason] = int(rj.get(d.reason, 0)) + 1
+            for a in artifacts:
+                ar = c.setdefault("artifacts", {})
+                ar[a] = int(ar.get(a, 0)) + 1
+            return meta, applied_img
+        except Exception:  # noqa: BLE001 — F10 nunca rompe la captura
+            return None, None
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
@@ -2770,6 +3008,18 @@ class InferenceWorker:
         person = None
         decision = None
         profile_only = False
+        # V3/F10: evaluación adaptativa sobre el recorte (nunca el frame
+        # completo). Default OFF; en sombra solo se registra. La decisión de
+        # identidad usa SIEMPRE la observación original.
+        ae_meta = None
+        ae_image = None
+        if self._ae_enabled():
+            try:
+                _disp = self._display_crop(img, face, bbox)
+                ae_meta, ae_image = self._ae_evaluate(
+                    _disp, face, bbox, obs)
+            except Exception:  # noqa: BLE001 — F10 nunca rompe la captura
+                ae_meta, ae_image = None, None
 
         # Pool de pendientes global por local (2026-12-10): si está activo, la
         # observación transporta torso/silueta ANTES de decidir. Así una
@@ -2840,19 +3090,22 @@ class InferenceWorker:
                 else:
                     self.deferred += 1
                     self._stash_media(session_key, obs.key, img, face, bbox)
-                    self._publish_sin_rostro(candidate, img, face, bbox,
-                                              decision, session_key, obs)
+                    self._publish_sin_rostro(
+                        candidate, img, face, bbox, decision, session_key, obs,
+                        ae_meta=ae_meta, ae_image=ae_image)
                     return
             elif decision.action == DISCARD:
                 self.discarded += 1
-                self._publish_sin_rostro(candidate, img, face, bbox,
-                                          decision, session_key, obs)
+                self._publish_sin_rostro(
+                    candidate, img, face, bbox, decision, session_key, obs,
+                    ae_meta=ae_meta, ae_image=ae_image)
                 return
             elif decision.action == DEFER:
                 self.deferred += 1
                 self._stash_media(session_key, obs.key, img, face, bbox)
-                self._publish_sin_rostro(candidate, img, face, bbox,
-                                          decision, session_key, obs)
+                self._publish_sin_rostro(
+                    candidate, img, face, bbox, decision, session_key, obs,
+                    ae_meta=ae_meta, ae_image=ae_image)
                 return
 
             # El filtro de objetos confirmados se evalúa en `_apply_decision`
@@ -2879,7 +3132,9 @@ class InferenceWorker:
 
             # Publicar la evidencia (un único camino para match y provisional).
             t_encode = self._prof_t0()
-            crop = self.encode(self._display_crop(img, face, bbox))
+            display_img = (ae_image if ae_image is not None
+                           else self._display_crop(img, face, bbox))
+            crop = self.encode(display_img)
             frame_ev = evidence_jpeg(img, self.cfg)
             self._prof_t1("encode", t_encode)
             self._apply_decision(decision, {
@@ -2897,6 +3152,7 @@ class InferenceWorker:
                 "capture_ts": ts,
                 "source": str(getattr(candidate, "source", "") or ""),
                 "p_fiable": _p_fiable_valor(obs, self.cfg),
+                "enhancement": ae_meta,
             })
         finally:
             self._decision_lock.release()
@@ -3070,7 +3326,8 @@ class InferenceWorker:
         })
 
     def _publish_sin_rostro(self, candidate, img, face, bbox, decision,
-                            session_key, obs) -> str:
+                            session_key, obs, *, ae_meta=None,
+                            ae_image=None) -> str:
         """Registra la evidencia de un pase SIN identidad resuelta.
 
         Se llama cuando la decisión es DISCARD/DEFER: antes esa cara se perdía
@@ -3106,7 +3363,9 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
         try:
-            crop = self.encode(self._display_crop(img, face, bbox))
+            display_img = (ae_image if ae_image is not None
+                           else self._display_crop(img, face, bbox))
+            crop = self.encode(display_img)
             frame_ev = evidence_jpeg(img, self.cfg)
         except Exception:  # noqa: BLE001 — la evidencia nunca rompe el flujo
             return "encode_error"
@@ -3169,6 +3428,7 @@ class InferenceWorker:
             "sharpness": float(getattr(obs, "sharpness", 0.0) or 0.0),
             "face_bbox": None, "body_track_key": None, "body_bbox": None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
+            "enhancement": ae_meta,
         })
         # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
         try:
@@ -3357,6 +3617,7 @@ class InferenceWorker:
                 "evidence_track_key": ev_track_key or None,
                 "size_treatment": qg.size_treatment(
                     float(ctx.get("side") or 0.0)).treatment,
+                "enhancement": ctx.get("enhancement"),
             })
         self._prof_t1("publish", t_pub)
         if status != "applied":
@@ -3917,6 +4178,12 @@ class InferenceWorker:
             "detect_roi": int(self.detect_roi),
             # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).
             "body_redetected": int(getattr(self, "body_redetected", 0)),
+            # V3/F10: restauración adaptativa (F10L) tras flags.
+            "adaptive_enhancement": {
+                "enabled": bool(self._ae_enabled()),
+                "shadow": bool(self._ae_shadow()),
+                "counters": dict(getattr(self, "ae_counters", {}) or {}),
+            },
             # V3/F9: mejor fotografía del recorrido.
             "best_photo": {
                 "enabled": bool(self._f9_enabled()),

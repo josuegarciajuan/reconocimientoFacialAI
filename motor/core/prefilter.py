@@ -207,3 +207,91 @@ def prepare_analysis_and_original(frame, *, max_analysis_side: float = 640.0,
         analysis=analysis, analysis_size=_tamano_imagen(analysis),
         frame_ts=float(frame_ts or 0.0), stream_source=str(stream_source or ""),
         frame_id=str(frame_id or ""))
+
+
+# ---------------------------------------------------------------------------
+# V3/F10: flags e integración de restauración adaptativa (F10L)
+# ---------------------------------------------------------------------------
+
+
+def _ae_env_raw(nombre: str):
+    raw = _os.environ.get(nombre)
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get(nombre)
+        except Exception:  # noqa: BLE001
+            raw = None
+    return raw
+
+
+def _ae_env_bool(nombre: str, defecto: bool) -> bool:
+    raw = _ae_env_raw(nombre)
+    if raw is None or str(raw).strip() == "":
+        return bool(defecto)
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+
+
+def _ae_env_int(nombre: str, defecto: int) -> int:
+    raw = _ae_env_raw(nombre)
+    if raw is None or str(raw).strip() == "":
+        return int(defecto)
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return int(defecto)
+
+
+def _ae_env_float(nombre: str, defecto: float) -> float:
+    raw = _ae_env_raw(nombre)
+    if raw is None or str(raw).strip() == "":
+        return float(defecto)
+    try:
+        v = float(raw)
+        return v if v == v and abs(v) != float("inf") else float(defecto)
+    except (TypeError, ValueError):
+        return float(defecto)
+
+
+def adaptive_enhancement_enabled() -> bool:
+    """Flag maestro F10 (`RF_AE_ENABLED` o alias `RF_AE`), OFF por defecto."""
+    raw1 = _ae_env_raw("RF_AE_ENABLED")
+    raw2 = _ae_env_raw("RF_AE")
+    return (_ae_env_bool("RF_AE_ENABLED", False)
+            or _ae_env_bool("RF_AE", False)
+            or (raw1 is not None and str(raw1).strip() != ""
+                and str(raw1).strip().lower() in ("1", "true", "yes", "on", "si", "sí"))
+            or (raw2 is not None and str(raw2).strip() != ""
+                and str(raw2).strip().lower() in ("1", "true", "yes", "on", "si", "sí")))
+
+
+def adaptive_enhancement_shadow() -> bool:
+    """Modo sombra seguro por defecto (`RF_AE_SHADOW=1`): evalúa/registra sin aplicar."""
+    return _ae_env_bool("RF_AE_SHADOW", True)
+
+
+def adaptive_enhancement_apply() -> bool:
+    """True solo si F10 está activado y NO en modo sombra."""
+    return bool(adaptive_enhancement_enabled()
+                and not adaptive_enhancement_shadow())
+
+
+def adaptive_enhancement_config():
+    """`AdaptiveEnhancementConfig` construida desde `.env`/entorno (F10L)."""
+    from motor.core.adaptive_enhancement import AdaptiveEnhancementConfig
+    max_var = _ae_env_int("RF_AE_MAX_VARIANTS", 2)
+    max_var = max(0, min(2, max_var))
+    return AdaptiveEnhancementConfig(
+        enabled=True,
+        gamma_enabled=_ae_env_bool("RF_AE_GAMMA", True),
+        clahe_enabled=_ae_env_bool("RF_AE_CLAHE", True),
+        denoise_enabled=_ae_env_bool("RF_AE_DENOISE", True),
+        sharpen_enabled=_ae_env_bool("RF_AE_SHARPEN", True),
+        lanczos_enabled=_ae_env_bool("RF_AE_LANCZOS", True),
+        temporal_fusion_enabled=_ae_env_bool("RF_AE_TEMPORAL_FUSION", False),
+        max_variants=max_var,
+        identity_min_cos=max(0.0, min(1.0, _ae_env_float(
+            "RF_AE_IDENTITY_MIN_COS", 0.90))),
+        score_min_improvement=max(0.0, _ae_env_float(
+            "RF_AE_SCORE_MIN_IMPROVEMENT", 0.02)),
+    )
