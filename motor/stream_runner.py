@@ -475,6 +475,22 @@ class StreamRunner:
                              "resource_budget.json"))
         self.storage_protection = (StorageProtection(self.project_root)
                                    if prot_on else None)
+        # V3/F4B: recuperación retrospectiva end-to-end (flag off por defecto).
+        self.retro_service = None
+        try:
+            from motor.core.compressed_ring_buffer import retro_buffer_enabled
+            from motor.core.hq_strategy import (HQStrategy,
+                                                retro_cameras_enabled)
+            from motor.core.hq_frame_provider import RetroRecoveryService
+            if retro_buffer_enabled():
+                activas = retro_cameras_enabled()
+                self.retro_service = RetroRecoveryService(
+                    strategy=HQStrategy.desde_entorno(),
+                    camaras_activas=activas,
+                    presupuesto=getattr(self, "resource_budget", None),
+                    owner_id=f"retro:{self.instance}:{os.getpid()}")
+        except Exception:  # noqa: BLE001
+            self.retro_service = None
         self.governor_shed = 0
         self.reconnect_jitter = max(0.0, min(1.0, float(reconnect_jitter)))
         self.startup_spread_s = max(0.0, float(startup_spread_s))
@@ -805,6 +821,30 @@ class StreamRunner:
         if rt is not None:
             rt.worker.release_candidate(candidate)
 
+    def retro_registrar_paquete(self, camera_id: str, packet, **kw) -> dict:
+        """Alimenta el búfer comprimido de una cámara (fuente inyectable F4B)."""
+        svc = getattr(self, "retro_service", None)
+        if svc is None:
+            return {"ok": False, "motivo": "retro_desactivado"}
+        try:
+            return svc.registrar_paquete(camera_id, packet, **kw)
+        except Exception as exc:  # noqa: BLE001 — nunca rompe la captura
+            return {"ok": False, "motivo": f"error:{type(exc).__name__}"}
+
+    def _retro_on_event(self, candidate) -> None:
+        svc = getattr(self, "retro_service", None)
+        if svc is None:
+            return
+        try:
+            cam = str(candidate.camera_id)
+            if not svc.activa(cam):
+                return
+            ts = float(candidate.frame_ts or 0.0)
+            svc.solicitar(cam, ts, ts, motion_ts=ts, trigger_ts=ts,
+                          local_id=candidate.local_id)
+        except Exception:  # noqa: BLE001 — HQ falla sin tumbar la captura
+            pass
+
     def _on_deferred_reference(self, candidate, reason: str = "") -> None:
         """Referencia de primer candidato transferida a la cola diferida (F3)."""
         self._deferred_refs = int(getattr(self, "_deferred_refs", 0)) + 1
@@ -1074,6 +1114,9 @@ class StreamRunner:
                                  getattr(candidate, "roi", None))
         except Exception:  # noqa: BLE001
             pass
+        if (int(getattr(candidate, "priority", -1)) ==
+                int(CandidatePriority.NEW_EVENT)):
+            self._retro_on_event(candidate)
         res = self.supervisor.submit(worker, candidate)
         name = getattr(res, "value", str(res))
         if name == "accepted":
@@ -1456,6 +1499,9 @@ class StreamRunner:
             "stage_profile": self._stage_profile_status(),
             "threads": effective_thread_limits(),
             "resources": self._resource_status(),
+            "retro": ({"enabled": True, **self.retro_service.stats()}
+                      if getattr(self, "retro_service", None) is not None
+                      else {"enabled": False}),
             "capture_max_fps": self.capture_max_fps,
             "ts": time.time(),
         }
