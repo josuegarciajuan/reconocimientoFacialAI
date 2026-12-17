@@ -232,3 +232,158 @@ class QualityReference:
             by_dimension=by_dimension,
             results=results,
         )
+
+
+# ===========================================================================
+# V3/F9 — Protocolo de evaluación manual ciega y separación ajuste/validación
+# ===========================================================================
+
+BLIND_EVAL_OPTIONS = (
+    "A_mejor",
+    "B_mejor",
+    "empate",
+    "ambas_invalidas",
+)
+
+BLIND_EVAL_PROTOCOL = """\
+Protocolo de evaluación manual ciega — V3/F9 (mejor fotografía del recorrido)
+===========================================================================
+Objetivo: medir si la selección F9 elige mejores fotografías que el flujo
+anterior sin sesgar la decisión del evaluador.
+
+1. Muestra: emparejar resultados ORIGINALES (flujo previo) y NUEVOS (F9) del
+   mismo caso (mismo avistamiento/pase). No se inventan casos ni resultados.
+2. Cegado: `write_blind_eval_manifest` asigna un `blind_id` por par y ordena
+   aleatoriamente A/B con semilla fija; la clave (`key.json`) separa qué lado es
+   original y cuál nuevo y NO se entrega al evaluador.
+3. Presentación: cada ítem muestra A y B a igual tamaño/encuadre, sin metadatos
+   de origen, score, nombre de persona ni timestamp visible.
+4. Respuesta por ítem: `A_mejor`, `B_mejor`, `empate` o `ambas_invalidas`.
+5. Análisis: se compara la proporción de `NUEVO_mejor` frente a
+   `ORIGINAL_mejor` y empates; no se modifica la muestra tras ver resultados.
+6. Cualquier ajuste de pesos se hace SOLO con el conjunto de ajuste
+   (`tuning`), nunca con el de validación ciego; el protocolo no debe alterarse
+   tras observar la validación.
+"""
+
+
+def split_tuning_validation(cases: list, *, validation_ratio: float = 0.25,
+                            seed: int = 0) -> tuple[list, list]:
+    """Divide casos en (ajuste, validación) de forma determinista y sin solape.
+
+    La calibración de pesos F9 solo puede usar el conjunto de ajuste; el de
+    validación se reserva para medir. Devuelve listas nuevas (no modifica la
+    entrada). Si hay <2 casos, validación queda vacía.
+    """
+    import random
+
+    items = list(cases or [])
+    if len(items) < 2:
+        return items, []
+    r = max(0.0, min(0.9, float(validation_ratio)))
+    n_val = max(1, min(len(items) - 1, int(round(len(items) * r))))
+    idx = list(range(len(items)))
+    random.Random(int(seed)).shuffle(idx)
+    val_set = set(idx[:n_val])
+    tuning = [x for i, x in enumerate(items) if i not in val_set]
+    validation = [x for i, x in enumerate(items) if i in val_set]
+    return tuning, validation
+
+
+def write_blind_eval_manifest(pairs: list, manifest_path: str,
+                              key_path: str, *, seed: int = 0,
+                              require_existing: bool = False) -> dict:
+    """Genera manifiesto ciego A/B y su clave a partir de pares original/nuevo.
+
+    ``pairs``: lista de dicts ``{"case_id": ..., "original": ruta_o_ref,
+    "new": ruta_o_ref}``. El orden A/B se aleatoriza con ``seed``; el manifiesto
+    no contiene de qué lado está el original. Devuelve resumen con conteos.
+    No evalúa ni inventa respuestas humanas.
+    """
+    import random
+
+    rng = random.Random(int(seed))
+    manifest = []
+    key = []
+    for i, p in enumerate(pairs or []):
+        if not isinstance(p, dict):
+            continue
+        orig = p.get("original")
+        new = p.get("new")
+        if not orig or not new:
+            continue
+        if require_existing and not (os.path.exists(str(orig))
+                                     and os.path.exists(str(new))):
+            continue
+        case_id = str(p.get("case_id") or f"caso_{i}")
+        swap = rng.random() < 0.5
+        blind_id = f"B{i:04d}"
+        left, right = (new, orig) if swap else (orig, new)
+        manifest.append({
+            "blind_id": blind_id,
+            "A": str(left),
+            "B": str(right),
+            "respuesta": None,
+            "opciones": list(BLIND_EVAL_OPTIONS),
+        })
+        key.append({
+            "blind_id": blind_id,
+            "case_id": case_id,
+            "original": str(orig),
+            "new": str(new),
+            "orden": "nuevo_A" if swap else "original_A",
+        })
+    os.makedirs(os.path.dirname(os.path.abspath(manifest_path)) or ".",
+                exist_ok=True)
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
+    os.makedirs(os.path.dirname(os.path.abspath(key_path)) or ".",
+                exist_ok=True)
+    with open(key_path, "w", encoding="utf-8") as fh:
+        json.dump(key, fh, ensure_ascii=False, indent=2)
+    return {"n": len(manifest), "manifest": str(manifest_path),
+            "key": str(key_path), "seed": int(seed)}
+
+
+def write_blind_eval_protocol(path: str) -> None:
+    """Escribe el protocolo de evaluación manual ciega (texto versionable)."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".",
+                exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(BLIND_EVAL_PROTOCOL)
+
+
+def tally_blind_eval(manifest: list, key: list) -> dict:
+    """Cuenta respuestas del manifiesto ciego separando original vs nuevo."""
+    by_id = {str(k.get("blind_id")): k for k in (key or [])
+             if isinstance(k, dict)}
+    counts = {"n": 0, "respondidos": 0, "original_mejor": 0,
+              "nuevo_mejor": 0, "empate": 0, "ambas_invalidas": 0,
+              "sin_respuesta": 0}
+    for row in (manifest or []):
+        if not isinstance(row, dict):
+            continue
+        counts["n"] += 1
+        ans = row.get("respuesta")
+        if not ans:
+            counts["sin_respuesta"] += 1
+            continue
+        counts["respondidos"] += 1
+        if ans == "empate":
+            counts["empate"] += 1
+        elif ans == "ambas_invalidas":
+            counts["ambas_invalidas"] += 1
+        elif ans in ("A_mejor", "B_mejor"):
+            k = by_id.get(str(row.get("blind_id"))) or {}
+            lado = "A" if ans == "A_mejor" else "B"
+            if k.get("orden") == "nuevo_A":
+                es_nuevo = lado == "A"
+            else:
+                es_nuevo = lado == "B"
+            if es_nuevo:
+                counts["nuevo_mejor"] += 1
+            else:
+                counts["original_mejor"] += 1
+        else:
+            counts["sin_respuesta"] += 1
+    return counts

@@ -125,6 +125,39 @@ def load_pairs(job_path: str):
     return out, pairs, srcs
 
 
+def select_best_pair_index(pairs, cfg: Config | None = None) -> int:
+    """V3/F9: índice de la mejor fotografía original entre los frames del job.
+
+    Con `RF_BEST_PHOTO_V3` OFF devuelve 0 (comportamiento previo). Con el flag
+    ON puntúa cada frame con la puntuación combinada F9 (resolución nativa,
+    nitidez normalizada, frontalidad, detección, luz, visibilidad, compresión)
+    y elige el mejor; frames inválidos nunca desplazan al mejor anterior.
+    Best-effort: cualquier fallo cae al índice 0.
+    """
+    try:
+        from motor.core.quality import best_photo_enabled, score_face_photo
+        if not best_photo_enabled() or not pairs:
+            return 0
+        import types
+        best_i, best_s = 0, -1.0
+        for i, (img, bbox) in enumerate(pairs):
+            if img is None or bbox is None or len(bbox) != 4:
+                continue
+            face = types.SimpleNamespace(
+                bbox=tuple(int(v) for v in bbox),
+                det_score=1.0, pose=(0.0, 0.0, 0.0), kps=None)
+            side = max(abs(float(bbox[2]) - float(bbox[0])),
+                       abs(float(bbox[3]) - float(bbox[1])))
+            ps = score_face_photo(
+                img, face, native_side_px=side, upscale_factor=1.0,
+                visibility=1.0)
+            if ps.score > best_s:
+                best_s, best_i = ps.score, i
+        return best_i
+    except Exception:  # noqa: BLE001 — F9 nunca rompe el worker
+        return 0
+
+
 def compute_hq(pairs, cfg: Config, *, restore: bool = True):
     """Calcula la imagen HQ: MF-SR si hay >=2 frames y está activo, si no SR simple.
 
@@ -138,8 +171,9 @@ def compute_hq(pairs, cfg: Config, *, restore: bool = True):
         if img_hq is None:
             print("[photo-worker] MF-SR sin material, un solo frame", flush=True)
     if img_hq is None:
+        i = select_best_pair_index(pairs, cfg)
         img_hq = photo_busto(
-            pairs[0][0], pairs[0][1], cfg, model=cfg.sr_model_photo,
+            pairs[i][0], pairs[i][1], cfg, model=cfg.sr_model_photo,
             restore=restore)
     return img_hq
 
@@ -202,8 +236,9 @@ def _process_job(job_path: str, cfg: Config) -> None:
     t0 = time.time()
     img_hq = compute_hq(pairs, cfg)
     # Control de identidad: si GFPGAN desvía la cara, se guarda solo SR.
+    i_ref = select_best_pair_index(pairs, cfg)
     if getattr(cfg, "photo_identity_check", True) and not _identity_consistent(
-            pairs[0][0], img_hq, cfg):
+            pairs[i_ref][0], img_hq, cfg):
         print("[photo-worker] restauración no fiel a la identidad; usando SR-only",
               flush=True)
         img_hq = compute_hq(pairs, cfg, restore=False)
