@@ -37,6 +37,11 @@ Environment=RF_STORAGE_PROTECTION=1
 Environment=RF_BROKER_PRIORITY_V2=1
 # V3/F5 (activación): conserva la resolución nativa original (análisis aparte).
 Environment=RF_PRESERVE_NATIVE_RESOLUTION=1
+# V3/F6 (activación): disparo adaptativo por regiones, FPS de análisis
+# adaptativos y muestreo de seguridad cada 30 s (repartido por cámara).
+Environment=RF_MOTION_ADAPTIVE=1
+Environment=RF_ADAPTIVE_FPS=1
+Environment=RF_MOTION_SEGURIDAD_S=30
 # V3/F4B (piloto gradual): búfer circular comprimido solo en cámara hotel
 # 1080p (40) y hotel resolución superior (35). Resto sin cambios.
 Environment=RF_F4_RETRO_BUFFER=1
