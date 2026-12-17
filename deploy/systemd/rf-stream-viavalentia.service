@@ -1,5 +1,5 @@
 [Unit]
-Description=RF Stream — captura y análisis del local viavalentia (multi-local, spec 47)
+Description=RF Stream — captura y análisis del local viavalentia (multi-local, spec 47; F2/F14A activado)
 After=network.target mysql.service
 Wants=mysql.service
 # Un proceso de captura por local. Este sirve SOLO al local `viavalentia`

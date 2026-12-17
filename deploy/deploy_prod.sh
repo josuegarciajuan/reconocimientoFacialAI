@@ -82,7 +82,7 @@ REMOTE_SCRIPT="$(cat <<'REMOTE'
 set -euo pipefail
 cd "__PROD_PATH__"
 ALL=__ALL__; NO_RESTART=__NO_RESTART__
-ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream"
+ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream rf-stream-viavalentia"
 
 # Directorio runtime de snapshots (Live + trazador). Gitignored: debe existir y
 # ser escribible por el proceso web (www-data) aunque no haya cambios de código.
