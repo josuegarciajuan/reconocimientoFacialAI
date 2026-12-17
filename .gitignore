@@ -138,3 +138,6 @@ motor/campania/
 motor/merge_candidates/
 # Trazas del stream (birth_gate_audit, pose_calib_shadow, projection_shadow)
 motor/stream_published/
+
+# Caché runtime del diagnóstico F13 (F13API §6)
+motor/diagnostics/
