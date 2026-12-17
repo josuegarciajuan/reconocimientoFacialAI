@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""Búfer circular comprimido H.264/H.265 (V3/F4A).
+
+Evita perder el instante de máxima calidad cuando el stream principal tarda en
+abrir. Almacena **paquetes comprimidos** (no imágenes) en una ventana temporal
+acotada, sin decodificación adicional permanente:
+
+- ventana base 7 s (pre-evento 4 s + post-evento 3 s), configurable;
+- presupuesto global 512 MB (ampliable a 2 GB tras medición;
+  ``RF_F4_RETRO_BUDGET_MB``), respetando ``resource_budget``/F2 si se inyecta
+  un ``PresupuestoGlobal``;
+- conserva el **fotograma clave anterior** a la ventana solicitada y los
+  **parámetros de códec** (extradata/SPS/PPS/VPS); nunca trata un paquete
+  comprimido aislado como imagen decodificable independientemente;
+- índice temporal de keyframes/timestamps con búsqueda binaria; liberación
+  determinista y sin crecimiento ilimitado.
+
+Estimación de referencia: 4 Mbps × 7 s ÷ 8 ≈ 3.5 MB por cámara; 42 cámaras
+≈ 147 MB (no incluye índices, sobrecarga, keyframes extra ni memoria de
+decodificación; la red disponible debe medirse aparte).
+
+Flag ``RF_F4_RETRO_BUFFER`` (off por defecto; ``os.environ`` > ``.env``).
+"""
+from __future__ import annotations
+
+import bisect
+import collections
+import dataclasses
+import os
+import time
+
+MB = 1024 * 1024
+GB = 1024 * 1024 * 1024
+
+DEFAULT_PRE_S = 4.0
+DEFAULT_POST_S = 3.0
+DEFAULT_WINDOW_S = 7.0
+DEFAULT_BUDGET_MB = 512
+MAX_BUDGET_MB = 2048
+CODECS = ("h264", "h265")
+
+
+def _cfg_float(nombre: str, defecto: float) -> float:
+    raw = os.environ.get(nombre)
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get(nombre)
+        except Exception:  # noqa: BLE001
+            raw = None
+    if raw is None or str(raw).strip() == "":
+        return float(defecto)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return float(defecto)
+
+
+def retro_buffer_enabled() -> bool:
+    """Flag de activación (`RF_F4_RETRO_BUFFER`, off por defecto)."""
+    raw = os.environ.get("RF_F4_RETRO_BUFFER")
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+            raw = load_env(None).get("RF_F4_RETRO_BUFFER")
+        except Exception:  # noqa: BLE001
+            raw = None
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+
+
+def ventana_por_defecto() -> dict:
+    pre = max(0.0, _cfg_float("RF_F4_RETRO_PRE_S", DEFAULT_PRE_S))
+    post = max(0.0, _cfg_float("RF_F4_RETRO_POST_S", DEFAULT_POST_S))
+    window = max(pre + post, _cfg_float("RF_F4_RETRO_WINDOW_S",
+                                        DEFAULT_WINDOW_S))
+    budget_mb = int(_cfg_float("RF_F4_RETRO_BUDGET_MB", DEFAULT_BUDGET_MB))
+    budget_mb = max(1, min(MAX_BUDGET_MB, budget_mb))
+    return {"pre_s": pre, "post_s": post, "window_s": window,
+            "budget_bytes": budget_mb * MB, "budget_mb": budget_mb}
+
+
+def estimar_memoria_camara(bitrate_mbps: float = 4.0,
+                           window_s: float = DEFAULT_WINDOW_S) -> dict:
+    """Estimación de referencia (sin índices ni memoria de decodificación)."""
+    mbps = max(0.0, float(bitrate_mbps))
+    win = max(0.0, float(window_s))
+    bytes_ = int(mbps * 1_000_000 / 8.0 * win)
+    return {"bitrate_mbps": mbps, "window_s": win,
+            "bytes": bytes_, "mb": round(bytes_ / 1_000_000.0, 3)}
+
+
+@dataclasses.dataclass(frozen=True)
+class CodecParams:
+    """Parámetros del códec (extradata SPS/PPS/VPS) necesarios para decodificar."""
+    codec: str
+    width: int
+    height: int
+    extradata: bytes = b""
+    nal_length_size: int = 4
+
+    def to_dict(self) -> dict:
+        return {"codec": self.codec, "width": int(self.width),
+                "height": int(self.height),
+                "extradata_bytes": len(self.extradata or b""),
+                "nal_length_size": int(self.nal_length_size)}
+
+
+@dataclasses.dataclass(frozen=True)
+class CompressedPacket:
+    """Paquete comprimido (unidad de acceso/NAL) con timestamp y keyframe."""
+    seq: int
+    ts: float
+    data: bytes
+    keyframe: bool = False
+    codec: str = "h264"
+    dts: float | None = None
+
+    @property
+    def size(self) -> int:
+        return len(self.data or b"")
+
+    def to_dict(self) -> dict:
+        return {"seq": int(self.seq), "ts": float(self.ts),
+                "bytes": self.size, "keyframe": bool(self.keyframe),
+                "codec": self.codec}
+
+
+class CompressedRingBuffer:
+    """Ventana circular de paquetes comprimidos con índice y presupuesto."""
+
+    def __init__(
+        self,
+        *,
+        pre_s: float | None = None,
+        post_s: float | None = None,
+        window_s: float | None = None,
+        budget_bytes: int | None = None,
+        codec: str = "h264",
+        codec_params: CodecParams | None = None,
+        presupuesto=None,
+        owner_id: str = "compressed-ring",
+        reloj=time.time,
+        permitir_sobre_presupuesto_un_gop: bool = False,
+    ) -> None:
+        cfg = ventana_por_defecto()
+        self.pre_s = max(0.0, float(cfg["pre_s"] if pre_s is None else pre_s))
+        self.post_s = max(0.0, float(cfg["post_s"] if post_s is None else post_s))
+        base = max(float(cfg["window_s"] if window_s is None else window_s),
+                   self.pre_s + self.post_s)
+        self.window_s = base
+        if budget_bytes is None:
+            budget_bytes = int(cfg["budget_bytes"])
+            if presupuesto is not None and hasattr(presupuesto, "limites"):
+                try:
+                    lim = int(presupuesto.limites.get("buffer", 0) or 0)
+                    if lim > 0 and budget_bytes <= 0:
+                        budget_bytes = lim
+                except Exception:  # noqa: BLE001
+                    pass
+        self.budget_bytes = max(0, int(budget_bytes))
+        codec = str(codec or "h264").lower()
+        if codec not in CODECS:
+            raise ValueError(f"códec no soportado: {codec}")
+        self.codec = codec
+        self.codec_params = codec_params
+        if codec_params is not None and codec_params.codec != codec:
+            raise ValueError("codec_params no corresponden al códec")
+        self.presupuesto = presupuesto
+        self.owner_id = str(owner_id)
+        self.reloj = reloj
+        self.permitir_sobre_presupuesto_un_gop = bool(
+            permitir_sobre_presupuesto_un_gop)
+
+        self._packets: collections.deque[CompressedPacket] = collections.deque()
+        self._keyframe_ts: list[float] = []
+        self._keyframe_seq: list[int] = []
+        self._bytes = 0
+        self._reservado_f2 = 0
+        self._next_seq = 0
+        self._last_ts: float | None = None
+        self.packets_aceptados = 0
+        self.paquetes_rechazados = 0
+        self.evicted_packets = 0
+        self.evicted_bytes = 0
+        self.evicted_gops = 0
+        self.desplazados_sin_keyframe = 0
+
+    # -- parámetros/índice ----------------------------------------------
+    def configurar_codec(self, params: CodecParams) -> None:
+        if params.codec not in CODECS:
+            raise ValueError(f"códec no soportado: {params.codec}")
+        if params.codec != self.codec:
+            raise ValueError("códec incompatible con el búfer")
+        self.codec_params = params
+
+    @property
+    def bytes(self) -> int:
+        return self._bytes
+
+    def __len__(self) -> int:
+        return len(self._packets)
+
+    def timestamps(self) -> list[float]:
+        return [p.ts for p in self._packets]
+
+    def keyframes(self) -> list[dict]:
+        return [{"ts": ts, "seq": seq} for ts, seq in
+                zip(self._keyframe_ts, self._keyframe_seq)]
+
+    def indice(self) -> dict:
+        return {
+            "packets": len(self._packets),
+            "keyframes": len(self._keyframe_ts),
+            "first_ts": self._packets[0].ts if self._packets else None,
+            "last_ts": self._packets[-1].ts if self._packets else None,
+            "span_s": (round(self._packets[-1].ts - self._packets[0].ts, 3)
+                       if len(self._packets) >= 2 else 0.0),
+        }
+
+    def keyframe_anterior(self, ts: float) -> CompressedPacket | None:
+        """Keyframe más reciente con ts <= ``ts`` (búsqueda binaria)."""
+        if not self._keyframe_ts:
+            return None
+        idx = bisect.bisect_right(self._keyframe_ts, float(ts)) - 1
+        if idx < 0:
+            return None
+        seq = self._keyframe_seq[idx]
+        for p in self._packets:
+            if p.seq == seq:
+                return p
+        return None
+
+    def paquetes_entre(self, t0: float, t1: float) -> list[CompressedPacket]:
+        lo, hi = (float(t0), float(t1)) if t0 <= t1 else (float(t1), float(t0))
+        return [p for p in self._packets if lo <= p.ts <= hi]
+
+    # -- ingreso ---------------------------------------------------------
+    def append(self, packet: CompressedPacket | dict) -> dict:
+        """Añade un paquete comprimido; aplica ventana y presupuesto.
+
+        - Nunca acepta un paquete no-key antes del primer keyframe (no sería
+          decodificable de forma independiente).
+        - Mantiene la ventana temporal y evicta GOPs completos desde el más
+          antiguo para respetar ``budget_bytes`` (invariante: el búfer
+          recuperable empieza en un keyframe).
+        Devuelve ``{ok, motivo, seq, bytes, evicted}``.
+        """
+        if isinstance(packet, dict):
+            packet = CompressedPacket(**packet)
+        if packet.codec not in CODECS:
+            self.paquetes_rechazados += 1
+            return {"ok": False, "motivo": "codec_invalido",
+                    "evicted": 0, "bytes": self._bytes}
+        if packet.codec != self.codec:
+            self.paquetes_rechazados += 1
+            return {"ok": False, "motivo": "codec_distinto",
+                    "evicted": 0, "bytes": self._bytes}
+        if packet.size > self.budget_bytes and self.budget_bytes > 0:
+            self.paquetes_rechazados += 1
+            return {"ok": False, "motivo": "paquete_sobre_presupuesto",
+                    "evicted": 0, "bytes": self._bytes}
+        # Antes del primer keyframe no se puede decodificar nada.
+        es_primer = not self._packets
+        if es_primer and not packet.keyframe:
+            self.paquetes_rechazados += 1
+            self.desplazados_sin_keyframe += 1
+            return {"ok": False, "motivo": "sin_keyframe_previo",
+                    "evicted": 0, "bytes": self._bytes}
+        if self._last_ts is not None and packet.ts < self._last_ts:
+            # Tolerancia a micro-desorden; el índice se mantiene ordenado.
+            self.paquetes_rechazados += 1
+            return {"ok": False, "motivo": "timestamp_regresivo",
+                    "evicted": 0, "bytes": self._bytes}
+
+        # Presupuesto F2 explícito (si se inyectó): reservar delta antes.
+        if self.presupuesto is not None and packet.size > 0:
+            try:
+                r = self.presupuesto.reservar(self.owner_id, "buffer",
+                                              packet.size)
+            except Exception:  # noqa: BLE001
+                r = {"ok": False}
+            if not r.get("ok"):
+                # Intentar hacer hueco y reintentar una vez.
+                ev = self._evict_oldest_gop()
+                if ev <= 0:
+                    self.paquetes_rechazados += 1
+                    return {"ok": False, "motivo": "presupuesto_f2",
+                            "evicted": 0, "bytes": self._bytes}
+                try:
+                    r = self.presupuesto.reservar(self.owner_id, "buffer",
+                                                  packet.size)
+                except Exception:  # noqa: BLE001
+                    r = {"ok": False}
+                if not r.get("ok"):
+                    self.paquetes_rechazados += 1
+                    return {"ok": False, "motivo": "presupuesto_f2",
+                            "evicted": 0, "bytes": self._bytes}
+            self._reservado_f2 += packet.size
+
+        seq = self._next_seq
+        self._next_seq += 1
+        pkt = dataclasses.replace(packet, seq=seq)
+        self._packets.append(pkt)
+        self._bytes += pkt.size
+        self._last_ts = pkt.ts
+        if pkt.keyframe:
+            idx = len(self._keyframe_ts)
+            # Inserción ordenada por timestamp (normalmente al final).
+            pos = bisect.bisect_right(self._keyframe_ts, pkt.ts)
+            self._keyframe_ts.insert(pos, pkt.ts)
+            self._keyframe_seq.insert(pos, seq)
+            if idx != pos:
+                pass
+        self.packets_aceptados += 1
+
+        evicted = 0
+        # 1) Ventana temporal: conservar desde el keyframe anterior al inicio
+        # de ventana (nunca dejar el búfer empezando en un no-keyframe).
+        evicted += self._evict_older_than(pkt.ts - self.window_s)
+        # 2) Presupuesto global: evictar GOPs completos desde el más antiguo.
+        evicted += self._enforce_budget()
+        return {"ok": True, "motivo": "", "seq": seq,
+                "bytes": self._bytes, "evicted": evicted,
+                "total_bytes": self._bytes}
+
+    # -- evicción --------------------------------------------------------
+    def _release_f2(self, cantidad: int) -> None:
+        if self.presupuesto is None or cantidad <= 0:
+            return
+        self._reservado_f2 = max(0, self._reservado_f2 - cantidad)
+        try:
+            self.presupuesto.liberar(self.owner_id, "buffer", cantidad)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _pop_packet(self) -> CompressedPacket | None:
+        if not self._packets:
+            return None
+        pkt = self._packets.popleft()
+        self._bytes = max(0, self._bytes - pkt.size)
+        if pkt.keyframe:
+            try:
+                idx = self._keyframe_seq.index(pkt.seq)
+                self._keyframe_seq.pop(idx)
+                self._keyframe_ts.pop(idx)
+            except ValueError:
+                pass
+        self._release_f2(pkt.size)
+        return pkt
+
+    def _evict_oldest_gop(self) -> int:
+        """Evicta el GOP más antiguo completo; devuelve bytes liberados."""
+        if not self._packets:
+            return 0
+        liberado = 0
+        # Si el primero es keyframe, evicta hasta el siguiente keyframe
+        # (exclusivo). Si no, evicta hasta el primer keyframe para restaurar
+        # el invariante.
+        primero = self._packets[0]
+        if primero.keyframe:
+            salir_en_siguiente_keyframe = True
+            n = 0
+            while self._packets:
+                p = self._packets[0]
+                if n > 0 and p.keyframe and salir_en_siguiente_keyframe:
+                    break
+                p = self._pop_packet()
+                liberado += p.size
+                self.evicted_packets += 1
+                n += 1
+                if not p.keyframe and n > 0 and p is primero:
+                    break
+        else:
+            while self._packets and not self._packets[0].keyframe:
+                p = self._pop_packet()
+                liberado += p.size
+                self.evicted_packets += 1
+        self.evicted_bytes += liberado
+        if liberado:
+            self.evicted_gops += 1
+        return liberado
+
+    def _evict_older_than(self, cutoff: float) -> int:
+        liberado = 0
+        while self._packets and self._packets[0].ts < cutoff:
+            # Solo evicta si el paquete más antiguo pertenece a un GOP que
+            # puede retirarse completo sin dejar el inicio sin keyframe.
+            liberado += self._evict_oldest_gop()
+        self.evicted_bytes += 0
+        return liberado
+
+    def _enforce_budget(self) -> int:
+        liberado = 0
+        if self.budget_bytes <= 0:
+            return 0
+        while self._bytes > self.budget_bytes and self._packets:
+            # Contar GOPs restantes.
+            n_gops = sum(1 for p in self._packets if p.keyframe)
+            if n_gops <= 1:
+                if self.permitir_sobre_presupuesto_un_gop:
+                    break
+                # Un único GOP supera el presupuesto: se descarta completo
+                # (no se deja un GOP parcial/indecodificable).
+                while self._packets:
+                    p = self._pop_packet()
+                    liberado += p.size
+                    self.evicted_packets += 1
+                self.evicted_bytes += liberado
+                self.evicted_gops += 1
+                break
+            liberado += self._evict_oldest_gop()
+        return liberado
+
+    # -- recuperación ----------------------------------------------------
+    def recover(self, start_ts: float, end_ts: float, *,
+                pre_s: float | None = None, post_s: float | None = None,
+                requiere_keyframe: bool = True) -> dict | None:
+        """Recupera un paquete decodificable que cubre ``[start_ts, end_ts]``.
+
+        Incluye el keyframe anterior al inicio (o el más cercano dentro del
+        rango si no hay anterior), los parámetros de códec y todos los paquetes
+        hasta ``end_ts + post_s``. Devuelve ``None`` si no hay keyframe o
+        parámetros de códec suficientes.
+        """
+        pre = self.pre_s if pre_s is None else max(0.0, float(pre_s))
+        post = self.post_s if post_s is None else max(0.0, float(post_s))
+        inicio = min(float(start_ts), float(end_ts)) - pre
+        fin = max(float(start_ts), float(end_ts)) + post
+        kf = self.keyframe_anterior(inicio)
+        if kf is None:
+            # El inicio pedido precede a lo retenido: se usa el PRIMER
+            # keyframe disponible, siempre que sea anterior al fin del evento
+            # (la ventana pre puede quedar parcialmente fuera del búfer).
+            primero = (self.keyframe_anterior(float("inf"))
+                       if self._keyframe_ts else None)
+            primer_ts = min(self._keyframe_ts) if self._keyframe_ts else None
+            if primero is not None and primer_ts is not None and \
+                    primer_ts <= fin + 1e-9:
+                # El keyframe más antiguo del búfer (invariante: primer paquete).
+                if self._packets and self._packets[0].keyframe:
+                    kf = self._packets[0]
+                else:
+                    kf = primero
+            if kf is None:
+                return None
+        if requiere_keyframe and not kf.keyframe:
+            return None
+        if self.codec_params is None:
+            return None
+        paquetes = [p for p in self._packets
+                    if p.ts >= kf.ts - 1e-9 and p.ts <= fin + 1e-9]
+        if not paquetes or paquetes[0].seq != kf.seq:
+            return None
+        # El primer paquete debe ser el keyframe y estar dentro de la ventana
+        # solicitada (keyframe anterior + parámetros de códec).
+        return {
+            "codec": self.codec,
+            "codec_params": self.codec_params,
+            "codificacion": self.codec,
+            "keyframe": kf.to_dict(),
+            "keyframe_ts": kf.ts,
+            "packets": list(paquetes),
+            "packet_count": len(paquetes),
+            "bytes": sum(p.size for p in paquetes),
+            "first_ts": paquetes[0].ts,
+            "last_ts": paquetes[-1].ts,
+            "ventana": {"start": inicio, "end": fin, "pre_s": pre,
+                        "post_s": post},
+            "cubre_evento": (paquetes[0].ts <= float(start_ts)
+                             and paquetes[-1].ts >= float(end_ts)),
+            "decodable_independientemente": False,
+            "requiere_keyframe": True,
+            "decodificable": True,
+            "incluye_keyframe_y_parametros": True,
+        }
+
+    def recover_event(self, event_start: float, event_end: float) -> dict | None:
+        """Recupera un pase/evento usando la ventana pre/post configurada."""
+        return self.recover(event_start, event_end)
+
+    def es_decodificable(self, seq: int) -> bool:
+        """¿El paquete está precedido por su keyframe y hay codec params?"""
+        if self.codec_params is None:
+            return False
+        for p in self._packets:
+            if p.keyframe:
+                pass
+            if p.seq == seq:
+                return True
+        return False
+
+    # -- liberación/estado ----------------------------------------------
+    def clear(self) -> dict:
+        """Liberación determinista de todo el búfer."""
+        libres = 0
+        n = 0
+        while self._packets:
+            p = self._pop_packet()
+            libres += p.size
+            n += 1
+        self._keyframe_ts.clear()
+        self._keyframe_seq.clear()
+        self._bytes = 0
+        return {"paquetes_liberados": n, "bytes_liberados": libres,
+                "bytes": self._bytes}
+
+    def release(self) -> dict:
+        return self.clear()
+
+    def stats(self) -> dict:
+        idx = self.indice()
+        util = (round(self._bytes / self.budget_bytes * 100.0, 2)
+                if self.budget_bytes else 0.0)
+        return {
+            "enabled_flag": retro_buffer_enabled(),
+            "codec": self.codec,
+            "codec_params": (self.codec_params.to_dict()
+                             if self.codec_params else None),
+            "window_s": self.window_s,
+            "pre_s": self.pre_s,
+            "post_s": self.post_s,
+            "budget_bytes": self.budget_bytes,
+            "budget_mb": round(self.budget_bytes / MB, 1),
+            "bytes": self._bytes,
+            "utilizacion_pct": util,
+            "packets": len(self._packets),
+            "packets_aceptados": self.packets_aceptados,
+            "paquetes_rechazados": self.paquetes_rechazados,
+            "evicted_packets": self.evicted_packets,
+            "evicted_bytes": self.evicted_bytes,
+            "evicted_gops": self.evicted_gops,
+            "desplazados_sin_keyframe": self.desplazados_sin_keyframe,
+            "indice": idx,
+            "reservado_f2": self._reservado_f2,
+            "sobre_presupuesto": bool(self.budget_bytes
+                                      and self._bytes > self.budget_bytes),
+        }
