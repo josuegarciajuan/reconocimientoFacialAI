@@ -143,6 +143,7 @@ class CompressedRingBuffer:
         owner_id: str = "compressed-ring",
         reloj=time.time,
         permitir_sobre_presupuesto_un_gop: bool = False,
+        permitir_reorder_s: float = 2.0,
     ) -> None:
         cfg = ventana_por_defecto()
         self.pre_s = max(0.0, float(cfg["pre_s"] if pre_s is None else pre_s))
@@ -172,6 +173,10 @@ class CompressedRingBuffer:
         self.reloj = reloj
         self.permitir_sobre_presupuesto_un_gop = bool(
             permitir_sobre_presupuesto_un_gop)
+        # Compresión con B-frames: los PTS pueden llegar en orden de
+        # decodificación con pequeños retrocesos (se conserva orden de
+        # llegada para decodificar; el índice de keyframes va ordenado).
+        self.permitir_reorder_s = max(0.0, float(permitir_reorder_s or 0.0))
 
         self._packets: collections.deque[CompressedPacket] = collections.deque()
         self._keyframe_ts: list[float] = []
@@ -268,8 +273,10 @@ class CompressedRingBuffer:
             self.desplazados_sin_keyframe += 1
             return {"ok": False, "motivo": "sin_keyframe_previo",
                     "evicted": 0, "bytes": self._bytes}
-        if self._last_ts is not None and packet.ts < self._last_ts:
-            # Tolerancia a micro-desorden; el índice se mantiene ordenado.
+        if (self._last_ts is not None
+                and packet.ts < self._last_ts - self.permitir_reorder_s):
+            # Retroceso de timestamp mayor que la ventana de reordenación
+            # (B-frames): se rechaza; el índice se mantiene coherente.
             self.paquetes_rechazados += 1
             return {"ok": False, "motivo": "timestamp_regresivo",
                     "evicted": 0, "bytes": self._bytes}
@@ -304,7 +311,8 @@ class CompressedRingBuffer:
         pkt = dataclasses.replace(packet, seq=seq)
         self._packets.append(pkt)
         self._bytes += pkt.size
-        self._last_ts = pkt.ts
+        self._last_ts = (pkt.ts if self._last_ts is None
+                         else max(self._last_ts, pkt.ts))
         if pkt.keyframe:
             idx = len(self._keyframe_ts)
             # Inserción ordenada por timestamp (normalmente al final).
@@ -449,8 +457,22 @@ class CompressedRingBuffer:
             return None
         if self.codec_params is None:
             return None
-        paquetes = [p for p in self._packets
-                    if p.ts >= kf.ts - 1e-9 and p.ts <= fin + 1e-9]
+        lista = list(self._packets)
+        inicio_idx = None
+        for i, p in enumerate(lista):
+            if p.seq == kf.seq:
+                inicio_idx = i
+                break
+        if inicio_idx is None:
+            return None
+        candidatos = lista[inicio_idx:]
+        ultimo_idx = -1
+        for i, p in enumerate(candidatos):
+            if p.ts <= fin + 1e-9:
+                ultimo_idx = i
+        if ultimo_idx < 0:
+            return None
+        paquetes = candidatos[:ultimo_idx + 1]
         if not paquetes or paquetes[0].seq != kf.seq:
             return None
         # El primer paquete debe ser el keyframe y estar dentro de la ventana
@@ -464,12 +486,13 @@ class CompressedRingBuffer:
             "packets": list(paquetes),
             "packet_count": len(paquetes),
             "bytes": sum(p.size for p in paquetes),
-            "first_ts": paquetes[0].ts,
-            "last_ts": paquetes[-1].ts,
+            "first_ts": min(p.ts for p in paquetes),
+            "last_ts": max(p.ts for p in paquetes),
             "ventana": {"start": inicio, "end": fin, "pre_s": pre,
                         "post_s": post},
-            "cubre_evento": (paquetes[0].ts <= float(start_ts)
-                             and paquetes[-1].ts >= float(end_ts)),
+            "cubre_evento": (min(p.ts for p in paquetes) <= float(start_ts)
+                             and max(p.ts for p in paquetes)
+                             >= float(end_ts)),
             "decodable_independientemente": False,
             "requiere_keyframe": True,
             "decodificable": True,
