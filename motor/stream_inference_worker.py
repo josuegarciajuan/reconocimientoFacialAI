@@ -775,6 +775,19 @@ class InferenceWorker:
                   else None))
         # V3/F2: gestor de recursos opcional (None si el flag está apagado).
         self.resource_governor = resource_governor
+        # V3/F5: conservación de resolución original (flag off por defecto).
+        try:
+            from motor.core.prefilter import preserve_native_resolution
+            self.preserve_native = bool(preserve_native_resolution())
+        except Exception:  # noqa: BLE001
+            self.preserve_native = False
+        self._native_store = None
+        if self.preserve_native:
+            try:
+                from motor.core.stream_buffer import ResolutionReferenceStore
+                self._native_store = ResolutionReferenceStore()
+            except Exception:  # noqa: BLE001
+                self._native_store = None
         # Admisión a galería (medición).
         self.admitted = 0
         self.admission_skipped = 0
@@ -912,6 +925,14 @@ class InferenceWorker:
                                    if stage_profile_enabled() else None)
         if not hasattr(self, "resource_governor"):
             self.resource_governor = None
+        if not hasattr(self, "preserve_native"):
+            try:
+                from motor.core.prefilter import preserve_native_resolution
+                self.preserve_native = bool(preserve_native_resolution())
+            except Exception:  # noqa: BLE001
+                self.preserve_native = False
+        if not hasattr(self, "_native_store"):
+            self._native_store = None
         for _c in ("rescue_governor_skipped", "hq_governor_skipped"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
@@ -956,6 +977,7 @@ class InferenceWorker:
             return 0
 
         faces = []
+        native_frame = None
         try:
             marca_buf = self._stage_t0()
             try:
@@ -969,6 +991,25 @@ class InferenceWorker:
             self._prof_t1("decode", t_decode)
             if img is None:
                 return 0
+            # V3/F5: conservar la referencia ORIGINAL mientras dure el
+            # procesado (el análisis usa derivados; el original no se reduce).
+            if getattr(self, "preserve_native", False):
+                try:
+                    from motor.core.stream_buffer import NativeResolutionFrame
+                    native_frame = NativeResolutionFrame.from_original(
+                        img, frame_ts=float(candidate.frame_ts or self.clock()),
+                        stream_source=str(getattr(candidate, "source", "")
+                                          or "stream"),
+                        frame_id=str(candidate.candidate_id))
+                    if self._native_store is not None:
+                        self._native_store.add(
+                            candidate.candidate_id, native_frame,
+                            event_id=str(candidate.event_id or ""))
+                    tls = getattr(self, "_tls", None)
+                    if tls is not None:
+                        tls.native_frame = native_frame
+                except Exception:  # noqa: BLE001
+                    native_frame = None
             with self.usar_camara(candidate.camera_id):
                 faces = self._detect(img, candidate.camera_id,
                                      roi=getattr(candidate, "roi", None))
@@ -1003,6 +1044,17 @@ class InferenceWorker:
                 import traceback
                 traceback.print_exc(file=sys.stderr)
         finally:
+            if native_frame is not None:
+                try:
+                    if self._native_store is not None:
+                        self._native_store.release(candidate.candidate_id)
+                    else:
+                        native_frame.release()
+                    tls = getattr(self, "_tls", None)
+                    if tls is not None and getattr(tls, "native_frame", None) is native_frame:
+                        tls.native_frame = None
+                except Exception:  # noqa: BLE001
+                    pass
             self.supervisor.complete_with(self.release, candidate)
             self.processed += 1
             if not es_hq:
@@ -2127,7 +2179,33 @@ class InferenceWorker:
             pass
 
     def _display_crop(self, img, face, bbox):
-        """Recorte de display: busto nativo si aporta más píxeles que el tight."""
+        """Recorte de display: busto nativo si aporta más píxeles que el tight.
+
+        Con `RF_PRESERVE_NATIVE_RESOLUTION=1` extrae la cara directamente de la
+        imagen ORIGINAL transformando la caja al espacio nativo (sin ampliar ni
+        recomprimir); nunca devuelve una versión reducida por el límite 640.
+        """
+        if getattr(self, "preserve_native", False) and bbox is not None:
+            tls = getattr(self, "_tls", None)
+            native = getattr(tls, "native_frame", None) if tls else None
+            if native is not None and getattr(native, "original", None) is img:
+                try:
+                    crop, _meta = native.extract_face(bbox, from_original=True)
+                    if getattr(crop, "size", 0) > 0:
+                        if not getattr(self.cfg, "busto_enabled", True):
+                            return crop
+                        try:
+                            from motor.core.superres import busto_frame
+                            busto = busto_frame(img, bbox, self.cfg)
+                            if (busto is not None
+                                    and getattr(busto, "size", 0)
+                                    >= getattr(crop, "size", 0)):
+                                return busto
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return crop
+                except Exception:  # noqa: BLE001
+                    pass
         tight = self.crop(img, face)
         if not getattr(self.cfg, "busto_enabled", True):
             return tight
@@ -3357,6 +3435,12 @@ class InferenceWorker:
             "profile_ms": self.profile_stats(),
             # V3/F1: por etapa con wall+CPU (media/P50/P95/máx/n); {} si off.
             "stage_profile": self.stage_profile_stats(),
+            "native_resolution": {
+                "enabled": bool(getattr(self, "preserve_native", False)),
+                "store": (self._native_store.stats()
+                          if getattr(self, "_native_store", None) is not None
+                          else {}),
+            },
             # F2: nº de detecciones en ROI y si la zona de cada cámara está lista.
             "detect_roi": int(self.detect_roi),
             # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).

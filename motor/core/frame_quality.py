@@ -144,3 +144,14 @@ class FrameQualityScorer:
         score = self.w_sharp * sharp + self.w_steady * steady + self.w_light * light
         return FrameQuality(score=score, sharp=sharp, steady=steady, light=light,
                             lap_var=lap_var, mean_lum=mean_lum)
+
+    def score_native(self, native_frame, roi=None) -> FrameQuality:
+        """Puntúa usando la imagen de ANÁLISIS del `NativeResolutionFrame`.
+
+        No reduce ni modifica el original: usa el derivado de análisis si
+        existe (y el original intacto queda como referencia de resolución).
+        """
+        analysis = getattr(native_frame, "analysis", None)
+        if analysis is None:
+            analysis = getattr(native_frame, "original", native_frame)
+        return self.score(analysis, roi=roi)
