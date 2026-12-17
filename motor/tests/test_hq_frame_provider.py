@@ -304,9 +304,19 @@ def test_provider_basico_y_servicio_en_runner(monkeypatch, tmp_path):
     assert r_on._es_primer_candidato(SimpleNamespace(priority=4)) is False
     r_on._retro_on_event(SimpleNamespace(camera_id="14", frame_ts=2.0,
                                          local_id=1, priority=0))
+    # F4B-FIX5: el decode es asíncrono (fuera de `_on_candidate`); se espera a
+    # que el worker procese la solicitud sin bloquear la captura.
+    import time as _time
+    limite = _time.time() + 3.0
+    while _time.time() < limite:
+        if r_on.status()["retro"]["fallos"] >= 1:
+            break
+        _time.sleep(0.05)
     # El runner sigue respondiendo (captura principal intacta).
     st2 = r_on.status()
     assert st2["retro"]["enabled"] is True and st2["retro"]["fallos"] >= 1
+    assert st2["retro"]["async_decode"] is True
+    r_on.close_retro()
 
 
 # ---------------------------------------------------------------------------
@@ -764,3 +774,170 @@ def test_registrar_paquete_actualiza_extradata_superconjunto():
         "14", _pkt(1.0, keyframe=False), codec="h264",
         codec_params=CodecParams("h264", 1920, 1080, b"\x00" * 16))
     assert ring.codec_params.extradata == sps + pps
+
+
+# ---------------------------------------------------------------------------
+# FIX F4B (intento 5): ventana GOP-aware + decode asíncrono acotado
+# ---------------------------------------------------------------------------
+
+
+def _svc_async(camaras=("14",), decoder=_decoder_simulado, **kw):
+    kw.setdefault("async_decode", True)
+    kw.setdefault("max_pendientes", 2)
+    entregas = []
+    svc = RetroRecoveryService(
+        camaras_activas=set(camaras), decoder=decoder,
+        on_frames=lambda cid, frames, meta: entregas.append(
+            (cid, [dict(f) for f in frames])),
+        **kw)
+    return svc, entregas
+
+
+def _esperar(cond, timeout=3.0):
+    import time as _time
+    limite = _time.time() + timeout
+    while _time.time() < limite:
+        if cond():
+            return True
+        _time.sleep(0.02)
+    return bool(cond())
+
+
+def test_recuperacion_gop_largo_que_supera_la_ventana_base():
+    """Regresión: GOP de 20 s con ventana base 7 s ya no queda sin keyframe."""
+    svc, _ = _svc()
+    svc.registrar_paquete("14", _pkt(0.0, keyframe=True), codec="h264",
+                          codec_params=CodecParams("h264", 1920, 1080,
+                                                   b"\x00\x00\x00\x01\x67\xf4"
+                                                   b"\x00\x00\x00\x00\x01\x68"))
+    t = 0.5
+    while t <= 18.0:
+        svc.registrar_paquete("14", _pkt(t), codec="h264")
+        t += 0.5
+    res = svc.solicitar("14", 17.5, 17.5, motion_ts=17.0, trigger_ts=17.5)
+    assert res["ok"] is True and res["frames_count"] >= 1
+    assert res["anteriores_al_disparo"] >= 1
+    ring = svc.buffers["14"]
+    assert ring.stats()["gop_estimado_s"] >= 0.0
+
+
+def test_solicitar_recorta_ventana_posterior_al_disparo():
+    """No se decodifica post-evento innecesario cuando el disparo es el final."""
+    svc, _ = _svc()
+    _alimentar(svc, "14", 0.0, 12.0, fps=4.0, kf_every=2.0)
+    res = svc.solicitar("14", 10.0, 10.0, motion_ts=9.0, trigger_ts=10.0)
+    assert res["ok"] is True
+    assert res["ventana"]["end"] <= 10.5 + 1e-6
+    # Sin regresión: la ventana anterior sigue cubierta (pre).
+    assert res["anteriores_al_disparo"] >= 1
+
+
+def test_solicitar_async_procesa_sin_bloquear_llamador():
+    svc, entregas = _svc_async()
+    _alimentar(svc, "14", 0.0, 6.0, fps=2.0, kf_every=2.0)
+    r = svc.solicitar_async("14", 3.0, 3.0, motion_ts=3.0, trigger_ts=3.0)
+    assert r["encolado"] is True
+    assert _esperar(lambda: svc.stats()["recuperadas"] >= 1)
+    st = svc.stats()
+    assert st["async_decode"] is True and st["procesadas"] >= 1
+    assert st["pendientes"] == 0
+    svc.close()
+
+
+def test_solicitar_async_cola_acotada_descarta_sin_crecer():
+    import threading
+    liberar = threading.Event()
+    llamadas = []
+
+    def decoder_lento(pkg, t0, t1):
+        llamadas.append(1)
+        liberar.wait(2.0)
+        return [{"ts": t0, "frame": "img"}]
+
+    svc, _ = _svc_async(decoder=decoder_lento, max_pendientes=1)
+    _alimentar(svc, "14", 0.0, 6.0, fps=2.0, kf_every=2.0)
+    r1 = svc.solicitar_async("14", 3.0, 3.0, motion_ts=3.0, trigger_ts=3.0)
+    assert r1["encolado"] is True
+    assert _esperar(lambda: len(llamadas) >= 1)
+    # Worker ocupado y cola llena → descarte explícito, sin bloquear.
+    r2 = svc.solicitar_async("14", 3.0, 3.0, motion_ts=3.0, trigger_ts=3.0)
+    r3 = svc.solicitar_async("14", 3.0, 3.0, motion_ts=3.0, trigger_ts=3.0)
+    assert r2["encolado"] is False and r2["motivo"] == "cola_llena"
+    assert r3["encolado"] is False and r3["motivo"] == "cola_llena"
+    assert svc.stats()["pendientes"] == 1
+    assert svc.stats()["descartes_cola"] == 2
+    assert svc.stats()["ultimo_descarte"] == "cola_llena"
+    liberar.set()
+    _esperar(lambda: svc.stats()["pendientes"] == 0)
+    svc.close()
+
+
+def test_solicitar_async_respeta_governor():
+    class _Gov:
+        def __init__(self, estado):
+            self.estado = estado
+
+        def permite_prioridad(self, p):
+            return int(p) <= {"NORMAL": 8, "ALTO": 4, "CRITICO": 2}[self.estado]
+
+    # Prioridad 4 (primera_recuperacion_sin_rostro): pausada en CRITICO.
+    svc, _ = _svc_async(governor=_Gov("CRITICO"), prioridad_governor=4)
+    _alimentar(svc, "14", 0.0, 6.0, fps=2.0, kf_every=2.0)
+    r = svc.solicitar_async("14", 3.0, 3.0, motion_ts=3.0, trigger_ts=3.0)
+    assert r["encolado"] is False and r["motivo"] == "governor_CRITICO"
+    assert svc.stats()["pausas_governor"] == 1
+    svc.close()
+    # Prioridad 2 (evidencia mínima, por defecto): permitida en CRITICO.
+    svc2, _ = _svc_async(governor=_Gov("CRITICO"), prioridad_governor=2)
+    _alimentar(svc2, "14", 0.0, 6.0, fps=2.0, kf_every=2.0)
+    r2 = svc2.solicitar_async("14", 3.0, 3.0, motion_ts=3.0,
+                              trigger_ts=3.0)
+    assert r2["encolado"] is True
+    assert _esperar(lambda: svc2.stats()["recuperadas"] >= 1)
+    svc2.close()
+    # En CAMARA inactiva no se encola nada.
+    assert svc2.solicitar_async("99", 1.0)["motivo"] == "camara_no_activa"
+
+
+def test_flags_async_y_prioridad_por_defecto(monkeypatch):
+    from motor.core.hq_frame_provider import (retro_async_enabled,
+                                              retro_prioridad_governor)
+    monkeypatch.delenv("RF_F4_RETRO_ASYNC", raising=False)
+    monkeypatch.delenv("RF_F4_RETRO_PRIORIDAD", raising=False)
+    assert retro_async_enabled() is True
+    assert retro_prioridad_governor() == 2
+    monkeypatch.setenv("RF_F4_RETRO_ASYNC", "0")
+    monkeypatch.setenv("RF_F4_RETRO_PRIORIDAD", "4")
+    assert retro_async_enabled() is False
+    assert retro_prioridad_governor() == 4
+
+
+def test_runner_retro_on_event_usa_async_sin_bloquear(monkeypatch, tmp_path):
+    from motor.stream_runner import StreamRunner
+    import threading
+    monkeypatch.setenv("RF_F4_RETRO_BUFFER", "1")
+    monkeypatch.setenv("RF_F4_RETRO_CAMERAS", "14")
+    monkeypatch.setenv("RF_F4_RETRO_ASYNC", "1")
+    r = StreamRunner([], mode="shadow", inference=False, prewarm=False,
+                     project_root=str(tmp_path), resource_governor=False,
+                     storage_protection=False)
+    svc = r.retro_service
+    assert svc is not None and svc.async_decode is True
+    r.retro_registrar_paquete("14", _pkt(0.0, keyframe=True))
+    bloqueo = threading.Event()
+
+    def decoder_bloqueante(pkg, t0, t1):
+        bloqueo.wait(3.0)
+        return [{"ts": t0, "frame": "img"}]
+
+    svc.decoder = decoder_bloqueante
+    import time as _time
+    t0 = _time.perf_counter()
+    r._retro_on_event(SimpleNamespace(camera_id="14", frame_ts=0.2,
+                                      local_id=1, priority=0))
+    # No bloquea la ruta caliente aunque el decoder tarde.
+    assert _time.perf_counter() - t0 < 0.5
+    assert svc.stats()["pendientes"] == 1
+    bloqueo.set()
+    assert _esperar(lambda: svc.stats()["pendientes"] == 0)
+    r.close_retro()

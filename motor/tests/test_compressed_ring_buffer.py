@@ -330,3 +330,78 @@ def test_hq_frame_provider_esqueleto_y_basico():
     prov.close()
     assert prov.stats()["buffers"] == 0
     assert r.bytes == 0
+
+
+# ---------------------------------------------------------------------------
+# F4B-FIX5: retención GOP-aware (ventana >= GOP) + presupuesto
+# ---------------------------------------------------------------------------
+
+
+def test_retencion_conserva_ultimo_gop_aunque_supere_la_ventana():
+    """GOP real de 20 s con ventana base 7 s: el búfer no se queda sin keyframe."""
+    r = _ring(window_s=7.0, auto_gop=False)
+    # Un único GOP en curso: keyframe en 0 y P-frames hasta t=18.
+    r.append(_paquete(0.0, keyframe=True))
+    t = 0.5
+    while t <= 18.0:
+        r.append(_paquete(t))
+        t += 0.5
+    # Con la regla antigua el GOP se evictaba al superar 7 s y el búfer
+    # quedaba vacío (sin keyframe → sin_keyframe_o_parametros).
+    st = r.stats()
+    assert st["packets"] >= 30
+    assert st["indice"]["first_ts"] == 0.0
+    assert r.keyframe_anterior(17.0) is not None
+    rec = r.recover(17.0, 17.5)
+    assert rec is not None
+    assert rec["packets"][0].keyframe is True
+    assert rec["packets"][0].ts == 0.0
+
+
+def test_gop_estimado_dimensiona_ventana_efectiva_y_respeta_tope():
+    r = _ring(window_s=7.0, max_window_s=60.0)
+    # GOPs reales de 20 s con llegada continua (fps 2): no hay huecos.
+    _llenar_gops(r, 0.0, 62.0, fps=2.0, keyframe_every_s=20.0)
+    assert 19.0 <= r.gop_estimado_s <= 21.0
+    ve = r.ventana_efectiva()
+    assert ve >= r.gop_estimado_s
+    assert ve <= r.max_window_s
+    assert r.stats()["ventana_efectiva_s"] == round(ve, 3)
+    # Tope explícito: nunca por encima de max_window_s.
+    r2 = _ring(window_s=7.0, max_window_s=10.0)
+    _llenar_gops(r2, 0.0, 42.0, fps=2.0, keyframe_every_s=20.0)
+    assert r2.ventana_efectiva() == 10.0
+    # Desactivado: ventana base.
+    r3 = _ring(window_s=7.0, auto_gop=False)
+    _llenar_gops(r3, 0.0, 42.0, fps=2.0, keyframe_every_s=20.0)
+    assert r3.ventana_efectiva() == 7.0
+
+
+def test_hueco_de_reconexion_no_infla_el_gop():
+    r = _ring(window_s=7.0)
+    _llenar_gops(r, 0.0, 4.0, fps=2.0, keyframe_every_s=2.0)
+    _llenar_gops(r, 30.0, 34.0, fps=2.0, keyframe_every_s=2.0)  # reconexión
+    assert r.gop_estimado_s <= 3.0
+
+
+def test_evicta_gops_antiguos_pero_conserva_el_ultimo():
+    r = _ring(window_s=7.0, auto_gop=False)
+    _llenar_gops(r, 0.0, 30.0, fps=4.0, keyframe_every_s=3.0)
+    st = r.stats()
+    # La ventana conserva ~7 s (GOP-alineado) y el inicio es keyframe.
+    assert st["indice"]["first_ts"] >= 30.0 - 7.0 - 3.0
+    assert r.keyframe_anterior(float("inf")) is not None
+    assert st["evicted_gops"] >= 1
+
+
+def test_presupuesto_sigue_mandando_con_gop_largo():
+    """Un GOP que excede el presupuesto se descarta completo (degradación)."""
+    r = _ring(window_s=7.0, budget_bytes=2 * MB)
+    r.append(_paquete(0.0, keyframe=True, size=100))
+    t = 0.5
+    while t <= 30.0:
+        r.append(_paquete(t, size=200 * 1024))  # ~6 MB en un solo GOP
+        t += 0.5
+    st = r.stats()
+    assert st["bytes"] <= 2 * MB
+    assert not st["sobre_presupuesto"]
