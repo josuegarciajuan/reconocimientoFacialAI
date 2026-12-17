@@ -63,6 +63,32 @@ PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODES = ("shadow", "authority")
 
 
+def _env_flag_float(nombre: str, defecto: float) -> float:
+    """Flag numérico: primero el entorno del proceso (systemd/EnvironmentFile)
+    y solo si no está, el `.env` del proyecto.
+
+    `motor.core.env.get_float` lee únicamente el fichero `.env`; un valor
+    puesto con `Environment=` en la unit systemd (p. ej.
+    `RF_STREAM_CAPTURE_MAX_FPS=8`) no llegaba al default del CLI y la mejora
+    quedaba desactivada aunque estuviera configurada en la unit.
+    """
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    try:
+        from motor.core.env import get_float
+
+        return float(get_float(None, nombre, defecto))
+    except Exception:  # noqa: BLE001
+        try:
+            return float(defecto)
+        except (TypeError, ValueError):
+            return 0.0
+
+
 def _wrap_perfil(prof, stage: str, fn):
     """Envuelve ``fn`` midiendo reloj+CPU en ``stage`` si el perfilado está on."""
     if prof is None or not getattr(prof, "enabled", False):
@@ -1387,7 +1413,7 @@ def main(argv: list[str] | None = None) -> int:
                     default=_gi(None, "RF_STREAM_DECODER_THREADS", 1),
                     help="hilos del decoder por cámara (0 = criterio de OpenCV)")
     ap.add_argument("--capture-max-fps", type=float,
-                    default=_gf(None, "RF_STREAM_CAPTURE_MAX_FPS", 0.0),
+                    default=_env_flag_float("RF_STREAM_CAPTURE_MAX_FPS", 0.0),
                     help="tope de lecturas/decodificaciones RTSP por segundo "
                          "y cámara (0 = sin límite; recomendado 8 con max-fps 8)")
     ap.add_argument("--reconnect-jitter", type=float,
