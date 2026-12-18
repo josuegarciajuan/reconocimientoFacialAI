@@ -14,7 +14,9 @@ import dataclasses
 import os
 from dataclasses import dataclass, field
 
-from .env import get, get_bool, get_float, get_int
+from .env import (
+    get, get_bool, get_bool_pref, get_float, get_float_pref, get_int,
+    get_int_pref)
 
 
 def _env_pref_bool(ruta, nombre: str, defecto: bool) -> bool:
@@ -356,7 +358,9 @@ class Config:
     hq_open_timeout_ms: int = 8000            # RF_HQ_OPEN_TIMEOUT_MS
     hq_max_crop_side: float = 640.0           # RF_HQ_MAX_CROP_SIDE (coste de inferencia)
     # Fase 4: rescate asíncrono con doble embedding (reglas conservadoras).
-    rescue_enabled: bool = True               # RF_RESCUE
+    # V4/S01: el rescate es opcional y nace OFF; solo se activa explícitamente
+    # (entorno de proceso > `.env` > default) en su sesión de validación.
+    rescue_enabled: bool = False              # RF_RESCUE
     rescue_min_frames: int = 2                # RF_RESCUE_MIN_FRAMES
     rescue_min_cos: float = 0.45              # RF_RESCUE_MIN_COS (orig vs SR)
     rescue_min_score: float = 0.60            # RF_RESCUE_MIN_SCORE
@@ -1277,21 +1281,24 @@ class Config:
             ruta, "RF_HQ_OPEN_TIMEOUT_MS", cfg.hq_open_timeout_ms)
         cfg.hq_max_crop_side = get_float(
             ruta, "RF_HQ_MAX_CROP_SIDE", cfg.hq_max_crop_side)
-        cfg.rescue_enabled = get_bool(
+        # V4/S01: SOLO la familia RF_RESCUE se resuelve con precedencia
+        # entorno de proceso (Environment= de systemd) > `.env` > default.
+        # El resto de flags conserva la lectura histórica de `.env`.
+        cfg.rescue_enabled = get_bool_pref(
             ruta, "RF_RESCUE", cfg.rescue_enabled)
-        cfg.rescue_min_frames = get_int(
+        cfg.rescue_min_frames = get_int_pref(
             ruta, "RF_RESCUE_MIN_FRAMES", cfg.rescue_min_frames)
-        cfg.rescue_min_cos = get_float(
+        cfg.rescue_min_cos = get_float_pref(
             ruta, "RF_RESCUE_MIN_COS", cfg.rescue_min_cos)
-        cfg.rescue_min_score = get_float(
+        cfg.rescue_min_score = get_float_pref(
             ruta, "RF_RESCUE_MIN_SCORE", cfg.rescue_min_score)
-        cfg.rescue_max_queue = get_int(
+        cfg.rescue_max_queue = get_int_pref(
             ruta, "RF_RESCUE_MAX_QUEUE", cfg.rescue_max_queue)
-        cfg.rescue_max_age_s = get_float(
+        cfg.rescue_max_age_s = get_float_pref(
             ruta, "RF_RESCUE_MAX_AGE_S", cfg.rescue_max_age_s)
-        cfg.rescue_max_load = get_float(
+        cfg.rescue_max_load = get_float_pref(
             ruta, "RF_RESCUE_MAX_LOAD", cfg.rescue_max_load)
-        cfg.rescue_breaker_fails = get_int(
+        cfg.rescue_breaker_fails = get_int_pref(
             ruta, "RF_RESCUE_BREAKER_FAILS", cfg.rescue_breaker_fails)
         cfg.apariencia_enabled = get_bool(
             ruta, "RF_APARIENCIA", cfg.apariencia_enabled)

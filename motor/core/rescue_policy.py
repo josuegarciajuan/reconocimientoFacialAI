@@ -54,44 +54,82 @@ MAX_FRAMES = 4
 
 
 def _env_raw(name: str):
-    raw = os.environ.get(name)
-    if raw is None:
-        try:
-            from motor.core.env import load_env
-            raw = load_env(None).get(name)
-        except Exception:  # noqa: BLE001
-            raw = None
-    return raw
+    """Compatibilidad: valor crudo con precedencia entorno > `.env`."""
+    from motor.core.env import lookup_pref
+    return lookup_pref(None, name)[0]
 
 
 def env_bool(name: str, default: bool) -> bool:
-    raw = _env_raw(name)
-    if raw is None or str(raw).strip() == "":
-        return bool(default)
-    return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+    """Booleano env-first con política explícita: inválido -> default."""
+    from motor.core.env import get_bool_pref
+    return get_bool_pref(None, name, bool(default))
 
 
 def env_int(name: str, default: int) -> int:
-    raw = _env_raw(name)
-    if raw is None or str(raw).strip() == "":
-        return int(default)
-    try:
-        return int(float(raw))
-    except (TypeError, ValueError):
-        return int(default)
+    """Entero env-first con política explícita: inválido -> default."""
+    from motor.core.env import get_int_pref
+    return get_int_pref(None, name, int(default))
 
 
 def env_float(name: str, default: float) -> float:
-    raw = _env_raw(name)
-    if raw is None or str(raw).strip() == "":
-        return float(default)
+    """Float env-first con política explícita: inválido -> default."""
+    from motor.core.env import get_float_pref
+    return get_float_pref(None, name, float(default))
+
+
+# Familia completa de flags de rescate (para el informe de efectivos).
+RESCUE_FLAG_SPECS = (
+    ("RF_RESCUE", "bool", "rescue_enabled", False),
+    ("RF_RESCUE_MIN_FRAMES", "int", "rescue_min_frames", 2),
+    ("RF_RESCUE_MIN_COS", "float", "rescue_min_cos", 0.45),
+    ("RF_RESCUE_MIN_SCORE", "float", "rescue_min_score", 0.60),
+    ("RF_RESCUE_MAX_QUEUE", "int", "rescue_max_queue", 64),
+    ("RF_RESCUE_MAX_AGE_S", "float", "rescue_max_age_s", 30.0),
+    ("RF_RESCUE_MAX_LOAD", "float", "rescue_max_load", 0.0),
+    ("RF_RESCUE_BREAKER_FAILS", "int", "rescue_breaker_fails", 50),
+    ("RF_RESCUE_MAX_RETRIES", "int", None, 1),
+    ("RF_RESCUE_FUSION", "bool", None, True),
+    ("RF_RESCUE_FUSION_MIN_FRAMES", "int", None, 2),
+    ("RF_RESCUE_FUSION_MAX_RESIDUAL", "float", None, 0.35),
+    ("RF_RESCUE_FUSION_MIN_CORR", "float", None, 0.25),
+)
+
+
+def effective_flags(cfg: Any = None) -> dict:
+    """Mapa de flags RF_RESCUE* efectivos con su fuente (sin datos de entorno).
+
+    Fuente ``environ`` / ``dotenv`` si el flag está definido; ``cfg`` si solo
+    existe en la configuración ya construida; ``default`` si no hay valor.
+    Un valor inválido se reporta con ``invalid: true`` y su default aplicado.
+    """
+    from motor.core.env import describe_pref, lookup_pref
+    out: dict = {}
+    for key, kind, attr, default in RESCUE_FLAG_SPECS:
+        base = default
+        if cfg is not None and attr:
+            base = getattr(cfg, attr, default)
+        raw, _source = lookup_pref(None, key)
+        if raw is None:
+            entry = {
+                "value": base,
+                "source": "cfg" if (cfg is not None and attr) else "default",
+            }
+        else:
+            entry = describe_pref(None, key, kind, base)
+            entry["value"] = _cast_flag(entry.get("value"), kind)
+        out[key] = entry
+    return out
+
+
+def _cast_flag(value, kind: str):
     try:
-        v = float(raw)
-        if v != v or abs(v) == float("inf"):
-            return float(default)
-        return v
+        if kind == "bool":
+            return bool(value)
+        if kind == "int":
+            return int(value)
+        return float(value)
     except (TypeError, ValueError):
-        return float(default)
+        return value
 
 
 def normalize_reason(reason: Any) -> str:
@@ -233,9 +271,12 @@ def select_material(material: Iterable[Any] | None, *,
 def resolve_enabled(cfg: Any = None, enabled: bool | None = None) -> bool:
     if enabled is not None:
         return bool(enabled)
-    if cfg is None:
-        return True
-    return bool(getattr(cfg, "rescue_enabled", True))
+    # Precedencia entorno de proceso > `.env` > cfg/default. Un valor inválido
+    # aplica el default (off si no hay cfg) y no se interpreta como True.
+    from motor.core.env import resolve_pref
+    fallback = bool(getattr(cfg, "rescue_enabled", False)) if cfg is not None else False
+    value, _source, _valid = resolve_pref(None, "RF_RESCUE", "bool", fallback)
+    return bool(value)
 
 
 def resolve_min_frames(cfg: Any = None, min_frames: int | None = None) -> int:
@@ -301,14 +342,10 @@ def resolve_max_load(cfg: Any = None, max_load: float | None = None) -> float:
     relativa se configura un ratio explícito menor (p. ej. 0.8–2.0).
     """
     if max_load is None:
-        raw_env = _env_raw("RF_RESCUE_MAX_LOAD")
-        if raw_env is not None and str(raw_env).strip() != "":
-            try:
-                max_load = float(raw_env)
-            except (TypeError, ValueError):
-                max_load = 0.0
-        else:
-            max_load = getattr(cfg, "rescue_max_load", 0.0) if cfg else 0.0
+        from motor.core.env import resolve_pref
+        fallback = getattr(cfg, "rescue_max_load", 0.0) if cfg else 0.0
+        max_load, _source, _valid = resolve_pref(
+            None, "RF_RESCUE_MAX_LOAD", "float", fallback)
     try:
         threshold = float(max_load or 0.0)
     except (TypeError, ValueError):
