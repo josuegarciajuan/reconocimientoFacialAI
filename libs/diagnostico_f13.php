@@ -246,6 +246,54 @@ function f13_agregar_motivos($discard, $defer, array &$missing): array
     ];
 }
 
+function f13_attempts_block(array $inf, array &$missing): ?array
+{
+    $att = $inf['attempts'] ?? null;
+    if (!is_array($att)) {
+        $missing['attempts'] = true;
+        return null;
+    }
+    $counters = null;
+    if (is_array($att['counters'] ?? null)) {
+        $counters = [];
+        foreach ($att['counters'] as $k => $v) {
+            $counters[(string)$k] = f13_int($v);
+        }
+        ksort($counters);
+    }
+    $timings = null;
+    if (is_array($att['timings_monotonic_s'] ?? null)) {
+        $timings = [];
+        foreach ($att['timings_monotonic_s'] as $k => $v) {
+            $timings[(string)$k] = f13_summary_block($v);
+        }
+        ksort($timings);
+    }
+    $out = [
+        'version' => f13_int($att['version'] ?? null),
+        'total' => f13_int($att['total'] ?? null),
+        'inferences_real' => f13_int($att['inferences_real'] ?? null),
+        'detector_ok' => f13_int($att['detector_ok'] ?? null),
+        'post_failure' => f13_int($att['post_failure'] ?? null),
+        'errors' => f13_int($att['errors'] ?? null),
+        'counters' => $counters,
+        'timings_monotonic_s' => $timings,
+        'clock_domains' => is_array($att['clock_domains'] ?? null) ? $att['clock_domains'] : null,
+    ];
+    foreach (['total', 'inferences_real', 'detector_ok', 'post_failure'] as $k) {
+        if ($out[$k] === null) {
+            $missing['attempts.' . $k] = true;
+        }
+    }
+    if ($counters === null) {
+        $missing['attempts.counters'] = true;
+    }
+    if ($timings === null) {
+        $missing['attempts.timings_monotonic_s'] = true;
+    }
+    return $out;
+}
+
 function f13_normalizar_resumen($status, $local, float $now,
                                int $freshMax = F13_FRESH_MAX_S,
                                ?array $freshBlock = null,
@@ -267,7 +315,8 @@ function f13_normalizar_resumen($status, $local, float $now,
             'funnel.events', 'funnel.faces', 'funnel.faces_conserved',
             'funnel.identificaciones.personas_unicas', 'latency.inference',
             'latency.end_to_end', 'loss_reasons.sin_cara', 'hq.enabled',
-            'rescue.queued',
+            'rescue.queued', 'attempts.inferences_real', 'attempts.total',
+            'trace.eventos_con_inferencia_real',
         ], true);
         return [
             'schema_version' => F13_SCHEMA_VERSION, 'local_id' => $local,
@@ -281,7 +330,9 @@ function f13_normalizar_resumen($status, $local, float $now,
                 ['threads' => null, 'capture_max_fps' => null]),
             'counter_scope' => 'live', 'counters' => null, 'funnel' => null,
             'latency' => null, 'loss_reasons' => null, 'hq' => null,
-            'rescue' => null, 'missing_fields' => array_keys($missing),
+            'rescue' => null, 'attempts' => null, 'trace' => null,
+            'metrics_version' => null,
+            'missing_fields' => array_keys($missing),
             'by_camera_available' => false,
         ];
     }
@@ -490,6 +541,29 @@ function f13_normalizar_resumen($status, $local, float $now,
         }
         $rescueBlock[$rk] = f13_add_missing($missing, 'rescue.' . $rk, $rv);
     }
+    $attemptsBlock = f13_attempts_block($inf, $missing);
+    $brokerSt = is_array($st['broker'] ?? null) ? $st['broker'] : [];
+    $eventsConReal = f13_int($brokerSt['events_processed'] ?? null);
+    if ($eventsConReal === null) {
+        $missing['trace.eventos_con_inferencia_real'] = true;
+    }
+    $attReal = is_array($attemptsBlock) ? ($attemptsBlock['inferences_real'] ?? null) : null;
+    $attTotal = is_array($attemptsBlock) ? ($attemptsBlock['total'] ?? null) : null;
+    $trace = [
+        'eventos_abiertos' => $counters['events_total'],
+        'eventos_con_candidato' => f13_int($brokerSt['events_created'] ?? null),
+        'eventos_con_inferencia_real' => $eventsConReal,
+        'eventos_sin_inferencia' => f13_int($brokerSt['events_lost'] ?? null),
+        'eventos_pendientes_recuperacion' => f13_int($brokerSt['events_pending_recovery'] ?? null),
+        'eventos_sin_resolver' => f13_int($brokerSt['events_unresolved'] ?? null),
+        'inferencias_reales' => $attReal,
+        'liberaciones_sin_inferencia' => ($attTotal === null || $attReal === null)
+            ? null : max(0, $attTotal - $attReal),
+        'fallo_posterior' => is_array($attemptsBlock) ? ($attemptsBlock['post_failure'] ?? null) : null,
+        'detecciones_caras' => $counters['faces'],
+        'clasificacion_capturas' => $capturas,
+        'publicacion' => $published,
+    ];
     return [
         'schema_version' => F13_SCHEMA_VERSION, 'local_id' => $local,
         'scope' => 'live', 'generated_at' => $now,
@@ -500,6 +574,8 @@ function f13_normalizar_resumen($status, $local, float $now,
         'counter_scope' => 'live', 'counters' => $counters, 'funnel' => $funnel,
         'latency' => $latency, 'loss_reasons' => $lossReasons,
         'hq' => $hqBlock, 'rescue' => $rescueBlock,
+        'attempts' => $attemptsBlock, 'trace' => $trace,
+        'metrics_version' => f13_int($inf['metrics_version'] ?? null),
         'missing_fields' => array_keys($missing),
         'by_camera_available' => false,
     ];

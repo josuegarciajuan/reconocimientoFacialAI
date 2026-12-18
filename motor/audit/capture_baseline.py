@@ -24,6 +24,10 @@ import time
 from motor.core import capture_metrics as cm
 
 DEFAULT_INTERVAL_S = cm.DEFAULT_INTERVAL_S
+#: Tope de iteraciones guardadas en el historial agregado (acotado en memoria
+#: y en el JSON; 720 × 10 s = 2 h). Los contadores del motor son acumulados y
+#: los deltas por generación ya se calculan en `AcumuladorIntervalos`.
+MAX_HISTORIAL = 720
 
 
 def _escribir_texto(path: str, texto: str) -> str:
@@ -81,6 +85,13 @@ def formatear_markdown(informe: dict) -> str:
                                                "candidatos_reemplazados",
                                                "candidatos_caducados",
                                                "inferencias",
+                                               "inferencias_reales",
+                                               "intentos_detector_ok_faces",
+                                               "intentos_detector_ok_empty",
+                                               "intentos_detector_error",
+                                               "intentos_post_failure",
+                                               "eventos_con_inferencia_real",
+                                               "eventos_sin_inferencia",
                                                "caras_detectadas",
                                                "caras_conservadas",
                                                "fotografias_clasificables",
@@ -152,6 +163,7 @@ def ejecutar_captura(*, ruta: str = ".", intervalo_s: float = DEFAULT_INTERVAL_S
             "intervalo_s": rec.interval_s,
             "inicio_en": informes[0].get("generado_en"),
             "fin_en": informes[-1].get("generado_en"),
+            "historial_limitado": len(informes) > MAX_HISTORIAL,
             "historial": [
                 {
                     "ts": inf.get("ts"),
@@ -176,7 +188,7 @@ def ejecutar_captura(*, ruta: str = ".", intervalo_s: float = DEFAULT_INTERVAL_S
                         for local, est in (inf.get("establecimientos") or {}).items()
                     },
                 }
-                for inf in informes
+                for inf in informes[-MAX_HISTORIAL:]
             ],
         }
     return final

@@ -100,6 +100,28 @@ METRICAS_CLAVE: dict[str, tuple[str, ...]] = {
     "late_resueltas": ("inference.identity.late_resolved",),
     "candidatos_confirmados": ("inference.identity.candidate_confirmed",),
     "candidatos_caducados_identidad": ("inference.identity.candidate_expired",),
+    # V4/S02: trazabilidad de intentos (solo presentes si el motor es v2+).
+    "inferencias_reales": ("inference.attempts.inferences_real",),
+    "intentos_total": ("inference.attempts.total",),
+    "intentos_detector_ok_faces": (
+        "inference.attempts.counters.detector_ok_faces",),
+    "intentos_detector_ok_empty": (
+        "inference.attempts.counters.detector_ok_empty",),
+    "intentos_stale": ("inference.attempts.counters.stale",),
+    "intentos_out_of_order": ("inference.attempts.counters.out_of_order",),
+    "intentos_missing_frame": (
+        "inference.attempts.counters.missing_frame",),
+    "intentos_decode_error": ("inference.attempts.counters.decode_error",),
+    "intentos_detector_error": (
+        "inference.attempts.counters.detector_error",),
+    "intentos_sombra": ("inference.attempts.counters.shadow",),
+    "intentos_rejected": ("inference.attempts.counters.rejected",),
+    "intentos_post_failure": ("inference.attempts.post_failure",),
+    "eventos_con_inferencia_real": ("broker.events_processed",),
+    "eventos_sin_inferencia": ("broker.events_lost",),
+    "eventos_pendientes_recuperacion": ("broker.events_pending_recovery",),
+    "eventos_sin_resolver": ("broker.events_unresolved",),
+    "primeros_no_procesados": ("broker.first_candidate_not_processed",),
 }
 
 #: Prefijos de contadores que se resumen como motivos de rechazo.
@@ -546,10 +568,19 @@ def normalizar_snapshot(status: dict, local_id: str) -> dict:
     if isinstance(broker, dict):
         for clave in ("accepted", "duplicates", "overflows", "completed",
                       "dropped_stale", "dropped_replaced", "dropped_worse",
-                      "dropped_protected"):
+                      "dropped_protected", "events_processed", "events_lost",
+                      "events_pending_recovery", "events_unresolved",
+                      "inferences_real", "attempts_unknown",
+                      "attempts_post_failure", "duplicate_completions",
+                      "first_candidate_not_processed"):
             entero = _a_entero(broker.get(clave))
             if entero is not None:
                 contadores[f"broker.{clave}"] = entero
+        if isinstance(broker.get("attempts"), dict):
+            _contar_enteros(broker["attempts"], "broker.attempts", contadores)
+        if isinstance(broker.get("event_terminal_outcomes"), dict):
+            _contar_enteros(broker["event_terminal_outcomes"],
+                            "broker.event_terminal_outcomes", contadores)
 
     # crossings: contadores agregados.
     cruces = status.get("crossings")
@@ -616,6 +647,10 @@ def normalizar_snapshot(status: dict, local_id: str) -> dict:
         if isinstance(inf.get("publication"), dict):
             _contar_enteros(inf["publication"], "inference.publication",
                             contadores, "generation")
+        if isinstance(inf.get("attempts"), dict):
+            _contar_enteros(
+                inf["attempts"], "inference.attempts", contadores,
+                "timings_monotonic_s", "clock_domains", "privacy", "version")
 
     # hq: actividad del gestor y candidatos.
     hq = status.get("hq")
@@ -704,10 +739,21 @@ def normalizar_snapshot(status: dict, local_id: str) -> dict:
                       "end_to_end_s"):
             if isinstance(inf.get(clave), dict):
                 consumo_etapas[clave] = dict(inf[clave])
+        att = inf.get("attempts")
+        if isinstance(att, dict) and isinstance(
+                att.get("timings_monotonic_s"), dict):
+            consumo_etapas["attempt_timings_s"] = dict(
+                att["timings_monotonic_s"])
+        if isinstance(att, dict) and isinstance(att.get("clock_domains"), dict):
+            consumo_etapas["clock_domains"] = dict(att["clock_domains"])
 
+    metrics_version = None
+    if isinstance(inf, dict):
+        metrics_version = _a_entero(inf.get("metrics_version"))
     return {
         "local_id": local,
         "presente": True,
+        "metrics_version": metrics_version,
         "modo": status.get("mode"),
         "instancia": status.get("instance"),
         "generacion": str(status.get("generation") or ""),
@@ -1343,9 +1389,11 @@ def formatear_resumen(informe: dict) -> str:
     if gm:
         lineas.append(
             "global: eventos={eventos_abiertos} candidatos={candidatos_generados} "
-            "inferencias={inferencias} caras={caras_detectadas} "
+            "inferencias={inferencias} inferencias_reales={inferencias_reales} "
+            "caras={caras_detectadas} "
             "conservadas={caras_conservadas} "
             "clasificables={fotografias_clasificables} "
+            "eventos_real={eventos_con_inferencia_real}/{eventos_sin_inferencia} "
             "hq={hq_queued}/{hq_faces} rescue={rescue_queued}".format(**gm))
 
     for local in sorted(informe.get("establecimientos") or {},
@@ -1366,7 +1414,10 @@ def formatear_resumen(informe: dict) -> str:
                     f"{k}={m.get(k)}/{d.get(k, 0)}" for k in (
                         "eventos_abiertos", "candidatos_generados",
                         "candidatos_reemplazados", "candidatos_caducados",
-                        "inferencias", "caras_detectadas",
+                        "inferencias", "inferencias_reales",
+                        "intentos_detector_error", "intentos_post_failure",
+                        "eventos_con_inferencia_real", "eventos_sin_inferencia",
+                        "caras_detectadas",
                         "caras_conservadas", "fotografias_clasificables",
                         "hq_queued", "rescue_queued")))
         motivos = est.get("motivos_rechazo") or {}
