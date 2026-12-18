@@ -310,15 +310,19 @@ class LatestFrameCapture:
         prof = self.stage_profiler
         if prof is None or not getattr(prof, "enabled", False):
             return None
-        return (time.perf_counter(), time.process_time(), prof)
+        from motor.core.profiling import cpu_now
+
+        return (time.perf_counter(), cpu_now(), prof)
 
     @staticmethod
     def _prof_fin(marca, stage: str) -> None:
         if marca is None:
             return
+        from motor.core.profiling import cpu_now
+
         t_wall, t_cpu, prof = marca
         prof.add(stage, time.perf_counter() - t_wall,
-                 time.process_time() - t_cpu)
+                 cpu_now() - t_cpu)
 
     def _step(self) -> bool:
         """Ejecuta UN ciclo de lectura. Devuelve True si publicó un fotograma.

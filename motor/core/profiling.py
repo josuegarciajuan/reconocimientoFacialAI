@@ -80,6 +80,20 @@ _TRUTHY = {"1", "true", "yes", "on", "si", "sí"}
 STAGE_PROFILE_ENV = "RF_STAGE_PROFILE"
 
 
+def cpu_now() -> float:
+    """CPU efectiva del HILO actual (evita medir el proceso entero).
+
+    ``time.process_time()`` suma la CPU de todos los hilos del proceso: en un
+    runner con decenas de hilos (42 cámaras + inferencia + supervisores) inflaba
+    las etapas con el trabajo de los demás. ``thread_time()`` atribuye el coste
+    a quien ejecuta la etapa.
+    """
+    try:
+        return time.thread_time()
+    except AttributeError:  # pragma: no cover — plataformas sin thread_time
+        return time.process_time()
+
+
 def stage_profile_enabled() -> bool:
     """¿Está activo el perfilado por etapa (`RF_STAGE_PROFILE`)? Default no."""
     return os.environ.get(STAGE_PROFILE_ENV, "").strip().lower() in _TRUTHY
@@ -220,9 +234,9 @@ def medir(prof: StageProfiler | None, stage: str, fn, *args, **kwargs):
     if prof is None or not prof.enabled:
         return fn(*args, **kwargs)
     t_wall = time.perf_counter()
-    t_cpu = time.process_time()
+    t_cpu = cpu_now()
     try:
         return fn(*args, **kwargs)
     finally:
         prof.add(stage, time.perf_counter() - t_wall,
-                 time.process_time() - t_cpu)
+                 cpu_now() - t_cpu)

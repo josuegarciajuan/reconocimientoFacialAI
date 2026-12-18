@@ -235,13 +235,16 @@ class CameraCrossingTracker:
         `original_frame` (resolución completa), la evidencia del cruce se toma
         del fotograma original más cercano a la línea.
         """
-        self._record_original(ts, frame, original_frame)
         if self.lines_provider is not None:
             # Se refresca aunque no haya líneas: una línea dibujada en el panel
             # con el stream ya arrancado debe empezar a detectar sin reiniciar.
             self._maybe_refresh()
         if frame is None or not self.lineas:
+            # V4/S06: sin líneas no hay cruces ni evidencia que rescatar; antes
+            # se retenían 32 fotogramas ORIGINALES por cámara a resolución
+            # completa (~5 GB en el servidor de producción) sin usarse.
             return []
+        self._record_original(ts, frame, original_frame)
         try:
             proc_h, proc_w = frame.shape[:2]
         except (AttributeError, ValueError):

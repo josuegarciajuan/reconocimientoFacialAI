@@ -351,10 +351,22 @@ class CameraWorker:
         if self.event_open:
             if hay or (self.early_motion_trigger and motion == 1):
                 self.last_motion_ts = ts
+            # V4/S06: la calidad del fotograma (resize+Laplaciano) solo se
+            # calcula si el selector puede emitir este fotograma; con min_gap=8 s
+            # la mayoría se descartan por ritmo/cubo y la medida era trabajo
+            # redundante. Si se calcula, el valor y los candidatos son idénticos.
+            need_quality = True
+            can_emit = getattr(self.selector, "would_need_quality", None)
+            if callable(can_emit):
+                try:
+                    need_quality = bool(can_emit(ts))
+                except Exception:  # noqa: BLE001 — ante duda, medir como siempre
+                    need_quality = True
+            quality = (float(self.quality_fn(frame)) if need_quality else 0.0)
             candidate = self.selector.offer(
                 self.frame_idx,
                 ts,
-                quality=float(self.quality_fn(frame)),
+                quality=quality,
                 motion_ratio=float(motion or 0),
                 keep_evidence=self._keep_evidence,
                 reasons=tuple(sorted(self._reasons)),
