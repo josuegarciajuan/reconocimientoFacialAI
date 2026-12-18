@@ -52,14 +52,20 @@ Environment=RF_KEEP_LOW_QUALITY=1
 Environment=RF_BEST_PHOTO_V3=1
 # V3/F10: rollback temporal por regresión en producción (health=degraded por
 # latencia p95 al aplicar derivados). A 0 hasta revisar coste/latencia.
+# V4/S01: OFF global explícito (master + alias).
 Environment=RF_AE_ENABLED=0
+Environment=RF_AE=0
 # V3/F11B: rollback temporal por regresión en producción (health=degraded/
 # latencia p95 y governor CRITICO/shed en la ventana). A 0 hasta revisar.
+# V4/S01: OFF global; el worker comprueba el apagado antes de admitir/despachar.
 Environment=RF_RESCUE=0
-# V3/F4B (piloto gradual): búfer circular comprimido solo en cámara hotel
-# 1080p (40) y hotel resolución superior (35). Resto sin cambios.
-Environment=RF_F4_RETRO_BUFFER=1
-Environment=RF_F4_RETRO_CAMERAS=35,40
+# V3/F4B: piloto retrospectivo RETIRADO globalmente en V4/S01 hasta S09.
+# Ninguna cámara activa (sin lista de cámaras ni forzado).
+Environment=RF_F4_RETRO_BUFFER=0
+Environment=RF_F4_RETRO_CAMERAS=
+Environment=RF_F4_RETRO_CAMERAS_FORZAR=0
+# V3/F12: perfiles automáticos de captura OFF globalmente hasta su sesión.
+Environment=RF_CAPTURE_PROFILE_APPLY=0
 # V3/F1: 31 cámaras decodificaban ~23,5 fps cada una (~728 fps) para procesar
 # ~1 fps/cámara. Tope 8 fps = 3× menos decodificación; 0 = sin límite.
 Environment=RF_STREAM_CAPTURE_MAX_FPS=8

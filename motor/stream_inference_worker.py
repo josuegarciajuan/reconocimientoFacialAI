@@ -2542,6 +2542,14 @@ class InferenceWorker:
             pass
         return float(time.time())
 
+    def _rescue_enabled(self) -> bool:
+        """Flag efectivo RF_RESCUE (entorno > .env > cfg). Defensa en profundidad."""
+        try:
+            from motor.core import rescue_policy as rp
+            return bool(rp.resolve_enabled(self.cfg))
+        except Exception:  # noqa: BLE001
+            return False
+
     def _rescue_metrics_obj(self):
         metrics = getattr(self, "_rescue_metrics", None)
         if metrics is None:
@@ -2597,6 +2605,12 @@ class InferenceWorker:
 
     def _rescue_stats(self) -> dict:
         """Embudo de rescate serializable para `inference.rescue`."""
+        eff = {}
+        try:
+            from motor.core import rescue_policy as rp
+            eff = rp.effective_flags(self.cfg)
+        except Exception:  # noqa: BLE001
+            eff = {}
         try:
             m = self._rescue_metrics_obj()
             st = m.stats()
@@ -2604,6 +2618,8 @@ class InferenceWorker:
             st["queue"] = q.stats() if q is not None else {}
             st["governor_skipped"] = int(
                 getattr(self, "rescue_governor_skipped", 0) or 0)
+            # V4/S01: flag/fuente efectivos (sin imprimir entorno completo).
+            st["effective_flags"] = eff
             return st
         except Exception:  # noqa: BLE001
             return {
@@ -2619,6 +2635,7 @@ class InferenceWorker:
                     getattr(self, "rescue_breaker_trips", 0)),
                 "funnel": {},
                 "queue": {},
+                "effective_flags": eff,
             }
 
     def _remember_rescue_material(self, key: str, img, face, bbox) -> None:
@@ -2629,7 +2646,7 @@ class InferenceWorker:
         a 4 recortes por pista y 256 pistas (I5).
         """
         try:
-            if not bool(getattr(self.cfg, "rescue_enabled", True)):
+            if not self._rescue_enabled():
                 return
             if not key or img is None or bbox is None:
                 return
@@ -2688,6 +2705,18 @@ class InferenceWorker:
                       frame=None, camera_id, local_id, event_id, frame_idx,
                       bbox, ts, face_shape=None, material=None):
         """Evalúa y encola un rescate (F11B C1–C7) con embudo exacto."""
+        # 0) V4/S01: apagado efectivo antes de admitir (governor incluido):
+        #    OFF se registra como skipped{disabled}, sin crear cola ni encolar.
+        try:
+            cfg = self.cfg
+            if cfg is not None:
+                from motor.core import rescue_policy as rp
+                if not rp.resolve_enabled(cfg):
+                    self._rescue_metrics_obj().skip("disabled")
+                    self._rescue_sync_legacy()
+                    return False
+        except Exception:  # noqa: BLE001
+            return False
         # 1) Governor F2 (prioridad restauración=7): se respeta antes de mirar
         #    el material y se registra skipped{governor} (sin return silencioso).
         gov = getattr(self, "resource_governor", None)
@@ -2783,6 +2812,9 @@ class InferenceWorker:
             with lock:
                 if int(getattr(self, "_rescue_inflight", 0) or 0) >= 1:
                     return
+                # V4/S01: con el rescate apagado no se drena ni se despacha nada.
+                if not self._rescue_enabled():
+                    return
                 queue = self._rescue_queue_obj()
                 metrics = self._rescue_metrics_obj()
                 now = self._rescue_now()
@@ -2819,7 +2851,10 @@ class InferenceWorker:
         status = "rejected"
         cause = "exception"
         try:
-            status, cause = self._rescue_execute(job)
+            if self._rescue_enabled():
+                status, cause = self._rescue_execute(job)
+            else:
+                status, cause = "rejected", "disabled"
         except Exception:  # noqa: BLE001
             status, cause = "rejected", "exception"
         finally:
@@ -2829,13 +2864,16 @@ class InferenceWorker:
                 cfg = self.cfg or getattr(self, "_base_cfg", None)
                 # Reintento limitado solo para fallos transitorios (exception).
                 if status == "retry":
-                    delay = float(getattr(cfg, "rescue_retry_delay_s", 0.0) or 0.0) \
-                        if cfg is not None else 0.0
-                    if queue.retry(job, now=self._rescue_now(),
-                                   delay_s=delay, error="exception"):
-                        metrics.retry()
+                    if not self._rescue_enabled():
+                        status, cause = "rejected", "disabled"
                     else:
-                        status, cause = "rejected", "exception"
+                        delay = float(getattr(cfg, "rescue_retry_delay_s", 0.0) or 0.0) \
+                            if cfg is not None else 0.0
+                        if queue.retry(job, now=self._rescue_now(),
+                                       delay_s=delay, error="exception"):
+                            metrics.retry()
+                        else:
+                            status, cause = "rejected", "exception"
                 if status != "retry":
                     if status == "matched":
                         metrics.finish_matched()
@@ -2895,6 +2933,8 @@ class InferenceWorker:
             cfg = self.cfg
         if cfg is None:
             return "rejected", "exception"
+        if not rp.resolve_enabled(cfg):
+            return "rejected", "disabled"
         now = self._rescue_now()
         max_age = float(getattr(cfg, "rescue_max_age_s", 30.0) or 0.0)
         ts = float(getattr(job, "ts", 0.0) or 0.0)
@@ -3098,6 +3138,8 @@ class InferenceWorker:
     def _rescue_task(self, obs, session_key, material, crop, frame, meta) -> None:
         """Compatibilidad directa (sin cola) del antiguo _rescue_task F4."""
         try:
+            if not self._rescue_enabled():
+                return
             from motor.core.rescue_queue import RescueJob
             generation = str(getattr(self, "generation", "") or "")
             job = RescueJob(

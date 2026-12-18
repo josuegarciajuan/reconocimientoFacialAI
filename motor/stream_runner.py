@@ -1593,6 +1593,47 @@ class StreamRunner:
                 out["capture_children"] = hijos
         return out
 
+    def _effective_flags_status(self) -> dict:
+        """Flag/fuente efectivos de los interruptores globales (V4/S01).
+
+        Solo nombres de flag, valor y origen (environ/dotenv/default); nunca
+        el entorno completo ni secretos.
+        """
+        cached = getattr(self, "_eff_flags_cache", None)
+        if cached is not None:
+            return cached
+        try:
+            from motor.core import rescue_policy as rp
+            from motor.core.env import describe_pref
+            cfg = getattr(self, "_cfg", None)
+            out = {"rescue": rp.effective_flags(cfg)}
+            others = {
+                "RF_MOTION_ADAPTIVE": ("bool", False),
+                "RF_ADAPTIVE_FPS": ("bool", False),
+                "RF_MOTION_SEGURIDAD_S": ("float", 0.0),
+                "RF_MULTISCALE_DETECT": ("bool", False),
+                "RF_AE_ENABLED": ("bool", False),
+                "RF_AE": ("bool", False),
+                "RF_AE_SHADOW": ("bool", True),
+                "RF_F4_RETRO_BUFFER": ("bool", False),
+                "RF_F4_RETRO_CAMERAS_FORZAR": ("bool", False),
+                "RF_CAPTURE_PROFILE_APPLY": ("bool", False),
+                "RF_PRESERVE_NATIVE_RESOLUTION": ("bool", False),
+                "RF_EVIDENCE_STATES_V3": ("bool", False),
+                "RF_KEEP_LOW_QUALITY": ("bool", False),
+                "RF_BEST_PHOTO_V3": ("bool", False),
+                "RF_RESOURCE_GOVERNOR": ("bool", False),
+                "RF_STORAGE_PROTECTION": ("bool", False),
+                "RF_BROKER_PRIORITY_V2": ("bool", False),
+                "RF_STREAM_CAPTURE_MAX_FPS": ("float", 0.0),
+            }
+            for key, (kind, default) in others.items():
+                out[key] = describe_pref(None, key, kind, default)
+            self._eff_flags_cache = out
+            return out
+        except Exception:  # noqa: BLE001 — el informe nunca rompe el estado
+            return {}
+
     def status(self) -> dict:
         cameras = []
         now = time.time()
@@ -1667,6 +1708,8 @@ class StreamRunner:
             } if getattr(self, "retro_service", None) is not None
                 else {"enabled": False}),
             "capture_max_fps": self.capture_max_fps,
+            # V4/S01: flags/fuentes efectivos (solo interruptores globales).
+            "effective_flags": self._effective_flags_status(),
             "ts": time.time(),
         }
         status["health"] = evaluate_health(status, warmup_s=self.warmup_s)
