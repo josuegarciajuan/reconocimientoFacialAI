@@ -1277,6 +1277,14 @@ class StreamRunner:
         if event.get("keep_evidence"):
             self.events_kept += 1
         self.supervisor.on_event_closed(worker, event)
+        # V4/S05: cierre explícito del evento en el broker; solo compacta si
+        # no quedan activos, pendientes, en vuelo ni diferidos (idempotente).
+        close_event = getattr(self.broker, "close_event", None)
+        if callable(close_event):
+            try:
+                close_event(str(event.get("event_id") or ""))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_crossings(self, camera_id: str, events, frame, ts: float) -> None:
         """Contabiliza los cruces y, en authority, los registra en BD.
