@@ -100,15 +100,19 @@ class StreamSupervisor:
             except Exception:  # noqa: BLE001 — una métrica nunca rompe el flujo
                 pass
 
-    def complete_candidate(self, worker, candidate: FrameCandidate) -> None:
+    def complete_candidate(self, worker, candidate: FrameCandidate,
+                           result=None, *, post_failure: bool = False) -> None:
         """El consumidor terminó con el candidato: liberar el frame."""
-        self.broker.complete(candidate)
+        self.broker.complete(candidate, result=result,
+                             post_failure=post_failure)
         self._queued.discard(candidate.candidate_id)
         worker.release_candidate(candidate)
 
-    def complete_with(self, release, candidate: FrameCandidate) -> None:
+    def complete_with(self, release, candidate: FrameCandidate,
+                      result=None, *, post_failure: bool = False) -> None:
         """Igual que `complete_candidate`, pero con una función de liberación."""
-        self.broker.complete(candidate)
+        self.broker.complete(candidate, result=result,
+                             post_failure=post_failure)
         self._queued.discard(candidate.candidate_id)
         release(candidate)
 

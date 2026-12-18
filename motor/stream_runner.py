@@ -1231,7 +1231,9 @@ class StreamRunner:
             if self.mode == "shadow":
                 # En sombra no hay consumidor de inferencia: se completa al
                 # instante para no acumular frames fijados (fuga de memoria).
-                self.supervisor.complete_candidate(worker, candidate)
+                # Se marca `shadow`: libera recursos pero NO cuenta inferencia.
+                self.supervisor.complete_candidate(
+                    worker, candidate, result="shadow")
         elif name == "duplicate":
             self.duplicates += 1
         elif name == "full":
