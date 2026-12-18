@@ -124,6 +124,28 @@ def _tasa_hora(valor, elapsed_s):
     return round(v / (e / 3600.0), 2)
 
 
+def _metrics_version(informe: dict):
+    """Versión de esquema de métricas visible en el informe (o None)."""
+    if not isinstance(informe, dict):
+        return None
+    res = informe.get("resumen")
+    if isinstance(res, dict):
+        m = res.get("metricas")
+        if isinstance(m, dict) and m.get("metrics_version") is not None:
+            return m.get("metrics_version")
+        if res.get("metrics_version") is not None:
+            return res.get("metrics_version")
+    for local in (informe.get("establecimientos") or {}).values():
+        if not isinstance(local, dict):
+            continue
+        m = local.get("metricas") or {}
+        if isinstance(m, dict) and m.get("metrics_version") is not None:
+            return m.get("metrics_version")
+        if local.get("metrics_version") is not None:
+            return local.get("metrics_version")
+    return None
+
+
 def _comparar_metricas(antes_m: dict, despues_m: dict, *,
                        elapsed_antes=None, elapsed_despues=None) -> dict:
     claves = list(METRICAS_CLAVE.keys())
@@ -194,8 +216,20 @@ def comparar(antes: dict, despues: dict) -> dict:
              if isinstance(d.get("transcurrido_s"), (int, float))) or None
     eb = sum(d["transcurrido_s"] for d in lb.values()
              if isinstance(d.get("transcurrido_s"), (int, float))) or None
+    va = _metrics_version(antes)
+    vb = _metrics_version(despues)
+    advertencias = []
+    if va is not None and vb is not None and va != vb:
+        advertencias.append(
+            f"metrics_version distinta ({va} vs {vb}): los contadores pueden "
+            "no ser directamente comparables")
     salida = {
         "version": 1,
+        "metrics_version_antes": va,
+        "metrics_version_despues": vb,
+        "compatible_esquema": (va == vb) if (va is not None and vb is not None)
+        else None,
+        "advertencias": advertencias,
         "antes": {
             "generado_en": antes.get("generado_en"),
             "ts": antes.get("ts"),
@@ -273,7 +307,8 @@ def _filas_metricas(metricas: dict) -> list[list]:
 
 def formatear_comparacion(rep: dict) -> str:
     """Tabla legible de la comparación global, por establecimiento y cámara."""
-    lineas = [
+    lineas = [f"AVISO: {adv}" for adv in (rep.get("advertencias") or [])]
+    lineas += [
         "== Comparación de captura V3 ==",
         f"antes:   {rep['antes'].get('generado_en')} "
         f"(locales {rep['antes'].get('locales')})",

@@ -175,7 +175,8 @@ def _camara_vacia() -> dict:
 def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
                      local_id: str, *, generation: str | None = None,
                      since=None, until=None,
-                     camera: str | None = None) -> dict:
+                     camera: str | None = None,
+                     camaras_esperadas: list | None = None) -> dict:
     """Embudo por cámara + totales globales a partir de las tres fuentes.
 
     Devuelve un dict con ``global``, ``camaras`` (lista ordenada por cámara) y
@@ -260,6 +261,22 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
         if verdict in VERDICTOS_PUBLICADOS and ev:
             d["eventos_publicados"].add(ev)
 
+    # Cámaras esperadas sin ninguna fuente: se muestran en ceros para no
+    # ocultar las cámaras donde el sistema no detectó ningún evento.
+    cams_fuente = set(cams)
+    esperadas = []
+    if camaras_esperadas:
+        for c in camaras_esperadas:
+            s = str(c).strip()
+            if not s:
+                continue
+            # Acepta "local:cam" o "cam" (se compara por camera_id).
+            cam = s.split(":")[-1] if ":" in s else s
+            if cam not in esperadas:
+                esperadas.append(cam)
+            if cam not in cams:
+                _cam(cam)
+
     # Cierre: publicados y recall.
     filas = []
     total = _camara_vacia()
@@ -268,6 +285,9 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
         publicados = len(d["eventos_publicados"])
         recall = (round(publicados / d["eventos_con_cara"], 3)
                   if d["eventos_con_cara"] else None)
+        sin_det = (int(d["eventos_movimiento"]) == 0 and
+                   int(d["eventos_con_cara"]) == 0 and
+                   int(d["caras_decididas"]) == 0)
         fila = {
             "camera_id": cid,
             "eventos_movimiento": int(d["eventos_movimiento"]),
@@ -277,6 +297,7 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
             "motivos": dict(sorted(d["motivos"].items())),
             "eventos_publicados": publicados,
             "recall_publicado": recall,
+            "sin_detecciones": sin_det,
         }
         filas.append(fila)
         total["eventos_movimiento"] += fila["eventos_movimiento"]
@@ -321,7 +342,17 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
         "defer_reasons": dict(identidad.get("defer_reasons") or {}),
         "discard_reasons": dict(identidad.get("discard_reasons") or {}),
     }
-    return {"global": glob, "camaras": filas, "total": total_fila}
+    sin_detecciones = [f["camera_id"] for f in filas if f["sin_detecciones"]]
+    ausentes = [c for c in esperadas if c not in cams_fuente]
+    cobertura_camaras = {
+        "esperadas": len(esperadas),
+        "presentes": len(filas),
+        "ausentes": ausentes,
+        "sin_detecciones": sin_detecciones,
+    }
+    return {"global": glob, "camaras": filas, "total": total_fila,
+            "camaras_esperadas": esperadas,
+            "cobertura_camaras": cobertura_camaras}
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +442,8 @@ def main(argv=None) -> int:
                     help="filtra por cámara (una o varias separadas por coma)")
     ap.add_argument("--status-file", default=None,
                     help="fichero de estado del runner (por defecto se elige por local)")
+    ap.add_argument("--camaras-esperadas", default=None,
+                    help="ej. '1:14,15;3:35,36' (cámaras sin eventos salen en ceros)")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     args = ap.parse_args(_normalizar_since(argv))
 
@@ -432,7 +465,9 @@ def main(argv=None) -> int:
                                camera=args.camera)
     rep = construir_embudo(status, ledger, sidecars, args.local_id,
                            generation=args.generation, since=args.since,
-                           until=args.until, camera=args.camera)
+                           until=args.until, camera=args.camera,
+                           camaras_esperadas=_parse_camaras_esperadas(
+                               args.camaras_esperadas))
     rep["ventana"] = {
         "since": _v.parse_instante(args.since),
         "until": _v.parse_instante(args.until),
@@ -470,6 +505,24 @@ def _es_numero(texto: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _parse_camaras_esperadas(raw) -> list:
+    """Parsea '1:14,15;3:35,36' (o lista) a ids de cámara sin duplicados."""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        return [str(c).split(":")[-1] for c in raw if str(c).strip()]
+    out: list[str] = []
+    for bloque in str(raw).split(";"):
+        for token in bloque.split(","):
+            t = token.strip()
+            if not t:
+                continue
+            cam = t.split(":")[-1] if ":" in t else t
+            if cam and cam not in out:
+                out.append(cam)
+    return out
 
 
 if __name__ == "__main__":
