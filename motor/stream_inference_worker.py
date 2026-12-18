@@ -36,6 +36,8 @@ from motor.core.stream_cascade import StreamCascade
 from motor.core.camara_calib import ContextoCamara
 from motor.core.profiling import (cpu_now, get_stage_profiler,
                                   stage_profile_enabled)
+from motor.core.optional_path import (OBLIGATORIOS, PRIORIDADES_OPCIONAL,
+                                      OptionalMessage, OptionalWorker)
 from motor.core import quality_gate as qg
 from motor.core.identity_service import (
     DEFER,
@@ -58,6 +60,18 @@ PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _FACE_LIST_KEYS = ("encodings", "quality", "poses", "added_at", "sources", "sil")
 
 logger = logging.getLogger(__name__)
+
+
+class _NullCtx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _null_ctx():
+    return _NullCtx()
 
 
 def iou(a, b) -> float:
@@ -977,6 +991,23 @@ class InferenceWorker:
         """
         if not hasattr(self, "max_frame_age_s"):
             self.max_frame_age_s = 0.0
+        # V4/S07: camino opcional (C) y candados de publicación/media.
+        if not hasattr(self, "_optional_worker"):
+            self._optional_worker = None
+        if not hasattr(self, "_optional_start_lock"):
+            self._optional_start_lock = threading.Lock()
+        if not hasattr(self, "_optional_ready"):
+            self._optional_ready = False
+        if not hasattr(self, "_publish_lock"):
+            self._publish_lock = threading.RLock()
+        if not hasattr(self, "_media_lock"):
+            self._media_lock = threading.RLock()
+        if not hasattr(self, "_optional_budget_ts"):
+            self._optional_budget_ts = 0.0
+        if not hasattr(self, "optional_extra_faces"):
+            self.optional_extra_faces = 0
+        if not hasattr(self, "optional_extra_calls"):
+            self.optional_extra_calls = 0
         if not hasattr(self, "stale_skipped"):
             self.stale_skipped = 0
         if not hasattr(self, "out_of_order"):
@@ -1525,6 +1556,416 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001 — F10 nunca rompe la captura
             return None, None
 
+    # -- V4/S07: camino opcional (C) -------------------------------------
+
+    def _optional_obj(self):
+        w = getattr(self, "_optional_worker", None)
+        if w is not None:
+            return w
+        cfg = self.cfg or getattr(self, "_base_cfg", None)
+        max_items = int(getattr(cfg, "optional_max_items", 128) or 128)
+        max_mb = float(getattr(cfg, "optional_max_bytes_mb", 64.0) or 64.0)
+        max_age = float(getattr(cfg, "optional_max_age_s", 30.0) or 30.0)
+        w = OptionalWorker(
+            self._optional_dispatch,
+            max_items=max_items,
+            max_bytes=int(max_mb * 1024 * 1024),
+            max_age_s=max_age,
+            governor=getattr(self, "resource_governor", None),
+        )
+        self._optional_worker = w
+        return w
+
+    def _start_optional(self) -> None:
+        """Arranca el único trabajador opcional del proceso (idempotente)."""
+        self._ensure_runtime_attrs()
+        lock = getattr(self, "_optional_start_lock", None)
+        if lock is None:
+            lock = self._optional_start_lock = threading.Lock()
+        with lock:
+            w = self._optional_obj()
+            if not getattr(self, "_optional_ready", False):
+                w.start()
+                self._optional_ready = True
+
+    def _stop_optional(self, *, drain: bool = True) -> None:
+        w = getattr(self, "_optional_worker", None)
+        if w is None:
+            return
+        try:
+            w.stop(drain=drain)
+        except Exception:  # noqa: BLE001
+            pass
+        self._optional_ready = False
+
+    def _submit_optional_message(self, msg: OptionalMessage) -> str:
+        """Envía un mensaje inmutable al camino opcional (C).
+
+        Sin hilo arrancado (tests/llamadas directas) se ejecuta en línea; en
+        producción se encola o, si es obligatorio y la cola está llena/cerrada,
+        se ejecuta en línea para no perder la publicación.
+        """
+        self._ensure_runtime_attrs()
+        try:
+            return self._optional_obj().submit(msg)
+        except Exception:  # noqa: BLE001 — nunca rompe el camino inmediato
+            try:
+                self._optional_dispatch(msg)
+                return "executed_inline_fallback"
+            except Exception:  # noqa: BLE001
+                return "error"
+
+    def _submit_optional(self, kind: str, payload, *, priority=None,
+                         mandatory=None, task_id: str = "", event_id: str = "",
+                         camera_id: str = "", local_id: int = 0,
+                         frame_idx: int = 0, ts: float = 0.0,
+                         geometry=(), size_bytes: int = 0) -> str:
+        prio = int(priority if priority is not None
+                   else PRIORIDADES_OPCIONAL.get(kind, 5))
+        mand = bool(mandatory if mandatory is not None
+                    else (kind in OBLIGATORIOS))
+        msg = OptionalMessage(
+            kind=str(kind),
+            task_id=str(task_id or f"{kind}:{uuid.uuid4().hex[:8]}"),
+            priority=prio, mandatory=mand,
+            event_id=str(event_id or ""), camera_id=str(camera_id or ""),
+            local_id=int(local_id or 0), frame_idx=int(frame_idx or 0),
+            ts=float(ts or 0.0), geometry=tuple(geometry or ()),
+            payload=payload, size_bytes=max(0, int(size_bytes or 0)),
+            enqueued_at=float(time.monotonic()),
+        )
+        return self._submit_optional_message(msg)
+
+    @staticmethod
+    def _candidate_snapshot(candidate):
+        """Copia inmutable mínima del candidato para el camino opcional."""
+        bt = []
+        for t in (getattr(candidate, "body_tracks", ()) or ()):
+            bt.append(dict(t) if isinstance(t, dict) else t)
+        roi = getattr(candidate, "roi", None)
+        return types.SimpleNamespace(
+            candidate_id=str(getattr(candidate, "candidate_id", "") or ""),
+            event_id=str(getattr(candidate, "event_id", "") or ""),
+            camera_id=str(getattr(candidate, "camera_id", "") or ""),
+            local_id=int(getattr(candidate, "local_id", 0) or 0),
+            frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
+            frame_ts=float(getattr(candidate, "frame_ts", 0.0) or 0.0),
+            source=str(getattr(candidate, "source", "") or ""),
+            motion_ratio=float(getattr(candidate, "motion_ratio", 0.0) or 0.0),
+            body_tracks=tuple(bt),
+            roi=tuple(roi) if roi is not None else None,
+        )
+
+    def _enqueue_extra_search(self, candidate, img) -> None:
+        """Encola la búsqueda adicional (cuerpo/ROI) como trabajo C."""
+        cfg = self.cfg
+        if not bool(getattr(cfg, "body_redetect_enabled", True)):
+            return
+        try:
+            h, w = img.shape[:2]
+        except (AttributeError, ValueError, TypeError):
+            return
+        if h <= 0 or w <= 0:
+            return
+        has_box = bool(getattr(candidate, "body_tracks", None)
+                       or getattr(candidate, "roi", None))
+        if not has_box:
+            return
+        nbytes = int(getattr(img, "nbytes", 0) or 0)
+        try:
+            geo = tuple(float(v) for v in (getattr(candidate, "roi", None) or ()))
+        except (TypeError, ValueError):
+            geo = ()
+        self._submit_optional(
+            "extra_search",
+            {"candidate": self._candidate_snapshot(candidate), "img": img},
+            priority=PRIORIDADES_OPCIONAL["extra_search"],
+            mandatory=False,
+            event_id=str(getattr(candidate, "event_id", "") or ""),
+            camera_id=str(getattr(candidate, "camera_id", "") or ""),
+            local_id=int(getattr(candidate, "local_id", 0) or 0),
+            frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
+            ts=float(getattr(candidate, "frame_ts", 0.0) or 0.0),
+            geometry=geo,
+            size_bytes=nbytes,
+        )
+
+    def _enqueue_presence_publish(self, candidate, img) -> None:
+        """Encola la publicación obligatoria de presencia sin cara."""
+        if self.sink is None:
+            # Compatibilidad: sin sink no hay nada que publicar (y en tests el
+            # método original devuelve "no_sink" sin efectos).
+            try:
+                self._publish_presencia_sin_cara(candidate, img)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        cfg = self.cfg
+        if not bool(getattr(cfg, "stream_publish_presencia_sin_cara", True)):
+            return
+        if not bool(getattr(cfg, "stream_publish_sin_rostro", True)):
+            return
+        nbytes = int(getattr(img, "nbytes", 0) or 0)
+        try:
+            geo = tuple(float(v) for v in (getattr(candidate, "roi", None) or ()))
+        except (TypeError, ValueError):
+            geo = ()
+        self._submit_optional(
+            "presence_publish",
+            {"candidate": self._candidate_snapshot(candidate), "img": img},
+            priority=PRIORIDADES_OPCIONAL["presence_publish"],
+            mandatory=True,
+            event_id=str(getattr(candidate, "event_id", "") or ""),
+            camera_id=str(getattr(candidate, "camera_id", "") or ""),
+            local_id=int(getattr(candidate, "local_id", 0) or 0),
+            frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
+            ts=float(getattr(candidate, "frame_ts", 0.0) or 0.0),
+            geometry=geo,
+            size_bytes=nbytes,
+        )
+
+    def _optional_dispatch(self, msg: OptionalMessage) -> None:
+        kind = str(getattr(msg, "kind", "") or "")
+        if kind == "late_publish":
+            self._optional_late_publish(msg)
+        elif kind == "presence_publish":
+            self._optional_presence_publish(msg)
+        elif kind == "sin_rostro_publish":
+            self._optional_sin_rostro_publish(msg)
+        elif kind == "extra_search":
+            self._optional_extra_search(msg)
+        elif kind == "media_optional":
+            self._optional_media(msg)
+        elif kind == "maintenance":
+            self._optional_maintenance(msg)
+        else:
+            raise ValueError(f"kind opcional desconocido: {kind}")
+
+    def _optional_late_publish(self, msg: OptionalMessage) -> None:
+        """Publicación tardía obligatoria (evidencia ya decidida por sesión)."""
+        p = msg.payload or {}
+        decision = p.get("decision")
+        ctx = p.get("ctx") or {}
+        rep = p.get("rep")
+        if decision is None:
+            return
+        cam = str(getattr(msg, "camera_id", "") or "")
+        es_late = bool(p.get("late", True))
+        with (self.usar_camara(cam) if cam else _null_ctx()):
+            if (es_late and getattr(decision, "action", None) == PROVISIONAL
+                    and getattr(self, "cascade", None) is not None
+                    and rep is not None):
+                dlock = getattr(self, "_decision_lock", None)
+                dacq = False
+                if dlock is not None:
+                    try:
+                        dacq = bool(dlock.acquire(timeout=5.0))
+                    except Exception:  # noqa: BLE001
+                        dacq = False
+                try:
+                    decision = self._birth_cascade_late(decision, rep)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    if dacq:
+                        dlock.release()
+            self._apply_decision(decision, ctx)
+            if es_late:
+                self.late_published += 1
+
+    def _optional_presence_publish(self, msg: OptionalMessage) -> None:
+        """Presencia sin cara: publicación obligatoria fuera del camino B."""
+        p = msg.payload or {}
+        cand = p.get("candidate")
+        img = p.get("img")
+        if cand is None or img is None:
+            return
+        cam = str(getattr(msg, "camera_id", "") or "")
+        with (self.usar_camara(cam) if cam else _null_ctx()):
+            self._publish_presencia_sin_cara(cand, img)
+
+    def _optional_sin_rostro_publish(self, msg: OptionalMessage) -> None:
+        """Publicación obligatoria de un pase sin identidad resuelta."""
+        p = msg.payload or {}
+        cand = p.get("candidate")
+        img = p.get("img")
+        decision = p.get("decision")
+        if cand is None or img is None or decision is None:
+            return
+        cam = str(getattr(msg, "camera_id", "") or "")
+        with (self.usar_camara(cam) if cam else _null_ctx()):
+            # Las mutaciones de sesión/admisión se serializan dentro de
+            # `_apply_decision`; el sink lento no retiene el candado de
+            # decisión (la primera oportunidad de B sigue libre).
+            self._publish_sin_rostro(
+                cand, img, p.get("face"), p.get("bbox"), decision,
+                p.get("session_key"), p.get("obs"),
+                ae_meta=p.get("ae_meta"), ae_image=p.get("ae_image"))
+
+    def _enqueue_sin_rostro_publish(self, candidate, img, face, bbox,
+                                    decision, session_key, obs, *,
+                                    ae_meta=None, ae_image=None) -> None:
+        """Encola la publicación obligatoria de un pase sin identidad."""
+        try:
+            d_copy = copy.copy(decision)
+        except Exception:  # noqa: BLE001
+            d_copy = decision
+        try:
+            geo = tuple(float(v) for v in (bbox or ()))
+        except (TypeError, ValueError):
+            geo = ()
+        size = int(getattr(img, "nbytes", 0) or 0)
+        if ae_image is not None:
+            size += int(getattr(ae_image, "nbytes", 0) or 0)
+        self._submit_optional(
+            "sin_rostro_publish",
+            {"candidate": self._candidate_snapshot(candidate), "img": img,
+             "face": face, "bbox": bbox, "decision": d_copy,
+             "session_key": session_key, "obs": obs,
+             "ae_meta": ae_meta, "ae_image": ae_image},
+            priority=PRIORIDADES_OPCIONAL["presence_publish"],
+            mandatory=True,
+            event_id=str(getattr(candidate, "event_id", "") or ""),
+            camera_id=str(getattr(candidate, "camera_id", "") or ""),
+            local_id=int(getattr(candidate, "local_id", 0) or 0),
+            frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
+            ts=float(getattr(candidate, "frame_ts", 0.0) or 0.0),
+            geometry=geo, size_bytes=size)
+
+    def _optional_extra_search(self, msg: OptionalMessage) -> None:
+        """Búsqueda adicional (cuerpo/ROI) fuera de la primera inferencia."""
+        p = msg.payload or {}
+        cand = p.get("candidate")
+        img = p.get("img")
+        if cand is None or img is None:
+            return
+        # Orden por pista: no buscar en un fotograma ya superado.
+        cam = str(getattr(cand, "camera_id", "") or "")
+        try:
+            idx = int(getattr(cand, "frame_idx", 0) or 0)
+        except (TypeError, ValueError):
+            idx = 0
+        last_done = getattr(self, "_last_done", {}).get(cam)
+        if last_done is not None and idx < int(last_done):
+            self.optional_extra_skipped = int(
+                getattr(self, "optional_extra_skipped", 0) or 0) + 1
+            return
+        # Frescura: una búsqueda extra sobre un frame viejo no aporta.
+        try:
+            max_age = float(getattr(self, "max_frame_age_s", 0.0) or 0.0)
+            fts = float(getattr(cand, "frame_ts", 0.0) or 0.0)
+            if (max_age > 0.0 and fts > 0.0
+                    and (float(self.clock()) - fts) > max_age):
+                self.optional_extra_skipped = int(
+                    getattr(self, "optional_extra_skipped", 0) or 0) + 1
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        self.optional_extra_calls = int(
+            getattr(self, "optional_extra_calls", 0) or 0) + 1
+        try:
+            with (self.usar_camara(cam) if cam else _null_ctx()):
+                faces = self._redetect_body(img, cand)
+        except Exception:  # noqa: BLE001 — la búsqueda extra nunca rompe nada
+            return
+        if not faces:
+            return
+        self.body_redetected = int(getattr(self, "body_redetected", 0) or 0) + 1
+        self.optional_extra_faces = int(
+            getattr(self, "optional_extra_faces", 0) or 0) + len(faces)
+        if self.on_face_found is not None:
+            try:
+                self.on_face_found(cam, getattr(cand, "event_id", ""))
+            except Exception:  # noqa: BLE001
+                pass
+        lock = getattr(self, "_decision_lock", None)
+        acquired = False
+        if lock is not None:
+            try:
+                acquired = lock.acquire(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                acquired = False
+        try:
+            with (self.usar_camara(cam) if cam else _null_ctx()):
+                for fidx, face in enumerate(faces):
+                    self._handle(cand, img, face, fidx)
+                    self._drain_pending()
+        finally:
+            if acquired:
+                lock.release()
+        self._drain_pending()
+
+    def _optional_media(self, msg: OptionalMessage) -> None:
+        """HQ / mejor fotografía / volcado HQ (opcional, sin bloquear B)."""
+        p = msg.payload or {}
+        img = p.get("img")
+        face = p.get("face")
+        bbox = p.get("bbox")
+        obs = p.get("obs")
+        key = p.get("session_key")
+        cam = str(getattr(msg, "camera_id", "") or "")
+        lock = getattr(self, "_media_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            with (self.usar_camara(cam) if cam else _null_ctx()):
+                if p.get("hq") and img is not None:
+                    self._remember_hq_frame(key, img, face, bbox)
+                if p.get("best") and img is not None and obs is not None:
+                    self._offer_best_photo(key, img, face, bbox, obs)
+                if p.get("flush_hq"):
+                    self._flush_stream_hq(force=False)
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _optional_maintenance(self, msg: OptionalMessage) -> None:
+        p = msg.payload or {}
+        if p.get("op") == "consolidation":
+            self._enqueue_consolidation(str(p.get("person") or ""))
+
+    def _optional_stats(self) -> dict:
+        w = getattr(self, "_optional_worker", None)
+        st = w.stats() if w is not None else {
+            "started": False, "alive": False, "workers": 1,
+            "queued": 0, "executed": 0, "errors": 0,
+            "inline_mandatory": 0, "inline_executed": 0,
+            "dropped_governor": 0, "dropped_capacity": 0,
+            "dropped_bytes": 0, "dropped_age": 0, "dropped_shutdown": 0,
+            "priorities": dict(PRIORIDADES_OPCIONAL),
+        }
+        st["extra_search_calls"] = int(
+            getattr(self, "optional_extra_calls", 0) or 0)
+        st["extra_search_faces"] = int(
+            getattr(self, "optional_extra_faces", 0) or 0)
+        st["extra_search_skipped"] = int(
+            getattr(self, "optional_extra_skipped", 0) or 0)
+        st["paths"] = {
+            "A_capture_evidence": "capture_worker+broker",
+            "B_first_inference": "process_once",
+            "C_optional": "optional-worker",
+        }
+        return st
+
+    def _renew_resource_budget(self) -> None:
+        """V4/S07: renueva el TTL de las reservas de ESTE proceso.
+
+        El presupuesto global es un fichero con `flock` compartido por los
+        procesos del servidor; sin latido, una reserva viva caducaría por TTL
+        y otro motor podría sobrecomprometer la memoria. La renovación es
+        periódica (cada ~5 s < TTL 15 s) y barata (una escritura atómica).
+        """
+        pres = getattr(self, "resource_budget", None)
+        if pres is None:
+            return
+        fn = getattr(pres, "renovar_proceso", None)
+        if not callable(fn):
+            return
+        try:
+            fn(pid=os.getpid())
+        except Exception:  # noqa: BLE001 — el presupuesto nunca rompe el bucle
+            pass
+
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
         pop_meta = getattr(self.broker, "pop_with_meta", None)
@@ -1725,12 +2166,11 @@ class InferenceWorker:
                             faces = self._detect_multiscale_staged(
                                 img, candidate, faces)
                         elif not faces:
-                            # Spec 50, Fase 1 (C9): segunda pasada sobre el cuerpo.
-                            extra = self._redetect_body(img, candidate)
-                            if extra:
-                                faces = extra
-                                self.body_redetected = int(
-                                    getattr(self, "body_redetected", 0) or 0) + 1
+                            # V4/S07: la búsqueda adicional sobre cuerpo/ROI es
+                            # camino C (opcional): no retiene la primera
+                            # oportunidad de otros eventos. El detector inicial
+                            # ya respondió (detector_ok_empty) en B.
+                            self._enqueue_extra_search(candidate, img)
                     finally:
                         detect_s = max(0.0, time.perf_counter() - t_det_mono)
                     # Marcar detector_ok ANTES de procesar caras: un fallo de
@@ -1754,7 +2194,9 @@ class InferenceWorker:
                     if not faces:
                         # Presencia sin ninguna cara detectada (spec 34): pase
                         # real con cuerpo/ROI pero sin rostro utilizable.
-                        self._publish_presencia_sin_cara(candidate, img)
+                        # V4/S07: publicación obligatoria fuera de B (encode
+                        # JPEG + escritura pueden ser lentos).
+                        self._enqueue_presence_publish(candidate, img)
                     handle_s = max(0.0, time.perf_counter() - t_handle)
             except Exception:  # noqa: BLE001
                 if phase == "detect":
@@ -1810,7 +2252,13 @@ class InferenceWorker:
                     latency = max(0.0, float(self.clock()) - started)
                     self._record(queue_wait_s, frame_age, latency,
                                  frame_age + latency, started)
-                    self._flush_stream_hq()
+                    # V4/S07: el volcado de jobs HQ (escritura JSON) es
+                    # opcional y no bloquea la primera inferencia siguiente.
+                    if getattr(self, "_hq_pending", None):
+                        self._submit_optional(
+                            "media_optional", {"flush_hq": True},
+                            priority=PRIORIDADES_OPCIONAL["media_optional"],
+                            mandatory=False, camera_id=camera_id)
                     # V3/F11B: reanuda la cola diferida si el governor F2 volvió
                     # a NORMAL o si venció el due_ts de un reintento (sin hilos
                     # propios). F11B (rescate) queda separado de F3 (cola de
@@ -2726,17 +3174,24 @@ class InferenceWorker:
                     self._close_evidence_track(clave)
                 except Exception:  # noqa: BLE001
                     pass
+                _mlock = getattr(self, "_media_lock", None)
+                if _mlock is not None:
+                    _mlock.acquire()
                 try:
-                    # F9.4: al cerrar el seguimiento se elige la mejor foto y
-                    # se libera la reserva de candidatas.
-                    self._finalize_best_photo_track(clave)
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    # F14B: cerrar pista libera referencias/cachés temporales.
-                    self._release_track_refs(clave)
-                except Exception:  # noqa: BLE001
-                    pass
+                    try:
+                        # F9.4: al cerrar el seguimiento se elige la mejor foto y
+                        # se libera la reserva de candidatas.
+                        self._finalize_best_photo_track(clave)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        # F14B: cerrar pista libera referencias/cachés temporales.
+                        self._release_track_refs(clave)
+                    except Exception:  # noqa: BLE001
+                        pass
+                finally:
+                    if _mlock is not None:
+                        _mlock.release()
 
         def _center(b):
             return ((float(b[0]) + float(b[2])) / 2.0,
@@ -3854,10 +4309,29 @@ class InferenceWorker:
             t0 = time.time()
             tid = self._track_for(camera_id, bbox, frame_idx, ts)
             session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
-            self._remember_hq_frame(session_key, img, face, bbox)
-            # V3/F11B (C5): el material de rescate no depende de HQ.
+            # V3/F11B (C5): el material de rescate no depende de HQ (es barato
+            # y debe existir antes de la decisión). V4/S07: HQ y mejor foto
+            # pasan al camino opcional (C) con imagen propia en el mensaje.
             self._remember_rescue_material(session_key, img, face, bbox)
-            self._offer_best_photo(session_key, img, face, bbox, obs)
+            hq_on = bool(getattr(self.cfg, "stream_hq_enabled", True))
+            best_on = bool(self._f9_enabled())
+            if hq_on or best_on:
+                try:
+                    geo = tuple(float(v) for v in (bbox or ()))
+                except (TypeError, ValueError):
+                    geo = ()
+                self._submit_optional(
+                    "media_optional",
+                    {"hq": hq_on, "best": best_on, "img": img, "face": face,
+                     "bbox": bbox, "obs": obs, "session_key": session_key},
+                    priority=PRIORIDADES_OPCIONAL["media_optional"],
+                    mandatory=False,
+                    event_id=str(getattr(candidate, "event_id", "") or ""),
+                    camera_id=camera_id,
+                    local_id=int(getattr(candidate, "local_id", 0) or 0),
+                    frame_idx=frame_idx, ts=ts, geometry=geo,
+                    size_bytes=int(getattr(img, "nbytes", 0) or 0))
+                
             t_decide = self._prof_t0()
             decision = self.identity.decide(
                 obs, local_id=int(candidate.local_id),
@@ -3891,20 +4365,20 @@ class InferenceWorker:
                 else:
                     self.deferred += 1
                     self._stash_media(session_key, obs.key, img, face, bbox)
-                    self._publish_sin_rostro(
+                    self._enqueue_sin_rostro_publish(
                         candidate, img, face, bbox, decision, session_key, obs,
                         ae_meta=ae_meta, ae_image=ae_image)
                     return
             elif decision.action == DISCARD:
                 self.discarded += 1
-                self._publish_sin_rostro(
+                self._enqueue_sin_rostro_publish(
                     candidate, img, face, bbox, decision, session_key, obs,
                     ae_meta=ae_meta, ae_image=ae_image)
                 return
             elif decision.action == DEFER:
                 self.deferred += 1
                 self._stash_media(session_key, obs.key, img, face, bbox)
-                self._publish_sin_rostro(
+                self._enqueue_sin_rostro_publish(
                     candidate, img, face, bbox, decision, session_key, obs,
                     ae_meta=ae_meta, ae_image=ae_image)
                 return
@@ -3938,7 +4412,7 @@ class InferenceWorker:
             crop = self.encode(display_img)
             frame_ev = evidence_jpeg(img, self.cfg)
             self._prof_t1("encode", t_encode)
-            self._apply_decision(decision, {
+            pub_ctx = {
                 "crop": crop, "frame": frame_ev, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
                 "ts": ts, "bbox": bbox, "frame_idx": frame_idx,
@@ -3957,7 +4431,23 @@ class InferenceWorker:
                 # V4/S04: el diferido publica como tardío (conserva su ts,
                 # evita la guarda de orden y es idempotente por rep_key).
                 "late": self._is_deferred_mode(),
-            })
+            }
+            # V4/S07: la publicación inmediata (admisión + escritura del sink)
+            # es obligatoria pero puede ser lenta: se ejecuta en el camino
+            # opcional (C) con escritor único, sin retener la primera
+            # oportunidad de otros eventos.
+            self._submit_optional(
+                "late_publish",
+                {"decision": decision, "ctx": pub_ctx, "rep": None,
+                 "late": False},
+                priority=PRIORIDADES_OPCIONAL["late_publish"],
+                mandatory=True,
+                event_id=str(getattr(candidate, "event_id", "") or ""),
+                camera_id=str(getattr(candidate, "camera_id", "") or ""),
+                local_id=int(getattr(candidate, "local_id", 0) or 0),
+                frame_idx=frame_idx, ts=ts,
+                geometry=tuple(float(v) for v in (bbox or ())),
+                size_bytes=len(crop or b"") + len(frame_ev or b""))
         finally:
             self._decision_lock.release()
 
@@ -4265,16 +4755,49 @@ class InferenceWorker:
         """True si el hilo actual procesa una referencia de la cola diferida."""
         return bool(getattr(getattr(self, "_tls", None), "deferred_mode", False))
 
-    def _apply_decision(self, decision, ctx: dict) -> str:
-        """Publica una decisión (inmediata o tardía) y aplica la admisión.
+    def _acquire_decision(self, timeout: float = 5.0):
+        dl = getattr(self, "_decision_lock", None)
+        if dl is None:
+            return None, False
+        try:
+            return dl, bool(dl.acquire(timeout=float(timeout)))
+        except Exception:  # noqa: BLE001
+            return dl, False
 
-        Devuelve el estado del sink. Es idempotente por `key`: la publicación
-        tardía usa la key de la observación representante de la sesión.
+    @staticmethod
+    def _release_decision(dl, held) -> None:
+        if dl is not None and held:
+            try:
+                dl.release()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _apply_decision(self, decision, ctx: dict) -> str:
+        """Publica una decisión (inmediata o tardía) con escritor único.
+
+        V4/S07: el camino inmediato (B) y el trabajador opcional (C) pueden
+        publicar; el candado `_publish_lock` serializa la escritura y preserva
+        el orden/idempotencia del sink. La adquisición es interna para que
+        cualquier llamador herede la garantía.
         """
         self._ensure_runtime_attrs()
+        lock = getattr(self, "_publish_lock", None)
+        if lock is None:
+            lock = self._publish_lock = threading.RLock()
+        with lock:
+            return self._apply_decision_locked(decision, ctx)
+
+    def _apply_decision_locked(self, decision, ctx: dict) -> str:
+        self._ensure_runtime_attrs()
+        # V4/S07: las mutaciones de sesión/admisión/evidencia ocurren bajo el
+        # candado de decisión; la escritura del sink (posiblemente lenta) se
+        # hace con el candado de publicación pero SIN retener el de decisión,
+        # para que el camino inmediato B de otros eventos no espere.
+        _dl, _held = self._acquire_decision(5.0)
         sin_rostro = bool(ctx.get("sin_rostro"))
         person = decision.person
         if not person and not sin_rostro:
+            self._release_decision(_dl, _held)
             return "noop"
 
         # Spec 41: filtro de OBJETOS confirmados. Va aquí (y no solo en el
@@ -4289,12 +4812,14 @@ class InferenceWorker:
                 ctx.get("frame_shape"))
             if obj is not None:
                 self._suppress_object(decision, ctx, obj)
+                self._release_decision(_dl, _held)
                 return "object"
 
         rep_key = (ctx.get("rep_key") or
                    f"{ctx.get('event_id')}:{ctx.get('frame_idx')}:0")
         crop = ctx.get("crop") or b""
         if not crop:
+            self._release_decision(_dl, _held)
             return "no_crop"
 
         # Guarda de orden de publicación: un resultado de un fotograma anterior
@@ -4306,6 +4831,7 @@ class InferenceWorker:
         if (not ctx.get("late") and cam_pub and ts_pub > 0.0
                 and ts_pub < self._last_publish_ts.get(cam_pub, 0.0) - 0.001):
             self.publish_skipped_stale += 1
+            self._release_decision(_dl, _held)
             return "stale"
 
         foto_id = uuid.uuid4().hex[:10]
@@ -4375,9 +4901,13 @@ class InferenceWorker:
         if not ev_state:
             ev_state = None
         if ev_dropped:
+            self._release_decision(_dl, _held)
             return "not_kept"
         t_pub = self._prof_t0()
         t_pub_mono = time.perf_counter()
+        # Liberar el candado de decisión durante la escritura del sink.
+        self._release_decision(_dl, _held)
+        _held = False
         if self.sink is not None:
             status = self.sink.apply({
                 "key": rep_key,
@@ -4437,6 +4967,8 @@ class InferenceWorker:
                 "enhancement": ctx.get("enhancement"),
             })
         self._prof_t1("publish", t_pub)
+        # Re-adquirir para las mutaciones posteriores a la publicación.
+        _dl, _held = self._acquire_decision(5.0)
         tls_pub = getattr(self, "_tls", None)
         if tls_pub is not None:
             tls_pub.publish_s = float(
@@ -4449,11 +4981,13 @@ class InferenceWorker:
                     self.identity.revert_provisional(ctx["session_key"], person)
                 except Exception:  # noqa: BLE001
                     pass
+            self._release_decision(_dl, _held)
             return status
 
         # Avistamiento sin identidad: la evidencia ya está publicada. No se
         # admite en galería, no se toca la sesión ni se cuentan matches.
         if sin_rostro:
+            self._release_decision(_dl, _held)
             return status
 
         if cam_pub and ts_pub > 0.0:
@@ -4522,9 +5056,16 @@ class InferenceWorker:
             self.matches += 1
         elif decision.action == PROVISIONAL:
             self.provisional += 1
-            self._enqueue_consolidation(person)
+            # V4/S07: el encolado de consolidación (fichero con lock) es
+            # mantenimiento opcional; no bloquea la publicación inmediata.
+            self._submit_optional(
+                "maintenance", {"op": "consolidation", "person": person},
+                priority=PRIORIDADES_OPCIONAL["maintenance"],
+                mandatory=False, camera_id=str(ctx.get("camera_id") or ""),
+                local_id=int(ctx.get("local_id") or 0))
         elif decision.action == REINFORCE:
             self.reinforced += 1
+        self._release_decision(_dl, _held)
         return status
 
     # -- evidencia y continuidad (spec 36) -------------------------------
@@ -4664,20 +5205,15 @@ class InferenceWorker:
             rep = d.representative
             if rep is None or not d.person:
                 continue
-            # Nacimiento tardío: pasa por la misma escalera previa al nacimiento
-            # que el nacimiento normal (spec 34/36). Antes esta vía creaba una
-            # identidad tentativa sin comprobación: es el origen del patrón
-            # `late_new_tentative` con fichas duplicadas de la misma persona.
-            if d.action == PROVISIONAL and self.cascade is not None:
-                d = self._birth_cascade_late(d, rep)
             parts = (rep.key or "").split(":")
             event_id = parts[0] if parts else ""
             try:
                 frame_idx = int(parts[1])
             except (IndexError, ValueError):
                 frame_idx = 0
-            self._apply_decision(d, {
-                "crop": rep.crop, "frame": getattr(rep, "frame", None) or b"",
+            frame = getattr(rep, "frame", None) or b""
+            ctx = {
+                "crop": rep.crop, "frame": frame,
                 "event_id": event_id,
                 "camera_id": rep.camera_id, "local_id": self.local_id,
                 "ts": rep.ts, "bbox": list(getattr(rep, "bbox", None) or []),
@@ -4700,8 +5236,35 @@ class InferenceWorker:
                                 if getattr(rep, "frame_w", 0.0)
                                 and getattr(rep, "frame_h", 0.0) else None),
                 "rep_key": rep.key, "late": True,
-            })
-            self.late_published += 1
+            }
+            # Copia inmutable del mensaje: la decisión terminal y la
+            # representante ya no dependen de la sesión viva. El nacimiento
+            # tardío (escalera) y la publicación se ejecutan en C bajo los
+            # candados de sesión/escritura.
+            try:
+                d_copy = dataclasses.replace(d)
+            except Exception:  # noqa: BLE001
+                d_copy = d
+            try:
+                rep_copy = copy.copy(rep)
+            except Exception:  # noqa: BLE001
+                rep_copy = rep
+            try:
+                geo = tuple(float(v) for v in
+                            (getattr(rep, "bbox", None) or ()))
+            except (TypeError, ValueError):
+                geo = ()
+            size = len(rep.crop or b"") + len(frame or b"")
+            self._submit_optional(
+                "late_publish", {"decision": d_copy, "ctx": ctx,
+                                 "rep": rep_copy},
+                priority=PRIORIDADES_OPCIONAL["late_publish"],
+                mandatory=True,
+                event_id=event_id,
+                camera_id=str(getattr(rep, "camera_id", "") or ""),
+                local_id=self.local_id, frame_idx=frame_idx,
+                ts=float(getattr(rep, "ts", 0.0) or 0.0),
+                geometry=geo, size_bytes=size)
 
     def _birth_cascade_late(self, decision, rep):
         """Escalera previa al nacimiento para una sesión resuelta tarde.
@@ -4845,6 +5408,12 @@ class InferenceWorker:
 
     def run(self, stop) -> None:
         self._ensure_runtime_attrs()
+        # V4/S07: un único trabajador opcional por proceso (idempotente entre
+        # los N hilos de inferencia) para el camino C.
+        try:
+            self._start_optional()
+        except Exception:  # noqa: BLE001 — sin C se degrada a ejecución en línea
+            pass
         self.heartbeat_ts = float(self.clock())
         # F3: latido periódico de la identidad. Sin esto, una sesión en una
         # cámara tranquila no caducaba nunca (solo `decide()` llamaba a
@@ -4905,6 +5474,13 @@ class InferenceWorker:
             if persist_s > 0 and (now - last_persist) >= persist_s:
                 last_persist = now
                 self._persist_candidates()
+            # V4/S07: renueva el TTL de las reservas globales de este proceso
+            # (presupuesto compartido por flock entre los dos motores).
+            mnow = time.monotonic()
+            if (mnow - float(getattr(self, "_optional_budget_ts", 0.0) or 0.0)
+                    >= 5.0):
+                self._optional_budget_ts = mnow
+                self._renew_resource_budget()
             # Latido también en reposo: distingue "sin trabajo" de "bloqueado".
             self.heartbeat_ts = float(self.clock())
             if n == 0 and not did_live and not did_deferred:
@@ -5033,6 +5609,12 @@ class InferenceWorker:
         try:
             for key in list(getattr(self, "_best_photo_pools", {}) or {}):
                 self._finalize_best_photo_track(key)
+        except Exception:  # noqa: BLE001
+            pass
+        # V4/S07: drenar el camino opcional (publicación tardía obligatoria)
+        # antes de liberar recursos temporales.
+        try:
+            self._stop_optional(drain=True)
         except Exception:  # noqa: BLE001
             pass
         # F14B: liberar referencias/cachés temporales, cola diferida y F2.
@@ -5198,5 +5780,7 @@ class InferenceWorker:
             # V4/S02: trazabilidad versionada de intentos (inferencia real M2).
             "metrics_version": 2,
             "attempts": self.attempt_metrics(),
+            # V4/S07: camino opcional (C) separado del camino inmediato (B).
+            "optional": self._optional_stats(),
             "identity": self.identity.stats(),
         }

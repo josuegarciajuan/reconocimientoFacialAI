@@ -256,16 +256,17 @@ class PresupuestoGlobal:
         owners = estado.setdefault("owners", {})
         rec = owners.get(owner_id)
         ahora = float(self.reloj())
+        pid_eff = pid if pid is not None else _pid_de_owner(owner_id)
         if rec is None:
             if not crear:
                 return None
-            rec = {"pid": pid, "created_at": ahora,
+            rec = {"pid": pid_eff, "created_at": ahora,
                    "updated_at": ahora, "expires_at": ahora + self._ttl(ttl_s),
                    "prioridad": prioridad, "reservas": {}}
             owners[owner_id] = rec
         else:
-            if pid is not None:
-                rec["pid"] = pid
+            if pid_eff is not None:
+                rec["pid"] = pid_eff
             rec["expires_at"] = ahora + self._ttl(ttl_s)
             rec["updated_at"] = ahora
             if prioridad is not None:
@@ -405,6 +406,50 @@ class PresupuestoGlobal:
 
         return self._con_bloqueo(_op)
 
+    def renovar_proceso(self, *, pid: int | None = None,
+                        prefijo=None, ttl_s: float | None = None) -> dict:
+        """Renueva el TTL de todas las reservas de un proceso vivo.
+
+        V4/S07: el presupuesto global es un fichero compartido por ``flock``
+        entre los procesos del mismo servidor. Sin este latido, una reserva
+        viva caducaría a los ``ttl_s`` (15 s) y otro motor la consideraría
+        libre, sobrecomprometiendo la memoria. Se renueva por ``pid`` y/o por
+        prefijo de ``owner_id`` (``broker:``, ``storage:``, ...).
+        """
+        pid_i = None if pid is None else int(pid)
+        prefijos = ()
+        if prefijo is not None:
+            prefijos = ((prefijo,) if isinstance(prefijo, str)
+                        else tuple(str(p) for p in prefijo))
+
+        def _op(estado):
+            ahora = float(self.reloj())
+            n = 0
+            for owner, rec in list((estado.get("owners") or {}).items()):
+                if not isinstance(rec, dict):
+                    continue
+                pid_rec = rec.get("pid")
+                if pid_rec is None and pid_i is not None:
+                    pid_rec = _pid_de_owner(owner)
+                    if pid_rec == pid_i:
+                        rec["pid"] = pid_rec
+                match = (pid_i is not None and pid_rec == pid_i)
+                if not match and prefijos:
+                    match = str(owner).startswith(prefijos)
+                if not match:
+                    continue
+                rec["expires_at"] = ahora + self._ttl(ttl_s)
+                rec["updated_at"] = ahora
+                n += 1
+            if n:
+                st = (estado.get("stats")
+                      if isinstance(estado.get("stats"), dict) else {})
+                st["renovaciones"] = int(st.get("renovaciones", 0)) + n
+                estado["stats"] = st
+            return {"ok": True, "renovados": n}
+
+        return self._con_bloqueo(_op)
+
     def recuperar(self) -> dict:
         """Fuerza la recuperación de reservas caducadas o de procesos muertos."""
         def _op(estado):
@@ -456,3 +501,19 @@ PresupuestoRecursos = PresupuestoGlobal
 def owner_id(local_id, pid: int | None = None) -> str:
     """Identificador estable de propietario ``rf:<local>:<pid>``."""
     return f"rf:{local_id}:{int(pid if pid is not None else os.getpid())}"
+
+
+def _pid_de_owner(owner: str) -> int | None:
+    """Extrae el PID final de un owner ``prefijo:...:<pid>`` si existe.
+
+    Permite recuperar reservas de procesos muertos aunque el llamador no
+    pasara ``pid`` explícito (el broker antiguo no lo hacía).
+    """
+    partes = str(owner or "").rsplit(":", 1)
+    if len(partes) != 2:
+        return None
+    try:
+        pid = int(partes[1])
+    except (TypeError, ValueError):
+        return None
+    return pid if pid > 0 else None
