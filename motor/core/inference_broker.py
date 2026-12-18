@@ -150,6 +150,8 @@ class CandidateBroker:
         near_duplicate_s: float = 0.05,
         max_skips_por_camara: int = 16,
         ttl_factores: dict[int, float] | None = None,
+        frame_reader: Callable[[FrameCandidate], bytes | None] | None = None,
+        deferred_wakeup: threading.Event | None = None,
     ):
         self.max_items = max(1, int(max_items))
         self.max_per_camera = max(1, int(max_per_camera))
@@ -192,7 +194,12 @@ class CandidateBroker:
                             if priority_v2 is None else bool(priority_v2))
         self.deferred_handler = deferred_handler
         self.deferred_max = max(1, int(deferred_max or 512))
+        # `deferred_bytes` queda como reserva de compatibilidad cuando NO hay
+        # `frame_reader`/payload real (tests antiguos). Con payload real se
+        # presupuesta siempre ``len(payload)`` (V4/S04: medir bytes reales).
         self.deferred_bytes = max(0, int(deferred_bytes or 0))
+        self.frame_reader = frame_reader
+        self.deferred_wakeup = deferred_wakeup or threading.Event()
         self.presupuesto = presupuesto
         self.owner_id = owner_id or f"broker:{os.getpid()}"
         self.deferred_max_age_s = max(0.0, float(deferred_max_age_s or 0.0))
@@ -238,6 +245,20 @@ class CandidateBroker:
         self._skips_camera: dict[str, int] = {}
         self._deferred: collections.deque = collections.deque()
         self._deferred_reserved: dict[str, tuple[str, int]] = {}
+        # V4/S04: propiedad y ciclo de vida de la cola diferida.
+        self._deferred_ids: set[str] = set()
+        self._deferred_inflight: dict[str, str] = {}
+        self._deferred_completed_ids: collections.deque = collections.deque()
+        self._deferred_completed_set: set[str] = set()
+        self._closed = False
+        self.deferred_consumed = 0
+        self.deferred_completed_real = 0
+        self.deferred_completed_failed = 0
+        self.deferred_expired = 0
+        self.deferred_discarded_resolved = 0
+        self.deferred_interrupted = 0
+        self.deferred_duplicate_completions = 0
+        self.deferred_bytes_queued = 0
         self._cid_meta: dict[str, dict] = {}
         self._pending_defer: list[tuple[FrameCandidate, str]] = []
         self._pending_events_deferred: list[str] = []
@@ -459,42 +480,128 @@ class CandidateBroker:
             self._dec_active_locked(ev)
         return True
 
-    def _defer_first_locked(self, candidate: FrameCandidate, reason: str,
-                            event_id: str, now: float) -> bool:
-        if len(self._deferred) >= self.deferred_max:
-            self.deferred_rejected += 1
-            self.drop_reasons["deferred_capacity"] += 1
+    def _defer_can_accept_locked(self, cid: str) -> bool:
+        if self._closed:
             return False
-        reserved = False
-        owner = self.owner_id
-        cantidad = self.deferred_bytes
+        if cid in self._deferred_ids:
+            return False
+        return len(self._deferred) < self.deferred_max
+
+    def _release_reservation(self, reserva) -> None:
+        """Libera el presupuesto FUERA del lock del broker (puede hacer I/O)."""
+        if reserva is None or self.presupuesto is None:
+            return
+        owner, cantidad = reserva
+        try:
+            self.presupuesto.liberar(owner, "deferred", cantidad)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _transfer_deferred(self, candidate: FrameCandidate, reason: str,
+                           event_id: str, now: float) -> bool:
+        """Transfiere un primer candidato a la cola diferida (V4/S04).
+
+        Contrato de propiedad (productor -> cola -> consumidor -> liberación):
+        antes de soltar el pin del productor se adquiere una **copia inmutable**
+        del JPEG (``bytes``) y se presupuesta su tamaño REAL. La lectura del
+        búfer, la reserva de presupuesto y el callback se hacen FUERA del lock;
+        la inserción final es atómica frente a expulsión/cierre.
+        """
+        cid = candidate.candidate_id
+        with self._lock:
+            if not self._defer_can_accept_locked(cid):
+                if self._closed:
+                    self.drop_reasons["deferred_closed"] += 1
+                elif cid in self._deferred_ids:
+                    self.drop_reasons["deferred_duplicate"] += 1
+                else:
+                    self.drop_reasons["deferred_capacity"] += 1
+                self.deferred_rejected += 1
+                return False
+
+        # 1) Copia inmutable del JPEG fuera del lock (sin I/O bajo lock).
+        payload = None
+        if self.frame_reader is not None:
+            try:
+                raw = self.frame_reader(candidate)
+            except Exception:  # noqa: BLE001 — lectura nunca rompe el broker
+                raw = None
+            if raw:
+                # `bytes` es inmutable: conservar la referencia es una copia
+                # lógicamente aislada del búfer (que la liberará). Si no es
+                # bytes (bytearray/memoryview) se copia de verdad.
+                payload = raw if isinstance(raw, bytes) else bytes(raw)
+            else:
+                with self._lock:
+                    self.deferred_rejected += 1
+                    self.drop_reasons["deferred_no_frame"] += 1
+                return False
+            cantidad = len(payload)
+            if cantidad <= 0:
+                with self._lock:
+                    self.deferred_rejected += 1
+                    self.drop_reasons["deferred_no_frame"] += 1
+                return False
+        else:
+            # Compatibilidad con llamadores/tests sin lector de fotogramas: se
+            # conserva el tamaño configurado como estimación heredada.
+            cantidad = self.deferred_bytes
+
+        # 2) Reserva de presupuesto real FUERA del lock (puede tocar disco).
+        reserva = None
         if self.presupuesto is not None and cantidad > 0:
+            owner = self.owner_id
             try:
                 r = self.presupuesto.reservar(owner, "deferred", cantidad)
             except Exception:  # noqa: BLE001 — presupuesto nunca rompe el broker
                 r = {"ok": False}
             if not r.get("ok"):
-                self.deferred_budget_denied += 1
-                self.drop_reasons["deferred_presupuesto"] += 1
+                with self._lock:
+                    self.deferred_budget_denied += 1
+                    self.drop_reasons["deferred_presupuesto"] += 1
                 return False
-            reserved = True
-        entry = {
-            "candidate": candidate,
-            "candidate_id": candidate.candidate_id,
-            "event_id": event_id,
-            "camera_id": str(candidate.camera_id),
-            "frame_ts": float(candidate.frame_ts or 0.0),
-            "quality": float(candidate.quality or 0.0),
-            "reason": reason,
-            "queued_at": now,
-            "bytes": cantidad,
-        }
-        self._deferred.append(entry)
-        if reserved:
-            self._deferred_reserved[candidate.candidate_id] = (owner, cantidad)
-        self.first_candidate_deferred += 1
-        if event_id:
-            self._event_deferred.add(event_id)
+            reserva = (owner, cantidad)
+
+        # 3) Confirmación atómica bajo lock (capacidad/cierre/duplicado).
+        with self._lock:
+            if not self._defer_can_accept_locked(cid):
+                ok = False
+                if self._closed:
+                    self.drop_reasons["deferred_closed"] += 1
+                elif cid in self._deferred_ids:
+                    self.drop_reasons["deferred_duplicate"] += 1
+                else:
+                    self.drop_reasons["deferred_capacity"] += 1
+                self.deferred_rejected += 1
+            else:
+                entry = {
+                    "candidate": candidate,
+                    "candidate_id": cid,
+                    "event_id": event_id,
+                    "camera_id": str(candidate.camera_id),
+                    "frame_ts": float(candidate.frame_ts or 0.0),
+                    "quality": float(candidate.quality or 0.0),
+                    "reason": reason,
+                    "queued_at": now,
+                    "bytes": cantidad,
+                    "payload": payload,
+                }
+                self._deferred.append(entry)
+                self._deferred_ids.add(cid)
+                if reserva is not None:
+                    self._deferred_reserved[cid] = reserva
+                self.deferred_bytes_queued += cantidad
+                self.first_candidate_deferred += 1
+                if event_id:
+                    self._event_deferred.add(event_id)
+                ok = True
+        if not ok:
+            # Cancelar la reserva fuera del lock.
+            self._release_reservation(reserva)
+            return False
+
+        self.deferred_wakeup.set()
+        # Callback fuera del lock (puede ser arbitrario/bloqueante).
         if self.deferred_handler is not None:
             try:
                 self.deferred_handler(candidate, reason)
@@ -508,8 +615,11 @@ class CandidateBroker:
         for candidate, reason in pend:
             now = self.clock()
             ev = str(candidate.event_id or "")
+            try:
+                self._transfer_deferred(candidate, reason, ev, now)
+            except Exception:  # noqa: BLE001 — nunca rompe el flujo
+                pass
             with self._lock:
-                self._defer_first_locked(candidate, reason, ev, now)
                 self._update_lost_locked(ev)
 
     def _prune_locked(self, now: float) -> list[tuple[FrameCandidate, str]]:
@@ -723,8 +833,11 @@ class CandidateBroker:
                             "event": ev, "camera": cam, "is_first": False,
                             "track": track}
                         self.accepted += 1
-        self._notify(evictions)
+        # Primero se asegura la copia del diferido (aún con el pin del
+        # productor vivo) y SOLO después se notifican las expulsiones que
+        # liberan pines del búfer.
         self._flush_deferrals()
+        self._notify(evictions)
         if result is SubmitResult.FULL:
             with self._lock:
                 too_old = (self.overflow_spool_age_s > 0.0
@@ -798,6 +911,7 @@ class CandidateBroker:
                     self._remember(candidate.candidate_id, now)
                     self.accepted += 1
 
+        self._flush_deferrals()
         self._notify(evictions)
         if result is SubmitResult.FULL:
             too_old = (self.overflow_spool_age_s > 0.0
@@ -905,8 +1019,8 @@ class CandidateBroker:
                         self._inflight_cameras.add(cam)
                         picked = item
                     break
-        self._notify(evictions)
         self._flush_deferrals()
+        self._notify(evictions)
         if picked is None:
             self.last_pop_wait_s = 0.0
             return None, 0.0
@@ -1008,8 +1122,8 @@ class CandidateBroker:
         now = float(self.clock() if now is None else now)
         with self._lock:
             evictions = self._prune_locked(now)
-        self._notify(evictions)
         self._flush_deferrals()
+        self._notify(evictions)
         return [(c.candidate_id, r) for c, r in evictions]
 
     def pending(self) -> int:
@@ -1108,45 +1222,257 @@ class CandidateBroker:
             "inferences_real": int(self.inferences_real),
             "duplicate_completions": int(self.duplicate_completions),
             "deferred_pending": len(self._deferred),
+            "deferred_inflight": len(self._deferred_inflight),
+            "deferred_bytes_queued": int(self.deferred_bytes_queued),
             "deferred_rejected": int(self.deferred_rejected),
             "deferred_budget_denied": int(self.deferred_budget_denied),
+            "deferred_consumed": int(self.deferred_consumed),
+            "deferred_completed_real": int(self.deferred_completed_real),
+            "deferred_completed_failed": int(self.deferred_completed_failed),
+            "deferred_expired": int(self.deferred_expired),
+            "deferred_discarded_resolved": int(
+                self.deferred_discarded_resolved),
+            "deferred_interrupted": int(self.deferred_interrupted),
+            "deferred_duplicate_completions": int(
+                self.deferred_duplicate_completions),
             "eviction_reasons": dict(self.eviction_reasons),
             "drop_reasons": dict(self.drop_reasons),
             "camera_served": dict(self._served_camera),
         }
 
     # -- cola diferida ---------------------------------------------------
+    def _event_resolved_locked(self, event_id: str) -> bool:
+        return bool(event_id) and event_id in self._event_processed
+
+    def _finalize_deferred_event_locked(self, event_id: str) -> None:
+        """Cierra el estado diferido del evento si ya no le quedan referencias."""
+        if not event_id:
+            return
+        if any(str(e.get("event_id") or "") == event_id
+               for e in self._deferred):
+            return
+        if event_id in self._deferred_inflight.values():
+            return
+        self._event_deferred.discard(event_id)
+        if event_id in self._event_processed:
+            self._maybe_finalize_event_locked(event_id)
+        else:
+            self._update_lost_locked(event_id)
+            self._maybe_finalize_event_locked(event_id)
+
+    def _pop_deferred_locked(self, now: float) -> tuple[dict | None, object, str]:
+        """Saca la siguiente entrada válida bajo lock.
+
+        Devuelve ``(entry, reserva_a_liberar, estado)`` con estado en
+        ``ok|empty|ttl|resolved``. La reserva se libera fuera del lock.
+        """
+        while self._deferred:
+            entry = self._deferred.popleft()
+            cid = str(entry.get("candidate_id") or "")
+            ev = str(entry.get("event_id") or "")
+            self._deferred_ids.discard(cid)
+            self.deferred_bytes_queued = max(
+                0, self.deferred_bytes_queued
+                - int(entry.get("bytes") or 0))
+            reserva = self._deferred_reserved.pop(cid, None)
+            edad = now - float(entry.get("queued_at") or now)
+            if (self.deferred_max_age_s > 0
+                    and edad > self.deferred_max_age_s):
+                self.deferred_expired += 1
+                self.drop_reasons["deferred_ttl"] += 1
+                self._finalize_deferred_event_locked(ev)
+                return None, reserva, "ttl"
+            if self._event_resolved_locked(ev):
+                self.deferred_discarded_resolved += 1
+                self.drop_reasons["deferred_resolved"] += 1
+                self._finalize_deferred_event_locked(ev)
+                return None, reserva, "resolved"
+            return entry, reserva, "ok"
+        return None, None, "empty"
+
     def pop_deferred(self, *, ahora: float | None = None) -> dict | None:
-        """Saca una referencia de primer candidato transferida a la cola diferida."""
+        """Compatibilidad V3: saca una referencia y libera su presupuesto.
+
+        Mantiene la semántica histórica (no marca inflight). El consumidor
+        productivo usa :meth:`take_deferred` / :meth:`complete_deferred`.
+        """
         now = float(self.clock() if ahora is None else ahora)
         while True:
             with self._lock:
-                if not self._deferred:
-                    return None
-                entry = self._deferred.popleft()
-                self._release_deferred_budget_locked(
-                    str(entry.get("candidate_id") or ""))
-                edad = now - float(entry.get("queued_at") or now)
-                if (self.deferred_max_age_s > 0
-                        and edad > self.deferred_max_age_s):
-                    continue
-            return dict(entry)
+                entry, reserva, estado = self._pop_deferred_locked(now)
+            self._release_reservation(reserva)
+            if estado == "empty":
+                return None
+            if estado == "ok":
+                return dict(entry)
+            # ttl/resolved: seguir con la siguiente entrada
 
-    def _release_deferred_budget_locked(self, cid: str) -> None:
-        reserva = self._deferred_reserved.pop(cid, None)
-        if reserva is not None and self.presupuesto is not None:
-            owner, cantidad = reserva
+    def take_deferred(self, *, ahora: float | None = None) -> dict | None:
+        """Reclama una entrada diferida para el consumidor productivo.
+
+        - respeta TTL de cola (caducadas se descartan y liberan presupuesto);
+        - descarta si el evento ya quedó resuelto antes de empezar;
+        - marca la referencia como ``inflight`` para impedir doble consumo y
+          permitir una liberación/cierre único con :meth:`complete_deferred`.
+        """
+        now = float(self.clock() if ahora is None else ahora)
+        while True:
+            entry = None
+            with self._lock:
+                if self._closed:
+                    return None
+                cand_entry, reserva, estado = self._pop_deferred_locked(now)
+                if estado == "ok":
+                    cid = str(cand_entry.get("candidate_id") or "")
+                    ev = str(cand_entry.get("event_id") or "")
+                    if cid in self._deferred_inflight:
+                        # Nunca dos consumidores con la misma referencia.
+                        self.deferred_duplicate_completions += 1
+                        self._finalize_deferred_event_locked(ev)
+                        estado = "resolved"
+                    else:
+                        self._deferred_inflight[cid] = ev
+                        self.deferred_consumed += 1
+                        entry = dict(cand_entry)
+            self._release_reservation(reserva)
+            if estado == "empty":
+                return None
+            if estado in ("ttl", "resolved"):
+                continue
+            return entry
+
+    def sweep_deferred(self, *, ahora: float | None = None) -> int:
+        """Barrido TTL de la cola diferida sin depender de nuevos candidatos."""
+        now = float(self.clock() if ahora is None else ahora)
+        if self.deferred_max_age_s <= 0:
+            return 0
+        dropped = 0
+        reservas = []
+        eventos = set()
+        with self._lock:
+            keep = collections.deque()
+            for entry in self._deferred:
+                edad = now - float(entry.get("queued_at") or now)
+                if edad > self.deferred_max_age_s:
+                    cid = str(entry.get("candidate_id") or "")
+                    ev = str(entry.get("event_id") or "")
+                    self._deferred_ids.discard(cid)
+                    self.deferred_bytes_queued = max(
+                        0, self.deferred_bytes_queued
+                        - int(entry.get("bytes") or 0))
+                    reservas.append(self._deferred_reserved.pop(cid, None))
+                    self.deferred_expired += 1
+                    self.drop_reasons["deferred_ttl"] += 1
+                    dropped += 1
+                    if ev:
+                        eventos.add(ev)
+                else:
+                    keep.append(entry)
+            self._deferred = keep
+            for ev in eventos:
+                self._finalize_deferred_event_locked(ev)
+        for r in reservas:
+            self._release_reservation(r)
+        return dropped
+
+    def complete_deferred(self, candidate_id: str, result=None, *,
+                          post_failure: bool = False) -> bool:
+        """Resultado terminal de una referencia diferida; idempotente."""
+        cid = str(candidate_id or "")
+        res = normalize_attempt_result(result)
+        with self._lock:
+            if cid in self._deferred_completed_set:
+                self.deferred_duplicate_completions += 1
+                return False
+            if cid not in self._deferred_inflight:
+                self.deferred_duplicate_completions += 1
+                return False
+            ev = self._deferred_inflight.pop(cid)
+            self._remember_deferred_completed_locked(cid)
+            real = self._record_attempt_locked(ev, res, post_failure)
+            if real:
+                self.deferred_completed_real += 1
+                if ev:
+                    self._event_processed.add(ev)
+            else:
+                self.deferred_completed_failed += 1
+            self._finalize_deferred_event_locked(ev)
+        return True
+
+    def _remember_deferred_completed_locked(self, cid: str) -> None:
+        self._deferred_completed_set.add(cid)
+        self._deferred_completed_ids.append(cid)
+        while len(self._deferred_completed_ids) > self.max_seen:
+            old = self._deferred_completed_ids.popleft()
+            self._deferred_completed_set.discard(old)
+
+    def drop_all_deferred(self, *, cause: str = "cierre",
+                          journal_path: str | None = None,
+                          generation: str = "") -> dict:
+        """Descarta lo pendiente al cerrar/cambiar generación y deja diario.
+
+        Los bytes son volátiles: NO se promete recuperación, solo se registra
+        un diario mínimo de estados (sin imágenes ni datos sensibles).
+        """
+        now = self.clock()
+        entries: list[dict] = []
+        reservas = []
+        with self._lock:
+            entries = list(self._deferred)
+            self._deferred.clear()
+            self._deferred_ids.clear()
+            reservas = list(self._deferred_reserved.values())
+            self._deferred_reserved.clear()
+            # Inflight abandonado también se registra como interrumpido.
+            for cid, ev in list(self._deferred_inflight.items()):
+                entries.append({"candidate_id": cid, "event_id": ev,
+                                "bytes": 0, "reason": "inflight"})
+            self._deferred_inflight.clear()
+            self.deferred_bytes_queued = 0
+            for e in entries:
+                self.deferred_interrupted += 1
+                self._finalize_deferred_event_locked(str(e.get("event_id") or ""))
+        for r in reservas:
+            self._release_reservation(r)
+        total = sum(int(e.get("bytes") or 0) for e in entries)
+        journal_rows = [{
+            "ts": now, "generation": str(generation or ""),
+            "cause": cause, "state": "interrupted",
+            "candidate_id": str(e.get("candidate_id") or ""),
+            "event_id": str(e.get("event_id") or ""),
+            "camera_id": str(e.get("camera_id") or ""),
+            "frame_ts": float(e.get("frame_ts") or 0.0),
+            "queued_at": float(e.get("queued_at") or 0.0),
+            "reason": str(e.get("reason") or ""),
+            "bytes": int(e.get("bytes") or 0),
+        } for e in entries]
+        written = 0
+        if journal_path and journal_rows:
             try:
-                self.presupuesto.liberar(owner, "deferred", cantidad)
-            except Exception:  # noqa: BLE001
-                pass
+                import json
+                os.makedirs(os.path.dirname(journal_path) or ".", exist_ok=True)
+                with open(journal_path, "a", encoding="utf-8") as fh:
+                    for row in journal_rows:
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        written += 1
+            except OSError:
+                written = 0
+        return {"dropped": len(entries), "bytes": total,
+                "journal_rows": written, "journal_path": journal_path or ""}
 
     def deferred_snapshot(self) -> list[dict]:
         with self._lock:
-            return [{k: v for k, v in e.items() if k != "candidate"}
+            return [{k: v for k, v in e.items()
+                     if k not in ("candidate", "payload")}
                     for e in self._deferred]
 
+    def close(self) -> None:
+        """Impide nuevas transferencias (las ya encoladas pueden drenarse)."""
+        with self._lock:
+            self._closed = True
+
     def clear(self) -> None:
+        reservas = []
         with self._lock:
             self._heap.clear()
             self._inflight.clear()
@@ -1155,3 +1481,11 @@ class CandidateBroker:
             self._cid_meta.clear()
             self._skips_camera.clear()
             self._pending_defer.clear()
+            reservas = list(self._deferred_reserved.values())
+            self._deferred_reserved.clear()
+            self._deferred.clear()
+            self._deferred_ids.clear()
+            self._deferred_inflight.clear()
+            self.deferred_bytes_queued = 0
+        for r in reservas:
+            self._release_reservation(r)

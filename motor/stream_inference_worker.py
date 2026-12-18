@@ -1033,6 +1033,11 @@ class InferenceWorker:
             self._rescue_paused_until = 0.0
         if not hasattr(self, "_rescue_fail_streak"):
             self._rescue_fail_streak = 0
+        # V4/S04: contadores del consumidor de la cola diferida (F3).
+        for _c in ("deferred_processed", "deferred_completed",
+                   "deferred_missing"):
+            if not hasattr(self, _c):
+                setattr(self, _c, 0)
         for _c in ("rescue_queued", "rescue_done", "rescue_matched",
                    "rescue_rejected", "rescue_breaker_trips",
                    "body_redetected"):
@@ -1518,7 +1523,60 @@ class InferenceWorker:
             candidate, queue_wait_s = self.broker.pop(), 0.0
         if candidate is None:
             return 0
+        return self._process_candidate(candidate, queue_wait_s=queue_wait_s)
 
+    def process_deferred_once(self) -> int:
+        """Consumidor productivo de la cola diferida (V4/S04, F3).
+
+        - Solo se consume cuando no hay trabajo inmediato pendiente/inflight
+          (el diferido nunca compite con las primeras frescas).
+        - Toma una referencia propia (copia inmutable del JPEG) con TTL y
+          descarta si el evento ya quedó resuelto antes de empezar.
+        - El resultado es terminal y libera la referencia una sola vez; no
+          actualiza `last_done` ni la serie de latencia en vivo.
+        """
+        self._ensure_runtime_attrs()
+        broker = getattr(self, "broker", None)
+        take = getattr(broker, "take_deferred", None)
+        if take is None:
+            return 0
+        try:
+            if broker.pending() > 0 or broker.in_flight() > 0:
+                return 0
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            entry = take(ahora=self.clock())
+        except TypeError:
+            entry = take()
+        if not entry:
+            return 0
+        candidate = entry.get("candidate")
+        payload = entry.get("payload")
+        cid = str(entry.get("candidate_id") or "")
+        if candidate is None or not payload:
+            self.deferred_missing = int(
+                getattr(self, "deferred_missing", 0)) + 1
+            try:
+                broker.complete_deferred(cid,
+                                         result=AttemptResult.MISSING_FRAME)
+            except Exception:  # noqa: BLE001
+                pass
+            return 0
+        frame_override = types.SimpleNamespace(
+            frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
+            frame_ts=float(getattr(candidate, "frame_ts", 0.0) or 0.0),
+            jpeg=payload,
+            source=str(getattr(candidate, "source", "") or ""),
+        )
+        return self._process_candidate(
+            candidate, queue_wait_s=0.0, deferred=True,
+            frame_override=frame_override)
+
+    def _process_candidate(self, candidate, *, queue_wait_s: float = 0.0,
+                           deferred: bool = False,
+                           frame_override=None) -> int:
+        self._ensure_runtime_attrs()
         started = float(self.clock())
         attempt_mono = time.perf_counter()
         camera_id = str(candidate.camera_id)
@@ -1536,12 +1594,18 @@ class InferenceWorker:
         native_frame = None
         count_processed = False
         tls = getattr(self, "_tls", None)
+        prev_deferred = bool(getattr(tls, "deferred_mode", False)) if tls else False
         if tls is not None:
             tls.publish_s = 0.0
+            # Marca el contexto para publicar como tardío idempotente.
+            tls.deferred_mode = bool(deferred)
         phase = "read"
         try:
             # 1) Frescura: no se procesa trabajo obsoleto (ni se publica tarde).
-            if self.max_frame_age_s > 0.0 and frame_age > self.max_frame_age_s:
+            # El diferido conserva su timestamp original: su TTL se controla al
+            # salir de la cola diferida, no por la guarda de frescura en vivo.
+            if (not deferred and self.max_frame_age_s > 0.0
+                    and frame_age > self.max_frame_age_s):
                 outcome = AttemptResult.STALE
                 self.stale_skipped += 1
                 self._record(queue_wait_s, frame_age, 0.0, frame_age, started)
@@ -1556,7 +1620,8 @@ class InferenceWorker:
                 frame_idx = int(candidate.frame_idx)
             except (TypeError, ValueError):
                 frame_idx = 0
-            if not es_hq and last_done is not None and frame_idx < last_done:
+            if (not deferred and not es_hq and last_done is not None
+                    and frame_idx < last_done):
                 outcome = AttemptResult.OUT_OF_ORDER
                 self.out_of_order += 1
                 return 0
@@ -1566,7 +1631,8 @@ class InferenceWorker:
                 marca_buf = self._stage_t0()
                 t_read = time.perf_counter()
                 try:
-                    frame = self.buffer_for(candidate)
+                    frame = (frame_override if frame_override is not None
+                             else self.buffer_for(candidate))
                 finally:
                     read_s = max(0.0, time.perf_counter() - t_read)
                     self._stage_t1("buffer_read", marca_buf)
@@ -1681,23 +1747,37 @@ class InferenceWorker:
             self._record_attempt(outcome, post_failure, queue_wait_s, read_s,
                                  decode_s, detect_s, handle_s, publish_s,
                                  total_s)
-            self._complete_attempt(candidate, outcome, post_failure)
+            if deferred:
+                self._complete_deferred_attempt(candidate, outcome,
+                                                post_failure)
+            else:
+                self._complete_attempt(candidate, outcome, post_failure)
             if count_processed:
-                self.processed += 1
-                if not es_hq:
-                    self._last_done[camera_id] = max(
-                        self._last_done.get(camera_id, frame_idx), frame_idx)
-                latency = max(0.0, float(self.clock()) - started)
-                self._record(queue_wait_s, frame_age, latency,
-                             frame_age + latency, started)
-                self._flush_stream_hq()
-                # V3/F11B: reanuda la cola diferida si el governor F2 volvió a
-                # NORMAL o si venció el due_ts de un reintento (sin hilos propios).
-                try:
-                    if getattr(self, "_rescue_queue", None) is not None:
-                        self._rescue_pump()
-                except Exception:  # noqa: BLE001 — nunca rompe el bucle
-                    pass
+                if deferred:
+                    # El diferido NO actualiza last_done ni la serie de
+                    # latencia en vivo (evita falsear frescura/orden del stream).
+                    self.deferred_processed = int(
+                        getattr(self, "deferred_processed", 0)) + 1
+                else:
+                    self.processed += 1
+                    if not es_hq:
+                        self._last_done[camera_id] = max(
+                            self._last_done.get(camera_id, frame_idx), frame_idx)
+                    latency = max(0.0, float(self.clock()) - started)
+                    self._record(queue_wait_s, frame_age, latency,
+                                 frame_age + latency, started)
+                    self._flush_stream_hq()
+                    # V3/F11B: reanuda la cola diferida si el governor F2 volvió
+                    # a NORMAL o si venció el due_ts de un reintento (sin hilos
+                    # propios). F11B (rescate) queda separado de F3 (cola de
+                    # primeros diferidos), que consume `process_deferred_once`.
+                    try:
+                        if getattr(self, "_rescue_queue", None) is not None:
+                            self._rescue_pump()
+                    except Exception:  # noqa: BLE001 — nunca rompe el bucle
+                        pass
+            if deferred and tls is not None:
+                tls.deferred_mode = prev_deferred
         return len(faces)
 
     # -- V4/S02: intentos y tiempos monotónicos --------------------------
@@ -1716,6 +1796,34 @@ class InferenceWorker:
                               post_failure=post_failure)
         except TypeError:
             sup.complete_with(self.release, candidate)
+
+    def _complete_deferred_attempt(self, candidate, outcome: AttemptResult,
+                                   post_failure: bool) -> None:
+        """Cierra una referencia diferida sin tocar el pin del búfer vivo.
+
+        El payload pertenece al consumidor/cola diferida: se cierra el intento
+        en el broker (idempotente) y se suelta la referencia; nunca se llama al
+        `release` del worker (eso liberaría un frame del búfer que no es suyo).
+        """
+        broker = getattr(self, "broker", None)
+        cid = str(getattr(candidate, "candidate_id", "") or "")
+        fn = getattr(broker, "complete_deferred", None)
+        if callable(fn):
+            try:
+                fn(cid, result=outcome, post_failure=post_failure)
+            except TypeError:
+                fn(cid, result=outcome)
+            except Exception:  # noqa: BLE001
+                pass
+            self.deferred_completed = int(
+                getattr(self, "deferred_completed", 0)) + 1
+        else:
+            # Broker antiguo/fake sin soporte diferido: cerrar sin soltar pin.
+            try:
+                broker.complete(candidate, result=outcome,
+                                post_failure=post_failure)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _record_attempt(self, outcome: AttemptResult, post_failure: bool,
                         wait_s: float, read_s: float, decode_s: float,
@@ -3802,6 +3910,9 @@ class InferenceWorker:
                 "source": str(getattr(candidate, "source", "") or ""),
                 "p_fiable": _p_fiable_valor(obs, self.cfg),
                 "enhancement": ae_meta,
+                # V4/S04: el diferido publica como tardío (conserva su ts,
+                # evita la guarda de orden y es idempotente por rep_key).
+                "late": self._is_deferred_mode(),
             })
         finally:
             self._decision_lock.release()
@@ -3972,6 +4083,7 @@ class InferenceWorker:
             "body_bbox": list(box) if box else None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
             "source": str(getattr(candidate, "source", "") or ""),
+            "late": self._is_deferred_mode(),
         })
 
     def _publish_sin_rostro(self, candidate, img, face, bbox, decision,
@@ -4094,6 +4206,7 @@ class InferenceWorker:
             "face_bbox": None, "body_track_key": None, "body_bbox": None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
             "enhancement": ae_meta,
+            "late": self._is_deferred_mode(),
         })
         # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
         try:
@@ -4103,6 +4216,10 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
         return status
+
+    def _is_deferred_mode(self) -> bool:
+        """True si el hilo actual procesa una referencia de la cola diferida."""
+        return bool(getattr(getattr(self, "_tls", None), "deferred_mode", False))
 
     def _apply_decision(self, decision, ctx: dict) -> str:
         """Publica una decisión (inmediata o tardía) y aplica la admisión.
@@ -4692,11 +4809,34 @@ class InferenceWorker:
         persist_s = float(getattr(self.cfg, "identity_candidates_persist_s", 60.0) or 0.0)
         last_tick = last_persist = time.time()
         while not stop.is_set():
+            did_live = False
+            did_deferred = False
             try:
+                before_p = int(getattr(self, "processed", 0) or 0)
                 n = self.process_once()
+                did_live = int(getattr(self, "processed", 0) or 0) > before_p
             except Exception:  # noqa: BLE001 — un hilo nunca muere en silencio
                 self.errors += 1
                 n = 0
+            # V4/S04: consumidor de la cola diferida (F3) con barrido TTL aun
+            # sin candidatos nuevos, y despertador al encolar.
+            try:
+                sweep = getattr(self.broker, "sweep_deferred", None)
+                if callable(sweep):
+                    try:
+                        sweep(ahora=self.clock())
+                    except TypeError:
+                        sweep()
+            except Exception:  # noqa: BLE001
+                pass
+            if not did_live:
+                try:
+                    before_d = int(getattr(self, "deferred_processed", 0) or 0)
+                    self.process_deferred_once()
+                    did_deferred = int(
+                        getattr(self, "deferred_processed", 0) or 0) > before_d
+                except Exception:  # noqa: BLE001
+                    self.errors += 1
             self.loops += 1
             now = time.time()
             if tick_s > 0 and (now - last_tick) >= tick_s:
@@ -4718,8 +4858,16 @@ class InferenceWorker:
                 self._persist_candidates()
             # Latido también en reposo: distingue "sin trabajo" de "bloqueado".
             self.heartbeat_ts = float(self.clock())
-            if n == 0:
-                time.sleep(self.idle_sleep)
+            if n == 0 and not did_live and not did_deferred:
+                wakeup = getattr(self.broker, "deferred_wakeup", None)
+                if wakeup is not None:
+                    try:
+                        wakeup.wait(timeout=self.idle_sleep)
+                        wakeup.clear()
+                    except Exception:  # noqa: BLE001
+                        time.sleep(self.idle_sleep)
+                else:
+                    time.sleep(self.idle_sleep)
         self.heartbeat_ts = float(self.clock())
         # Parada ordenada: nada acumulado se pierde.
         self.shutdown()
@@ -4772,6 +4920,21 @@ class InferenceWorker:
             if q is not None:
                 q.clear()
                 out["rescue_queue"] = q.stats()
+        except Exception:  # noqa: BLE001
+            pass
+        # V4/S04: al cerrar/cambiar de generación, las referencias volátiles de
+        # la cola diferida (F3) no se pueden recuperar en bytes: se descartan
+        # liberando presupuesto y dejando un diario mínimo de estados.
+        try:
+            broker = getattr(self, "broker", None)
+            fn = getattr(broker, "drop_all_deferred", None)
+            if callable(fn):
+                journal = os.path.join(
+                    self.review_root or PROYECTO, "motor", "logs",
+                    "deferred_interrupted.jsonl")
+                out["deferred"] = fn(
+                    cause="shutdown", journal_path=journal,
+                    generation=str(getattr(self, "generation", "") or ""))
         except Exception:  # noqa: BLE001
             pass
         try:
