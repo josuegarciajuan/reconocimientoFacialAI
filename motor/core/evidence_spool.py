@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -91,6 +92,11 @@ class EvidenceSpool:
         self.max_bytes = max(1024, int(max_bytes))
         for state in STATES:
             (self.root / state).mkdir(parents=True, exist_ok=True)
+        # V4/S06: los paquetes son inmutables tras el rename atómico; se cachea
+        # su (bytes, mtime) para que `stats()` (llamado cada 15 s por cada
+        # runner) no recorra con rglob los ficheros de miles de paquetes.
+        self._cache_lock = threading.Lock()
+        self._pkt_cache: dict[str, tuple[int, float]] = {}
 
     # -- rutas ----------------------------------------------------------
 
@@ -235,25 +241,83 @@ class EvidenceSpool:
 
     # -- métricas y retención ------------------------------------------
 
+    @staticmethod
+    def _packet_size_mtime(path: str) -> tuple[int, float]:
+        """Suma de tamaños de ficheros del paquete + mtime del directorio."""
+        total = 0
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            return (0, 0.0)
+        stack = [path]
+        while stack:
+            d = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                            elif e.is_file(follow_symlinks=False):
+                                total += e.stat().st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return (total, mtime)
+
+    @staticmethod
+    def _scandir_list(path: str) -> list:
+        try:
+            with os.scandir(path) as it:
+                return list(it)
+        except OSError:
+            return []
+
     def stats(self) -> SpoolStats:
-        counts = {s: len(self._packet_dirs(s)) for s in STATES}
+        counts = {s: 0 for s in STATES}
         total = 0
         now = time.time()
         oldest = 0.0
-        for state in STATES:
-            for d in self._packet_dirs(state):
-                try:
-                    for f in d.rglob("*"):
-                        if f.is_file():
-                            total += f.stat().st_size
-                except OSError:
-                    continue
-                if state == "pending":
+        seen: set[str] = set()
+        with self._cache_lock:
+            cache = self._pkt_cache
+            for state in STATES:
+                base = str(self.root / state)
+                for local in self._scandir_list(base):
                     try:
-                        age = now - d.stat().st_mtime
-                        oldest = max(oldest, age)
+                        if not local.is_dir(follow_symlinks=False):
+                            continue
                     except OSError:
-                        pass
+                        continue
+                    for cam in self._scandir_list(local.path):
+                        try:
+                            if not cam.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        for pkt in self._scandir_list(cam.path):
+                            if pkt.name.startswith(".tmp-"):
+                                continue
+                            try:
+                                if not pkt.is_dir(follow_symlinks=False):
+                                    continue
+                            except OSError:
+                                continue
+                            counts[state] += 1
+                            key = pkt.path
+                            seen.add(key)
+                            entry = cache.get(key)
+                            if entry is None:
+                                entry = self._packet_size_mtime(key)
+                                cache[key] = entry
+                            total += int(entry[0])
+                            if state == "pending":
+                                age = now - float(entry[1])
+                                if age > oldest:
+                                    oldest = age
+            if len(cache) > max(1024, 2 * len(seen) + 1000):
+                self._pkt_cache = {k: v for k, v in cache.items() if k in seen}
         pct = 100.0 * total / self.max_bytes if self.max_bytes else 0.0
         return SpoolStats(
             pending=counts["pending"],

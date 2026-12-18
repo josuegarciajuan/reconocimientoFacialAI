@@ -34,7 +34,8 @@ import numpy as np
 from motor.core.inference_broker import AttemptResult
 from motor.core.stream_cascade import StreamCascade
 from motor.core.camara_calib import ContextoCamara
-from motor.core.profiling import (get_stage_profiler, stage_profile_enabled)
+from motor.core.profiling import (cpu_now, get_stage_profiler,
+                                  stage_profile_enabled)
 from motor.core import quality_gate as qg
 from motor.core.identity_service import (
     DEFER,
@@ -2359,7 +2360,7 @@ class InferenceWorker:
         """Marca (wall, cpu) para el StageProfiler, o None si está apagado."""
         if not self._stage_enabled():
             return None
-        return (time.perf_counter(), time.process_time())
+        return (time.perf_counter(), cpu_now())
 
     def _stage_t1(self, stage: str, t0) -> None:
         if t0 is None:
@@ -2368,7 +2369,7 @@ class InferenceWorker:
         if sp is None or not getattr(sp, "enabled", False):
             return
         wall = time.perf_counter() - t0[0]
-        cpu = time.process_time() - t0[1]
+        cpu = cpu_now() - t0[1]
         sp.add(stage, wall, cpu)
         alias = self._STAGE_CANON.get(stage)
         if alias:
@@ -2381,7 +2382,7 @@ class InferenceWorker:
         ``profile_ms``) o ``RF_STAGE_PROFILE`` (V3, ``stage_profile``).
         """
         if getattr(self, "profile_enabled", False) or self._stage_enabled():
-            return (time.perf_counter(), time.process_time())
+            return (time.perf_counter(), cpu_now())
         return None
 
     def _prof_t1(self, stage: str, t0) -> None:
@@ -2392,7 +2393,7 @@ class InferenceWorker:
         else:
             wall0, cpu0 = t0, t0
         wall = time.perf_counter() - wall0
-        cpu = time.process_time() - cpu0
+        cpu = cpu_now() - cpu0
         if getattr(self, "profile_enabled", False):
             lock = getattr(self, "_prof_lock", None)
             prof = getattr(self, "_prof", None)

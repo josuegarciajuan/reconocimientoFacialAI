@@ -108,6 +108,34 @@ class CandidateSelector:
         """¿El evento activo ya tiene una cara válida? (F6: FPS adaptativos)."""
         return bool(self._face_found)
 
+    def would_need_quality(self, frame_ts: float) -> bool:
+        """¿Puede ``offer()`` emitir este fotograma tal que la calidad importe?
+
+        V4/S06: el worker no debe medir la calidad (resize + Laplaciano por
+        fotograma) cuando el tope de ritmo o el cupo del cubo garantizan que
+        ``offer()`` devolverá ``None`` pase lo que pase con la calidad. Es una
+        precondición conservadora: si devuelve ``False``, ``offer()`` con
+        cualquier calidad devuelve ``None``; si devuelve ``True`` se calcula la
+        calidad exactamente como antes (cero cambios en los candidatos emitidos).
+        """
+        if self._event_id is None:
+            return True
+        ts = float(frame_ts)
+        # Tope de ritmo por cámara (con ráfaga inicial): si bloquea, no importa
+        # la calidad (offer() devolvería None antes de crear el cubo).
+        if self.config.min_gap_ms > 0 and self._buckets:
+            gap_ms = (ts - self._last_ts) * 1000.0
+            if gap_ms < float(self.config.min_gap_ms):
+                burst = tuple(int(v) for v in (self.config.burst_ms or ()))
+                elapsed_ms = (ts - self._started_at) * 1000.0
+                if not (self._emitted < len(burst)
+                        and elapsed_ms >= float(burst[self._emitted])):
+                    return False
+        b = self._buckets.get(self._bucket(ts))
+        if b is not None and b.emitted >= max(1, int(self.config.max_alt_per_bucket)):
+            return False
+        return True
+
     def offer(
         self,
         frame_idx: int,

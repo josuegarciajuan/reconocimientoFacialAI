@@ -47,7 +47,8 @@ from motor.core.pipeline_contracts import (
     new_run_generation,
 )
 from motor.core.stream_buffer import StreamRingBuffer
-from motor.core.profiling import get_stage_profiler, stage_profile_enabled
+from motor.core.profiling import (cpu_now, get_stage_profiler,
+                                  stage_profile_enabled)
 from motor.core.threads import effective_thread_limits
 from motor.core.resource_governor import (MuestreadorSistema, ResourceGovernor,
                                           PRIORIDADES, governor_enabled)
@@ -121,12 +122,12 @@ def _wrap_perfil(prof, stage: str, fn):
 
     def _llamada(*args, **kwargs):
         t_wall = time.perf_counter()
-        t_cpu = time.process_time()
+        t_cpu = cpu_now()
         try:
             return fn(*args, **kwargs)
         finally:
             prof.add(stage, time.perf_counter() - t_wall,
-                     time.process_time() - t_cpu)
+                     cpu_now() - t_cpu)
 
     _llamada.__name__ = "perfilada_" + getattr(fn, "__name__", "fn")
     return _llamada
@@ -144,12 +145,12 @@ class _MotionPerfilado:
         if prof is None or not getattr(prof, "enabled", False):
             return self._interno.process(frame)
         t_wall = time.perf_counter()
-        t_cpu = time.process_time()
+        t_cpu = cpu_now()
         try:
             return self._interno.process(frame)
         finally:
             prof.add("motion_detect", time.perf_counter() - t_wall,
-                     time.process_time() - t_cpu)
+                     cpu_now() - t_cpu)
 
     def __getattr__(self, nombre):
         return getattr(self._interno, nombre)
@@ -167,24 +168,24 @@ class _BufferPerfilado:
         if prof is None or not getattr(prof, "enabled", False):
             return self._interno.push(*args, **kwargs)
         t_wall = time.perf_counter()
-        t_cpu = time.process_time()
+        t_cpu = cpu_now()
         try:
             return self._interno.push(*args, **kwargs)
         finally:
             prof.add("buffer_write", time.perf_counter() - t_wall,
-                     time.process_time() - t_cpu)
+                     cpu_now() - t_cpu)
 
     def get(self, *args, **kwargs):
         prof = self._prof
         if prof is None or not getattr(prof, "enabled", False):
             return self._interno.get(*args, **kwargs)
         t_wall = time.perf_counter()
-        t_cpu = time.process_time()
+        t_cpu = cpu_now()
         try:
             return self._interno.get(*args, **kwargs)
         finally:
             prof.add("buffer_read", time.perf_counter() - t_wall,
-                     time.process_time() - t_cpu)
+                     cpu_now() - t_cpu)
 
     def __getattr__(self, nombre):
         return getattr(self._interno, nombre)
@@ -736,12 +737,12 @@ class StreamRunner:
                 import cv2
 
                 t_wall = time.perf_counter()
-                t_cpu = time.process_time()
+                t_cpu = cpu_now()
                 try:
                     return cv2.resize(frame, None, fx=_scale, fy=_scale)
                 finally:
                     _prof.add("resize", time.perf_counter() - t_wall,
-                              time.process_time() - t_cpu)
+                              cpu_now() - t_cpu)
 
             kwargs_worker["resize"] = _resize_perfilada
             kwargs_worker["motion_detector"] = _MotionPerfilado(motion, prof)
@@ -1049,7 +1050,9 @@ class StreamRunner:
                 print(f"[stream] candidatos restaurados: {n}", file=sys.stderr)
         except Exception:  # noqa: BLE001
             pass
-        self._prewarm_inference(cfg)
+        # V4/S06: un solo precalentado (estaba duplicado: cargaba/infería los
+        # modelos dos veces seguidas antes de arrancar cámaras, retrasando el
+        # inicio del servicio y gastando CPU sin cambiar el estado final).
         self._prewarm_inference(cfg)
 
     def _prewarm_inference(self, cfg) -> None:
@@ -1384,8 +1387,23 @@ class StreamRunner:
                 if self.clip_writer is not None:
                     self.clip_writer.drain()
                 if time.time() >= next_cleanup:
-                    if self.clip_writer is not None:
-                        self.clip_writer.cleanup()
+                    # V4/S06: el barrido de retención (os.walk recursivo de
+                    # clips) se ejecuta en un hilo aparte para no bloquear el
+                    # bucle principal ni retener el GIL del pipeline.
+                    if (self.clip_writer is not None
+                            and not getattr(self, "_cleanup_running", False)):
+                        self._cleanup_running = True
+
+                        def _bg_cleanup(cw=self.clip_writer):
+                            try:
+                                cw.cleanup()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            finally:
+                                self._cleanup_running = False
+
+                        threading.Thread(target=_bg_cleanup, name="clip-cleanup",
+                                         daemon=True).start()
                     try:
                         self._storage_cleanup()
                     except Exception:  # noqa: BLE001
@@ -1671,6 +1689,14 @@ class StreamRunner:
         except Exception:  # noqa: BLE001 — el informe nunca rompe el estado
             return {}
 
+    def _thread_limits_status(self) -> dict:
+        """Límites de hilos efectivos, calculados una sola vez tras arrancar."""
+        cached = getattr(self, "_thread_limits_cache", None)
+        if cached is None:
+            cached = effective_thread_limits()
+            self._thread_limits_cache = cached
+        return cached
+
     def status(self) -> dict:
         cameras = []
         now = time.time()
@@ -1735,7 +1761,10 @@ class StreamRunner:
             # V3/F1: perfilado por etapa (wall+CPU, media/P50/P95/máx/n) y
             # evidencia de límites efectivos de hilos del proceso.
             "stage_profile": self._stage_profile_status(),
-            "threads": effective_thread_limits(),
+            # V4/S06: los límites de hilos no cambian tras el arranque; antes
+            # se volvía a sondear threadpoolctl (cargando ctypes de cada
+            # librería) en cada snapshot de estado (cada 15 s por proceso).
+            "threads": self._thread_limits_status(),
             "resources": self._resource_status(),
             "retro": ({
                 "enabled": True,

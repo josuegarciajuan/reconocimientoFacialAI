@@ -139,17 +139,24 @@ class MotionDetector:
           válida cuando `motion` no es None.
         """
         cfg = self.cfg
-        output = cv2.GaussianBlur(frame, (cfg.blur, cfg.blur), 0)
+        # V4/S06: el suavizado y la diferencia se hacen en gris (1 canal) en vez
+        # de BGR (3 canales). cvtColor es lineal y conmuta con el blur/absdiff
+        # salvo redondeo de ±1 nivel; la decisión de movimiento es la misma y
+        # el coste de GaussianBlur/absdiff baja ~3x (medido en 1080p y 704x576).
+        gray = (cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                if getattr(frame, "ndim", 2) == 3 else frame)
+        output = cv2.GaussianBlur(gray, (cfg.blur, cfg.blur), 0)
 
         if self.prevFrame is None:
             self.prevFrame = output
             return None, False
 
         frameDelta = cv2.absdiff(self.prevFrame, output)
-        frameDelta = cv2.cvtColor(frameDelta, cv2.COLOR_BGR2GRAY)
         thresh = cv2.threshold(frameDelta, cfg.threshold, 255, cv2.THRESH_BINARY)[1]
         thresh = cv2.dilate(thresh, None, iterations=cfg.dilate)
-        cnts, _ = cv2.findContours(thresh.copy(), cv2.RETR_EXTERNAL,
+        # OpenCV >= 3.2 no modifica la imagen de entrada en findContours: la
+        # copia previa de la máscara era redundante (~0,5 MB por fotograma).
+        cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL,
                                    cv2.CHAIN_APPROX_SIMPLE)
 
         # Contorno MAYOR: como la decisión es un umbral (`area >= dontCare`),
