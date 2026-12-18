@@ -677,6 +677,7 @@ class InferenceWorker:
         resource_governor=None,
         resource_budget=None,
         storage_protection=None,
+        deferred_reserve_every: int = 8,
     ):
         self.broker = broker
         self.supervisor = supervisor
@@ -719,6 +720,11 @@ class InferenceWorker:
         self.encode = encode_fn or _default_encode
         self.clock = clock
         self.idle_sleep = float(idle_sleep)
+        # V4/S05: reserva de progreso para diferidos (1 turno cada N intentos
+        # en vivo). No bloquea primeras frescas: 0 la desactiva.
+        self.deferred_reserve_every = max(0, int(deferred_reserve_every or 0))
+        self._live_since_deferred = 0
+        self._deferred_reserve_taken = 0
         self.on_face_found = on_face_found
         # Spec 50, Fase 2: aviso al runner para pedir captura HQ cuando una
         # cara cae por calidad (disparo reactivo). Opcional.
@@ -1035,9 +1041,13 @@ class InferenceWorker:
             self._rescue_fail_streak = 0
         # V4/S04: contadores del consumidor de la cola diferida (F3).
         for _c in ("deferred_processed", "deferred_completed",
-                   "deferred_missing"):
+                   "deferred_missing", "_deferred_reserve_taken"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
+        if not hasattr(self, "_live_since_deferred"):
+            self._live_since_deferred = 0
+        if not hasattr(self, "deferred_reserve_every"):
+            self.deferred_reserve_every = 8
         for _c in ("rescue_queued", "rescue_done", "rescue_matched",
                    "rescue_rejected", "rescue_breaker_trips",
                    "body_redetected"):
@@ -1523,7 +1533,12 @@ class InferenceWorker:
             candidate, queue_wait_s = self.broker.pop(), 0.0
         if candidate is None:
             return 0
-        return self._process_candidate(candidate, queue_wait_s=queue_wait_s)
+        before = int(getattr(self, "processed", 0) or 0)
+        out = self._process_candidate(candidate, queue_wait_s=queue_wait_s)
+        if int(getattr(self, "processed", 0) or 0) > before:
+            self._live_since_deferred = int(
+                getattr(self, "_live_since_deferred", 0) or 0) + 1
+        return out
 
     def process_deferred_once(self) -> int:
         """Consumidor productivo de la cola diferida (V4/S04, F3).
@@ -1540,17 +1555,45 @@ class InferenceWorker:
         take = getattr(broker, "take_deferred", None)
         if take is None:
             return 0
+        reserve_due = False
         try:
-            if broker.pending() > 0 or broker.in_flight() > 0:
-                return 0
+            pending = int(broker.pending())
+            inflight = int(broker.in_flight())
+            pf_fn = getattr(broker, "pending_first", None)
+            pending_first = int(pf_fn()) if callable(pf_fn) else pending
+            reserve_every = int(
+                getattr(self, "deferred_reserve_every", 0) or 0)
+            reserve_due = (
+                reserve_every > 0
+                and int(getattr(self, "_live_since_deferred", 0) or 0)
+                >= reserve_every)
+            # V4/S05: reserva de progreso para diferidos sin impedir las
+            # primeras frescas:
+            #   - sin trabajo inmediato: consume;
+            #   - solo mejoras pendientes (sin primeras): consume;
+            #   - con primeras pendientes: un turno reservado cada N intentos.
+            if pending == 0 and inflight == 0:
+                allowed = True
+            elif pending_first == 0:
+                allowed = True
+            elif reserve_due:
+                allowed = True
+            else:
+                allowed = False
         except Exception:  # noqa: BLE001
-            pass
+            allowed = True
+        if not allowed:
+            return 0
         try:
             entry = take(ahora=self.clock())
         except TypeError:
             entry = take()
         if not entry:
             return 0
+        self._live_since_deferred = 0
+        if reserve_due:
+            self._deferred_reserve_taken = int(
+                getattr(self, "_deferred_reserve_taken", 0) or 0) + 1
         candidate = entry.get("candidate")
         payload = entry.get("payload")
         cid = str(entry.get("candidate_id") or "")
@@ -4829,7 +4872,12 @@ class InferenceWorker:
                         sweep()
             except Exception:  # noqa: BLE001
                 pass
-            if not did_live:
+            _reserve_every = int(
+                getattr(self, "deferred_reserve_every", 0) or 0)
+            _reserve_due = (_reserve_every > 0 and int(
+                getattr(self, "_live_since_deferred", 0) or 0)
+                >= _reserve_every)
+            if not did_live or _reserve_due:
                 try:
                     before_d = int(getattr(self, "deferred_processed", 0) or 0)
                     self.process_deferred_once()

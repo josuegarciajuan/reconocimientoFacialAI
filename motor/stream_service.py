@@ -37,6 +37,7 @@ class StreamSupervisor:
         clip_fps: int = 12,
         persist_on_close: bool = False,
         release: Callable[[FrameCandidate], None] | None = None,
+        max_persisted: int = 20000,
     ):
         self.spool = spool
         self.broker = broker
@@ -51,7 +52,13 @@ class StreamSupervisor:
         # cerrar (la publicación ya es idempotente y el clip cubre la evidencia).
         self.persist_on_close = bool(persist_on_close)
         self._queued: set[str] = set()
+        # V4/S05: deduplicación de persistidos acotada (antes crecía sin tope).
+        import collections
         self._persisted: set[str] = set()
+        self._persisted_order: "collections.deque[str]" = collections.deque()
+        self.max_persisted = max(100, int(max_persisted or 20000))
+        self.persisted_evicted = 0
+        self.events_closed = 0
         self.clips_submitted = 0
         self.clips_dropped = 0
         # Liberación del fotograma sin depender del worker (el broker puede
@@ -130,6 +137,26 @@ class StreamSupervisor:
             if c.candidate_id in self._queued:
                 continue  # el broker todavía necesita el fotograma
             worker.release_candidate(c)
+        # V4/S05: cierre explícito del evento en el broker. Solo compacta si
+        # ya no quedan activos, pendientes, en vuelo ni diferidos; si quedan,
+        # el broker los cerrará en cuanto drenen.
+        self.events_closed += 1
+        close_event = getattr(self.broker, "close_event", None)
+        if callable(close_event):
+            try:
+                close_event(str(event.get("event_id") or ""))
+            except Exception:  # noqa: BLE001 — el cierre nunca rompe el flujo
+                pass
+
+    def _remember_persisted(self, cid: str) -> None:
+        if cid in self._persisted:
+            return
+        self._persisted.add(cid)
+        self._persisted_order.append(cid)
+        while len(self._persisted_order) > self.max_persisted:
+            old = self._persisted_order.popleft()
+            self._persisted.discard(old)
+            self.persisted_evicted += 1
 
     def _submit_clip(self, worker, event: dict, candidates: list[FrameCandidate]) -> None:
         """Encola un clip corto del evento útil (nunca bloquea el reconocimiento)."""
@@ -196,7 +223,8 @@ class StreamSupervisor:
             created_at=self.clock(),
         )
         self.spool.write_packet(packet, jpegs)
-        self._persisted.update(c.candidate_id for c in fresh)
+        for c in fresh:
+            self._remember_persisted(c.candidate_id)
         return packet
 
     # -- métricas -------------------------------------------------------
@@ -209,6 +237,9 @@ class StreamSupervisor:
             "spool": dataclasses.asdict(self.spool.stats()),
             "queued": len(self._queued),
             "persisted": len(self._persisted),
+            "persisted_max": self.max_persisted,
+            "persisted_evicted": self.persisted_evicted,
+            "events_closed": self.events_closed,
             "evicted_stale": self.evicted_stale,
             "evicted_replaced": self.evicted_replaced,
             "clips": {
