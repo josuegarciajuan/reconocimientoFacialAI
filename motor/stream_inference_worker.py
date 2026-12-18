@@ -1744,9 +1744,15 @@ class InferenceWorker:
     def attempt_metrics(self) -> dict:
         """Bloque versionado de trazabilidad de intentos (M1/M2, agregados)."""
         timings = getattr(self, "_attempt_timings", {}) or {}
+        observed = getattr(self, "attempt_outcomes", {}) or {}
+        # Todas las categorías presentes (0 si aún no se han observado) para
+        # que un cero real no se confunda con un campo ausente de versión vieja.
+        counters = {r.value: int(observed.get(r.value, 0))
+                    for r in AttemptResult}
+        counters["unknown"] = int(observed.get("unknown", 0))
         return {
             "version": 2,
-            "counters": dict(getattr(self, "attempt_outcomes", {}) or {}),
+            "counters": counters,
             "total": int(getattr(self, "attempts_total", 0) or 0),
             "inferences_real": int(getattr(self, "inferences_real", 0) or 0),
             "detector_ok": int(getattr(self, "detector_ok_total", 0) or 0),
