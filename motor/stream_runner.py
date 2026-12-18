@@ -561,6 +561,9 @@ class StreamRunner:
             presupuesto=getattr(self, "resource_budget", None),
             owner_id=f"broker:{self.instance}:{os.getpid()}",
             deferred_handler=self._on_deferred_reference,
+            # V4/S04: copia inmutable del JPEG antes de soltar el pin del
+            # productor; la cola diferida deja de depender del búfer vivo.
+            frame_reader=self._read_candidate_jpeg,
         )
         if mode == "authority":
             root = spool_root or os.path.join(PROYECTO, "motor", "stream_spool")
@@ -895,6 +898,19 @@ class StreamRunner:
         rt = self._runtime_for(candidate.camera_id)
         return rt.buffer.get(candidate.frame_idx) if rt is not None else None
 
+    def _read_candidate_jpeg(self, candidate):
+        """JPEG del candidato para la copia diferida (V4/S04).
+
+        Se invoca fuera del lock del broker, mientras el pin del productor
+        sigue vivo; devuelve bytes inmutables o ``None`` si el fotograma ya no
+        está disponible (en ese caso no se difiere: no se inventa evidencia).
+        """
+        frame = self._buffer_for(candidate)
+        if frame is None:
+            return None
+        jpeg = getattr(frame, "jpeg", None)
+        return jpeg if jpeg else None
+
     def _release(self, candidate) -> None:
         rt = self._runtime_for(candidate.camera_id)
         if rt is not None:
@@ -930,13 +946,24 @@ class StreamRunner:
             pass
 
     def _on_deferred_reference(self, candidate, reason: str = "") -> None:
-        """Referencia de primer candidato transferida a la cola diferida (F3)."""
+        """Referencia de primer candidato transferida a la cola diferida (F3).
+
+        Se invoca FUERA del lock del broker. La cola ya es dueña de la copia
+        inmutable del JPEG; aquí solo se cuentan referencias y se despierta al
+        consumidor del worker (V4/S04).
+        """
         self._deferred_refs = int(getattr(self, "_deferred_refs", 0)) + 1
         self._last_deferred_ref = {
             "candidate_id": getattr(candidate, "candidate_id", ""),
             "camera_id": getattr(candidate, "camera_id", ""),
             "reason": reason,
         }
+        evt = getattr(getattr(self, "broker", None), "deferred_wakeup", None)
+        if evt is not None:
+            try:
+                evt.set()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_broker_evict(self, candidate, reason: str = "") -> None:
         """El broker retiró un candidato: liberar su frame y contarlo.
