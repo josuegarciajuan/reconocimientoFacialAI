@@ -162,6 +162,47 @@ def _cameras_block(status, missing, configuradas=None):
             "ausentes": max(0, cfg_i - presentes)}
 
 
+def _attempts_block(inf, missing):
+    """Bloque versionado de intentos V4/S02; ausente -> ``None`` + missing."""
+    att = inf.get("attempts") if isinstance(inf, dict) else None
+    if not isinstance(att, dict):
+        if missing is not None:
+            missing.add("attempts")
+        return None
+    counters = att.get("counters")
+    counters_out = None
+    if isinstance(counters, dict):
+        counters_out = {str(k): _int_or_none(v)
+                        for k, v in sorted(counters.items())}
+    timings = att.get("timings_monotonic_s")
+    timings_out = None
+    if isinstance(timings, dict):
+        timings_out = {str(k): _summary_block(v)
+                       for k, v in sorted(timings.items())}
+    out = {
+        "version": _int_or_none(att.get("version")),
+        "total": _int_or_none(att.get("total")),
+        "inferences_real": _int_or_none(att.get("inferences_real")),
+        "detector_ok": _int_or_none(att.get("detector_ok")),
+        "post_failure": _int_or_none(att.get("post_failure")),
+        "errors": _int_or_none(att.get("errors")),
+        "counters": counters_out,
+        "timings_monotonic_s": timings_out,
+        "clock_domains": (dict(att.get("clock_domains"))
+                          if isinstance(att.get("clock_domains"), dict)
+                          else None),
+    }
+    for key in ("total", "inferences_real", "detector_ok",
+                "post_failure"):
+        if out[key] is None and missing is not None:
+            missing.add(f"attempts.{key}")
+    if counters_out is None and missing is not None:
+        missing.add("attempts.counters")
+    if timings_out is None and missing is not None:
+        missing.add("attempts.timings_monotonic_s")
+    return out
+
+
 def _process_block(status, proc=None, missing=None):
     base = {
         "rf_stream_cpu_pct": None, "rf_stream_rss_mb": None,
@@ -206,7 +247,8 @@ def normalize_resumen(status, local_id="1", now=None, *,
             "process": _process_block({}, proc, None),
             "counter_scope": "live", "counters": None,
             "funnel": None, "latency": None, "loss_reasons": None,
-            "hq": None, "rescue": None,
+            "hq": None, "rescue": None, "attempts": None, "trace": None,
+            "metrics_version": None,
             "missing_fields": [], "by_camera_available": False,
         }
         keys = [
@@ -216,7 +258,8 @@ def normalize_resumen(status, local_id="1", now=None, *,
             "funnel.events", "funnel.faces", "funnel.faces_conserved",
             "funnel.identificaciones.personas_unicas",
             "latency.inference", "latency.end_to_end", "loss_reasons.sin_cara",
-            "hq.enabled", "rescue.queued",
+            "hq.enabled", "rescue.queued", "attempts.inferences_real",
+            "attempts.total", "trace.eventos_con_inferencia_real",
         ]
         base["missing_fields"] = keys
         return base
@@ -345,6 +388,34 @@ def normalize_resumen(status, local_id="1", now=None, *,
                                  None)},
     }
     inf = st.get("inference") if isinstance(st.get("inference"), dict) else {}
+    attempts_block = _attempts_block(inf, missing)
+    broker_st = st.get("broker") if isinstance(st.get("broker"), dict) else {}
+    att_real = (attempts_block or {}).get("inferences_real")
+    events_con_real = _int_or_none(broker_st.get("events_processed"))
+    if events_con_real is None:
+        missing.add("trace.eventos_con_inferencia_real")
+    trace = {
+        "eventos_abiertos": counters["events_total"],
+        "eventos_con_candidato": _int_or_none(
+            broker_st.get("events_created")),
+        "eventos_con_inferencia_real": events_con_real,
+        "eventos_sin_inferencia": _int_or_none(broker_st.get("events_lost")),
+        "eventos_pendientes_recuperacion": _int_or_none(
+            broker_st.get("events_pending_recovery")),
+        "eventos_sin_resolver": _int_or_none(
+            broker_st.get("events_unresolved")),
+        "inferencias_reales": att_real,
+        "liberaciones_sin_inferencia": (
+            None if attempts_block is None
+            or attempts_block.get("total") is None
+            or attempts_block.get("inferences_real") is None
+            else max(0, int(attempts_block["total"])
+                     - int(attempts_block["inferences_real"]))),
+        "fallo_posterior": (attempts_block or {}).get("post_failure"),
+        "detecciones_caras": counters["faces"],
+        "clasificacion_capturas": capturas,
+        "publicacion": published,
+    }
     latency = {
         "inference": _summary_block(inf.get("latency_s")),
         "queue_wait": _summary_block(inf.get("queue_wait_s")),
@@ -467,6 +538,8 @@ def normalize_resumen(status, local_id="1", now=None, *,
         "counter_scope": "live", "counters": counters, "funnel": funnel,
         "latency": latency, "loss_reasons": loss_reasons,
         "hq": hq_block, "rescue": rescue_block,
+        "attempts": attempts_block, "trace": trace,
+        "metrics_version": _int_or_none(inf.get("metrics_version")),
         "missing_fields": sorted(missing),
         "by_camera_available": False,
     }

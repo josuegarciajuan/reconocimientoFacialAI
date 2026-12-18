@@ -31,6 +31,7 @@ from collections import deque
 
 import numpy as np
 
+from motor.core.inference_broker import AttemptResult
 from motor.core.stream_cascade import StreamCascade
 from motor.core.camara_calib import ContextoCamara
 from motor.core.profiling import (get_stage_profiler, stage_profile_enabled)
@@ -734,6 +735,16 @@ class InferenceWorker:
         self.stale_skipped = 0
         self.out_of_order = 0
         self.publish_skipped_stale = 0
+        # V4/S02: resultado explícito de cada intento + tiempos monotónicos.
+        self.attempt_outcomes: collections.Counter = collections.Counter()
+        self.attempts_total = 0
+        self.inferences_real = 0
+        self.attempt_post_failure = 0
+        self.detector_ok_total = 0
+        self._attempt_timings = {
+            k: collections.deque(maxlen=win) for k in (
+                "wait_s", "read_s", "decode_s", "detect_s", "handle_s",
+                "publish_s", "total_s")}
         self._last_done: dict[str, int] = {}
         self._last_publish_ts: dict[str, float] = {}
         # Heartbeat del bucle: el runner lo usa para distinguir "worker muerto o
@@ -969,6 +980,16 @@ class InferenceWorker:
             self._last_done = {}
         if not hasattr(self, "_last_publish_ts"):
             self._last_publish_ts = {}
+        if not hasattr(self, "attempt_outcomes"):
+            self.attempt_outcomes = collections.Counter()
+            self.attempts_total = 0
+            self.inferences_real = 0
+            self.attempt_post_failure = 0
+            self.detector_ok_total = 0
+            self._attempt_timings = {
+                k: collections.deque(maxlen=64) for k in (
+                    "wait_s", "read_s", "decode_s", "detect_s", "handle_s",
+                    "publish_s", "total_s")}
         win = 64
         if not hasattr(self, "_latency"):
             self._latency = collections.deque(maxlen=win)
@@ -1499,6 +1520,7 @@ class InferenceWorker:
             return 0
 
         started = float(self.clock())
+        attempt_mono = time.perf_counter()
         camera_id = str(candidate.camera_id)
         try:
             frame_ts = float(candidate.frame_ts or started)
@@ -1506,100 +1528,142 @@ class InferenceWorker:
             frame_ts = started
         frame_age = max(0.0, started - frame_ts)
 
-        # 1) Frescura: no se procesa trabajo obsoleto (ni se publica tarde).
-        if self.max_frame_age_s > 0.0 and frame_age > self.max_frame_age_s:
-            self.stale_skipped += 1
-            self._record(queue_wait_s, frame_age, 0.0, frame_age, started)
-            self.supervisor.complete_with(self.release, candidate)
-            return 0
-
-        # 2) Orden: nunca un fotograma anterior al ya resuelto de esa cámara.
-        # Los candidatos HQ (recorte del main, spec 50) usan su propio espacio
-        # de índices y no compiten con el orden del substream.
-        es_hq = str(getattr(candidate, "source", "") or "") == "hq"
-        last_done = self._last_done.get(camera_id)
-        try:
-            frame_idx = int(candidate.frame_idx)
-        except (TypeError, ValueError):
-            frame_idx = 0
-        if not es_hq and last_done is not None and frame_idx < last_done:
-            self.out_of_order += 1
-            self.supervisor.complete_with(self.release, candidate)
-            return 0
-
+        outcome = AttemptResult.UNKNOWN
+        post_failure = False
+        read_s = decode_s = detect_s = handle_s = 0.0
+        t_handle = None
         faces = []
         native_frame = None
+        count_processed = False
+        tls = getattr(self, "_tls", None)
+        if tls is not None:
+            tls.publish_s = 0.0
+        phase = "read"
         try:
-            marca_buf = self._stage_t0()
+            # 1) Frescura: no se procesa trabajo obsoleto (ni se publica tarde).
+            if self.max_frame_age_s > 0.0 and frame_age > self.max_frame_age_s:
+                outcome = AttemptResult.STALE
+                self.stale_skipped += 1
+                self._record(queue_wait_s, frame_age, 0.0, frame_age, started)
+                return 0
+
+            # 2) Orden: nunca un fotograma anterior al ya resuelto de esa cámara.
+            # Los candidatos HQ (recorte del main, spec 50) usan su propio espacio
+            # de índices y no compiten con el orden del substream.
+            es_hq = str(getattr(candidate, "source", "") or "") == "hq"
+            last_done = self._last_done.get(camera_id)
             try:
-                frame = self.buffer_for(candidate)
-            finally:
-                self._stage_t1("buffer_read", marca_buf)
-            if frame is None:
+                frame_idx = int(candidate.frame_idx)
+            except (TypeError, ValueError):
+                frame_idx = 0
+            if not es_hq and last_done is not None and frame_idx < last_done:
+                outcome = AttemptResult.OUT_OF_ORDER
+                self.out_of_order += 1
                 return 0
-            t_decode = self._prof_t0()
-            img = self.decode(frame.jpeg)
-            self._prof_t1("decode", t_decode)
-            if img is None:
-                return 0
-            # V3/F5: conservar la referencia ORIGINAL mientras dure el
-            # procesado (el análisis usa derivados; el original no se reduce).
-            if getattr(self, "preserve_native", False):
+
+            count_processed = True
+            try:
+                marca_buf = self._stage_t0()
+                t_read = time.perf_counter()
                 try:
-                    from motor.core.stream_buffer import NativeResolutionFrame
-                    native_frame = NativeResolutionFrame.from_original(
-                        img, frame_ts=float(candidate.frame_ts or self.clock()),
-                        stream_source=str(getattr(candidate, "source", "")
-                                          or "stream"),
-                        frame_id=str(candidate.candidate_id))
-                    if self._native_store is not None:
-                        self._native_store.add(
-                            candidate.candidate_id, native_frame,
-                            event_id=str(candidate.event_id or ""))
-                    tls = getattr(self, "_tls", None)
-                    if tls is not None:
-                        tls.native_frame = native_frame
-                except Exception:  # noqa: BLE001
-                    native_frame = None
-            with self.usar_camara(candidate.camera_id):
-                faces = self._detect(img, candidate.camera_id,
-                                     roi=getattr(candidate, "roi", None))
-                f7_cfg = self._multiscale_cfg()
-                if f7_cfg is not None and bool(getattr(f7_cfg, "enabled", False)):
-                    # V3/F7: asociación cara-región y búsqueda escalonada
-                    # (movimiento/cuerpo sin cara, multiescala, adaptativo).
-                    faces = self._detect_multiscale_staged(img, candidate, faces)
-                elif not faces:
-                    # Spec 50, Fase 1 (C9): segunda pasada sobre el cuerpo.
-                    # Si el detector no ve la cara en el frame completo, se
-                    # amplía la caja del cuerpo/ROI y se reintenta.
-                    extra = self._redetect_body(img, candidate)
-                    if extra:
-                        faces = extra
-                        self.body_redetected = int(
-                            getattr(self, "body_redetected", 0) or 0) + 1
-                if es_hq and faces:
-                    self.hq_faces = int(getattr(self, "hq_faces", 0)) + 1
-                if faces and self.on_face_found is not None:
+                    frame = self.buffer_for(candidate)
+                finally:
+                    read_s = max(0.0, time.perf_counter() - t_read)
+                    self._stage_t1("buffer_read", marca_buf)
+                if frame is None:
+                    outcome = AttemptResult.MISSING_FRAME
+                    return 0
+                t_decode = self._prof_t0()
+                phase = "decode"
+                t_dec_mono = time.perf_counter()
+                img = self.decode(frame.jpeg)
+                decode_s = max(0.0, time.perf_counter() - t_dec_mono)
+                self._prof_t1("decode", t_decode)
+                if img is None:
+                    outcome = AttemptResult.DECODE_ERROR
+                    return 0
+                # V3/F5: conservar la referencia ORIGINAL mientras dure el
+                # procesado (el análisis usa derivados; el original no se reduce).
+                if getattr(self, "preserve_native", False):
                     try:
-                        self.on_face_found(candidate.camera_id, candidate.event_id)
+                        from motor.core.stream_buffer import NativeResolutionFrame
+                        native_frame = NativeResolutionFrame.from_original(
+                            img, frame_ts=float(candidate.frame_ts or self.clock()),
+                            stream_source=str(getattr(candidate, "source", "")
+                                              or "stream"),
+                            frame_id=str(candidate.candidate_id))
+                        if self._native_store is not None:
+                            self._native_store.add(
+                                candidate.candidate_id, native_frame,
+                                event_id=str(candidate.event_id or ""))
+                        tls = getattr(self, "_tls", None)
+                        if tls is not None:
+                            tls.native_frame = native_frame
                     except Exception:  # noqa: BLE001
-                        pass
-                for idx, face in enumerate(faces):
-                    self._handle(candidate, img, face, idx)
-                    self._drain_pending()
-                if not faces:
-                    # Presencia sin ninguna cara detectada (spec 34): pase
-                    # real con cuerpo/ROI pero sin rostro utilizable.
-                    self._publish_presencia_sin_cara(candidate, img)
-        except Exception:  # noqa: BLE001
-            self.errors += 1
-            # Un error silencioso por cara oculta un fallo real (p. ej. una capa
-            # nueva rota): se registra acotado para diagnosticarlo sin inundar.
-            if self.errors <= 5 or self.errors % 100 == 0:
-                import traceback
-                traceback.print_exc(file=sys.stderr)
+                        native_frame = None
+                with self.usar_camara(candidate.camera_id):
+                    phase = "detect"
+                    t_det_mono = time.perf_counter()
+                    try:
+                        faces = self._detect(img, candidate.camera_id,
+                                             roi=getattr(candidate, "roi", None))
+                        f7_cfg = self._multiscale_cfg()
+                        if f7_cfg is not None and bool(
+                                getattr(f7_cfg, "enabled", False)):
+                            # V3/F7: asociación cara-región y búsqueda escalonada
+                            # (movimiento/cuerpo sin cara, multiescala, adaptativo).
+                            faces = self._detect_multiscale_staged(
+                                img, candidate, faces)
+                        elif not faces:
+                            # Spec 50, Fase 1 (C9): segunda pasada sobre el cuerpo.
+                            extra = self._redetect_body(img, candidate)
+                            if extra:
+                                faces = extra
+                                self.body_redetected = int(
+                                    getattr(self, "body_redetected", 0) or 0) + 1
+                    finally:
+                        detect_s = max(0.0, time.perf_counter() - t_det_mono)
+                    # Marcar detector_ok ANTES de procesar caras: un fallo de
+                    # publicación posterior no borra la inferencia real (S02).
+                    outcome = (AttemptResult.DETECTOR_OK_FACES if faces
+                               else AttemptResult.DETECTOR_OK_EMPTY)
+                    self._mark_detector_ok(outcome)
+                    if es_hq and faces:
+                        self.hq_faces = int(getattr(self, "hq_faces", 0)) + 1
+                    if faces and self.on_face_found is not None:
+                        try:
+                            self.on_face_found(candidate.camera_id,
+                                               candidate.event_id)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    phase = "handle"
+                    t_handle = time.perf_counter()
+                    for idx, face in enumerate(faces):
+                        self._handle(candidate, img, face, idx)
+                        self._drain_pending()
+                    if not faces:
+                        # Presencia sin ninguna cara detectada (spec 34): pase
+                        # real con cuerpo/ROI pero sin rostro utilizable.
+                        self._publish_presencia_sin_cara(candidate, img)
+                    handle_s = max(0.0, time.perf_counter() - t_handle)
+            except Exception:  # noqa: BLE001
+                if phase == "detect":
+                    outcome = AttemptResult.DETECTOR_ERROR
+                elif phase == "handle":
+                    # El detector ya respondió: se conserva detector_ok_* y se
+                    # marca el fallo posterior por separado.
+                    post_failure = True
+                elif phase == "decode":
+                    outcome = AttemptResult.DECODE_ERROR
+                elif phase == "read":
+                    outcome = AttemptResult.MISSING_FRAME
+                self.errors += 1
+                if self.errors <= 5 or self.errors % 100 == 0:
+                    import traceback
+                    traceback.print_exc(file=sys.stderr)
         finally:
+            if t_handle is not None and handle_s == 0.0:
+                handle_s = max(0.0, time.perf_counter() - t_handle)
             if native_frame is not None:
                 try:
                     if self._native_store is not None:
@@ -1611,23 +1675,92 @@ class InferenceWorker:
                         tls.native_frame = None
                 except Exception:  # noqa: BLE001
                     pass
-            self.supervisor.complete_with(self.release, candidate)
-            self.processed += 1
-            if not es_hq:
-                self._last_done[camera_id] = max(
-                    self._last_done.get(camera_id, frame_idx), frame_idx)
-            latency = max(0.0, float(self.clock()) - started)
-            self._record(queue_wait_s, frame_age, latency, frame_age + latency,
-                         started)
-            self._flush_stream_hq()
-            # V3/F11B: reanuda la cola diferida si el governor F2 volvió a
-            # NORMAL o si venció el due_ts de un reintento (sin hilos propios).
-            try:
-                if getattr(self, "_rescue_queue", None) is not None:
-                    self._rescue_pump()
-            except Exception:  # noqa: BLE001 — nunca rompe el bucle
-                pass
+            publish_s = float(getattr(getattr(self, "_tls", None),
+                                      "publish_s", 0.0) or 0.0)
+            total_s = max(0.0, time.perf_counter() - attempt_mono)
+            self._record_attempt(outcome, post_failure, queue_wait_s, read_s,
+                                 decode_s, detect_s, handle_s, publish_s,
+                                 total_s)
+            self._complete_attempt(candidate, outcome, post_failure)
+            if count_processed:
+                self.processed += 1
+                if not es_hq:
+                    self._last_done[camera_id] = max(
+                        self._last_done.get(camera_id, frame_idx), frame_idx)
+                latency = max(0.0, float(self.clock()) - started)
+                self._record(queue_wait_s, frame_age, latency,
+                             frame_age + latency, started)
+                self._flush_stream_hq()
+                # V3/F11B: reanuda la cola diferida si el governor F2 volvió a
+                # NORMAL o si venció el due_ts de un reintento (sin hilos propios).
+                try:
+                    if getattr(self, "_rescue_queue", None) is not None:
+                        self._rescue_pump()
+                except Exception:  # noqa: BLE001 — nunca rompe el bucle
+                    pass
         return len(faces)
+
+    # -- V4/S02: intentos y tiempos monotónicos --------------------------
+
+    def _mark_detector_ok(self, outcome: AttemptResult) -> None:
+        """Marca que el detector respondió correctamente (aunque sea vacío)."""
+        self.detector_ok_total = int(
+            getattr(self, "detector_ok_total", 0) or 0) + 1
+
+    def _complete_attempt(self, candidate, outcome: AttemptResult,
+                          post_failure: bool) -> None:
+        """Cierra el intento una sola vez, conservando compatibilidad de fakes."""
+        sup = self.supervisor
+        try:
+            sup.complete_with(self.release, candidate, result=outcome,
+                              post_failure=post_failure)
+        except TypeError:
+            sup.complete_with(self.release, candidate)
+
+    def _record_attempt(self, outcome: AttemptResult, post_failure: bool,
+                        wait_s: float, read_s: float, decode_s: float,
+                        detect_s: float, handle_s: float, publish_s: float,
+                        total_s: float) -> None:
+        key = outcome.value
+        self.attempt_outcomes[key] = int(self.attempt_outcomes.get(key, 0)) + 1
+        self.attempts_total = int(getattr(self, "attempts_total", 0)) + 1
+        real = outcome in (AttemptResult.DETECTOR_OK_FACES,
+                           AttemptResult.DETECTOR_OK_EMPTY)
+        if real:
+            self.inferences_real = int(getattr(self, "inferences_real", 0)) + 1
+        if post_failure:
+            self.attempt_post_failure = int(
+                getattr(self, "attempt_post_failure", 0)) + 1
+        timings = getattr(self, "_attempt_timings", None)
+        if timings is not None:
+            for name, val in (("wait_s", wait_s), ("read_s", read_s),
+                              ("decode_s", decode_s), ("detect_s", detect_s),
+                              ("handle_s", handle_s), ("publish_s", publish_s),
+                              ("total_s", total_s)):
+                dq = timings.get(name)
+                if dq is not None:
+                    dq.append(max(0.0, float(val or 0.0)))
+
+    def attempt_metrics(self) -> dict:
+        """Bloque versionado de trazabilidad de intentos (M1/M2, agregados)."""
+        timings = getattr(self, "_attempt_timings", {}) or {}
+        return {
+            "version": 2,
+            "counters": dict(getattr(self, "attempt_outcomes", {}) or {}),
+            "total": int(getattr(self, "attempts_total", 0) or 0),
+            "inferences_real": int(getattr(self, "inferences_real", 0) or 0),
+            "detector_ok": int(getattr(self, "detector_ok_total", 0) or 0),
+            "post_failure": int(getattr(self, "attempt_post_failure", 0) or 0),
+            "errors": int(getattr(self, "errors", 0) or 0),
+            "timings_monotonic_s": {
+                k: self._summary(v) for k, v in timings.items()},
+            "clock_domains": {
+                "durations": "monotonic_perf_counter",
+                "source_frame_ts": "epoch_wall",
+                "queue_wait": "broker_wall_clock",
+            },
+            "privacy": "solo_agregados",
+        }
 
     # -- métricas de latencia -------------------------------------------
 
@@ -4077,6 +4210,7 @@ class InferenceWorker:
         if ev_dropped:
             return "not_kept"
         t_pub = self._prof_t0()
+        t_pub_mono = time.perf_counter()
         if self.sink is not None:
             status = self.sink.apply({
                 "key": rep_key,
@@ -4136,6 +4270,11 @@ class InferenceWorker:
                 "enhancement": ctx.get("enhancement"),
             })
         self._prof_t1("publish", t_pub)
+        tls_pub = getattr(self, "_tls", None)
+        if tls_pub is not None:
+            tls_pub.publish_s = float(
+                getattr(tls_pub, "publish_s", 0.0) or 0.0) + max(
+                    0.0, time.perf_counter() - t_pub_mono)
         if status != "applied":
             if (not sin_rostro and decision.action == PROVISIONAL
                     and ctx.get("session_key")):
@@ -4838,5 +4977,8 @@ class InferenceWorker:
                 self.sink.stats()
                 if self.sink is not None
                 and callable(getattr(self.sink, "stats", None)) else {}),
+            # V4/S02: trazabilidad versionada de intentos (inferencia real M2).
+            "metrics_version": 2,
+            "attempts": self.attempt_metrics(),
             "identity": self.identity.stats(),
         }

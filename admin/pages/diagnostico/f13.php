@@ -75,12 +75,28 @@ declare(strict_types=1);
             ].join('');
             var fun = r.funnel || {};
             var cc = fun.candidates || {};
+            var at = r.attempts || {};
+            var tr = r.trace || {};
+            var ac = at.counters || {};
+            function atc(k) { return (ac[k] === null || ac[k] === undefined) ? 'n/d' : ac[k]; }
             el('rf-f13-funnel').innerHTML =
                 '<div>Eventos: <b>' + esc(txt(fun.events)) + '</b> · con evidencia: ' + esc(txt(fun.events_kept)) +
                 ' · candidatos: ' + esc(txt(cc.accepted)) + ' (reemplazados ' + esc(txt(cc.replaced)) + ', stale ' + esc(txt(cc.stale)) + ')</div>' +
-                '<div>Inferencias: <b>' + esc(txt(fun.processed)) + '</b> · caras: ' + esc(txt(fun.faces)) +
+                '<div>Inferencias (histórico): <b>' + esc(txt(fun.processed)) + '</b> · inferencia real (M2): <b>' +
+                esc(txt(at.inferences_real)) + '</b> · fallo posterior: ' + esc(txt(at.post_failure)) +
+                ' · caras: ' + esc(txt(fun.faces)) +
                 ' · conservadas: ' + esc(txt(fun.faces_conserved)) + ' · descartadas: ' + esc(txt(fun.faces_discarded)) +
                 ' · sin cara (evento): ' + esc(txt(fun.faces_no_face_events)) + '</div>' +
+                '<div>Intentos: ok_caras ' + esc(atc('detector_ok_faces')) + ' · ok_vacío ' + esc(atc('detector_ok_empty')) +
+                ' · stale ' + esc(atc('stale')) + ' · fuera_de_orden ' + esc(atc('out_of_order')) +
+                ' · sin_fotograma ' + esc(atc('missing_frame')) + ' · decode_error ' + esc(atc('decode_error')) +
+                ' · detector_error ' + esc(atc('detector_error')) + ' · sombra ' + esc(atc('shadow')) +
+                ' · rechazado ' + esc(atc('rejected')) + '</div>' +
+                '<div>Eventos con inferencia real: <b>' + esc(txt(tr.eventos_con_inferencia_real)) +
+                '</b> · sin inferencia: ' + esc(txt(tr.eventos_sin_inferencia)) +
+                ' · pendientes recuperación: ' + esc(txt(tr.eventos_pendientes_recuperacion)) +
+                ' · sin resolver: ' + esc(txt(tr.eventos_sin_resolver)) +
+                ' · liberaciones sin inferencia: ' + esc(txt(tr.liberaciones_sin_inferencia)) + '</div>' +
                 '<div>Identificaciones (capturas): <b>' + esc(txt((fun.identificaciones || {}).capturas)) +
                 '</b> · personas únicas: ' + esc(txt((fun.identificaciones || {}).personas_unicas)) + '</div>';
             var rows = c.cameras || [];

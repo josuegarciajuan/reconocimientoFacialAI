@@ -73,6 +73,47 @@ class SubmitResult(str, enum.Enum):
     DROPPED = "dropped"
 
 
+class AttemptResult(str, enum.Enum):
+    """Resultado explícito de un intento de inferencia (V4/S02).
+
+    Solo ``detector_ok_faces`` y ``detector_ok_empty`` son **inferencia real**
+    (M2: el detector devolvió correctamente su resultado, aunque esté vacío).
+    El resto son liberaciones administrativas/errores que no cuentan como
+    inferencia aunque se hayan consumido recursos de la cola.
+    """
+
+    DETECTOR_OK_FACES = "detector_ok_faces"
+    DETECTOR_OK_EMPTY = "detector_ok_empty"
+    STALE = "stale"
+    OUT_OF_ORDER = "out_of_order"
+    MISSING_FRAME = "missing_frame"
+    DECODE_ERROR = "decode_error"
+    DETECTOR_ERROR = "detector_error"
+    SHADOW = "shadow"
+    REJECTED = "rejected"
+    POST_FAILURE = "post_failure"
+    UNKNOWN = "unknown"
+
+
+#: Resultados que cuentan como inferencia real (M2).
+REAL_INFERENCE_RESULTS = (
+    AttemptResult.DETECTOR_OK_FACES,
+    AttemptResult.DETECTOR_OK_EMPTY,
+)
+
+
+def normalize_attempt_result(result) -> AttemptResult | None:
+    """Normaliza ``AttemptResult | str | None``; ``None``/desconocido -> UNKNOWN."""
+    if result is None:
+        return None
+    if isinstance(result, AttemptResult):
+        return result
+    try:
+        return AttemptResult(str(result).strip().lower())
+    except (ValueError, TypeError):
+        return AttemptResult.UNKNOWN
+
+
 @dataclasses.dataclass(order=True, slots=True)
 class _Queued:
     priority: int
@@ -174,6 +215,17 @@ class CandidateBroker:
         self.deferred_budget_denied = 0
         self.drop_reasons: collections.Counter = collections.Counter()
         self.eviction_reasons: collections.Counter = collections.Counter()
+        # V4/S02: resultado explícito de cada intento consumido del broker.
+        self.attempts: collections.Counter = collections.Counter()
+        self.attempts_unknown = 0
+        self.inferences_real = 0
+        self.post_failures = 0
+        self.duplicate_completions = 0
+        self.first_candidate_not_processed = 0
+        self.event_terminal_outcomes: collections.Counter = collections.Counter()
+        self.event_lost_by_attempt: collections.Counter = collections.Counter()
+        self._event_attempts: dict[str, collections.Counter] = {}
+        self._event_finalized: set[str] = set()
         self._event_first: dict[str, str] = {}
         self._first_ids: dict[str, str] = {}
         self._event_active: dict[str, int] = {}
@@ -315,6 +367,52 @@ class CandidateBroker:
         if self._event_active.get(event_id, 0) <= 0:
             self._event_lost.add(event_id)
             self.event_without_inference += 1
+            self._maybe_finalize_event_locked(event_id)
+
+    def _record_attempt_locked(self, event_id: str, result: AttemptResult | None,
+                               post_failure: bool = False) -> bool:
+        """Registra el resultado de un intento y devuelve si es inferencia real."""
+        if result is None:
+            self.attempts_unknown += 1
+            return False
+        key = result.value
+        self.attempts[key] += 1
+        if post_failure:
+            self.post_failures += 1
+        real = result in REAL_INFERENCE_RESULTS
+        if real:
+            self.inferences_real += 1
+        if event_id:
+            self._event_attempts.setdefault(event_id, collections.Counter())[
+                key] += 1
+        return real
+
+    def _maybe_finalize_event_locked(self, event_id: str) -> None:
+        """Cierra la cohorte de un evento cuando ya no tiene activos ni pendientes."""
+        if not event_id or event_id in self._event_finalized:
+            return
+        if self._event_active.get(event_id, 0) > 0:
+            return
+        if (event_id in self._event_created
+                and event_id not in self._event_processed
+                and event_id not in self._event_deferred
+                and event_id not in self._event_lost):
+            self._update_lost_locked(event_id)
+            if event_id not in self._event_lost:
+                return
+        if event_id in self._event_deferred and event_id not in self._event_processed:
+            return
+        if event_id in self._event_processed:
+            self._event_finalized.add(event_id)
+            self.event_terminal_outcomes["con_inferencia_real"] += 1
+            self._event_attempts.pop(event_id, None)
+        elif event_id in self._event_lost:
+            self._event_finalized.add(event_id)
+            self.event_terminal_outcomes["perdido_sin_inferencia"] += 1
+            att = self._event_attempts.pop(event_id, None)
+            if att:
+                for k, v in att.items():
+                    self.event_lost_by_attempt[k] += int(v)
 
     def _unregister_item_locked(self, item: _Queued) -> None:
         if item.track_key and self._improvement_by_track.get(
@@ -819,9 +917,21 @@ class CandidateBroker:
         candidate, _wait = self.pop_with_meta()
         return candidate
 
-    def complete(self, candidate: FrameCandidate | str) -> None:
+    def complete(self, candidate: FrameCandidate | str, result=None,
+                 *, post_failure: bool = False) -> None:
+        """Cierra un intento consumido del broker.
+
+        ``result`` es el :class:`AttemptResult` explícito. Compatibilidad: sin
+        resultado (``None``/``unknown``) se liberan los recursos y el lock de la
+        cámara, pero **no** se contabiliza inferencia ni se marca el evento como
+        procesado (V4/S02).
+        """
         cid = candidate if isinstance(candidate, str) else candidate.candidate_id
+        res = normalize_attempt_result(result)
         with self._lock:
+            already_done = (cid not in self._inflight
+                            and self._item_by_cid_locked(cid) is None
+                            and self._cid_meta.get(cid) is None)
             self._inflight.discard(cid)
             if not isinstance(candidate, str):
                 cam = str(candidate.camera_id)
@@ -837,16 +947,30 @@ class CandidateBroker:
                 self._remove_locked(item)
                 if self.priority_v2:
                     self._unregister_item_locked(item)
+            if already_done and item is None:
+                # Callback de finalización duplicado: no cuenta dos veces.
+                self.duplicate_completions += 1
+                return
+            ev = (str(getattr(candidate, "event_id", "") or "")
+                  if not isinstance(candidate, str) else "")
+            meta = None
             if self.priority_v2:
                 meta = self._cid_meta.pop(cid, None)
                 if meta is not None:
-                    ev = str(meta.get("event") or "")
+                    ev = str(meta.get("event") or ev)
                     self._dec_active_locked(ev)
-                    if meta.get("is_first"):
+            real = self._record_attempt_locked(ev, res, post_failure)
+            if meta is not None:
+                if meta.get("is_first"):
+                    if real:
                         self.first_candidate_processed += 1
-                        self._first_ids.pop(cid, None)
-                    if ev:
-                        self._event_processed.add(ev)
+                    else:
+                        self.first_candidate_not_processed += 1
+                    self._first_ids.pop(cid, None)
+                if real and ev:
+                    self._event_processed.add(ev)
+                if ev:
+                    self._maybe_finalize_event_locked(ev)
             self.completed += 1
 
     def requeue(self, candidate: FrameCandidate, *, priority: int | None = None) -> None:
@@ -957,6 +1081,8 @@ class CandidateBroker:
             # V3/F3: contadores de prioridades y cola diferida.
             "first_candidate_created": int(self.first_candidate_created),
             "first_candidate_processed": int(self.first_candidate_processed),
+            "first_candidate_not_processed": int(
+                self.first_candidate_not_processed),
             "first_candidate_expired": int(self.first_candidate_expired),
             "first_candidate_deferred": int(self.first_candidate_deferred),
             "first_candidate_replaced": int(self.first_candidate_replaced),
@@ -966,8 +1092,21 @@ class CandidateBroker:
             "event_without_inference": int(self.event_without_inference),
             "events_created": len(self._event_created),
             "events_processed": len(self._event_processed),
-            "events_with_inference": len(self._event_processed
-                                        | self._event_deferred),
+            "events_with_inference": len(self._event_processed),
+            "events_lost": len(self._event_lost),
+            "events_pending_recovery": len(
+                self._event_deferred - self._event_processed - self._event_lost),
+            "events_unresolved": len(
+                self._event_created - self._event_processed
+                - self._event_lost - self._event_deferred),
+            "event_terminal_outcomes": dict(self.event_terminal_outcomes),
+            "event_lost_by_attempt": dict(self.event_lost_by_attempt),
+            # V4/S02: resultado explícito de intento (inferencia real separada).
+            "attempts": dict(self.attempts),
+            "attempts_unknown": int(self.attempts_unknown),
+            "attempts_post_failure": int(self.post_failures),
+            "inferences_real": int(self.inferences_real),
+            "duplicate_completions": int(self.duplicate_completions),
             "deferred_pending": len(self._deferred),
             "deferred_rejected": int(self.deferred_rejected),
             "deferred_budget_denied": int(self.deferred_budget_denied),
