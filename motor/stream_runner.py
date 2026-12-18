@@ -1380,10 +1380,14 @@ class StreamRunner:
 
         deadline = None if minutes is None else self.started_at + minutes * 60.0
         next_cleanup = time.time() + 600.0
+        next_budget = time.monotonic() + 5.0
         try:
             while not stop.is_set():
                 if deadline is not None and time.time() >= deadline:
                     break
+                if time.monotonic() >= next_budget:
+                    next_budget = time.monotonic() + 5.0
+                    self._renew_resource_budget()
                 if self.clip_writer is not None:
                     self.clip_writer.drain()
                 if time.time() >= next_cleanup:
@@ -1613,8 +1617,22 @@ class StreamRunner:
         except Exception:  # noqa: BLE001 — nunca romper el estado del runner
             pass
 
+    def _renew_resource_budget(self) -> None:
+        """V4/S07: renueva el TTL de las reservas globales de este proceso."""
+        pres = getattr(self, "resource_budget", None)
+        if pres is None:
+            return
+        fn = getattr(pres, "renovar_proceso", None)
+        if not callable(fn):
+            return
+        try:
+            fn(pid=os.getpid())
+        except Exception:  # noqa: BLE001 — nunca rompe el runner
+            pass
+
     def _resource_status(self) -> dict:
         self._muestrear_recursos()
+        self._renew_resource_budget()
         gov = getattr(self, "resource_governor", None)
         out = {
             "governor": (gov.snapshot() if gov is not None
