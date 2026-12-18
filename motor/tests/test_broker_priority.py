@@ -87,7 +87,7 @@ def test_primer_candidato_protegido_y_sustitucion_por_mejor_sin_analizar():
         cand, _w = b.pop_with_meta()
         assert cand is not None
         popped.append(cand.candidate_id)
-        b.complete(cand)
+        b.complete(cand, result="detector_ok_faces")
     assert set(popped) == {"e1-c1", "e2-c0"}
     st = b.stats()
     assert st["first_candidate_processed"] == 2
@@ -389,7 +389,7 @@ def test_aceptacion_42_camaras_primeros_perdidos_y_eventos_con_inferencia():
             if cand is None:
                 break
             procesados.append(cand.candidate_id)
-            b.complete(cand)
+            b.complete(cand, result="detector_ok_faces")
     st = b.stats()
     assert len(set(procesados)) == len(procesados)  # nunca dos veces el mismo
     creados = st["first_candidate_created"]
