@@ -87,7 +87,8 @@ def face_sharpness_norm(img: np.ndarray, face: Face, pad: int = 0,
     crop = img[y1:y2, x1:x2]
     if crop.size == 0:
         return 0.0
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = (crop if crop.ndim == 2
+            else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
     side = max(1, int(ref_side))
     if gray.shape[0] != side or gray.shape[1] != side:
         interp = cv2.INTER_AREA if min(gray.shape[:2]) > side else cv2.INTER_LINEAR
@@ -341,6 +342,11 @@ class PhotoFeatures:
     visibility: float = 1.0         # 1 = visible, 0 = oculta
     compression: float = 1.0        # 1 = sin artefactos, 0 = muy comprimida
     upscale_factor: float = 1.0     # >1 si la imagen recibida está interpolada
+    # V4/S10: penalizaciones explícitas (por defecto neutrales para no alterar
+    # los casos antiguos que construyen PhotoFeatures directamente).
+    noise: float = 0.0              # 0 = sin ruido, 1 = muy ruidoso
+    saturation: float = 0.0         # 0 = sin saturación, 1 = muy saturada/quemada
+    crop_quality: float = 1.0       # 1 = cara completa, 0 = cortada por el borde
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -497,25 +503,137 @@ def compression_artifact_score(img, bbox=None) -> float:
         return 1.0
 
 
+def noise_feature(img, bbox=None) -> float:
+    """Ruido estimado 0..1 (0 = limpio) sobre el recorte de la cara.
+
+    Usa la mediana de la diferencia con un desenfoque 3x3: los bordes fuertes
+    son minoría y no elevan la mediana, mientras que el ruido de sensor/JPEG sí.
+    """
+    try:
+        arr = np.asarray(img)
+        if arr is None or arr.size == 0:
+            return 0.0
+        h, w = arr.shape[:2]
+        if bbox is not None and len(bbox) == 4:
+            x1 = max(0, min(w, int(round(float(bbox[0])))))
+            y1 = max(0, min(h, int(round(float(bbox[1])))))
+            x2 = max(x1, min(w, int(round(float(bbox[2])))))
+            y2 = max(y1, min(h, int(round(float(bbox[3])))))
+            if x2 > x1 and y2 > y1:
+                arr = arr[y1:y2, x1:x2]
+        if arr.ndim == 2:
+            gray = arr.astype(np.float32)
+        elif arr.ndim >= 2 and arr.shape[2] >= 3:
+            gray = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        else:
+            return 0.0
+        if min(gray.shape[:2]) < 3:
+            return 0.0
+        blur = cv2.GaussianBlur(gray, (3, 3), 0)
+        med = float(np.median(np.abs(gray - blur)))
+        return _clip01((med - 2.5) / 30.0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def saturation_feature(img, bbox=None) -> float:
+    """Fracción de píxeles saturados/quemados 0..1 (penalización)."""
+    try:
+        arr = np.asarray(img)
+        if arr is None or arr.size == 0:
+            return 0.0
+        h, w = arr.shape[:2]
+        if bbox is not None and len(bbox) == 4:
+            x1 = max(0, min(w, int(round(float(bbox[0])))))
+            y1 = max(0, min(h, int(round(float(bbox[1])))))
+            x2 = max(x1, min(w, int(round(float(bbox[2])))))
+            y2 = max(y1, min(h, int(round(float(bbox[3])))))
+            if x2 > x1 and y2 > y1:
+                arr = arr[y1:y2, x1:x2]
+        if arr.ndim == 2 or arr.shape[2] < 3:
+            return 0.0
+        bgr = arr[:, :, :3]
+        mx = bgr.max(axis=2).astype(np.int16)
+        mn = bgr.min(axis=2).astype(np.int16)
+        # Quemado (todos los canales altos) o saturación cromática extrema.
+        quemado = (mn >= 245)
+        croma = ((mx - mn) >= 240) & (mx >= 245)
+        frac = float(np.mean((quemado | croma).astype(np.float32)))
+        return _clip01(frac * 2.0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def crop_quality_feature(img, bbox=None) -> float:
+    """Calidad de encuadre 0..1: 1 = cara completa, 0 = cortada por el borde."""
+    try:
+        shape = getattr(img, "shape", None)
+        if shape is None or len(shape) < 2 or bbox is None or len(bbox) != 4:
+            return 1.0
+        h, w = int(shape[0]), int(shape[1])
+        if h <= 0 or w <= 0:
+            return 1.0
+        x1, y1, x2, y2 = (float(v) for v in bbox)
+        if x2 <= x1 or y2 <= y1:
+            return 0.0
+        bw, bh = x2 - x1, y2 - y1
+        # Margen mínimo de 2% del lado para considerar que no toca el borde.
+        m = 0.02
+        cortes = 0.0
+        if x1 <= w * m:
+            cortes = max(cortes, 1.0 - max(0.0, x1) / (bw * 0.5 or 1.0))
+        if y1 <= h * m:
+            cortes = max(cortes, 1.0 - max(0.0, y1) / (bh * 0.5 or 1.0))
+        if x2 >= w * (1.0 - m):
+            cortes = max(cortes, 1.0 - max(0.0, w - x2) / (bw * 0.5 or 1.0))
+        if y2 >= h * (1.0 - m):
+            cortes = max(cortes, 1.0 - max(0.0, h - y2) / (bh * 0.5 or 1.0))
+        # Relación de aspecto muy alargada (caja truncada/parcial).
+        ratio = max(bw / max(1e-6, bh), bh / max(1e-6, bw))
+        if ratio > 2.0:
+            cortes = max(cortes, min(1.0, (ratio - 2.0) / 2.0))
+        return _clip01(1.0 - cortes)
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
 def normalize_photo_features(feat: PhotoFeatures, *,
                              res_ref_px: float | None = None,
                              sharp_ref: float | None = None
                              ) -> dict[str, float]:
-    """Normaliza las 7 características a 0..1 (resolución sin interpolación)."""
+    """Normaliza las características a 0..1 (resolución sin interpolación).
+
+    Se parten de los 7 pesos F9; ruido, saturación y recorte se aplican como
+    penalizadores de la característica relacionada (no cambian los pesos):
+    - ruido resta al término de nitidez (una imagen ruidosa no es "nítida"),
+    - saturación/quemado resta al de iluminación,
+    - recorte resta al de visibilidad.
+    """
     ref_s = float(sharp_ref if sharp_ref is not None else _env_float_f9(
         "RF_BEST_PHOTO_SHARP_REF",
         float(_DEFECTOS_F9["RF_BEST_PHOTO_SHARP_REF"])))
     ref_s = max(1e-6, ref_s)
+    ruido = _clip01(float(getattr(feat, "noise", 0.0) or 0.0))
+    sat = _clip01(float(getattr(feat, "saturation", 0.0) or 0.0))
+    recorte = _clip01(float(getattr(feat, "crop_quality", 1.0)
+                            if getattr(feat, "crop_quality", 1.0) is not None
+                            else 1.0))
+    nitidez = _clip01(float(feat.sharpness_norm) / ref_s) * (1.0 - 0.35 * ruido)
+    luz = illumination_feature(feat.mean_lum) * (1.0 - 0.5 * sat)
+    vis = _clip01(float(feat.visibility)) * recorte
     return {
         "native_resolution": face_resolution_feature(
             feat.native_side_px, upscale_factor=feat.upscale_factor,
             res_ref_px=res_ref_px),
-        "sharpness": _clip01(float(feat.sharpness_norm) / ref_s),
+        "sharpness": _clip01(nitidez),
         "frontality": face_frontality_feature(feat.yaw, feat.pitch),
         "detection": _clip01(feat.det_score),
-        "illumination": illumination_feature(feat.mean_lum),
-        "visibility": _clip01(feat.visibility),
+        "illumination": _clip01(luz),
+        "visibility": _clip01(vis),
         "compression": _clip01(feat.compression),
+        "_noise": ruido,
+        "_saturation": sat,
+        "_crop_quality": recorte,
     }
 
 
@@ -529,6 +647,10 @@ def score_photo_features(feat: PhotoFeatures, *,
         feat, res_ref_px=res_ref_px, sharp_ref=sharp_ref)
     wd = w.as_dict()
     total = sum(float(wd[k]) * float(feats.get(k, 0.0)) for k in wd)
+    # Penalizaciones explícitas acotadas (ruido/saturación) además de las
+    # multiplicativas; no cambian los pesos F9 base.
+    total -= 0.12 * float(feats.get("_noise", 0.0))
+    total -= 0.08 * float(feats.get("_saturation", 0.0))
     total = _clip01(total)
     try:
         eff = float(feat.native_side_px) / max(1.0, float(feat.upscale_factor))
@@ -565,7 +687,10 @@ def extract_photo_features(img, face, *,
                            visibility: float | None = None,
                            occlusion_ratio: float | None = None,
                            compression: float | None = None,
-                           mean_lum: float | None = None) -> PhotoFeatures:
+                           mean_lum: float | None = None,
+                           noise: float | None = None,
+                           saturation: float | None = None,
+                           crop_quality: float | None = None) -> PhotoFeatures:
     """Extrae `PhotoFeatures` de una cara sobre su imagen ORIGINAL/nativa.
 
     `native_side_px` debe ser el lado en el frame nativo (no el de un recorte
@@ -597,14 +722,22 @@ def extract_photo_features(img, face, *,
            else face_mean_luminance(img, bbox if bbox is not None else None))
     vis = (float(visibility) if visibility is not None
            else visibility_feature(face, occlusion_ratio=occlusion_ratio))
+    bbox_ref = bbox if bbox is not None else None
     comp = (float(compression) if compression is not None
-            else compression_artifact_score(img, bbox if bbox is not None else None))
+            else compression_artifact_score(img, bbox_ref))
+    ruido = (float(noise) if noise is not None
+             else noise_feature(img, bbox_ref))
+    sat = (float(saturation) if saturation is not None
+           else saturation_feature(img, bbox_ref))
+    recorte = (float(crop_quality) if crop_quality is not None
+               else crop_quality_feature(img, bbox_ref))
     return PhotoFeatures(
         native_side_px=float(side or 0.0),
         sharpness_norm=float(sharpness_norm or 0.0),
         yaw=float(yaw), pitch=float(pitch), det_score=float(det),
         mean_lum=float(lum), visibility=vis, compression=comp,
-        upscale_factor=float(upscale_factor or 1.0))
+        upscale_factor=float(upscale_factor or 1.0),
+        noise=ruido, saturation=sat, crop_quality=recorte)
 
 
 def score_face_photo(img, face, *, weights: BestPhotoWeights | None = None,

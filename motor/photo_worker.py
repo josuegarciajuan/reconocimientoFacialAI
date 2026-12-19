@@ -161,7 +161,7 @@ def select_best_pair_index(pairs, cfg: Config | None = None) -> int:
 def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
                                shadow: bool | None = None,
                                embedding_fn=None, scorer=None,
-                               saturated: bool = False):
+                               saturated: bool = False, best_index=None):
     """V3/F10: evalúa F10L sobre el recorte de la mejor pareja del job.
 
     Devuelve ``(pairs_out, meta)``. Con el flag OFF devuelve ``(pairs, None)``
@@ -180,7 +180,8 @@ def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
         sh = _pf.adaptive_enhancement_shadow() if shadow is None else bool(shadow)
         if not pairs:
             return pairs, None
-        idx = select_best_pair_index(pairs, cfg)
+        idx = (int(best_index) if best_index is not None
+               else select_best_pair_index(pairs, cfg))
         img, bbox = pairs[idx]
         if img is None or bbox is None or len(bbox) != 4:
             return pairs, None
@@ -267,7 +268,8 @@ def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
         return pairs, None
 
 
-def compute_hq(pairs, cfg: Config, *, restore: bool = True):
+def compute_hq(pairs, cfg: Config, *, restore: bool = True,
+               best_index=None):
     """Calcula la imagen HQ: MF-SR si hay >=2 frames y está activo, si no SR simple.
 
     `restore=False` produce la versión SOLO SR (sin GFPGAN): se usa como
@@ -280,7 +282,8 @@ def compute_hq(pairs, cfg: Config, *, restore: bool = True):
         if img_hq is None:
             print("[photo-worker] MF-SR sin material, un solo frame", flush=True)
     if img_hq is None:
-        i = select_best_pair_index(pairs, cfg)
+        i = (int(best_index) if best_index is not None
+             else select_best_pair_index(pairs, cfg))
         img_hq = photo_busto(
             pairs[i][0], pairs[i][1], cfg, model=cfg.sr_model_photo,
             restore=restore)
@@ -344,15 +347,18 @@ def _process_job(job_path: str, cfg: Config) -> None:
         return
     t0 = time.time()
     # V3/F10: restauración adaptativa clásica antes de SR (flag OFF -> igual).
+    # V4/S10: la mejor pareja se calcula UNA vez y se reutiliza en todas las
+    # etapas (restauración adaptativa, SR y control de identidad).
     i_ref = select_best_pair_index(pairs, cfg)
-    pairs_ae, _ae_meta = apply_adaptive_enhancement(pairs, cfg)
-    img_hq = compute_hq(pairs_ae, cfg)
+    pairs_ae, _ae_meta = apply_adaptive_enhancement(
+        pairs, cfg, best_index=i_ref)
+    img_hq = compute_hq(pairs_ae, cfg, best_index=i_ref)
     # Control de identidad: si GFPGAN desvía la cara, se guarda solo SR.
     if getattr(cfg, "photo_identity_check", True) and not _identity_consistent(
             pairs[i_ref][0], img_hq, cfg):
         print("[photo-worker] restauración no fiel a la identidad; usando SR-only",
               flush=True)
-        img_hq = compute_hq(pairs_ae, cfg, restore=False)
+        img_hq = compute_hq(pairs_ae, cfg, restore=False, best_index=i_ref)
     hq_path = out + ".hq"
     # Se escribe a un .jpg temporal y se renombra de forma atómica: el contrato
     # con clasificadorV2.php es solo el NOMBRE del fichero (*.jpg.hq).

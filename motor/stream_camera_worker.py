@@ -161,6 +161,12 @@ class CameraWorker:
         # los pases cortos desaparecían antes de llegar al detector facial.
         self.early_motion_trigger = bool(early_motion_trigger)
         self._last_enc_ts = 0.0
+        # V4/S10: medición real de trabajo: una sola codificación por
+        # fotograma candidato (antes se codificaba a q80 para el búfer y se
+        # recodificaba a q94 para el candidato).
+        self.jpeg_encodes = 0
+        self.quality_calls = 0
+        self.quality_errors = 0
 
         # V3/F6: disparo adaptativo (regiones/zonas/acumulación/iluminación/
         # ruido), FPS de análisis adaptativos y muestreo de seguridad. Flags
@@ -299,22 +305,15 @@ class CameraWorker:
             need_bg = (ts - self._last_enc_ts) >= (1.0 / self.buffer_fps)
         else:
             need_bg = False
-        jpeg = self.encoder(frame) if need_bg else b""
-        if need_bg:
-            self._last_enc_ts = ts
         _orig_size = None
         try:
             _orig_size = (int(frame.shape[1]), int(frame.shape[0]))
         except Exception:  # noqa: BLE001
             _orig_size = None
-        self.buffer.push(
-            self.frame_idx,
-            ts,
-            jpeg,
-            quality=0.0,
-            motion_ratio=float(motion or 0),
-            original_size=_orig_size,
-        )
+        # V4/S10: no se codifica aquí el fotograma. Si acaba siendo candidato
+        # se codifica UNA vez a calidad de candidato; si no, a calidad de
+        # búfer. Antes un candidato se codificaba dos veces (80 y 94).
+        jpeg_pendiente = None
 
         emitted: list[FrameCandidate] = []
 
@@ -357,10 +356,9 @@ class CameraWorker:
         if self.event_open:
             if hay or (self.early_motion_trigger and motion == 1):
                 self.last_motion_ts = ts
-            # V4/S06: la calidad del fotograma (resize+Laplaciano) solo se
-            # calcula si el selector puede emitir este fotograma; con min_gap=8 s
-            # la mayoría se descartan por ritmo/cubo y la medida era trabajo
-            # redundante. Si se calcula, el valor y los candidatos son idénticos.
+            # V4/S06/S10: análisis barato del fotograma solo si el selector
+            # puede emitir; cualquier fallo de la medida no bloquea el primer
+            # fotograma protegido (se degrada a calidad 0.0 y sigue).
             need_quality = True
             can_emit = getattr(self.selector, "would_need_quality", None)
             if callable(can_emit):
@@ -368,7 +366,16 @@ class CameraWorker:
                     need_quality = bool(can_emit(ts))
                 except Exception:  # noqa: BLE001 — ante duda, medir como siempre
                     need_quality = True
-            quality = (float(self.quality_fn(frame)) if need_quality else 0.0)
+            quality = 0.0
+            if need_quality:
+                self.quality_calls = int(
+                    getattr(self, "quality_calls", 0)) + 1
+                try:
+                    quality = float(self.quality_fn(frame))
+                except Exception:  # noqa: BLE001 — nunca romper la captura
+                    self.quality_errors = int(
+                        getattr(self, "quality_errors", 0)) + 1
+                    quality = 0.0
             candidate = self.selector.offer(
                 self.frame_idx,
                 ts,
@@ -394,17 +401,16 @@ class CameraWorker:
                     if tracks:
                         candidate = dataclasses.replace(
                             candidate, body_tracks=tuple(tracks))
-                if self.candidate_encoder is not None or not jpeg:
-                    # El candidato necesita su fotograma a plena calidad: se
-                    # codifica ahora (calidad de candidato si está definida) y
-                    # se SUSTITUYE el del búfer (mismo índice).
-                    jpeg = ((self.candidate_encoder or self.encoder)(frame))
-                    self.buffer.push(
-                        self.frame_idx, ts, jpeg, quality=0.0,
-                        motion_ratio=float(motion or 0),
-                        original_size=_orig_size,
-                    )
-                    self._last_enc_ts = ts
+                # V4/S10: UNA sola codificación, ya a calidad de candidato.
+                self.jpeg_encodes = int(
+                    getattr(self, "jpeg_encodes", 0)) + 1
+                jpeg = (self.candidate_encoder or self.encoder)(frame)
+                self.buffer.push(
+                    self.frame_idx, ts, jpeg, quality=float(quality or 0.0),
+                    motion_ratio=float(motion or 0),
+                    original_size=_orig_size,
+                )
+                self._last_enc_ts = ts
                 self.buffer.pin(candidate.frame_idx)
                 self._event_candidates.append(candidate)
                 emitted.append(candidate)
@@ -415,9 +421,42 @@ class CameraWorker:
                     self.seguridad_candidatos = int(
                         getattr(self, "seguridad_candidatos", 0)) + 1
                 self.on_candidate(candidate)
+            elif need_bg:
+                self.jpeg_encodes = int(
+                    getattr(self, "jpeg_encodes", 0)) + 1
+                jpeg_pendiente = self.encoder(frame)
+                self.buffer.push(
+                    self.frame_idx, ts, jpeg_pendiente, quality=0.0,
+                    motion_ratio=float(motion or 0),
+                    original_size=_orig_size,
+                )
+                self._last_enc_ts = ts
+            else:
+                self.buffer.push(
+                    self.frame_idx, ts, b"", quality=0.0,
+                    motion_ratio=float(motion or 0),
+                    original_size=_orig_size,
+                )
 
             if not hay and (ts - self.last_motion_ts) > self.event_end_grace_s:
                 self._close_event(ts)
+        else:
+            if need_bg:
+                self.jpeg_encodes = int(
+                    getattr(self, "jpeg_encodes", 0)) + 1
+                jpeg_pendiente = self.encoder(frame)
+                self.buffer.push(
+                    self.frame_idx, ts, jpeg_pendiente, quality=0.0,
+                    motion_ratio=float(motion or 0),
+                    original_size=_orig_size,
+                )
+                self._last_enc_ts = ts
+            else:
+                self.buffer.push(
+                    self.frame_idx, ts, b"", quality=0.0,
+                    motion_ratio=float(motion or 0),
+                    original_size=_orig_size,
+                )
 
         self.frame_idx += 1
         return emitted

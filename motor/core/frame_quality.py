@@ -172,10 +172,12 @@ class BestPhotoCandidate:
     original_ref: str = ""          # referencia a la fotografía original
     valid: bool = True
     derived: bool = False
-    global_score: float = 0.0       # puntuación combinada 0..1 (F9.2)
+    global_score: float = 0.0       # puntuación facial combinada 0..1 (F9.2)
     native_side_px: float = 0.0     # resolución facial nativa (sin ampliar)
     sharpness_norm: float = 0.0
     frontality: float = 0.0         # 0..1
+    exposure: float = 0.0           # 0..1 (iluminación/exposición facial)
+    global_quality: float = 0.0     # calidad GLOBAL previa del fotograma (selector)
     fingerprint: object = None      # hash perceptual opcional
     metadata: dict = None
 
@@ -185,18 +187,38 @@ class BestPhotoCandidate:
 
     def size_bytes(self) -> int:
         p = self.payload
-        if p is None:
-            return 0
-        try:
-            if isinstance(p, (bytes, bytearray, memoryview)):
-                return len(p)
-            if isinstance(p, np.ndarray):
-                return int(p.nbytes)
-            return int(len(p))
-        except Exception:  # noqa: BLE001
-            return 0
+        total = 0
+        if p is not None:
+            try:
+                if isinstance(p, (bytes, bytearray, memoryview)):
+                    total += len(p)
+                elif isinstance(p, np.ndarray):
+                    total += int(p.nbytes)
+                else:
+                    total += int(len(p))
+            except Exception:  # noqa: BLE001
+                pass
+        meta = self.metadata or {}
+        fb = meta.get("frame_bytes")
+        if isinstance(fb, (bytes, bytearray, memoryview)):
+            total += len(fb)
+        hq = meta.get("hq_frame")
+        if isinstance(hq, tuple) and len(hq) >= 2:
+            try:
+                total += int(getattr(hq[1], "nbytes", 0) or 0)
+            except Exception:  # noqa: BLE001
+                pass
+        return total
 
     def to_dict(self) -> dict:
+        meta = {}
+        for k, v in (self.metadata or {}).items():
+            if k in ("frame_bytes", "hq_frame"):
+                continue
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                meta[k] = f"<{len(v)} bytes>"
+            else:
+                meta[k] = v
         return {
             "candidate_id": str(self.candidate_id),
             "ts": float(self.ts),
@@ -207,7 +229,9 @@ class BestPhotoCandidate:
             "native_side_px": round(float(self.native_side_px), 2),
             "sharpness_norm": round(float(self.sharpness_norm), 2),
             "frontality": round(float(self.frontality), 4),
-            "metadata": dict(self.metadata or {}),
+            "exposure": round(float(self.exposure), 4),
+            "global_quality": round(float(self.global_quality), 4),
+            "metadata": meta,
             "bytes": self.size_bytes(),
         }
 
@@ -282,10 +306,12 @@ class BestPhotoReserve:
 
     def __init__(self, *, max_candidates: int = 4,
                  similarity_hamming: int = 6,
-                 weights=None):
+                 weights=None, max_bytes: int = 16 * 1024 * 1024):
         self.max_candidates = max(1, min(4, int(max_candidates)))
         self.similarity_hamming = max(0, int(similarity_hamming))
         self.weights = weights
+        # V4/S10: presupuesto de bytes de la reserva por pista (0 = sin tope).
+        self.max_bytes = max(0, int(max_bytes or 0))
         self._items: list[BestPhotoCandidate] = []
         self._derived: BestPhotoCandidate | None = None
         self._closed = False
@@ -293,6 +319,7 @@ class BestPhotoReserve:
         self.invalid_dropped = 0
         self.identical_dropped = 0
         self.substitutions = 0
+        self.budget_dropped = 0
 
     # -- utilidades -----------------------------------------------------
     def __len__(self) -> int:
@@ -313,13 +340,17 @@ class BestPhotoReserve:
     def fingerprint(self, candidate: BestPhotoCandidate):
         if candidate.fingerprint is not None:
             return candidate.fingerprint
-        return _payload_fingerprint(candidate.payload)
+        # V4/S10: cachear el hash para no decodificar el JPEG en cada criterio.
+        fp = _payload_fingerprint(candidate.payload)
+        candidate.fingerprint = fp
+        return fp
 
     def _metrics(self, c: BestPhotoCandidate) -> dict[str, float]:
         return {
             "global": float(c.global_score),
             "resolution": float(c.native_side_px),
             "frontality": float(c.frontality),
+            "exposure_frontality": float(c.frontality) + 0.5 * float(c.exposure),
             "sharpness": float(c.sharpness_norm),
         }
 
@@ -331,7 +362,10 @@ class BestPhotoReserve:
         key = {
             "global": lambda c: float(c.global_score),
             "resolution": lambda c: float(c.native_side_px),
-            "frontality": lambda c: float(c.frontality),
+            # Rol "mejor exposición/frontalidad": combina ambos (si una
+            # candidata antigua no trae exposición, equivale a frontalidad).
+            "frontality": lambda c: (float(c.frontality)
+                                     + 0.5 * float(c.exposure)),
             "sharpness": lambda c: float(c.sharpness_norm),
         }[role]
         # En empate gana la candidata ya existente (se conserva la anterior).
@@ -359,7 +393,8 @@ class BestPhotoReserve:
               ts: float = 0.0, original_ref: str = "", valid: bool = True,
               derived: bool = False, global_score: float = 0.0,
               native_side_px: float = 0.0, sharpness_norm: float = 0.0,
-              frontality: float = 0.0, fingerprint=None,
+              frontality: float = 0.0, exposure: float = 0.0,
+              global_quality: float = 0.0, fingerprint=None,
               metadata: dict | None = None) -> bool:
         """Ofrece una candidata. Devuelve True si entra/mejora la reserva."""
         if self._closed:
@@ -372,6 +407,8 @@ class BestPhotoReserve:
             native_side_px=float(native_side_px or 0.0),
             sharpness_norm=float(sharpness_norm or 0.0),
             frontality=float(frontality or 0.0),
+            exposure=float(exposure or 0.0),
+            global_quality=float(global_quality or 0.0),
             fingerprint=fingerprint, metadata=dict(metadata or {}))
         return self.add(cand)
 
@@ -422,14 +459,30 @@ class BestPhotoReserve:
         if not any(w is candidate for w in winners):
             return False
         # Evita que dos ganadores sean casi idénticos (aunque cambie fingerprint
-        # por recorte): conserva el de mayor score global.
+        # por recorte): conserva el de mayor score global. Misma imagen
+        # (payload idéntico / mismo fingerprint) nunca ocupa dos roles.
         final: list[BestPhotoCandidate] = []
         for w in sorted(winners, key=lambda c: -float(c.global_score)):
-            if any(self._is_similar(w, x) for x in final):
+            if any((w.payload is x.payload and w is not x)
+                   or self._is_similar(w, x) for x in final):
                 self.identical_dropped += 1
                 continue
             final.append(w)
         final = final[:self.max_candidates]
+        # Presupuesto de bytes: si excede, conserva primero la mejor global y
+        # luego las de mayor score hasta que quepa (mínimo 1).
+        if self.max_bytes > 0 and final:
+            ordered = sorted(final, key=lambda c: -float(c.global_score))
+            kept: list[BestPhotoCandidate] = []
+            used = 0
+            for c in ordered:
+                nb = int(c.size_bytes())
+                if kept and used + nb > self.max_bytes:
+                    self.budget_dropped += 1
+                    continue
+                kept.append(c)
+                used += nb
+            final = [c for c in final if any(c is k for k in kept)]
         changed = [id(c) for c in self._items] != [id(c) for c in final]
         if changed:
             self._items = final
@@ -500,6 +553,7 @@ class BestPhotoReserve:
             "invalid_dropped": self.invalid_dropped,
             "identical_dropped": self.identical_dropped,
             "substitutions": self.substitutions,
+            "budget_dropped": self.budget_dropped,
             "derived": self._derived is not None,
             "closed": self._closed,
         }

@@ -563,6 +563,10 @@ def build_sidecar(d: dict) -> dict:
         # frames considerados y derivados evaluados). Compatible con sidecars
         # antiguos: la clave solo aparece cuando F10 está activo.
         "enhancement": d.get("enhancement"),
+        # V4/S10: versión de la evidencia (actualización idempotente de la misma
+        # foto por pista) y selección de mejor fotografía (solo si aplica).
+        "evidence_version": int(d.get("evidence_version") or 0),
+        "best_photo": d.get("best_photo"),
     }
 
 
@@ -919,7 +923,20 @@ class InferenceWorker:
         self.best_photo_alternatives = 0
         self.best_photo_invalid_kept = 0
         self.best_photo_released_bytes = 0
+        self.best_photo_persisted = 0
+        self.best_photo_updates = 0
+        self.best_photo_up_to_date = 0
+        self.best_photo_errors = 0
         self._best_photo_last: dict = {}
+        # V4/S10: evidencia publicada por pista (para actualizarla de forma
+        # idempotente con la ganadora F9, misma foto_id/clave y versión).
+        self._published_evidence: dict[str, dict] = {}
+        self._best_photo_pending_update: dict[str, dict] = {}
+        self._best_photo_state_lock = threading.RLock()
+        # V4/S10: medición de codificaciones/decodificaciones reales.
+        self.decode_calls = 0
+        self.encode_calls = 0
+        self._encode_error_jpeg_calls = 0
         # V3/F10: restauración adaptativa (F10L) tras flags; default OFF/sombra.
         self.ae_embedding_fn = None
         self.ae_scorer = None
@@ -1120,11 +1137,20 @@ class InferenceWorker:
             self._best_photo_weights = None
         for _c in ("best_photo_offered", "best_photo_selected",
                    "best_photo_alternatives", "best_photo_invalid_kept",
-                   "best_photo_released_bytes"):
+                   "best_photo_released_bytes", "best_photo_persisted",
+                   "best_photo_updates", "best_photo_up_to_date",
+                   "best_photo_errors", "decode_calls", "encode_calls",
+                   "_encode_error_jpeg_calls"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
         if not hasattr(self, "_best_photo_last"):
             self._best_photo_last = {}
+        if not hasattr(self, "_published_evidence"):
+            self._published_evidence = {}
+        if not hasattr(self, "_best_photo_pending_update"):
+            self._best_photo_pending_update = {}
+        if not hasattr(self, "_best_photo_state_lock"):
+            self._best_photo_state_lock = threading.RLock()
         if not hasattr(self, "ae_embedding_fn"):
             self.ae_embedding_fn = None
         if not hasattr(self, "ae_scorer"):
@@ -1276,55 +1302,123 @@ class InferenceWorker:
                 self._best_photo_weights = None
         return self._best_photo_weights
 
-    def _offer_best_photo(self, session_key, img, face, bbox, obs) -> None:
-        """Registra una candidata F9 en la reserva de su seguimiento."""
+    def _encode_bytes(self, img, *args, **kwargs) -> bytes:
+        """Codifica contando cuántas veces se codifica realmente (V4/S10)."""
+        self.encode_calls = int(getattr(self, "encode_calls", 0) or 0) + 1
+        return self.encode(img, *args, **kwargs)
+
+    def _photo_score_for_face(self, img, face, bbox, obs, *, global_quality=0.0):
+        """Calcula UNA vez la puntuación F9 y reutiliza las medidas de la obs.
+
+        Devuelve ``(PhotoScore, features, side)``. El lado nativo no se amplía
+        (`upscale_factor=1.0`); la nitidez normalizada ya viene medida en la
+        observación (escala comparable), evitando recalcularla.
+        """
+        from motor.core import quality as _q
+        side = float(getattr(obs, "face_side", 0.0) or 0.0)
+        if side <= 0.0 and bbox is not None:
+            try:
+                side = max(abs(float(bbox[2]) - float(bbox[0])),
+                           abs(float(bbox[3]) - float(bbox[1])))
+            except (TypeError, ValueError, IndexError):
+                side = 0.0
+        shar = getattr(obs, "sharpness_norm", None)
+        if shar is None:
+            shar = float(getattr(obs, "sharpness", 0.0) or 0.0)
+        feat = _q.extract_photo_features(
+            img, face, native_side_px=side, upscale_factor=1.0,
+            sharpness_norm=float(shar))
+        ps = _q.score_photo_features(feat, weights=self._f9_weights())
+        self._last_photo_features = {
+            "score": float(ps.score),
+            "features": dict(ps.features),
+            "side": side,
+            "sharpness_norm": float(shar),
+            "global_quality": float(global_quality or 0.0),
+        }
+        return ps, feat, side
+
+    def _offer_best_photo(self, session_key, img, face, bbox, obs, *,
+                          global_quality: float | None = None,
+                          crop_payload=None, frame_bytes: bytes | None = None,
+                          photo_score=None, photo_features=None,
+                          hq_frame=None, candidate_quality: float = 0.0) -> None:
+        """Registra una candidata F9 en la reserva de su seguimiento.
+
+        V4/S10: si se ya dispone del recorte codificado (`crop_payload`) y del
+        JPEG de evidencia (`frame_bytes`) se reutilizan (no se re-codifica ni se
+        vuelve a decodificar). El cálculo de calidad facial se hace una sola vez
+        y se comparte con la publicación cuando está disponible.
+        """
         if not self._f9_enabled() or not session_key:
             return
         try:
-            from motor.core import quality as _q
             from motor.core.frame_quality import BestPhotoReserve
+            ps = photo_score
             side = float(getattr(obs, "face_side", 0.0) or 0.0)
-            if side <= 0.0 and bbox is not None:
-                try:
-                    side = max(abs(float(bbox[2]) - float(bbox[0])),
-                               abs(float(bbox[3]) - float(bbox[1])))
-                except (TypeError, ValueError, IndexError):
-                    side = 0.0
             shar = getattr(obs, "sharpness_norm", None)
             if shar is None:
                 shar = float(getattr(obs, "sharpness", 0.0) or 0.0)
-            feat = _q.extract_photo_features(
-                img, face, native_side_px=side, upscale_factor=1.0,
-                sharpness_norm=float(shar))
-            ps = _q.score_photo_features(feat, weights=self._f9_weights())
+            if ps is None:
+                ps, _feat, side = self._photo_score_for_face(
+                    img, face, bbox, obs,
+                    global_quality=float(global_quality or 0.0))
+            else:
+                if side <= 0.0 and bbox is not None:
+                    try:
+                        side = max(abs(float(bbox[2]) - float(bbox[0])),
+                                   abs(float(bbox[3]) - float(bbox[1])))
+                    except (TypeError, ValueError, IndexError):
+                        side = 0.0
             pools = self._best_photo_pools
             pool = pools.get(str(session_key))
             if pool is None:
                 pool = BestPhotoReserve(weights=self._f9_weights())
                 pools[str(session_key)] = pool
-            payload = None
-            try:
-                payload = self.crop(img, face)
-            except Exception:  # noqa: BLE001
-                payload = None
-            if payload is not None and hasattr(payload, "copy"):
+            payload = crop_payload
+            if payload is None and img is not None and face is not None:
+                try:
+                    payload = self.crop(img, face)
+                except Exception:  # noqa: BLE001
+                    payload = None
+            if payload is not None and hasattr(payload, "copy") and not isinstance(
+                    payload, (bytes, bytearray, memoryview)):
                 try:
                     payload = payload.copy()
                 except Exception:  # noqa: BLE001
                     pass
+            if payload is None:
+                self.best_photo_invalid_kept = int(
+                    getattr(self, "best_photo_invalid_kept", 0)) + 1
+                return
             cid = str(getattr(obs, "key", "") or
                       f"{session_key}:{int(getattr(obs, 'ts', 0.0) or 0.0)}")
+            gq = (float(global_quality) if global_quality is not None
+                  else float(candidate_quality or 0.0))
+            meta = {
+                "camera_id": str(getattr(obs, "camera_id", "")),
+                "features": dict(ps.features),
+                "effective_native_side_px": ps.effective_native_side_px,
+                "global_quality": gq,
+                "face_quality": float(ps.score),
+                "bbox": [float(v) for v in (bbox or ())],
+                "hq_bbox": [float(v) for v in (bbox or ())],
+                "sharpness_norm": float(shar),
+            }
+            if frame_bytes:
+                meta["frame_bytes"] = bytes(frame_bytes)
+            if hq_frame is not None:
+                meta["hq_frame"] = hq_frame
             ok = pool.offer(
                 cid, payload=payload,
                 ts=float(getattr(obs, "ts", 0.0) or 0.0),
-                original_ref=str(session_key),
+                original_ref=str(getattr(obs, "key", "") or session_key),
                 valid=True, global_score=ps.score,
                 native_side_px=side, sharpness_norm=float(shar),
                 frontality=float(ps.features.get("frontality", 0.0)),
-                metadata={"camera_id": str(getattr(obs, "camera_id", "")),
-                          "features": dict(ps.features),
-                          "effective_native_side_px":
-                              ps.effective_native_side_px})
+                exposure=float(ps.features.get("illumination", 0.0)),
+                global_quality=gq,
+                metadata=meta)
             self.best_photo_offered = int(
                 getattr(self, "best_photo_offered", 0)) + 1
             if not ok:
@@ -1338,8 +1432,184 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001 — F9 nunca rompe la captura
             pass
 
+    def _best_photo_payload_bytes(self, candidate) -> bytes:
+        """Devuelve bytes JPEG del ganador reutilizando el recorte si ya lo es."""
+        p = getattr(candidate, "payload", None)
+        if p is None:
+            return b""
+        if isinstance(p, (bytes, bytearray, memoryview)):
+            return bytes(p)
+        try:
+            return self._encode_bytes(np.ascontiguousarray(p))
+        except Exception:  # noqa: BLE001
+            try:
+                return self.encode(np.ascontiguousarray(p))
+            except Exception:  # noqa: BLE001
+                return b""
+
+    def _publish_best_photo_update(self, session_key) -> bool:
+        """Publica/actualiza la evidencia con la mejor foto elegida (V4/S10).
+
+        - misma pista/sesión y misma `foto_id` (la ingesta PHP actualiza la
+          MISMA evidencia, no crea otra),
+        - clave de sink versionada (`best_photo:<gen>:<track>:vN`) para que un
+          reintento sea idempotente y una mejora posterior avance de versión,
+        - nunca sustituye si la publicada ya puntúa igual o mejor,
+        - conserva el original ganador (no derivados),
+        - llega a disco aunque no haya job HQ pendiente.
+        """
+        key = str(session_key or "")
+        if not key:
+            return False
+        with getattr(self, "_best_photo_state_lock", threading.RLock()):
+            pending = (getattr(self, "_best_photo_pending_update", {}) or {}).get(key)
+            rec = (getattr(self, "_published_evidence", {}) or {}).get(key)
+        if not pending or not rec or self.sink is None:
+            return False
+        best = pending.get("best")
+        if best is None or getattr(best, "payload", None) is None:
+            with getattr(self, "_best_photo_state_lock", threading.RLock()):
+                self._best_photo_pending_update.pop(key, None)
+            return False
+        try:
+            prev_score = float(rec.get("photo_score") or -1.0)
+            new_score = float(getattr(best, "global_score", 0.0) or 0.0)
+            if prev_score >= 0.0 and new_score <= prev_score + 1e-9:
+                with getattr(self, "_best_photo_state_lock", threading.RLock()):
+                    self._best_photo_pending_update.pop(key, None)
+                self.best_photo_up_to_date = int(
+                    getattr(self, "best_photo_up_to_date", 0)) + 1
+                return False
+            crop = self._best_photo_payload_bytes(best)
+            if not crop:
+                self.best_photo_errors = int(
+                    getattr(self, "best_photo_errors", 0)) + 1
+                return False
+            meta = dict(getattr(best, "metadata", None) or {})
+            frame = meta.get("frame_bytes") or rec.get("frame") or b""
+            version = int(rec.get("version") or 0) + 1
+            gen = str(getattr(self, "generation", "") or "")
+            rep_key = f"best_photo:{gen}:{key}:v{version}"
+            bbox = meta.get("bbox") or rec.get("bbox") or []
+            side = float(getattr(best, "native_side_px", 0.0) or 0.0)
+            decision_fields = dict(rec.get("decision_fields") or {})
+            ctx_meta = dict(rec.get("ctx_fields") or {})
+            payload_decision = {
+                "key": rep_key,
+                "generation": gen,
+                "event_id": rec.get("event_id"),
+                "camera_id": rec.get("camera_id"),
+                "local_id": rec.get("local_id"),
+                "verdict": decision_fields.get("verdict"),
+                "reason": decision_fields.get("reason"),
+                "sin_rostro": bool(rec.get("sin_rostro")),
+                "person": rec.get("person"),
+                "score": float(decision_fields.get("score") or 0.0),
+                "second": float(decision_fields.get("second") or 0.0),
+                "second_person": decision_fields.get("second_person"),
+                "det_score": float(decision_fields.get("det_score") or 0.0),
+                "face_side": side,
+                "pose": ctx_meta.get("pose"),
+                "yaw": float(ctx_meta.get("yaw") or 0.0),
+                "pitch": float(ctx_meta.get("pitch") or 0.0),
+                "crop": crop,
+                "frame": frame,
+                "bbox": [float(v) for v in (bbox or [])],
+                "ts": rec.get("ts"),
+                "frame_idx": rec.get("frame_idx"),
+                "session_key": key,
+                "track_key": key,
+                "capture_ts": rec.get("capture_ts", rec.get("ts")),
+                "body_track_key": ctx_meta.get("body_track_key"),
+                "body_bbox": ctx_meta.get("body_bbox"),
+                "face_bbox": ctx_meta.get("face_bbox"),
+                "sharpness": float(meta.get("sharpness_norm")
+                                   or ctx_meta.get("sharpness") or 0.0),
+                "faceness": ctx_meta.get("faceness"),
+                "calidad": ctx_meta.get("calidad"),
+                "foto_id": rec.get("foto_id"),
+                "source": ctx_meta.get("source") or "",
+                "p_fiable": ctx_meta.get("p_fiable"),
+                "apariencia_persona": ctx_meta.get("apariencia_persona"),
+                "apariencia_cos": ctx_meta.get("apariencia_cos"),
+                "profile_only": bool(ctx_meta.get("profile_only")),
+                "evidence_state": rec.get("evidence_state"),
+                "evidence_reason": "mejor_fotografia_f9",
+                "evidence_role": "principal",
+                "evidence_original_ref": str(getattr(best, "original_ref", "") or ""),
+                "evidence_track_key": key,
+                "size_treatment": rec.get("size_treatment"),
+                "evidence_version": version,
+                "best_photo": {
+                    "candidate_id": str(getattr(best, "candidate_id", "") or ""),
+                    "score": round(new_score, 4),
+                    "previous_score": (round(float(prev_score), 4)
+                                       if prev_score >= 0.0 else None),
+                    "global_quality": round(float(getattr(
+                        best, "global_quality", 0.0) or 0.0), 4),
+                    "native_side_px": round(float(getattr(
+                        best, "native_side_px", 0.0) or 0.0), 2),
+                    "ts": float(getattr(best, "ts", 0.0) or 0.0),
+                    "version": version,
+                    "derived": False,
+                    "reason": pending.get("reason") or "mejor_original",
+                },
+                "enhancement": ctx_meta.get("enhancement"),
+            }
+            # Escritor único (mismo candado que las publicaciones normales).
+            plock = getattr(self, "_publish_lock", None)
+            if plock is not None:
+                plock.acquire()
+            try:
+                status = self.sink.apply(payload_decision)
+            finally:
+                if plock is not None:
+                    plock.release()
+            if status == "applied":
+                with getattr(self, "_best_photo_state_lock",
+                             threading.RLock()):
+                    rec = dict((self._published_evidence.get(key) or rec))
+                    rec["version"] = version
+                    rec["photo_score"] = new_score
+                    rec["frame"] = frame
+                    rec["bump"] = int(rec.get("bump", 0) or 0) + 1
+                    rec["bbox"] = [float(v) for v in (bbox or [])]
+                    self._published_evidence[key] = rec
+                    self._best_photo_pending_update.pop(key, None)
+                self.best_photo_persisted = int(
+                    getattr(self, "best_photo_persisted", 0)) + 1
+                self.best_photo_updates = int(
+                    getattr(self, "best_photo_updates", 0)) + 1
+                try:
+                    self._best_photo_last["persisted"] = True
+                    self._best_photo_last["version"] = version
+                    self._best_photo_last["foto_id"] = rec.get("foto_id")
+                except Exception:  # noqa: BLE001
+                    pass
+                return True
+            if status == "duplicate":
+                # Ya aplicado en un reintento: no reescribir, conservar.
+                with getattr(self, "_best_photo_state_lock",
+                             threading.RLock()):
+                    self._best_photo_pending_update.pop(key, None)
+                self.best_photo_up_to_date = int(
+                    getattr(self, "best_photo_up_to_date", 0)) + 1
+                return False
+            self.best_photo_errors = int(
+                getattr(self, "best_photo_errors", 0)) + 1
+            return False
+        except Exception:  # noqa: BLE001 — la mejora nunca rompe la captura
+            self.best_photo_errors = int(
+                getattr(self, "best_photo_errors", 0)) + 1
+            return False
+
     def _finalize_best_photo_track(self, session_key) -> None:
-        """Cierra la reserva F9 de una pista (elige y libera memoria)."""
+        """Cierra la reserva F9 de una pista (elige y libera memoria).
+
+        V4/S10: la ganadora se conserva para actualizar la evidencia en disco
+        (aunque no haya HQ pendiente) mediante una actualización idempotente de
+        la MISMA foto/pista con control de versión.
+        """
         pools = getattr(self, "_best_photo_pools", None)
         if not pools:
             return
@@ -1359,20 +1629,55 @@ class InferenceWorker:
                     "session_key": str(session_key),
                     "best_photo": res.best_photo.to_dict(),
                     "reason": res.reason,
+                    "persisted": False,
+                    "alternatives": [
+                        c.to_dict() for c in (res.candidates or [])
+                        if c is not res.best_photo and not c.derived],
                 }
                 # Actualiza la evidencia HQ pendiente (misma foto_id/out path,
                 # sin crear un avistamiento nuevo) si existe un job abierto.
                 try:
-                    pending = [r for r in (self._hq_pending or {}).values()
-                               if r.get("session_key") == str(session_key)]
-                    if pending and getattr(res.best_photo, "payload", None) is not None:
-                        fb = (res.best_photo.metadata or {}).get("hq_bbox")
-                        if fb is not None:
+                    pending_hq = [r for r in (self._hq_pending or {}).values()
+                                  if r.get("session_key") == str(session_key)]
+                    meta = dict(res.best_photo.metadata or {})
+                    if pending_hq and getattr(res.best_photo, "payload", None) is not None:
+                        hq = meta.get("hq_frame")
+                        if hq is not None:
+                            self._hq_frames[str(session_key)] = [hq]
+                        fb = meta.get("hq_bbox")
+                        if fb is not None and hq is None:
                             self._hq_frames[str(session_key)] = [(
                                 float(res.best_photo.global_score),
                                 res.best_photo.payload, list(fb))]
                 except Exception:  # noqa: BLE001
                     pass
+                # V4/S10: guarda la ganadora para persistir/actualizar en C.
+                with getattr(self, "_best_photo_state_lock",
+                             threading.RLock()):
+                    pend = getattr(self, "_best_photo_pending_update", None)
+                    if pend is None:
+                        pend = self._best_photo_pending_update = {}
+                    pend[str(session_key)] = {
+                        "best": res.best_photo,
+                        "reason": res.reason,
+                        "ts": float(getattr(res.best_photo, "ts", 0.0) or 0.0),
+                    }
+                    if len(pend) > 512:
+                        pend.pop(next(iter(pend)))
+                try:
+                    self._submit_optional(
+                        "late_publish",
+                        {"best_photo_update": True,
+                         "session_key": str(session_key), "decision": None},
+                        priority=PRIORIDADES_OPCIONAL["late_publish"],
+                        mandatory=True,
+                        camera_id=str((res.best_photo.metadata or {}).get(
+                            "camera_id", "")),
+                        ts=float(getattr(res.best_photo, "ts", 0.0) or 0.0),
+                        size_bytes=int(getattr(res.best_photo,
+                                               "size_bytes", lambda: 0)()))
+                except Exception:  # noqa: BLE001
+                    self._publish_best_photo_update(session_key)
             self.best_photo_alternatives = int(
                 getattr(self, "best_photo_alternatives", 0)) + max(
                     0, int(stats.get("n", 0) or 0) - 1)
@@ -1805,6 +2110,9 @@ class InferenceWorker:
     def _optional_late_publish(self, msg: OptionalMessage) -> None:
         """Publicación tardía obligatoria (evidencia ya decidida por sesión)."""
         p = msg.payload or {}
+        if p.get("best_photo_update"):
+            self._publish_best_photo_update(str(p.get("session_key") or ""))
+            return
         decision = p.get("decision")
         ctx = p.get("ctx") or {}
         rep = p.get("rep")
@@ -1861,11 +2169,13 @@ class InferenceWorker:
             self._publish_sin_rostro(
                 cand, img, p.get("face"), p.get("bbox"), decision,
                 p.get("session_key"), p.get("obs"),
-                ae_meta=p.get("ae_meta"), ae_image=p.get("ae_image"))
+                ae_meta=p.get("ae_meta"), ae_image=p.get("ae_image"),
+                photo_score=p.get("photo_score"))
 
     def _enqueue_sin_rostro_publish(self, candidate, img, face, bbox,
                                     decision, session_key, obs, *,
-                                    ae_meta=None, ae_image=None) -> None:
+                                    ae_meta=None, ae_image=None,
+                                    photo_score=None) -> None:
         """Encola la publicación obligatoria de un pase sin identidad."""
         try:
             d_copy = copy.copy(decision)
@@ -1883,7 +2193,8 @@ class InferenceWorker:
             {"candidate": self._candidate_snapshot(candidate), "img": img,
              "face": face, "bbox": bbox, "decision": d_copy,
              "session_key": session_key, "obs": obs,
-             "ae_meta": ae_meta, "ae_image": ae_image},
+             "ae_meta": ae_meta, "ae_image": ae_image,
+             "photo_score": photo_score},
             priority=PRIORIDADES_OPCIONAL["presence_publish"],
             mandatory=True,
             event_id=str(getattr(candidate, "event_id", "") or ""),
@@ -1970,10 +2281,19 @@ class InferenceWorker:
             lock.acquire()
         try:
             with (self.usar_camara(cam) if cam else _null_ctx()):
+                hq_frame = None
                 if p.get("hq") and img is not None:
-                    self._remember_hq_frame(key, img, face, bbox)
-                if p.get("best") and img is not None and obs is not None:
-                    self._offer_best_photo(key, img, face, bbox, obs)
+                    hq_frame = self._remember_hq_frame(key, img, face, bbox)
+                if (p.get("best") and obs is not None
+                        and (img is not None or p.get("crop_payload") is not None)):
+                    self._offer_best_photo(
+                        key, img, face, bbox, obs,
+                        global_quality=p.get("global_quality"),
+                        crop_payload=p.get("crop_payload"),
+                        frame_bytes=p.get("frame_bytes"),
+                        photo_score=p.get("photo_score"),
+                        photo_features=p.get("photo_features"),
+                        hq_frame=hq_frame)
                 if p.get("flush_hq"):
                     self._flush_stream_hq(force=False)
         finally:
@@ -2213,6 +2533,8 @@ class InferenceWorker:
                 t_decode = self._prof_t0()
                 phase = "decode"
                 t_dec_mono = time.perf_counter()
+                self.decode_calls = int(
+                    getattr(self, "decode_calls", 0) or 0) + 1
                 img = self.decode(frame.jpeg)
                 decode_s = max(0.0, time.perf_counter() - t_dec_mono)
                 self._prof_t1("decode", t_decode)
@@ -3375,14 +3697,16 @@ class InferenceWorker:
             score = sharp * (max(1.0, side) ** 0.5)
             keep = max(1, int(getattr(self.cfg, "stream_hq_frames", 4) or 4))
             bucket = self._hq_frames.setdefault(key, [])
-            bucket.append((score, z.copy(), [float(v) for v in fb]))
+            entry = (score, z.copy(), [float(v) for v in fb])
+            bucket.append(entry)
             bucket.sort(key=lambda t: -t[0])
             del bucket[keep:]
             if len(self._hq_frames) > 256:
                 # acotado: se descarta el más antiguo (dict conserva orden)
                 self._hq_frames.pop(next(iter(self._hq_frames)), None)
+            return entry
         except Exception:  # noqa: BLE001 — la foto HQ nunca rompe la decisión
-            pass
+            return None
 
     # -- V3/F11B: rescate multiframe y cola diferida ---------------------
 
@@ -3929,7 +4253,7 @@ class InferenceWorker:
             try:
                 base_img = (fusion.image if getattr(fusion, "image", None)
                             is not None else candidates[0][0])
-                crop_bytes = self.encode(np.ascontiguousarray(base_img))
+                crop_bytes = self._encode_bytes(np.ascontiguousarray(base_img))
             except Exception:  # noqa: BLE001
                 crop_bytes = b""
         if not crop_bytes:
@@ -4442,14 +4766,23 @@ class InferenceWorker:
             self._remember_rescue_material(session_key, img, face, bbox)
             hq_on = bool(getattr(self.cfg, "stream_hq_enabled", True))
             best_on = bool(self._f9_enabled())
-            if hq_on or best_on:
+            photo_ps = None
+            if best_on:
+                try:
+                    photo_ps, _pf, _pside = self._photo_score_for_face(
+                        img, face, bbox, obs,
+                        global_quality=float(
+                            getattr(candidate, "quality", 0.0) or 0.0))
+                except Exception:  # noqa: BLE001
+                    photo_ps = None
+            if hq_on:
                 try:
                     geo = tuple(float(v) for v in (bbox or ()))
                 except (TypeError, ValueError):
                     geo = ()
                 self._submit_optional(
                     "media_optional",
-                    {"hq": hq_on, "best": best_on, "img": img, "face": face,
+                    {"hq": hq_on, "best": False, "img": img, "face": face,
                      "bbox": bbox, "obs": obs, "session_key": session_key},
                     priority=PRIORIDADES_OPCIONAL["media_optional"],
                     mandatory=False,
@@ -4494,20 +4827,23 @@ class InferenceWorker:
                     self._stash_media(session_key, obs.key, img, face, bbox)
                     self._enqueue_sin_rostro_publish(
                         candidate, img, face, bbox, decision, session_key, obs,
-                        ae_meta=ae_meta, ae_image=ae_image)
+                        ae_meta=ae_meta, ae_image=ae_image,
+                        photo_score=photo_ps)
                     return
             elif decision.action == DISCARD:
                 self.discarded += 1
                 self._enqueue_sin_rostro_publish(
                     candidate, img, face, bbox, decision, session_key, obs,
-                    ae_meta=ae_meta, ae_image=ae_image)
+                    ae_meta=ae_meta, ae_image=ae_image,
+                    photo_score=photo_ps)
                 return
             elif decision.action == DEFER:
                 self.deferred += 1
                 self._stash_media(session_key, obs.key, img, face, bbox)
                 self._enqueue_sin_rostro_publish(
                     candidate, img, face, bbox, decision, session_key, obs,
-                    ae_meta=ae_meta, ae_image=ae_image)
+                    ae_meta=ae_meta, ae_image=ae_image,
+                    photo_score=photo_ps)
                 return
 
             # El filtro de objetos confirmados se evalúa en `_apply_decision`
@@ -4536,9 +4872,29 @@ class InferenceWorker:
             t_encode = self._prof_t0()
             display_img = (ae_image if ae_image is not None
                            else self._display_crop(img, face, bbox))
-            crop = self.encode(display_img)
+            crop = self._encode_bytes(display_img)
             frame_ev = evidence_jpeg(img, self.cfg)
             self._prof_t1("encode", t_encode)
+            if best_on:
+                try:
+                    geo_b = tuple(float(v) for v in (bbox or ()))
+                except (TypeError, ValueError):
+                    geo_b = ()
+                self._submit_optional(
+                    "media_optional",
+                    {"hq": False, "best": True, "img": None, "face": face,
+                     "bbox": bbox, "obs": obs, "session_key": session_key,
+                     "crop_payload": crop, "frame_bytes": frame_ev,
+                     "global_quality": float(
+                         getattr(candidate, "quality", 0.0) or 0.0),
+                     "photo_score": photo_ps},
+                    priority=PRIORIDADES_OPCIONAL["media_optional"],
+                    mandatory=False,
+                    event_id=str(getattr(candidate, "event_id", "") or ""),
+                    camera_id=camera_id,
+                    local_id=int(getattr(candidate, "local_id", 0) or 0),
+                    frame_idx=frame_idx, ts=ts, geometry=geo_b,
+                    size_bytes=len(crop or b"") + len(frame_ev or b""))
             pub_ctx = {
                 "crop": crop, "frame": frame_ev, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
@@ -4556,6 +4912,9 @@ class InferenceWorker:
                 "source_ref": str(getattr(candidate, "source_ref", "") or ""),
                 "p_fiable": _p_fiable_valor(obs, self.cfg),
                 "enhancement": ae_meta,
+                "photo_score": (float(photo_ps.score)
+                                if photo_ps is not None else None),
+                "evidence_version": 1,
                 # V4/S04/S09: el diferido y la recuperación retrospectiva
                 # publican como tardíos (conservan su ts histórico, evitan la
                 # guarda de orden y son idempotentes por clave de sesión).
@@ -4717,7 +5076,7 @@ class InferenceWorker:
                 box = None
         crop_img = _crop_norm_region(img, box)
         try:
-            crop = self.encode(crop_img)
+            crop = self._encode_bytes(crop_img)
             frame_ev = evidence_jpeg(img, self.cfg)
         except Exception:  # noqa: BLE001 — la evidencia nunca rompe el flujo
             return "encode_error"
@@ -4752,7 +5111,7 @@ class InferenceWorker:
 
     def _publish_sin_rostro(self, candidate, img, face, bbox, decision,
                             session_key, obs, *, ae_meta=None,
-                            ae_image=None) -> str:
+                            ae_image=None, photo_score=None) -> str:
         """Registra la evidencia de un pase SIN identidad resuelta.
 
         Se llama cuando la decisión es DISCARD/DEFER: antes esa cara se perdía
@@ -4806,12 +5165,21 @@ class InferenceWorker:
         try:
             display_img = (ae_image if ae_image is not None
                            else self._display_crop(img, face, bbox))
-            crop = self.encode(display_img)
+            crop = self._encode_bytes(display_img)
             frame_ev = evidence_jpeg(img, self.cfg)
         except Exception:  # noqa: BLE001 — la evidencia nunca rompe el flujo
             return "encode_error"
         if not crop:
             return "no_crop"
+        if self._f9_enabled() and session_key:
+            try:
+                self._offer_best_photo(
+                    session_key, img, face, bbox, obs,
+                    global_quality=float(getattr(candidate, "quality", 0.0) or 0.0),
+                    crop_payload=crop, frame_bytes=frame_ev,
+                    photo_score=photo_score)
+            except Exception:  # noqa: BLE001
+                pass
         ts = float(getattr(candidate, "frame_ts", None) or self.clock())
         # Fase 5 (D10): pista tentativa por apariencia (solo informativa; no
         # decide identidad, no admite en galería, no crea personas).
@@ -4870,6 +5238,10 @@ class InferenceWorker:
             "face_bbox": None, "body_track_key": None, "body_bbox": None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
             "enhancement": ae_meta,
+            "photo_score": (float(photo_score.score)
+                            if photo_score is not None and hasattr(
+                                photo_score, "score") else None),
+            "evidence_version": 1,
             "late": (self._is_deferred_mode()
                      or str(getattr(candidate, "source", "") or "") == "retro"),
         })
@@ -4916,7 +5288,15 @@ class InferenceWorker:
         if lock is None:
             lock = self._publish_lock = threading.RLock()
         with lock:
-            return self._apply_decision_locked(decision, ctx)
+            status = self._apply_decision_locked(decision, ctx)
+            if status == "applied":
+                sk = str(ctx.get("session_key") or "")
+                if sk:
+                    try:
+                        self._publish_best_photo_update(sk)
+                    except Exception:  # noqa: BLE001
+                        pass
+            return status
 
     def _apply_decision_locked(self, decision, ctx: dict) -> str:
         self._ensure_runtime_attrs()
@@ -4965,7 +5345,7 @@ class InferenceWorker:
             self._release_decision(_dl, _held)
             return "stale"
 
-        foto_id = uuid.uuid4().hex[:10]
+        foto_id = str(ctx.get("foto_id") or uuid.uuid4().hex[:10])
         status = "error"
         # V3/F8: estado de evidencia independiente del estado de identidad y
         # política de conservación (1 principal + 3 alternativas + 1 derivado).
@@ -5113,6 +5493,8 @@ class InferenceWorker:
                 "size_treatment": qg.size_treatment(
                     float(ctx.get("side") or 0.0)).treatment,
                 "enhancement": ctx.get("enhancement"),
+                "evidence_version": int(ctx.get("evidence_version") or 0),
+                "best_photo": ctx.get("best_photo"),
             })
         self._prof_t1("publish", t_pub)
         # Re-adquirir para las mutaciones posteriores a la publicación.
@@ -5136,6 +5518,67 @@ class InferenceWorker:
         # la pista; si es retrospectiva y mejoró, se contabiliza la mejora.
         self._best_evidence_quality_set(
             ev_track_key, self._evidence_quality(ctx))
+        # V4/S10: registra la evidencia publicada de la pista para poder
+        # actualizarla de forma idempotente con la mejor fotografía F9.
+        if ev_track_key and self.sink is not None:
+            try:
+                with getattr(self, "_best_photo_state_lock",
+                             threading.RLock()):
+                    _pub = getattr(self, "_published_evidence", None)
+                    if _pub is None:
+                        _pub = self._published_evidence = {}
+                    _prev = _pub.get(ev_track_key) or {}
+                    _pub[ev_track_key] = {
+                        "foto_id": foto_id,
+                        "person": None if sin_rostro else person,
+                        "sin_rostro": bool(sin_rostro),
+                        "event_id": ctx.get("event_id"),
+                        "camera_id": ctx.get("camera_id"),
+                        "local_id": ctx.get("local_id"),
+                        "ts": ctx.get("ts"),
+                        "frame_idx": ctx.get("frame_idx"),
+                        "capture_ts": ctx.get("capture_ts", ctx.get("ts")),
+                        "bbox": [float(v) for v in (ctx.get("bbox") or [])],
+                        "frame": ctx.get("frame") or b"",
+                        "version": int(ctx.get("evidence_version") or 1),
+                        "photo_score": ctx.get("photo_score"),
+                        "evidence_state": ev_state,
+                        "size_treatment": qg.size_treatment(
+                            float(ctx.get("side") or 0.0)).treatment,
+                        "decision_fields": {
+                            "verdict": decision.action,
+                            "reason": decision.reason,
+                            "score": float(decision.score or 0.0),
+                            "second": float(decision.second or 0.0),
+                            "second_person": getattr(
+                                decision, "second_person", None),
+                            "det_score": float(ctx.get("det_score")
+                                               if ctx.get("det_score") is not None
+                                               else 1.0),
+                        },
+                        "ctx_fields": {
+                            "pose": ctx.get("pose"),
+                            "yaw": ctx.get("yaw"),
+                            "pitch": ctx.get("pitch"),
+                            "body_track_key": ctx.get("body_track_key"),
+                            "body_bbox": ctx.get("body_bbox"),
+                            "face_bbox": ctx.get("face_bbox"),
+                            "sharpness": ctx.get("sharpness"),
+                            "faceness": ctx.get("faceness"),
+                            "calidad": ctx.get("calidad"),
+                            "source": ctx.get("source"),
+                            "p_fiable": ctx.get("p_fiable"),
+                            "apariencia_persona": ctx.get("apariencia_persona"),
+                            "apariencia_cos": ctx.get("apariencia_cos"),
+                            "profile_only": ctx.get("profile_only"),
+                            "enhancement": ctx.get("enhancement"),
+                        },
+                        "bump": int(_prev.get("bump", 0) or 0),
+                    }
+                    if len(_pub) > 256:
+                        _pub.pop(next(iter(_pub)))
+            except Exception:  # noqa: BLE001
+                pass
         if retro_ev:
             self.retro_improved = int(
                 getattr(self, "retro_improved", 0)) + 1
@@ -5485,7 +5928,7 @@ class InferenceWorker:
         "Sin foto completa". `evidence_jpeg` respeta `save_original_frame`.
         """
         try:
-            crop = self.encode(self._display_crop(img, face, bbox))
+            crop = self._encode_bytes(self._display_crop(img, face, bbox))
         except Exception:  # noqa: BLE001
             return
         frame = evidence_jpeg(img, self.cfg)
@@ -5690,6 +6133,14 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
         try:
+            bp = getattr(self, "_best_photo_pending_update", None)
+            if bp is not None:
+                n_bp = len(bp)
+                bp.clear()
+                out["best_photo_pending"] = n_bp
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             rm = getattr(self, "_rescue_material", None)
             n_rm = len(rm or {})
             if rm is not None:
@@ -5871,7 +6322,18 @@ class InferenceWorker:
                     int(p.memory_bytes())
                     for p in (getattr(self, "_best_photo_pools", {}) or {}).values()
                     if hasattr(p, "memory_bytes")),
+                "persisted": int(getattr(self, "best_photo_persisted", 0)),
+                "updates": int(getattr(self, "best_photo_updates", 0)),
+                "up_to_date": int(getattr(self, "best_photo_up_to_date", 0)),
+                "errors": int(getattr(self, "best_photo_errors", 0)),
+                "pending_updates": len(getattr(
+                    self, "_best_photo_pending_update", {}) or {}),
                 "last": dict(getattr(self, "_best_photo_last", {}) or {}),
+            },
+            # V4/S10: codificaciones/decodificaciones contadas realmente.
+            "io": {
+                "decode_calls": int(getattr(self, "decode_calls", 0)),
+                "encode_calls": int(getattr(self, "encode_calls", 0)),
             },
             # V3/F8: estados de evidencia y conservación por seguimiento.
             "evidence_states": dict(getattr(self, "evidence_state_counts", {})),
