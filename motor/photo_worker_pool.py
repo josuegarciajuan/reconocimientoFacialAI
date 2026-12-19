@@ -21,7 +21,8 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from motor.core.config import Config                     # noqa: E402
-from motor.photo_worker import compute_hq, load_pairs, write_hq  # noqa: E402
+from motor.photo_worker import (apply_adaptive_enhancement, compute_hq,  # noqa: E402
+                                load_pairs, write_hq)
 
 
 def main() -> int:
@@ -40,7 +41,14 @@ def main() -> int:
         print(f"[photo-pool] job sin material: {args.job}", flush=True)
         return 2
 
-    img_hq = compute_hq(pairs, cfg)
+    i_ref = None
+    try:
+        from motor.photo_worker import select_best_pair_index
+        i_ref = select_best_pair_index(pairs, cfg)
+    except Exception:  # noqa: BLE001
+        i_ref = None
+    pairs_ae, _meta = apply_adaptive_enhancement(pairs, cfg, best_index=i_ref)
+    img_hq = compute_hq(pairs_ae, cfg, best_index=i_ref)
     os.makedirs(os.path.dirname(os.path.abspath(args.out_hq)), exist_ok=True)
     write_hq(args.out_hq, img_hq)
     print(f"[photo-pool] {os.path.basename(out)}.hq "

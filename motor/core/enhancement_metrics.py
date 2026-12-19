@@ -13,6 +13,8 @@ Medidas:
   entre tamaños, mismo criterio que ``quality.face_sharpness_norm``).
 - **Ruido**: estimador de Immerkær (1996) sobre el Laplaciano 3x3.
 - **Resolución nativa**: ancho, alto y lado mayor.
+- **Compresión**: artefactos de bloque 8x8 (1 = limpio, 0 = muy comprimido).
+- **Detalle**: energía media de gradiente (Sobel) comparable tras normalizar.
 - **Orientación**: yaw/pitch si el llamador los aporta y etiqueta gruesa.
 
 Nada de este módulo lanza si OpenCV no estuviera disponible para una imagen
@@ -58,6 +60,8 @@ class EnhancementDiagnostics:
     laplacian_var: float         # nitidez nativa (varianza del Laplaciano)
     sharpness_norm: float        # nitidez normalizada a SHARPNESS_REF_SIDE
     noise_sigma: float           # ruido estimado (Immerkær)
+    compression_score: float     # 1=sin bloques, 0=artefactos muy marcados
+    detail_energy: float         # energía media de gradiente (Sobel)
     yaw: float | None            # grados si se aportó; si no, None
     pitch: float | None
     orientation: str             # "frontal" | "perfil" | "desconocida"
@@ -125,6 +129,52 @@ def _sharpness_norm(gray: np.ndarray, ref_side: int = SHARPNESS_REF_SIDE) -> flo
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
+def _compression_score(gray: np.ndarray) -> float:
+    """1 = sin bloques 8x8; 0 = artefactos de compresión muy marcados."""
+    try:
+        g = gray.astype(np.float32)
+        if g.shape[0] < 8 or g.shape[1] < 8:
+            return 1.0
+        dh = np.abs(np.diff(g, axis=1))
+        dv = np.abs(np.diff(g, axis=0))
+        ratios = []
+        if dh.shape[1] >= 8:
+            b = dh[:, 7::8]
+            inter = np.delete(dh, np.s_[7::8], axis=1) if dh.shape[1] > 1 else dh
+            bi = float(b.mean()) if b.size else 0.0
+            ii = float(inter.mean()) if inter.size else 0.0
+            if ii > 1e-6:
+                ratios.append(bi / ii)
+            elif bi > 1e-6:
+                ratios.append(10.0)
+        if dv.shape[0] >= 8:
+            b = dv[7::8, :]
+            inter = np.delete(dv, np.s_[7::8], axis=0) if dv.shape[0] > 1 else dv
+            bi = float(b.mean()) if b.size else 0.0
+            ii = float(inter.mean()) if inter.size else 0.0
+            if ii > 1e-6:
+                ratios.append(bi / ii)
+            elif bi > 1e-6:
+                ratios.append(10.0)
+        if not ratios:
+            return 1.0
+        ratio = max(ratios)
+        return float(max(0.0, min(1.0, 1.0 - max(0.0, ratio - 1.0) / 2.0)))
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
+def _detail_energy(gray: np.ndarray,
+                   ref_side: int = SHARPNESS_REF_SIDE) -> float:
+    side = max(1, int(ref_side))
+    if gray.shape[0] != side or gray.shape[1] != side:
+        interp = cv2.INTER_AREA if min(gray.shape[:2]) > side else cv2.INTER_LINEAR
+        gray = cv2.resize(gray, (side, side), interpolation=interp)
+    gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+    return float(np.mean(np.hypot(gx, gy)))
+
+
 def measure(image, *, yaw: float | None = None,
             pitch: float | None = None) -> EnhancementDiagnostics:
     """Mide un recorte facial BGR (o gris) sin modificar la imagen.
@@ -157,6 +207,8 @@ def measure(image, *, yaw: float | None = None,
         laplacian_var=lap_var,
         sharpness_norm=_sharpness_norm(gray),
         noise_sigma=_noise_sigma(gray),
+        compression_score=_compression_score(gray),
+        detail_energy=_detail_energy(gray),
         yaw=None if yaw is None else float(yaw),
         pitch=None if pitch is None else float(pitch),
         orientation=_orientation(yaw, pitch),

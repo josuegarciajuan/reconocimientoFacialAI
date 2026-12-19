@@ -199,6 +199,23 @@ def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
         crop = np.ascontiguousarray(crop)
         side = max(1.0, float(max(x2 - x1, y2 - y1)))
         cfg_ae = _pf.adaptive_enhancement_config()
+        if embedding_fn is None:
+            # Verificación de identidad clásica inyectada: modelo de
+            # reconocimiento sobre el recorte original/derivado. Nunca usa
+            # restauración generativa y si el modelo no está no se recomienda.
+            def _emb(im):
+                try:
+                    from motor.core.model import analyze
+                    faces = analyze(np.ascontiguousarray(im),
+                                    det_size=(640, 640), min_score=0.2)
+                    if not faces:
+                        return None
+                    f = max(faces, key=lambda x: float(
+                        getattr(x, "det_score", 0.0) or 0.0))
+                    return getattr(f, "embedding", None)
+                except Exception:  # noqa: BLE001
+                    return None
+            embedding_fn = _emb
         if scorer is None:
             import types
 
@@ -214,10 +231,11 @@ def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
                 except Exception:  # noqa: BLE001
                     return 0.0
             scorer = _sc
+        original_id = f"hq:frame{int(idx)}"
         res = ae.enhance(
             crop, config=cfg_ae, embedding_fn=embedding_fn, scorer=scorer,
             saturated=bool(saturated), temporal_frames=None,
-            aligned_frames=False)
+            aligned_frames=False, original_id=original_id)
         labels = [d.label for d in res.derivatives]
         applied = []
         pairs_out = list(pairs)
@@ -240,6 +258,8 @@ def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
         meta = {
             "method": "adaptive_enhancement_v1",
             "frames_considered": int(len(pairs)),
+            "original_id": res.original_id,
+            "derivative_id": res.derivative_id,
             "shadow": bool(sh),
             "saturated": bool(res.plan.saturated),
             "good_enough": bool(res.plan.good_enough),
@@ -250,8 +270,13 @@ def apply_adaptive_enhancement(pairs, cfg: Config | None = None, *,
             "reason": "; ".join(res.plan.reasons or ()),
             "skipped": dict(res.plan.skipped or {}),
             "artifacts": list(res.plan.artifacts or ()),
+            "diagnostics": res.diagnostics.as_dict(),
             "derivatives": [{
                 "label": d.label, "steps": list(d.steps or ()),
+                "derivative_id": d.derivative_id,
+                "original_id": d.original_id,
+                "params": dict(d.params or {}),
+                "artifacts": list(d.artifacts or ()),
                 "identity_cos": (round(float(d.identity_cos), 4)
                                  if d.identity_cos is not None else None),
                 "identity_compatible": d.identity_compatible,

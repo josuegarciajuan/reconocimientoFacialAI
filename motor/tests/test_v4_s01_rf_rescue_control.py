@@ -381,8 +381,11 @@ def test_units_global_off_y_piloto_retirado():
             k, _, v = ln[len("Environment="):].partition("=")
             env[k] = v
         assert env.get("RF_RESCUE") == "0"
-        assert env.get("RF_AE_ENABLED") == "0"
-        assert env.get("RF_AE") == "0"
+        # V4/S13: F10 (mejora clásica) activa globalmente y solo en C.
+        assert env.get("RF_AE_ENABLED") == "1"
+        assert env.get("RF_AE") == "1"
+        assert env.get("RF_AE_SHADOW") == "0"
+        assert env.get("RF_AE_MAX_VARIANTS") == "2"
         # V4/S11: F6 re-evaluado; solo el disparo adaptativo (corregido) se
         # activa globalmente. FPS adaptativo y muestreo de seguridad siguen OFF.
         assert env.get("RF_MOTION_ADAPTIVE") == "1"
