@@ -20,8 +20,10 @@ en la capa que lo consuma.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -974,10 +976,13 @@ class AnnexBParser:
             lista = self._params.setdefault(codec, [])
             if nal not in lista:
                 lista.append(nal)
-            if not self._au_vcl:
-                self._prefix.extend(nal)
-                return
-            self._au.extend(nal)
+            if self._au_vcl:
+                # Parámetros (SPS/PPS/VPS) que llegan tras el último VCL
+                # pertenecen a la siguiente unidad de acceso: cerrar la actual
+                # y guardarlos como prefijo del próximo AU (no dejar un AU con
+                # parámetros colgando al final, que ffmpeg rechaza).
+                self._emit(salida)
+            self._prefix.extend(nal)
             return
         if es_vcl:
             if self._au_vcl:
@@ -1170,19 +1175,106 @@ class FFmpegPacketTap:
             espera = min(self.max_reconnect_s, espera * 1.5)
 
 
+_MAX_STDERR_DECODE = 16 * 1024 * 1024
+_DEFAULT_MAX_OUTPUT = 64 * 1024 * 1024
+_ERROR_DECODE_RE = re.compile(
+    r"(?i)(error while|invalid data|invalid nal|corrupt|concealing|"
+    r"decode_slice_header|non-existing|out of range|truncated|packet corrupt|"
+    r"failed to decode|cannot determine format|unsupported|no frame left|"
+    r"missing reference|error submitting packet|error reinitializing)")
+
+
+def _jpeg_fin(data: bytes, start: int) -> int | None:
+    """Devuelve el offset tras el EOI de un JPEG válido o ``None``.
+
+    Recorre marcadores/segmentos y el tren de entropía (bytes *stuffed* y
+    marcadores de reinicio) para no confundir un ``FFD9`` dentro de un
+    segmento APP con el fin real de la imagen.
+    """
+    n = len(data)
+    if start < 0 or start + 2 > n or data[start:start + 2] != b"\xff\xd8":
+        return None
+    i = start + 2
+    sin_longitud = {0x01, *range(0xD0, 0xD8)}
+    while i < n:
+        if data[i] != 0xFF:
+            return None
+        j = i + 1
+        while j < n and data[j] == 0xFF:
+            j += 1
+        if j >= n:
+            return None
+        marker = data[j]
+        i = j + 1
+        if marker == 0xD9:
+            return i
+        if marker == 0xD8:
+            continue
+        if marker in sin_longitud:
+            continue
+        if i + 2 > n:
+            return None
+        seglen = (data[i] << 8) | data[i + 1]
+        if seglen < 2 or i + seglen > n:
+            return None
+        if marker == 0xDA:
+            # Cabecera SOS + datos de entropía hasta el siguiente marcador.
+            k = i + seglen
+            siguiente = None
+            while k < n:
+                if data[k] != 0xFF:
+                    k += 1
+                    continue
+                m = k + 1
+                while m < n and data[m] == 0xFF:
+                    m += 1
+                if m >= n:
+                    return None
+                b = data[m]
+                if b == 0x00 or 0xD0 <= b <= 0xD7:
+                    k = m + 1
+                    continue
+                siguiente = k
+                break
+            if siguiente is None:
+                return None
+            i = siguiente
+            continue
+        i += seglen
+    return None
+
+
 def _jpeg_frames(data: bytes) -> list[bytes]:
     out = []
     i = 0
-    while True:
+    n = len(data or b"")
+    while i < n:
         s = data.find(b"\xff\xd8", i)
         if s < 0:
             break
-        e = data.find(b"\xff\xd9", s + 2)
-        if e < 0:
+        fin = _jpeg_fin(data, s)
+        if fin is None:
+            # Imagen truncada/corrupta: no se entrega como si estuviera completa.
             break
-        out.append(data[s:e + 2])
-        i = e + 2
+        out.append(data[s:fin])
+        i = fin
     return out
+
+
+def _jpeg_completo(jpg: bytes) -> bool:
+    """Valida estructura completa y (si hay OpenCV) decodificación real."""
+    try:
+        if not jpg or _jpeg_fin(jpg, 0) != len(jpg):
+            return False
+        try:
+            import cv2
+            import numpy as np
+        except Exception:  # noqa: BLE001 — sin OpenCV basta la estructura
+            return True
+        arr = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        return bool(arr is not None and getattr(arr, "size", 0) > 0)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _sanitizar_stderr(text, max_len: int = 220) -> str:
@@ -1195,11 +1287,27 @@ def _sanitizar_stderr(text, max_len: int = 220) -> str:
                   r"\1=***", text)
     lineas = [ln.strip() for ln in text.splitlines() if ln.strip()]
     errores = [ln for ln in lineas if re.search(
-        r"(?i)error|invalid|cannot|unable|fail|no frame|corrupt|unsupported",
+        r"(?i)error|invalid|cannot|unable|fail|no frame|corrupt|unsupported|"
+        r"truncat|concealing|non-existing|out of range",
         ln)]
     elegido = " | ".join(errores[-3:]) if errores else (
         " | ".join(lineas[-2:]) if lineas else "")
     return " ".join(elegido.split())[-max_len:]
+
+
+def _stderr_tiene_errores(stderr) -> bool:
+    """¿El stderr de ffmpeg reporta un error/truncamiento de decodificación?"""
+    if isinstance(stderr, (bytes, bytearray)):
+        stderr = bytes(stderr).decode("utf-8", "replace")
+    texto = str(stderr or "")
+    for linea in texto.splitlines():
+        if "Parsed_showinfo" in linea:
+            continue
+        if "UUID=" in linea or "User Data=" in linea:
+            continue
+        if _ERROR_DECODE_RE.search(linea):
+            return True
+    return False
 
 
 def _pts_de_showinfo(stderr) -> list[float]:
@@ -1216,8 +1324,30 @@ def _pts_de_showinfo(stderr) -> list[float]:
     return salida
 
 
+def _fps_de_showinfo(stderr) -> float | None:
+    """FPS declarado por showinfo (``frame_rate: N/D``) o ``None`` si inválido."""
+    if isinstance(stderr, (bytes, bytearray)):
+        stderr = bytes(stderr).decode("utf-8", "replace")
+    m = re.search(
+        r"config in time_base:\s*[^,\s]+,\s*frame_rate:\s*"
+        r"(-?\d+)\s*/\s*(-?\d+)", str(stderr or ""))
+    if not m:
+        return None
+    try:
+        num = int(m.group(1))
+        den = int(m.group(2))
+    except (TypeError, ValueError):
+        return None
+    if den <= 0 or num <= 0:
+        return None
+    fps = num / float(den)
+    if not math.isfinite(fps) or fps <= 0 or fps > 1000:
+        return None
+    return fps
+
+
 def _parametros_validos(extradata: bytes, fmt: str) -> bool:
-    """¿El extradata contiene SPS+PPS (H.264) o SPS+PPS (H.265) Annex-B?"""
+    """¿El extradata contiene SPS+PPS (H.264) o VPS+SPS+PPS (H.265) Annex-B?"""
     if not extradata or len(extradata) < 8 or b"\x00\x00\x01" not in extradata:
         return False
     tipos = set()
@@ -1251,10 +1381,147 @@ def _detectar_codec_annexb(data: bytes) -> str | None:
     return "h265" if votos["h265"] > votos["h264"] else "h264"
 
 
+def _terminar_proceso(proc) -> None:
+    """Mata el grupo del proceso hijo y lo recoge (sin huérfanos)."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _run_ffmpeg_acotado(cmd, data: bytes, timeout_s: float,
+                        max_output_bytes: int):
+    """Ejecuta ffmpeg con tope de tiempo total, salida y stderr acotados.
+
+    Devuelve ``(stdout, stderr, rc, marca)``. Al vencer el plazo o exceder la
+    salida mata el grupo de procesos y lo recoge; ``marca`` indica el motivo.
+    """
+    restante = float(timeout_s)
+    if not math.isfinite(restante) or restante <= 0:
+        return b"", b"timeout_ffmpeg_decode", -9, "timeout_ffmpeg_decode"
+    max_output_bytes = max(1, int(max_output_bytes or _DEFAULT_MAX_OUTPUT))
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
+    except FileNotFoundError:
+        return b"", b"ffmpeg_no_disponible", -2, "ffmpeg_no_disponible"
+    except Exception as exc:  # noqa: BLE001
+        marca = f"ffmpeg_spawn_error:{type(exc).__name__}"
+        return b"", marca.encode(), -2, marca
+
+    out_buf = bytearray()
+    err_buf = bytearray()
+    estado = {"overflow": False, "stderr_truncado": False}
+
+    def _escribir():
+        try:
+            if proc.stdin is None:
+                return
+            vista = memoryview(data or b"")
+            for k in range(0, len(vista), 65536):
+                proc.stdin.write(bytes(vista[k:k + 65536]))
+            proc.stdin.close()
+        except Exception:  # noqa: BLE001 — el hijo pudo salir antes
+            pass
+
+    def _leer(stream, buf, limite, es_salida: bool):
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) <= limite:
+                    buf.extend(chunk)
+                else:
+                    if es_salida:
+                        resto = max(0, limite - len(buf))
+                        if resto:
+                            buf.extend(chunk[:resto])
+                        estado["overflow"] = True
+                        break
+                    estado["stderr_truncado"] = True
+                    # Se sigue drenando para no bloquear al hijo.
+        except Exception:  # noqa: BLE001
+            pass
+
+    hilos = [
+        threading.Thread(target=_escribir, daemon=True),
+        threading.Thread(target=_leer,
+                         args=(proc.stdout, out_buf, max_output_bytes, True),
+                         daemon=True),
+        threading.Thread(target=_leer,
+                         args=(proc.stderr, err_buf, _MAX_STDERR_DECODE,
+                               False), daemon=True),
+    ]
+    for h in hilos:
+        h.start()
+
+    limite_tiempo = time.monotonic() + restante
+    timed_out = False
+    while True:
+        if proc.poll() is not None:
+            break
+        if estado["overflow"]:
+            _terminar_proceso(proc)
+            break
+        if time.monotonic() >= limite_tiempo:
+            timed_out = True
+            _terminar_proceso(proc)
+            break
+        time.sleep(0.01)
+    for h in hilos:
+        h.join(timeout=1.0)
+    if proc.poll() is None:
+        _terminar_proceso(proc)
+    rc = proc.returncode if proc.returncode is not None else -9
+    salida = bytes(out_buf)
+    error = bytes(err_buf)
+    if timed_out:
+        return salida, error + b"\ntimeout_ffmpeg_decode", -9, \
+            "timeout_ffmpeg_decode"
+    if estado["overflow"]:
+        return salida, error + b"\nsalida_ffmpeg_excedida", -14, \
+            "salida_ffmpeg_excedida"
+    if estado["stderr_truncado"]:
+        error += b"\nstderr_ffmpeg_excedido"
+    return salida, error, rc, None
+
+
 def _probar_decode(ffmpeg_bin: str, data: bytes, fmt: str, *,
                    timeout_s: float, extra_in=(), vsync: str = "vsync",
-                   showinfo: bool = False):
-    """Ejecuta una variante de decode; devuelve (jpegs, pts, rc, stderr)."""
+                   showinfo: bool = False, normalizar: bool = False,
+                   deadline: float | None = None,
+                   max_output_bytes: int = _DEFAULT_MAX_OUTPUT):
+    """Ejecuta una variante de decode; devuelve (jpegs, pts, rc, stderr).
+
+    - ``normalizar`` añade ``setpts=N/FRAME_RATE/TB`` DESPUÉS de ``showinfo``
+      (showinfo lee siempre los PTS de presentación originales).
+    - ``deadline`` es un límite monotónico TOTAL compartido entre intentos.
+    """
+    if deadline is None:
+        restante = float(timeout_s)
+    else:
+        restante = min(float(timeout_s), float(deadline) - time.monotonic())
+    if restante <= 0:
+        return [], [], -9, b"timeout_ffmpeg_decode"
     cmd = [ffmpeg_bin, "-hide_banner",
            "-loglevel", "info" if showinfo else "error", "-nostdin",
            "-f", fmt, *extra_in, "-i", "pipe:0"]
@@ -1263,89 +1530,306 @@ def _probar_decode(ffmpeg_bin: str, data: bytes, fmt: str, *,
     elif vsync == "fps_mode":
         cmd += ["-fps_mode", "passthrough"]
     if showinfo:
-        cmd += ["-vf", "showinfo"]
+        filtro = "showinfo"
+        if normalizar:
+            filtro = "showinfo,setpts=N/FRAME_RATE/TB"
+        cmd += ["-vf", filtro]
     cmd += ["-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
-    try:
-        proc = subprocess.run(cmd, input=data, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        return [], [], -9, b"timeout_ffmpeg_decode"
-    return (_jpeg_frames(proc.stdout or b""),
-            _pts_de_showinfo(proc.stderr or b""),
-            proc.returncode, proc.stderr or b"")
+    salida, stderr, rc, marca = _run_ffmpeg_acotado(
+        cmd, data, restante, max_output_bytes)
+    if marca and marca.encode() not in (stderr or b""):
+        stderr = (stderr or b"") + b"\n" + marca.encode()
+    return (_jpeg_frames(salida), _pts_de_showinfo(stderr), rc, stderr)
+
+
+def _asignar_tiempos_detalle(jpegs, pts, tss, t0: float, t1: float, *,
+                             fps: float | None = None) -> dict:
+    """Mapea PTS de presentación a la línea temporal de captura/ingesta.
+
+    - Exige correspondencia exacta de cantidad y orden no decreciente.
+    - Con PTS repetidos usa la normalización validada ``i / fps`` (equivalente
+      a ``setpts=N/FRAME_RATE/TB``) solo si el FPS es válido.
+    - No inventa tiempos si faltan PTS/FPS o captura; devuelve motivo.
+    - Expone incertidumbre: en Annex-B sin PTS fuente el reloj es de ingesta y
+      se mide el intervalo/normalización.
+    """
+    n = len(jpegs or [])
+    if n == 0:
+        return {"tiempos": [], "pts_presentacion": [], "fps": fps,
+                "incertidumbre_s": 0.0, "reloj": "ingesta",
+                "pts_sinteticos": True, "repetidos": False,
+                "normalizado": False, "desfase_ingesta_max_s": 0.0}
+    if len(pts or []) != n:
+        raise ValueError("correspondencia_pts_cantidad")
+    captura = []
+    for t in (tss or []):
+        try:
+            v = float(t)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v):
+            captura.append(v)
+    if not captura:
+        raise ValueError("sin_timestamps_captura")
+    captura.sort()
+    pts_f = []
+    for p in pts:
+        try:
+            v = float(p)
+        except (TypeError, ValueError):
+            raise ValueError("pts_invalido") from None
+        if not math.isfinite(v):
+            raise ValueError("pts_no_finito")
+        pts_f.append(v)
+    tol = 1e-6
+    monotono = all(pts_f[i] >= pts_f[i - 1] - tol
+                   for i in range(1, n))
+    repetidos = any(pts_f[i] <= pts_f[i - 1] + tol for i in range(1, n))
+    anomalo = (not monotono) or repetidos
+    fps_val = None
+    if fps is not None:
+        try:
+            fps_val = float(fps)
+        except (TypeError, ValueError):
+            fps_val = None
+        if fps_val is not None and (
+                not math.isfinite(fps_val) or fps_val <= 0 or fps_val > 1000):
+            fps_val = None
+    normalizado = False
+    if n == 1:
+        intervalo = (1.0 / fps_val) if fps_val else 0.0
+        return {"tiempos": [captura[0]], "pts_presentacion": [pts_f[0]],
+                "fps": fps_val, "incertidumbre_s": round(intervalo, 6),
+                "reloj": "ingesta", "pts_sinteticos": True,
+                "repetidos": False, "normalizado": False,
+                "desfase_ingesta_max_s": 0.0}
+    pmin, pmax = min(pts_f), max(pts_f)
+    if anomalo or pmax <= pmin + tol:
+        if fps_val is None:
+            if not monotono:
+                raise ValueError("pts_no_monotono")
+            raise ValueError("fps_desconocido")
+        presentacion = [i / fps_val for i in range(n)]
+        normalizado = True
+    else:
+        presentacion = list(pts_f)
+    p0, p1 = presentacion[0], presentacion[-1]
+    if p1 <= p0:
+        if fps_val is None:
+            raise ValueError("fps_desconocido")
+        presentacion = [i / fps_val for i in range(n)]
+        p0, p1 = presentacion[0], presentacion[-1]
+        normalizado = True
+    c0, c1 = captura[0], captura[-1]
+    if c1 <= c0:
+        tiempos = [c0] * n
+        intervalo = (1.0 / fps_val) if fps_val else (
+            (p1 - p0) / max(1, n - 1))
+        return {"tiempos": tiempos, "pts_presentacion": presentacion,
+                "fps": fps_val,
+                "incertidumbre_s": round(max( intervalo, 0.0), 6),
+                "reloj": "ingesta", "pts_sinteticos": True,
+                "repetidos": bool(repetidos), "normalizado": normalizado,
+                "desfase_ingesta_max_s": 0.0}
+    escala = (c1 - c0) / (p1 - p0)
+    tiempos = [c0 + (p - p0) * escala for p in presentacion]
+    for i in range(1, n):
+        if tiempos[i] < tiempos[i - 1] - 1e-9:
+            raise ValueError("tiempos_no_monotono")
+    intervalo = (1.0 / fps_val) if fps_val else (
+        (p1 - p0) / max(1, n - 1))
+    desfase = max(abs(captura[i] - tiempos[i]) for i in range(n))
+    incertidumbre = max(float(intervalo), float(desfase))
+    return {"tiempos": tiempos, "pts_presentacion": presentacion,
+            "fps": fps_val, "incertidumbre_s": round(incertidumbre, 6),
+            "reloj": "ingesta", "pts_sinteticos": True,
+            "repetidos": bool(repetidos), "normalizado": normalizado,
+            "desfase_ingesta_max_s": round(desfase, 6)}
+
+
+def _asignar_tiempos(jpegs, pts, tss, t0: float, t1: float, *,
+                     fps: float | None = None) -> list[float]:
+    """Timestamps de presentación para cada JPEG decodificado."""
+    info = _asignar_tiempos_detalle(jpegs, pts, tss, t0, t1, fps=fps)
+    return info["tiempos"]
 
 
 def _decodificar_con_fallbacks(ffmpeg_bin: str, data: bytes, fmt: str, *,
-                               timeout_s: float):
-    """Decodifica probando variantes (vsync, tolerancia a errores, formato).
+                               timeout_s: float,
+                               expected_frames: int | None = None,
+                               tss=None, t0: float | None = None,
+                               t1: float | None = None,
+                               max_output_bytes: int = _DEFAULT_MAX_OUTPUT):
+    """Decodifica probando variantes acotadas por un plazo TOTAL.
 
-    Devuelve ``(jpegs, pts, stderr_detalle)``. Si ffmpeg falla en todas las
-    variantes sin producir nada, lanza ``RuntimeError`` con el stderr real
-    saneado (sin URLs) para diagnóstico en producción.
+    Descarta cualquier intento con rc!=0, error de decodificación en stderr,
+    JPEG incompleto/corrupto, cantidad de fotogramas distinta de la esperada,
+    PTS ausentes, desordenados o sin correspondencia temporal. Devuelve un
+    dict con jpegs, pts, tiempos, fps, incertidumbre y detalle.
     """
     alterno = "hevc" if fmt == "h264" else "h264"
-    intentos = [
-        (fmt, (), "vsync", True),
+    base = [
+        (fmt, (), "vsync"),
         (fmt, ("-err_detect", "ignore_err",
-               "-fflags", "+genpts+discardcorrupt"), "vsync", False),
-        (fmt, ("-err_detect", "ignore_err"), "fps_mode", False),
-        (fmt, ("-err_detect", "ignore_err"), "none", False),
-        (alterno, ("-err_detect", "ignore_err"), "none", False),
+               "-fflags", "+genpts+discardcorrupt"), "vsync"),
+        (fmt, ("-err_detect", "ignore_err"), "fps_mode"),
+        (fmt, ("-err_detect", "ignore_err"), "none"),
+        (alterno, ("-err_detect", "ignore_err"), "none"),
     ]
+    intentos = [(f, extra, vsync, True) for f, extra, vsync in base]
+    vistos = set()
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
     detalle = ""
+    motivos: list[str] = []
     hubo_rc0 = False
-    for f, extra, vsync, show in intentos:
-        jpegs, pts, rc, stderr = _probar_decode(
-            ffmpeg_bin, data, f, timeout_s=timeout_s, extra_in=extra,
-            vsync=vsync, showinfo=show)
-        if jpegs:
-            return jpegs, pts, ""
-        if rc == 0:
-            hubo_rc0 = True
+    idx = 0
+    while idx < len(intentos):
+        f, extra, vsync, normalizar = intentos[idx]
+        idx += 1
+        clave = (f, extra, vsync, normalizar)
+        if clave in vistos:
             continue
-        if not detalle:
-            err = (stderr.decode("utf-8", "replace")
-                   if isinstance(stderr, (bytes, bytearray)) else str(stderr))
-            if ("Unrecognized option" not in err
-                    and "Option not found" not in err):
-                detalle = _sanitizar_stderr(stderr)
-    if hubo_rc0:
-        return [], [], ""
-    raise RuntimeError(f"ffmpeg_decode_failed:{detalle or 'sin_detalle'}")
+        vistos.add(clave)
+        restante = deadline - time.monotonic()
+        if restante <= 0:
+            motivos.append("timeout")
+            break
+        jpegs, pts, rc, stderr = _probar_decode(
+            ffmpeg_bin, data, f, timeout_s=restante, extra_in=extra,
+            vsync=vsync, showinfo=True, normalizar=normalizar,
+            deadline=deadline, max_output_bytes=max_output_bytes)
+        fps = _fps_de_showinfo(stderr)
+        stderr_txt = (stderr.decode("utf-8", "replace")
+                      if isinstance(stderr, (bytes, bytearray))
+                      else str(stderr or ""))
+        tiene_config_fps = ("config in time_base" in stderr_txt
+                            and "frame_rate:" in stderr_txt)
+        if normalizar and fps is None and (
+                tiene_config_fps
+                or "error reinitializing" in stderr_txt.lower()
+                or "error while filtering" in stderr_txt.lower()):
+            # FPS inválido/desconocido con showinfo activo: se prueba la
+            # estrategia validada sin normalizar (PTS crecientes) o se
+            # devuelve motivo; nunca se inventa hora.
+            if "fps_desconocido" not in motivos:
+                motivos.append("fps_desconocido")
+            alt = (f, extra, vsync, False)
+            if alt not in vistos:
+                intentos.append(alt)
+            continue
+        motivo = None
+        if rc != 0:
+            if rc == -9:
+                motivo = "timeout"
+            elif rc == -14:
+                motivo = "salida_excedida"
+            else:
+                motivo = f"rc_{rc}"
+        elif _stderr_tiene_errores(stderr):
+            motivo = "error_decodificacion"
+        elif not jpegs:
+            hubo_rc0 = rc == 0
+            motivo = "sin_imagenes"
+        elif expected_frames and len(jpegs) != expected_frames:
+            motivo = f"frames_incompletos:{len(jpegs)}/{expected_frames}"
+        elif not all(_jpeg_completo(j) for j in jpegs):
+            motivo = "jpeg_invalido"
+        elif len(pts) != len(jpegs):
+            motivo = "correspondencia_pts_cantidad"
+        else:
+            info = None
+            if tss is not None and t0 is not None and t1 is not None:
+                try:
+                    info = _asignar_tiempos_detalle(
+                        jpegs, pts, tss, float(t0), float(t1), fps=fps)
+                except ValueError as exc:
+                    motivo = str(exc)
+                    motivos.append(motivo)
+                    raise RuntimeError(
+                        f"ffmpeg_decode_failed:{motivo}")
+            if motivo is None:
+                return {
+                    "jpegs": jpegs, "pts": pts, "fps": fps,
+                    "tiempos": (info or {}).get("tiempos"),
+                    "info": info or {}, "detalle": "",
+                    "fmt": f,
+                }
+        motivos.append(motivo)
+        if not detalle and stderr:
+            if motivo in ("error_decodificacion", "sin_imagenes"):
+                if _stderr_tiene_errores(stderr):
+                    candidato = _sanitizar_stderr(stderr)
+                else:
+                    candidato = ""
+            elif motivo and (motivo.startswith("rc_")
+                             or motivo == "timeout"):
+                candidato = (_sanitizar_stderr(stderr)
+                             if _stderr_tiene_errores(stderr) else "")
+            else:
+                candidato = ""
+            if candidato:
+                detalle = candidato
+    if hubo_rc0 and motivos and all(m == "sin_imagenes" for m in motivos):
+        return {"jpegs": [], "pts": [], "fps": None, "tiempos": [],
+                "info": {}, "detalle": "", "fmt": fmt}
+    if motivos and all(m in ("timeout",) for m in motivos):
+        raise RuntimeError("ffmpeg_decode_timeout")
+    especificos = [m for m in motivos if (
+        m in ("fps_desconocido", "pts_no_monotono", "pts_no_finito",
+              "pts_invalido", "correspondencia_pts_cantidad",
+              "tiempos_no_monotono", "sin_timestamps_captura",
+              "jpeg_invalido", "salida_excedida")
+        or (m or "").startswith("frames_incompletos"))]
+    if especificos:
+        razon = especificos[-1]
+    elif "timeout" in motivos:
+        razon = detalle or "timeout_ffmpeg_decode"
+    else:
+        razon = detalle or (motivos[-1] if motivos else "sin_detalle")
+    raise RuntimeError(f"ffmpeg_decode_failed:{razon}")
 
 
-def _asignar_tiempos(jpegs, pts, tss, t0: float, t1: float) -> list[float]:
-    """Timestamps de presentación para cada JPEG decodificado."""
-    a = float(tss[0]) if tss else float(t0)
-    b = float(tss[-1]) if tss else float(t1)
-    if b < a:
-        b = a
-    if pts and len(pts) == len(jpegs):
-        pmin, pmax = min(pts), max(pts)
-        if len(jpegs) == 1:
-            return [a]
-        if pmax > pmin and b > a:
-            escala = (b - a) / (pmax - pmin)
-            return [a + (p - pmin) * escala for p in pts]
-    if len(jpegs) == len(tss):
-        return list(tss)
-    if len(jpegs) <= 1:
-        return [a]
-    paso = (b - a) / (len(jpegs) - 1)
-    return [a + i * paso for i in range(len(jpegs))]
+def _paquetes_con_vcl(packets, fmt: str) -> list:
+    """Paquetes que contienen al menos un NAL VCL (unidad de imagen)."""
+    resultado = []
+    es_hevc = fmt == "hevc"
+    for p in packets or []:
+        data = getattr(p, "data", b"") or b""
+        tiene = False
+        for _pos, _clen, nal in _iter_start_codes(data):
+            hdr = _cabecera_nal(nal)
+            if hdr is None:
+                continue
+            h0 = hdr[0]
+            if es_hevc:
+                if ((h0 >> 1) & 0x3F) < 32:
+                    tiene = True
+                    break
+            elif (h0 & 0x1F) in (1, 2, 3, 4, 5):
+                tiene = True
+                break
+        if tiene:
+            resultado.append(p)
+    return resultado
 
 
 def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
                               ffmpeg_bin: str = "ffmpeg",
-                              timeout_s: float = 10.0) -> list[dict]:
+                              timeout_s: float = 10.0,
+                              max_output_bytes: int = _DEFAULT_MAX_OUTPUT) -> list[dict]:
     """Decoder REAL de una ventana retrospectiva con ffmpeg (H.264/H.265).
 
     - Rechaza explícitamente ventanas sin keyframe inicial (no gasta ffmpeg).
     - Ensambla Annex-B con el extradata REAL (SPS/PPS/VPS) y detecta el códec
       del propio flujo (no confía ciegamente en la etiqueta del búfer).
-    - Decodifica solo la ventana recuperada, con variantes (vsync, tolerancia a
-      errores, formato) y diagnóstico de stderr saneado si falla.
-    - Ordena los timestamps por presentación (``showinfo``) para B-frames.
+    - Decodifica solo la ventana recuperada con plazo TOTAL, salida acotada y
+      variantes (vsync, tolerancia a errores, formato); cualquier intento con
+      error parcial, rc!=0, JPEG incompleto o correspondencia temporal inválida
+      se descarta.
+    - Usa ``showinfo,setpts=N/FRAME_RATE/TB`` cuando el FPS es válido; showinfo
+      va antes de normalizar para conservar los PTS de presentación.
+    - Mapea los tiempos de presentación a la línea temporal de captura/ingesta
+      y expone la incertidumbre (Annex-B sin PTS fuente).
     - No se usa para el tap ni para decodificación permanente.
     """
     packets = pkg.get("packets") or []
@@ -1371,23 +1855,52 @@ def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
             extradata = b""
     if extradata and extradata not in data[:8192]:
         data = extradata + data
-    jpegs, pts, _detalle = _decodificar_con_fallbacks(
-        ffmpeg_bin, data, fmt, timeout_s=timeout_s)
+    paquetes_vcl = _paquetes_con_vcl(packets, fmt)
+    expected_frames = len(paquetes_vcl) if paquetes_vcl else None
+    fuente_tss = paquetes_vcl if paquetes_vcl else packets
+    tss = [float(getattr(p, "ts", 0.0) or 0.0) for p in fuente_tss]
+    res = _decodificar_con_fallbacks(
+        ffmpeg_bin, data, fmt, timeout_s=timeout_s,
+        expected_frames=expected_frames, tss=tss, t0=t0, t1=t1,
+        max_output_bytes=max_output_bytes)
+    jpegs = res["jpegs"]
     if not jpegs:
         return []
-    tss = [float(getattr(p, "ts", 0.0) or 0.0) for p in packets]
-    tiempos = _asignar_tiempos(jpegs, pts, tss, t0, t1)
+    info = res.get("info") or {}
+    tiempos = res.get("tiempos")
+    if not tiempos:
+        tiempos = _asignar_tiempos(
+            jpegs, res.get("pts") or [], tss, t0, t1,
+            fps=res.get("fps"))
+    pts_pres = info.get("pts_presentacion") or []
+    incertidumbre = float(info.get("incertidumbre_s", 0.0) or 0.0)
+    reloj = info.get("reloj", "ingesta")
+    pts_sint = bool(info.get("pts_sinteticos", True))
+    normalizado = bool(info.get("normalizado", False))
+    repetidos = bool(info.get("repetidos", False))
     out = []
-    for jpg, ts in zip(jpegs, tiempos):
+    for k, (jpg, ts) in enumerate(zip(jpegs, tiempos)):
+        if not _jpeg_completo(jpg):
+            raise RuntimeError("jpeg_no_decodificable")
         frame = jpg
         try:
             import cv2
             import numpy as np
             arr = cv2.imdecode(np.frombuffer(jpg, np.uint8),
                                cv2.IMREAD_COLOR)
-            if arr is not None:
-                frame = arr
-        except Exception:  # noqa: BLE001
+            if arr is None:
+                raise RuntimeError("jpeg_no_decodificable")
+            frame = arr
+        except RuntimeError:
+            raise
+        except Exception:  # noqa: BLE001 — sin OpenCV se conserva el JPEG
             pass
-        out.append({"ts": float(ts), "frame": frame})
+        item = {"ts": float(ts), "frame": frame,
+                "incertidumbre_s": incertidumbre,
+                "reloj": reloj, "pts_sinteticos": pts_sint,
+                "pts_normalizados": normalizado,
+                "pts_repetidos": repetidos}
+        if k < len(pts_pres):
+            item["pts_presentacion"] = float(pts_pres[k])
+        out.append(item)
     return out
