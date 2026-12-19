@@ -173,6 +173,7 @@ class RescueQueue:
             "duplicates": 0, "dropped_full": 0, "rejected_ttl": 0,
             "retries": 0, "pause_transitions": 0,
             "rejected_storage": 0, "rejected_budget": 0,
+            "cancelled": 0,
         }
         self._by_status: dict[str, int] = {
             "matched": 0, "rejected": 0, "deferred": 0,
@@ -543,6 +544,36 @@ class RescueQueue:
 
     finish = complete
 
+    def cancel(self, evidence_id: str, *, cause: str = "cancelled",
+               now: float | None = None, status: str = "deferred") -> bool:
+        """Cancela un trabajo pendiente y lo cierra con resultado terminal.
+
+        No interrumpe un trabajo ya en ejecución (el hilo lo termina y llama
+        a ``complete``); para pendientes libera presupuesto y evita que se
+        despache más tarde.
+        """
+        with self._lock:
+            eid = str(evidence_id or "")
+            job = self._pending.pop(eid, None)
+            if job is None:
+                return False
+            self._release_reserved_locked(job)
+            job.status = str(status or "deferred")
+            job.last_error = str(cause or "cancelled")
+            self._remember_terminal_locked(eid, job.status)
+            st = job.status if job.status in ("matched", "rejected",
+                                              "deferred") else "deferred"
+            self._by_status[st] = self._by_status.get(st, 0) + 1
+            self._counters["completed"] += 1
+            self._counters["cancelled"] += 1
+            if st == "rejected":
+                self._rejected_causes[job.last_error] = int(
+                    self._rejected_causes.get(job.last_error, 0)) + 1
+            self._sync_storage_locked(self._now(now))
+            return True
+
+    cancel_job = cancel
+
     # -- consultas -------------------------------------------------------
 
     def pending_count(self) -> int:
@@ -604,6 +635,7 @@ class RescueQueue:
                 "enqueue_rejected_causes": dict(
                     self._enqueue_rejected_causes),
                 "retries": self._counters["retries"],
+                "cancelled": self._counters["cancelled"],
                 "pause_transitions": self._counters["pause_transitions"],
                 "terminal": len(self._terminal),
                 "by_status": dict(self._by_status),

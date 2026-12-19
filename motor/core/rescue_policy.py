@@ -12,7 +12,8 @@ Reglas del contrato F11A §6:
   normaliza (``accumulating:3`` -> ``accumulating``).
 - Se exige ``obs.embedding`` no nulo y al menos ``min_frames`` recortes
   válidos (crop >=16 px y kps (N,2) finitos). El mínimo efectivo nunca es
-  menor que 1; la fusión multiframe usa >=2 solo como optimización aparte.
+  menor que 1; V4/S14 fija el mínimo por defecto en 3 y la fusión multiframe
+  exige >=3 recortes compatibles de la misma pista/evento (tope 4).
 - La guarda de carga es **relativa** (``loadavg1 / cpu_count``); ``<= 0`` la
   desactiva. Nunca se usa un umbral absoluto tipo loadavg > 6.0.
 - La pausa por breaker, el governor F2 y la idempotencia de la cola se
@@ -80,18 +81,19 @@ def env_float(name: str, default: float) -> float:
 # Familia completa de flags de rescate (para el informe de efectivos).
 RESCUE_FLAG_SPECS = (
     ("RF_RESCUE", "bool", "rescue_enabled", False),
-    ("RF_RESCUE_MIN_FRAMES", "int", "rescue_min_frames", 2),
+    ("RF_RESCUE_MIN_FRAMES", "int", "rescue_min_frames", 3),
     ("RF_RESCUE_MIN_COS", "float", "rescue_min_cos", 0.45),
     ("RF_RESCUE_MIN_SCORE", "float", "rescue_min_score", 0.60),
     ("RF_RESCUE_MAX_QUEUE", "int", "rescue_max_queue", 64),
     ("RF_RESCUE_MAX_AGE_S", "float", "rescue_max_age_s", 30.0),
     ("RF_RESCUE_MAX_LOAD", "float", "rescue_max_load", 0.0),
     ("RF_RESCUE_BREAKER_FAILS", "int", "rescue_breaker_fails", 50),
-    ("RF_RESCUE_MAX_RETRIES", "int", None, 1),
-    ("RF_RESCUE_FUSION", "bool", None, True),
-    ("RF_RESCUE_FUSION_MIN_FRAMES", "int", None, 2),
-    ("RF_RESCUE_FUSION_MAX_RESIDUAL", "float", None, 0.35),
-    ("RF_RESCUE_FUSION_MIN_CORR", "float", None, 0.25),
+    ("RF_RESCUE_MAX_RETRIES", "int", "rescue_max_retries", 1),
+    ("RF_RESCUE_FUSION", "bool", "rescue_fusion", True),
+    ("RF_RESCUE_FUSION_MIN_FRAMES", "int", "rescue_fusion_min_frames", 3),
+    ("RF_RESCUE_FUSION_MAX_RESIDUAL", "float",
+     "rescue_fusion_max_residual", 0.35),
+    ("RF_RESCUE_FUSION_MIN_CORR", "float", "rescue_fusion_min_corr", 0.25),
 )
 
 
@@ -282,11 +284,11 @@ def resolve_enabled(cfg: Any = None, enabled: bool | None = None) -> bool:
 def resolve_min_frames(cfg: Any = None, min_frames: int | None = None) -> int:
     """Mínimo efectivo de recortes para encolar (nunca un piso duro 2)."""
     if min_frames is None:
-        min_frames = getattr(cfg, "rescue_min_frames", 1) if cfg else 1
+        min_frames = getattr(cfg, "rescue_min_frames", 3) if cfg else 3
     try:
         value = int(min_frames)
     except (TypeError, ValueError):
-        value = 1
+        value = 3
     return max(1, value)
 
 
