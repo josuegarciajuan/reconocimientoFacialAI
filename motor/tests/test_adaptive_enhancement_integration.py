@@ -379,33 +379,41 @@ def _worker_f10(tmp_path):
         decode_fn=lambda j: dark.copy(),
         crop_fn=lambda img, f: np.asarray(img)[
             int(f.bbox[1]):int(f.bbox[3]), int(f.bbox[0]):int(f.bbox[2])].copy(),
-        encode_fn=lambda img: b"jpeg",
+        encode_fn=lambda img: cv2.imencode(
+            ".jpg", np.asarray(img), [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes(),
     )
     w.ae_embedding_fn = lambda im: np.array([1.0, 0.0, 0.0])
     w.ae_scorer = lambda im: float(np.asarray(im).mean()) / 255.0
     return w, sink
 
 
-def test_worker_publica_sidecar_enhancement_y_conserva_original(tmp_path, monkeypatch):
+def test_worker_no_mejora_en_primera_inferencia_y_registra_en_c(tmp_path, monkeypatch):
+    # V4/S13: la publicación de B conserva el original sin enhancement;
+    # el diagnóstico/mejora se ejecuta exclusivamente en C (aquí inline en
+    # tests sin hilo opcional) y registra ids/parámetros separados.
     _enable(monkeypatch, shadow=False)
     w, sink = _worker_f10(tmp_path)
     w.process_once()
     assert len(sink.calls) == 1
     d = sink.calls[0]
-    enh = d.get("enhancement")
-    assert isinstance(enh, dict)
-    assert enh["method"] == "adaptive_enhancement_v1"
-    assert enh["frames_considered"] == 1
-    assert enh["original_preserved"] is True
-    assert enh["identity_used_original"] is True
-    assert enh["chosen"] == "gamma"
-    assert enh["treatments_applied"] == ["gamma"]
-    assert "lum_mean" in enh["reason"] or enh["reason"]
+    assert d.get("enhancement") is None
     side = build_sidecar(d)
-    assert side["enhancement"] == enh
+    assert side["enhancement"] is None
     # La decisión de identidad usó la observación original: sigue creando su
     # identidad provisional sin que el derivado altere la identidad.
     assert w.identity.stats()["provisional_created"] == 1
+    meta = w.ae_last
+    assert meta.get("method") == "adaptive_enhancement_v2"
+    assert meta.get("stage") == "C_optional"
+    assert meta.get("original_preserved") is True
+    assert meta.get("original_id")
+    assert meta.get("derivatives")
+    assert any(x["label"] == "gamma" and x["params"]
+               for x in meta.get("derivatives", []))
+    assert w.ae_counters["evaluated"] >= 1
+    assert w.ae_counters["applied"] == 1
+    assert meta["derivative_id"] and meta["derivative_id"].startswith(
+        meta["original_id"])
 
 
 def test_sidecar_antiguo_sin_enhancement_es_compatible():

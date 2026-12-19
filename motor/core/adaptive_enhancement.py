@@ -30,6 +30,10 @@ Reglas de diseño (contrato congelado):
   recomienda automáticamente ningún derivado. Si además se inyecta un `scorer`
   (puntuación 0..1, mayor = mejor), un derivado solo se recomienda si mejora
   al original en `score_min_improvement`.
+- Antes de tratar una imagen degradada, el llamador puede recuperar otro
+  original mejor de la misma pista con `select_best_original`; si ya sirve, no
+  se procesa. Las variantes se rechazan si añaden clipping, halos o pérdida de
+  detalle respecto al original.
 - La fusión temporal (**hook**) solo actúa si el llamador declara los
   fotogramas **alineados**; nunca promedia recortes desalineados o de distinto
   tamaño.
@@ -107,6 +111,14 @@ class AdaptiveEnhancementConfig:
     sharpen_radius: float = 1.0
     lanczos_target_side: int = 128
 
+    # Rechazo conservador de artefactos en derivados.
+    max_clip_increase: float = 0.02
+    max_bright_ratio_after: float = 0.25
+    max_dark_ratio_after: float = 0.45
+    halo_sharpness_ratio_max: float = 3.0
+    min_detail_ratio: float = 0.72
+    compression_score_min: float = 0.55
+
     # Verificación de identidad / mejora (inyectadas).
     identity_min_cos: float = 0.90
     score_min_improvement: float = 0.02
@@ -158,6 +170,10 @@ class Derivative:
     score_derivative: float | None = None
     recommended: bool = False
     reason: str = ""
+    derivative_id: str = ""
+    original_id: str = ""
+    params: dict | None = None
+    artifacts: tuple[str, ...] = ()
 
 
 @dataclass
@@ -170,6 +186,9 @@ class EnhancementResult:
     derivatives: list[Derivative]
     chosen: str | None               # etiqueta recomendada o None (original)
     config: AdaptiveEnhancementConfig
+    original_id: str = ""
+    derivative_id: str = ""
+    selected_original_id: str = ""
 
     def labels(self) -> list[str]:
         return [d.label for d in self.derivatives]
@@ -197,6 +216,7 @@ def is_good_enough(diag: EnhancementDiagnostics,
         or c.blur_sharpness_norm_floor <= diag.sharpness_norm
         < c.blur_sharpness_norm_max
         or diag.sharpness_norm > c.over_sharpen_sharpness_norm
+        or diag.compression_score < c.compression_score_min
         or diag.side < c.small_side_max
     )
 
@@ -245,6 +265,8 @@ def plan_treatments(diag: EnhancementDiagnostics,
     over_sharpened = diag.sharpness_norm > c.over_sharpen_sharpness_norm
     if over_sharpened:
         artifacts.append("over_sharpened")
+    if diag.compression_score < c.compression_score_min:
+        artifacts.append("compressed")
 
     if is_good_enough(diag, c):
         return TreatmentPlan(steps=(), skipped={}, good_enough=True,
@@ -481,6 +503,7 @@ def enhance(
     aligned_frames: bool = False,
     yaw: float | None = None,
     pitch: float | None = None,
+    original_id: str = "",
 ) -> EnhancementResult:
     """Ejecuta el plan adaptativo sobre un recorte y devuelve original + derivados.
 
@@ -505,7 +528,8 @@ def enhance(
     if not plan.steps:
         return EnhancementResult(original=arr.copy(), diagnostics=diag,
                                  plan=plan, derivatives=[], chosen=None,
-                                 config=cfg)
+                                 config=cfg, original_id=str(original_id or ""),
+                                 selected_original_id=str(original_id or ""))
 
     e0 = None
     if embedding_fn is not None:
@@ -552,27 +576,107 @@ def enhance(
                 s1 = float(scorer(out))
             except Exception:  # noqa: BLE001
                 s1 = None
+        art = diagnose_derivative(
+            diag, d_diag, original_shape=arr.shape, derivative_shape=out.shape,
+            step=step.name, cfg=cfg)
+        oid = str(original_id or "")
+        did = f"{oid + ':' if oid else ''}{step.name}"
         deriv = Derivative(
             label=step.name, steps=(step.name,), image=out,
             diagnostics=d_diag, identity_cos=cos,
             identity_compatible=compatible,
             evaluation_only=step.name in EVALUATION_ONLY,
             score_original=s0, score_derivative=s1,
+            derivative_id=did, original_id=oid,
+            params=_treatment_params(step.name, cfg),
+            artifacts=art,
         )
         deriv.reason = _decide_recommendation(deriv, cfg)
         derivatives.append(deriv)
 
-    chosen = next((d.label for d in derivatives if d.recommended), None)
+    chosen_d = next((d for d in derivatives if d.recommended), None)
+    chosen = chosen_d.label if chosen_d is not None else None
     return EnhancementResult(original=arr.copy(), diagnostics=diag, plan=plan,
                              derivatives=derivatives, chosen=chosen,
-                             config=cfg)
+                             config=cfg, original_id=str(original_id or ""),
+                             derivative_id=(chosen_d.derivative_id
+                                            if chosen_d is not None else ""),
+                             selected_original_id=str(original_id or ""))
+
+
+def diagnose_derivative(orig_diag: EnhancementDiagnostics,
+                        deriv_diag: EnhancementDiagnostics, *,
+                        original_shape: tuple[int, ...],
+                        derivative_shape: tuple[int, ...],
+                        step: str,
+                        cfg: AdaptiveEnhancementConfig | None = None
+                        ) -> tuple[str, ...]:
+    """Artefactos introducidos por un derivado respecto al original.
+
+    Conservador: rechaza clipping nuevo, halos/sobreenfoque, pérdida de
+    detalle y cambios de geometría (la ampliación Lanczos es evaluación).
+    """
+    c = cfg or AdaptiveEnhancementConfig()
+    out: list[str] = []
+    if step != "lanczos" and tuple(original_shape[:2]) != tuple(derivative_shape[:2]):
+        out.append("shape_mismatch")
+    if deriv_diag.lum_std < 0.5:
+        out.append("flat_output")
+    if (deriv_diag.saturated_ratio - orig_diag.saturated_ratio
+            > c.max_clip_increase
+            or deriv_diag.saturated_bright_ratio > c.max_bright_ratio_after
+            or deriv_diag.saturated_dark_ratio > c.max_dark_ratio_after):
+        out.append("clipping")
+    if step == "sharpen":
+        if (deriv_diag.sharpness_norm
+                > max(c.over_sharpen_sharpness_norm,
+                      orig_diag.sharpness_norm * c.halo_sharpness_ratio_max)):
+            out.append("halo")
+    if step != "denoise":
+        if (orig_diag.detail_energy > 1e-6
+                and deriv_diag.detail_energy
+                < orig_diag.detail_energy * c.min_detail_ratio):
+            out.append("detail_loss")
+    elif orig_diag.detail_energy > 1e-6:
+        # El denoise suaviza ruido; no debe destruir los bordes reales.
+        if deriv_diag.detail_energy < orig_diag.detail_energy * 0.55:
+            out.append("detail_loss")
+    return tuple(out)
+
+
+def _treatment_params(step: str,
+                      cfg: AdaptiveEnhancementConfig) -> dict:
+    if step == "gamma":
+        return {"gamma_min": cfg.gamma_min, "gamma_max": cfg.gamma_max,
+                "target_mean": cfg.gamma_target_mean}
+    if step == "clahe":
+        return {"clip": cfg.clahe_clip, "grid": cfg.clahe_grid,
+                "channel": "L"}
+    if step == "denoise":
+        return {"h": cfg.denoise_h, "sigma_color": cfg.denoise_sigma_color,
+                "sigma_space": cfg.denoise_sigma_space, "method": "bilateral"}
+    if step == "sharpen":
+        return {"amount": cfg.sharpen_amount, "radius": cfg.sharpen_radius,
+                "method": "unsharp_mask"}
+    if step == "lanczos":
+        return {"target_side": cfg.lanczos_target_side,
+                "interpolation": "LANCZOS4", "evaluation_only": True}
+    if step == "temporal_fusion":
+        return {"method": "median", "aligned": True}
+    return {}
 
 
 def _decide_recommendation(d: Derivative,
                            cfg: AdaptiveEnhancementConfig) -> str:
     """Regla conservadora: solo se recomienda lo que no pierde identidad y mejora."""
+    if d.evaluation_only:
+        # La ampliación solo se evalúa; nunca se recomienda ni aplica sola.
+        d.recommended = False
+        return "evaluation_only"
     if d.identity_compatible is False:
         return "embedding_error" if d.identity_cos is None else "identity_incompatible"
+    if d.artifacts:
+        return "artifact:" + ",".join(d.artifacts)
     if d.score_original is not None and d.score_derivative is not None:
         if d.score_derivative < d.score_original + cfg.score_min_improvement:
             return "no_improvement"
@@ -645,3 +749,81 @@ def learn_enabled_treatments(
             if hasattr(new_cfg, flag):
                 new_cfg = replace(new_cfg, **{flag: False})
     return new_cfg, report
+
+
+# --------------------------------------------------------------------------- otro original mejor
+def _original_quality_score(diag: EnhancementDiagnostics,
+                            cfg: AdaptiveEnhancementConfig) -> float:
+    """Puntuación determinista y conservadora de un original (mayor = mejor)."""
+    exposure = max(0.0, 1.0 - abs(diag.lum_mean - 125.0) / 125.0)
+    contrast = min(1.0, diag.lum_std / 60.0)
+    sharp = min(1.0, diag.sharpness_norm / max(1.0, cfg.blur_sharpness_norm_max))
+    noise = max(0.0, 1.0 - diag.noise_sigma / max(1.0, cfg.noise_sigma_max * 2.0))
+    comp = float(diag.compression_score)
+    clip = max(0.0, 1.0 - diag.saturated_ratio * 2.0)
+    return (0.25 * exposure + 0.15 * contrast + 0.30 * sharp
+            + 0.15 * noise + 0.10 * comp + 0.05 * clip)
+
+
+def select_best_original(originals,
+                         *,
+                         config: AdaptiveEnhancementConfig | None = None,
+                         scorer: Callable[[np.ndarray], float] | None = None,
+                         yaw: float | None = None,
+                         pitch: float | None = None) -> dict:
+    """Elige primero el mejor original ANTES de modificar una imagen degradada.
+
+    `originals` es una secuencia de `(id, imagen)` o dicts con `id`/`image`.
+    Diagnostica cada original; si alguno ya es suficiente (`good_enough`) gana
+    el mejor de ellos y no debe tratarse. Si ninguno sirve, devuelve el de
+    mayor calidad (o scorer inyectado) para tratarlo solo a él. Devuelve
+    `{"selected_id", "selected", "diagnostics", "good_enough", "evaluated"}`.
+    """
+    c = config or AdaptiveEnhancementConfig()
+    evaluated: list[dict] = []
+    for item in originals or ():
+        if isinstance(item, dict):
+            oid = str(item.get("id") or item.get("original_id") or "")
+            img = item.get("image", item.get("crop", item.get("payload")))
+        else:
+            try:
+                oid, img = item
+            except Exception:  # noqa: BLE001
+                continue
+            oid = str(oid or "")
+        if img is None:
+            continue
+        try:
+            arr = _to_bgr_u8(img)
+            diag = measure(arr, yaw=yaw, pitch=pitch)
+        except Exception:  # noqa: BLE001
+            continue
+        good = bool(is_good_enough(diag, c))
+        base = _original_quality_score(diag, c)
+        sc = None
+        if scorer is not None:
+            try:
+                sc = float(scorer(arr))
+            except Exception:  # noqa: BLE001
+                sc = None
+        rank = (float(sc) if sc is not None else base)
+        evaluated.append({
+            "id": oid, "image": arr, "diagnostics": diag,
+            "good_enough": good, "quality": base, "scorer": sc,
+            "rank": rank,
+        })
+    if not evaluated:
+        return {"selected_id": "", "selected": None, "diagnostics": None,
+                "good_enough": False, "evaluated": []}
+    good = [e for e in evaluated if e["good_enough"]]
+    pool = good if good else evaluated
+    best = max(pool, key=lambda e: (e["rank"], e["quality"]))
+    return {
+        "selected_id": best["id"],
+        "selected": best["image"],
+        "diagnostics": best["diagnostics"],
+        "good_enough": bool(best["good_enough"]),
+        "evaluated": evaluated,
+        "recovered_other_original": bool(
+            best["good_enough"] and len(evaluated) > 1),
+    }

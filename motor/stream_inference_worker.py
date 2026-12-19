@@ -944,8 +944,13 @@ class InferenceWorker:
         self.ae_counters: dict = {
             "planned": 0, "derivatives": 0, "applied": 0,
             "shadow": 0, "good_enough": 0, "saturated": 0,
+            "evaluated": 0, "original_selected": 0,
+            "original_better": 0, "queued": 0, "denied": 0,
             "chosen": {}, "rejected": {}, "artifacts": {},
         }
+        self.ae_last: dict = {}
+        self._ae_recent: list = []
+        self._ae_seen: dict = {}
         # V3/F7: detección multiescala escalonada (flags OFF por defecto).
         self.multiscale_config = None
         self.multiscale_budget_ok = None
@@ -1201,8 +1206,20 @@ class InferenceWorker:
             self.ae_counters = {
                 "planned": 0, "derivatives": 0, "applied": 0,
                 "shadow": 0, "good_enough": 0, "saturated": 0,
+                "evaluated": 0, "original_selected": 0,
+                "original_better": 0, "queued": 0, "denied": 0,
                 "chosen": {}, "rejected": {}, "artifacts": {},
             }
+        else:
+            for _k in ("evaluated", "original_selected", "original_better",
+                       "queued", "denied"):
+                self.ae_counters.setdefault(_k, 0)
+        if not hasattr(self, "ae_last"):
+            self.ae_last = {}
+        if not hasattr(self, "_ae_recent"):
+            self._ae_recent = []
+        if not hasattr(self, "_ae_seen"):
+            self._ae_seen = {}
         if not hasattr(self, "multiscale_config"):
             self.multiscale_config = None
         if not hasattr(self, "multiscale_budget_ok"):
@@ -1665,6 +1682,30 @@ class InferenceWorker:
             return
         try:
             stats = pool.stats()
+            originals_snapshot = []
+            if self._ae_enabled():
+                try:
+                    for _c in pool.candidates():
+                        if getattr(_c, "derived", False) or not getattr(
+                                _c, "valid", True):
+                            continue
+                        _p = getattr(_c, "payload", None)
+                        if _p is None:
+                            continue
+                        if isinstance(_p, (bytes, bytearray, memoryview)):
+                            _data = bytes(_p)
+                        else:
+                            try:
+                                _data = np.asarray(_p).copy()
+                            except Exception:  # noqa: BLE001
+                                continue
+                        originals_snapshot.append({
+                            "id": str(getattr(_c, "candidate_id", "") or ""),
+                            "payload": _data,
+                            "metadata": dict(getattr(_c, "metadata", None) or {}),
+                        })
+                except Exception:  # noqa: BLE001
+                    originals_snapshot = []
             res = pool.close()
             self.best_photo_released_bytes = int(
                 getattr(self, "best_photo_released_bytes", 0)) + int(
@@ -1711,6 +1752,21 @@ class InferenceWorker:
                     }
                     if len(pend) > 512:
                         pend.pop(next(iter(pend)))
+                # V4/S13: F10 en C sobre los originales de la pista (prioriza
+                # el mejor original antes de tratar cualquier degradada).
+                try:
+                    if originals_snapshot and self._ae_enabled():
+                        _bmeta = originals_snapshot[0].get("metadata") or {}
+                        self._enqueue_image_enhance(
+                            originals_snapshot,
+                            session_key=str(session_key),
+                            camera_id=str(_bmeta.get("camera_id", "")),
+                            frame_idx=int(getattr(res.best_photo, "ts", 0) or 0),
+                            ts=float(getattr(res.best_photo, "ts", 0.0) or 0.0),
+                            bbox=tuple(_bmeta.get("bbox") or ()),
+                            original_id=f"{session_key}:f9")
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     self._submit_optional(
                         "late_publish",
@@ -1969,6 +2025,299 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001 — F10 nunca rompe la captura
             return None, None
 
+    def _ae_auto_embedding_fn(self):
+        """Embedding de verificación para C (sin restauración generativa)."""
+        fn = getattr(self, "ae_embedding_fn", None)
+        if callable(fn):
+            return fn
+
+        def _emb(im):
+            try:
+                from motor.core.model import analyze
+                faces = analyze(np.ascontiguousarray(im),
+                                det_size=(640, 640), min_score=0.2)
+                if not faces:
+                    return None
+                f = max(faces, key=lambda x: float(
+                    getattr(x, "det_score", 0.0) or 0.0))
+                return getattr(f, "embedding", None)
+            except Exception:  # noqa: BLE001
+                return None
+        return _emb
+
+    @staticmethod
+    def _ae_decode_original(payload):
+        try:
+            import cv2
+            if isinstance(payload, np.ndarray):
+                arr = payload
+            elif isinstance(payload, (bytes, bytearray, memoryview)):
+                buf = np.frombuffer(bytes(payload), dtype=np.uint8)
+                arr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            else:
+                arr = np.asarray(payload)
+            if arr is None or getattr(arr, "size", 0) == 0:
+                return None
+            if arr.ndim == 2:
+                arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+            elif arr.ndim == 3 and arr.shape[2] == 4:
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+            return np.ascontiguousarray(arr)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _enqueue_image_enhance(self, originals, *, session_key="",
+                               camera_id="", local_id=0, frame_idx=0,
+                               ts=0.0, bbox=(), event_id="",
+                               original_id="") -> str:
+        """Encola F10 en C con originales inmutables separados del derivado."""
+        if not self._ae_enabled() or not originals:
+            return "disabled"
+        self._ensure_runtime_attrs()
+        key = str(original_id or session_key or "")
+        if key:
+            with getattr(self, "_best_photo_state_lock",
+                         threading.RLock()):
+                seen = getattr(self, "_ae_seen", None)
+                if seen is None:
+                    seen = self._ae_seen = {}
+                if key in seen:
+                    return "duplicate"
+                seen[key] = float(ts or 0.0)
+                if len(seen) > 512:
+                    seen.pop(next(iter(seen)))
+        total = 0
+        for o in originals:
+            p = o.get("payload") if isinstance(o, dict) else None
+            try:
+                total += len(p) if isinstance(
+                    p, (bytes, bytearray, memoryview)) else int(
+                    getattr(p, "nbytes", 0) or 0)
+            except Exception:  # noqa: BLE001
+                pass
+        res = self._submit_optional(
+            "image_enhance",
+            {"originals": tuple(originals), "session_key": str(session_key or ""),
+             "original_id": str(original_id or "")},
+            priority=PRIORIDADES_OPCIONAL["image_enhance"],
+            mandatory=False, event_id=str(event_id or ""),
+            camera_id=str(camera_id or ""), local_id=int(local_id or 0),
+            frame_idx=int(frame_idx or 0), ts=float(ts or 0.0),
+            geometry=tuple(float(v) for v in (bbox or ())),
+            size_bytes=total)
+        c = self.ae_counters
+        if res in ("queued", "executed_inline",
+                   "executed_inline_mandatory", "executed_inline_fallback"):
+            c["queued"] = int(c.get("queued", 0) or 0) + 1
+        elif res == "dropped_governor":
+            c["denied"] = int(c.get("denied", 0) or 0) + 1
+        return res
+
+    def _optional_image_enhance(self, msg: OptionalMessage) -> None:
+        """V4/S13: F10 exclusivamente en C (diagnóstico + hasta 2 variantes).
+
+        Prioriza otro original mejor de la pista antes de tocar una imagen
+        degradada; si ya es suficiente no trata; conserva el original intacto
+        y registra parámetros, id original/derivado y resultado. Nunca cambia
+        galería ni identidad (no se usa restauración generativa).
+        """
+        self._ensure_runtime_attrs()
+        if not self._ae_enabled():
+            return
+        p = msg.payload or {}
+        originals_raw = list(p.get("originals") or ())
+        originals = []
+        for o in originals_raw:
+            if not isinstance(o, dict):
+                continue
+            oid = str(o.get("id") or o.get("original_id") or "")
+            arr = self._ae_decode_original(o.get("payload"))
+            if arr is None:
+                continue
+            originals.append({"id": oid, "image": arr,
+                              "meta": dict(o.get("metadata") or {})})
+        c = self.ae_counters
+        c["evaluated"] = int(c.get("evaluated", 0) or 0) + 1
+        if not originals:
+            c["rejected"] = dict(c.get("rejected") or {})
+            c["rejected"]["no_original"] = int(
+                c["rejected"].get("no_original", 0) or 0) + 1
+            return
+        try:
+            from motor.core import adaptive_enhancement as ae
+            from motor.core import prefilter as _pf
+            cfg_ae = _pf.adaptive_enhancement_config()
+            meta0 = originals[0].get("meta") or {}
+            yaw = float(meta0.get("yaw", 0.0) or 0.0)
+            pitch = float(meta0.get("pitch", 0.0) or 0.0)
+            side = float(meta0.get("side", 0.0) or 0.0)
+            det = float(meta0.get("det_score", 0.9) or 0.9)
+            if side <= 0.0:
+                side = float(min(originals[0]["image"].shape[:2]))
+            scorer = self._ae_scorer_for(
+                types.SimpleNamespace(yaw=yaw, pitch=pitch, det_score=det),
+                side)
+            sel = ae.select_best_original(
+                originals, config=cfg_ae, scorer=scorer,
+                yaw=yaw, pitch=pitch)
+            selected_id = str(sel.get("selected_id") or "")
+            c["original_selected"] = int(
+                c.get("original_selected", 0) or 0) + 1
+            # Diagnóstico resumido de TODOS los originales (ids/medidas).
+            diag_list = [{
+                "original_id": e["id"],
+                "good_enough": bool(e["good_enough"]),
+                "quality": round(float(e["quality"]), 4),
+                "diagnostics": e["diagnostics"].as_dict(),
+            } for e in (sel.get("evaluated") or ())]
+            if sel.get("recovered_other_original"):
+                c["original_better"] = int(
+                    c.get("original_better", 0) or 0) + 1
+            if sel.get("good_enough"):
+                c["good_enough"] = int(c.get("good_enough", 0) or 0) + 1
+                meta = {
+                    "method": "adaptive_enhancement_v2",
+                    "stage": "C_optional",
+                    "evaluated": True,
+                    "original_id": selected_id,
+                    "derivative_id": "",
+                    "selected_original_id": selected_id,
+                    "recovered_other_original": bool(
+                        sel.get("recovered_other_original")),
+                    "good_enough": True,
+                    "shadow": bool(self._ae_shadow()),
+                    "saturated": bool(self._ae_saturated()),
+                    "planned": [], "treatments_applied": [],
+                    "chosen": None, "reason": "good_enough_original",
+                    "artifacts": [], "skipped": {},
+                    "diagnostics": (sel["diagnostics"].as_dict()
+                                    if sel.get("diagnostics") else {}),
+                    "derivatives": [], "original_preserved": True,
+                    "identity_used_original": True,
+                }
+                self._ae_record_result(meta, diag_list)
+                return
+            shadow = self._ae_shadow()
+            saturated = self._ae_saturated()
+            res = ae.enhance(
+                sel["selected"], config=cfg_ae,
+                embedding_fn=self._ae_auto_embedding_fn(),
+                scorer=scorer, saturated=saturated,
+                temporal_frames=None, aligned_frames=False,
+                yaw=yaw, pitch=pitch, original_id=selected_id)
+            labels = [d.label for d in res.derivatives]
+            applied_img = None
+            applied_labels = []
+            applied_did = ""
+            if not shadow and res.chosen and res.chosen in labels:
+                d = next(x for x in res.derivatives
+                         if x.label == res.chosen and x.recommended)
+                if d.image is not None:
+                    applied_img = np.ascontiguousarray(d.image)
+                    applied_labels = [res.chosen]
+                    applied_did = str(d.derivative_id or "")
+            derivs = []
+            for d in res.derivatives:
+                derivs.append({
+                    "label": d.label, "steps": list(d.steps or ()),
+                    "original_id": str(d.original_id or selected_id),
+                    "derivative_id": str(d.derivative_id or ""),
+                    "params": dict(d.params or {}),
+                    "artifacts": list(d.artifacts or ()),
+                    "identity_cos": (round(float(d.identity_cos), 4)
+                                     if d.identity_cos is not None else None),
+                    "identity_compatible": d.identity_compatible,
+                    "score_original": (round(float(d.score_original), 4)
+                                       if d.score_original is not None else None),
+                    "score_derivative": (round(float(d.score_derivative), 4)
+                                         if d.score_derivative is not None else None),
+                    "recommended": bool(d.recommended),
+                    "evaluation_only": bool(d.evaluation_only),
+                    "reason": str(d.reason or ""),
+                })
+            meta = {
+                "method": "adaptive_enhancement_v2",
+                "stage": "C_optional",
+                "evaluated": True,
+                "original_id": selected_id,
+                "derivative_id": applied_did,
+                "selected_original_id": selected_id,
+                "recovered_other_original": bool(
+                    sel.get("recovered_other_original")),
+                "good_enough": bool(res.plan.good_enough),
+                "shadow": bool(shadow),
+                "saturated": bool(saturated),
+                "planned": [s.name for s in res.plan.steps],
+                "treatments_derived": labels,
+                "treatments_applied": applied_labels,
+                "chosen": res.chosen,
+                "reason": "; ".join(res.plan.reasons or ()),
+                "skipped": dict(res.plan.skipped or {}),
+                "artifacts": list(res.plan.artifacts or ()),
+                "diagnostics": res.diagnostics.as_dict(),
+                "derivatives": derivs,
+                "original_preserved": True,
+                "identity_used_original": True,
+                "derivative_separate": bool(applied_img is not None),
+            }
+            c["planned"] = int(c.get("planned", 0) or 0) + len(res.plan.steps)
+            c["derivatives"] = int(c.get("derivatives", 0) or 0) + len(labels)
+            if shadow:
+                c["shadow"] = int(c.get("shadow", 0) or 0) + 1
+            if saturated:
+                c["saturated"] = int(c.get("saturated", 0) or 0) + 1
+            if applied_labels:
+                c["applied"] = int(c.get("applied", 0) or 0) + len(applied_labels)
+                ch = c.setdefault("chosen", {})
+                for lb in applied_labels:
+                    ch[lb] = int(ch.get(lb, 0) or 0) + 1
+            for d in res.derivatives:
+                if d.reason not in ("recommended",):
+                    rj = c.setdefault("rejected", {})
+                    rj[d.reason] = int(rj.get(d.reason, 0) or 0) + 1
+            for a in (list(res.plan.artifacts or ())
+                      + [x for d in res.derivatives for x in (d.artifacts or ())]):
+                ar = c.setdefault("artifacts", {})
+                ar[a] = int(ar.get(a, 0) or 0) + 1
+            self._ae_record_result(meta, diag_list)
+            if applied_img is not None:
+                # El derivado NO sustituye al original publicado ni a la
+                # observación de identidad; se conserva/registra aparte.
+                self._ae_store_derivative(meta["derivative_id"], applied_img,
+                                          meta)
+        except Exception:  # noqa: BLE001 — F10 nunca rompe el worker
+            c["rejected"] = dict(c.get("rejected") or {})
+            c["rejected"]["error"] = int(c["rejected"].get("error", 0) or 0) + 1
+
+    def _ae_record_result(self, meta: dict, diag_list: list) -> None:
+        try:
+            self.ae_last = dict(meta)
+            rec = dict(meta)
+            rec["originals_evaluated"] = diag_list
+            with getattr(self, "_best_photo_state_lock", threading.RLock()):
+                recent = getattr(self, "_ae_recent", None)
+                if recent is None:
+                    recent = self._ae_recent = []
+                recent.append(rec)
+                del recent[:-64]
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ae_store_derivative(self, derivative_id: str, image,
+                             meta: dict) -> None:
+        """Conserva el derivado separado del original (acotado en memoria)."""
+        try:
+            cache = getattr(self, "_ae_derivatives", None)
+            if cache is None:
+                cache = self._ae_derivatives = {}
+            cache[str(derivative_id)] = {
+                "meta": dict(meta), "shape": tuple(image.shape),
+            }
+            while len(cache) > 32:
+                cache.pop(next(iter(cache)))
+        except Exception:  # noqa: BLE001
+            pass
+
     # -- V4/S07: camino opcional (C) -------------------------------------
 
     def _optional_obj(self):
@@ -2172,6 +2521,8 @@ class InferenceWorker:
             self._optional_extra_search(msg)
         elif kind == "media_optional":
             self._optional_media(msg)
+        elif kind == "image_enhance":
+            self._optional_image_enhance(msg)
         elif kind == "maintenance":
             self._optional_maintenance(msg)
         else:
@@ -5015,18 +5366,12 @@ class InferenceWorker:
         person = None
         decision = None
         profile_only = False
-        # V3/F10: evaluación adaptativa sobre el recorte (nunca el frame
-        # completo). Default OFF; en sombra solo se registra. La decisión de
-        # identidad usa SIEMPRE la observación original.
+        # V4/S13: F10 ya NO se evalúa en la primera inferencia (B). El
+        # diagnóstico y las variantes conservadoras se ejecutan exclusivamente
+        # en el camino opcional (C, `image_enhance`), después de publicar la
+        # evidencia original y priorizando otro original mejor de la pista.
         ae_meta = None
         ae_image = None
-        if self._ae_enabled():
-            try:
-                _disp = self._display_crop(img, face, bbox)
-                ae_meta, ae_image = self._ae_evaluate(
-                    _disp, face, bbox, obs)
-            except Exception:  # noqa: BLE001 — F10 nunca rompe la captura
-                ae_meta, ae_image = None, None
 
         # Pool de pendientes global por local (2026-12-10): si está activo, la
         # observación transporta torso/silueta ANTES de decidir. Así una
@@ -5904,6 +6249,34 @@ class InferenceWorker:
             self.retro_improved = int(
                 getattr(self, "retro_improved", 0)) + 1
             self._notify_retro("mejorada", cam_pub, 1)
+        # V4/S13: si F9 no está activo no hay reserva de pista; el único
+        # original publicado se evalúa igualmente en C (nunca en B).
+        if (self._ae_enabled() and not self._f9_enabled()
+                and not sin_rostro and ctx.get("crop")
+                and float(ctx.get("side") or 0.0) > 0.0):
+            try:
+                oid = str(ctx.get("candidate_id") or
+                          f"{ctx.get('session_key')}:{ctx.get('frame_idx')}")
+                self._enqueue_image_enhance(
+                    [{"id": oid, "payload": bytes(ctx.get("crop") or b""),
+                      "metadata": {
+                          "camera_id": ctx.get("camera_id"),
+                          "bbox": list(ctx.get("bbox") or ()),
+                          "side": float(ctx.get("side") or 0.0),
+                          "yaw": float(ctx.get("yaw") or 0.0),
+                          "pitch": float(ctx.get("pitch") or 0.0),
+                          "det_score": float(ctx.get("det_score") or 0.9),
+                      }}],
+                    session_key=str(ctx.get("session_key") or ""),
+                    camera_id=str(ctx.get("camera_id") or ""),
+                    local_id=int(ctx.get("local_id") or 0),
+                    frame_idx=int(ctx.get("frame_idx") or 0),
+                    ts=float(ctx.get("ts") or 0.0),
+                    bbox=tuple(ctx.get("bbox") or ()),
+                    event_id=str(ctx.get("event_id") or ""),
+                    original_id=oid)
+            except Exception:  # noqa: BLE001
+                pass
 
         # Avistamiento sin identidad: la evidencia ya está publicada. No se
         # admite en galería, no se toca la sesión ni se cuentan matches.
@@ -6623,11 +6996,14 @@ class InferenceWorker:
             "detect_roi": int(self.detect_roi),
             # Spec 50: recuperación de caras descartadas (fases 1, 3 y 4).
             "body_redetected": int(getattr(self, "body_redetected", 0)),
-            # V3/F10: restauración adaptativa (F10L) tras flags.
+            # V3/F10 / V4/S13: restauración adaptativa SOLO en C.
             "adaptive_enhancement": {
                 "enabled": bool(self._ae_enabled()),
                 "shadow": bool(self._ae_shadow()),
+                "stage": "C_optional",
                 "counters": dict(getattr(self, "ae_counters", {}) or {}),
+                "last": dict(getattr(self, "ae_last", {}) or {}),
+                "recent_n": len(getattr(self, "_ae_recent", []) or []),
             },
             # V3/F9: mejor fotografía del recorrido.
             "best_photo": {

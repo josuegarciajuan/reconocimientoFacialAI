@@ -44,6 +44,7 @@ PRIORIDADES_OPCIONAL = {
     "presence_publish": 2,  # publicación obligatoria de presencia sin cara
     "extra_search": 4,      # búsqueda adicional de caras (descartable)
     "media_optional": 5,    # HQ / mejor fotografía / flush HQ
+    "image_enhance": 5,     # V4/S13: F10 diagnóstico/mejora clásica en C
     "rescue": 7,            # rescate multiframe (F11B)
     "maintenance": 8,       # consolidación / tareas de fondo
 }

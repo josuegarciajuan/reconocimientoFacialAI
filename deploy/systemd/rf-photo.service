@@ -30,6 +30,13 @@ Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
 Environment=RF_TORCH_THREADS=4
 Environment=RF_CV_THREADS=1
+# V4/S13: F10 clásica activa para la foto HQ derivada (original publicado
+# aparte; sin restauración generativa en las decisiones de identidad).
+Environment=RF_AE_ENABLED=1
+Environment=RF_AE=1
+Environment=RF_AE_SHADOW=0
+Environment=RF_AE_MAX_VARIANTS=2
+Environment=RF_AE_TEMPORAL_FUSION=0
 # Tope de memoria del cgroup (GFPGAN ~348 MB + RealESRGAN x4plus + torch):
 # protege a los demás servicios de la máquina (autotube) si la RAM escasea.
 MemoryMax=4G
