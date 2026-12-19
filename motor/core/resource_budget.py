@@ -121,8 +121,11 @@ def _escribir_json_atomico(path: str, data: dict) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, sort_keys=True)
+            # V4/S09: sin fsync dentro del flock. Con 42 taps sincronizando el
+            # presupuesto compartido, fsync por operación bloqueaba el lock y
+            # frenaba la captura; el fichero es estado reconstruible y se
+            # reemplaza atómicamente.
             fh.flush()
-            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except Exception:
         try:

@@ -39,6 +39,10 @@ DEFAULT_MAX_WINDOW_S = 60.0
 DEFAULT_BUDGET_MB = 512
 MAX_BUDGET_MB = 2048
 CODECS = ("h264", "h265")
+# V4/S09: las reservas F2 del búfer se sincronizan en bloques, no paquete a
+# paquete. Con 42 taps concurrentes, reservar/liberar cada paquete provocaba
+# flock+escritura+fsync continuos sobre el fichero compartido entre procesos.
+F2_SYNC_BYTES = 256 * 1024
 
 
 def _cfg_bool(nombre: str, defecto: bool) -> bool:
@@ -318,32 +322,6 @@ class CompressedRingBuffer:
             return {"ok": False, "motivo": "timestamp_regresivo",
                     "evicted": 0, "bytes": self._bytes}
 
-        # Presupuesto F2 explícito (si se inyectó): reservar delta antes.
-        if self.presupuesto is not None and packet.size > 0:
-            try:
-                r = self.presupuesto.reservar(
-                    self.owner_id, "buffer", packet.size, pid=os.getpid())
-            except Exception:  # noqa: BLE001
-                r = {"ok": False}
-            if not r.get("ok"):
-                # Intentar hacer hueco y reintentar una vez.
-                ev = self._evict_oldest_gop()
-                if ev <= 0:
-                    self.paquetes_rechazados += 1
-                    return {"ok": False, "motivo": "presupuesto_f2",
-                            "evicted": 0, "bytes": self._bytes}
-                try:
-                    r = self.presupuesto.reservar(
-                        self.owner_id, "buffer", packet.size,
-                        pid=os.getpid())
-                except Exception:  # noqa: BLE001
-                    r = {"ok": False}
-                if not r.get("ok"):
-                    self.paquetes_rechazados += 1
-                    return {"ok": False, "motivo": "presupuesto_f2",
-                            "evicted": 0, "bytes": self._bytes}
-            self._reservado_f2 += packet.size
-
         seq = self._next_seq
         self._next_seq += 1
         pkt = dataclasses.replace(packet, seq=seq)
@@ -383,8 +361,29 @@ class CompressedRingBuffer:
         # de ventana (nunca dejar el búfer empezando en un no-keyframe). Con
         # F4B-FIX5 la ventana efectiva cubre al menos un GOP completo.
         evicted += self._evict_older_than(pkt.ts - self.ventana_efectiva())
-        # 2) Presupuesto global: evictar GOPs completos desde el más antiguo.
+        # 2) Presupuesto global/local: evictar GOPs completos desde el más
+        # antiguo.
         evicted += self._enforce_budget()
+        # 3) Presupuesto compartido F2 (si se inyectó): sincronizar en bloques.
+        if not self._sincronizar_f2():
+            # No cabe en el global compartido: liberar GOPs propios y
+            # reintentar; si aun así no cabe, vaciar este búfer para no
+            # sobrecomprometer el límite común.
+            for _ in range(64):
+                if self._sincronizar_f2():
+                    break
+                if self._evict_oldest_gop() <= 0:
+                    break
+            if not self._sincronizar_f2():
+                while self._packets:
+                    p = self._pop_packet()
+                    evicted += p.size
+                    self.evicted_packets += 1
+                self._sincronizar_f2(force=True)
+                self.paquetes_rechazados += 1
+                self.packets_aceptados = max(0, self.packets_aceptados - 1)
+                return {"ok": False, "motivo": "presupuesto_f2",
+                        "evicted": evicted, "bytes": self._bytes}
         return {"ok": True, "motivo": "", "seq": seq,
                 "bytes": self._bytes, "evicted": evicted,
                 "total_bytes": self._bytes}
@@ -406,14 +405,39 @@ class CompressedRingBuffer:
         return float(min(self.max_window_s, max(base, gop * 1.1 + 0.5)))
 
     # -- evicción --------------------------------------------------------
-    def _release_f2(self, cantidad: int) -> None:
-        if self.presupuesto is None or cantidad <= 0:
-            return
-        self._reservado_f2 = max(0, self._reservado_f2 - cantidad)
-        try:
-            self.presupuesto.liberar(self.owner_id, "buffer", cantidad)
-        except Exception:  # noqa: BLE001
-            pass
+    def _sincronizar_f2(self, force: bool = False) -> bool:
+        """Sincroniza la reserva F2 con los bytes retenidos, en bloques.
+
+        Reserva/libera ``delta`` solo cuando alcanza ``F2_SYNC_BYTES`` (o al
+        forzar en ``clear``). Devuelve False si el presupuesto compartido no
+        permite la reserva pendiente.
+        """
+        if self.presupuesto is None:
+            return True
+        target = int(self._bytes)
+        delta = target - int(self._reservado_f2)
+        if delta > 0:
+            if not force and delta < F2_SYNC_BYTES:
+                return True
+            try:
+                r = self.presupuesto.reservar(
+                    self.owner_id, "buffer", delta, pid=os.getpid())
+            except Exception:  # noqa: BLE001
+                r = {"ok": False}
+            if not r.get("ok"):
+                return False
+            self._reservado_f2 += delta
+            return True
+        if delta < 0:
+            liberar = -delta
+            if not force and liberar < F2_SYNC_BYTES:
+                return True
+            try:
+                self.presupuesto.liberar(self.owner_id, "buffer", liberar)
+            except Exception:  # noqa: BLE001
+                pass
+            self._reservado_f2 = max(0, self._reservado_f2 - liberar)
+        return True
 
     def _pop_packet(self) -> CompressedPacket | None:
         if not self._packets:
@@ -427,7 +451,6 @@ class CompressedRingBuffer:
                 self._keyframe_ts.pop(idx)
             except ValueError:
                 pass
-        self._release_f2(pkt.size)
         return pkt
 
     def _evict_oldest_gop(self) -> int:
@@ -607,6 +630,7 @@ class CompressedRingBuffer:
         self._keyframe_ts.clear()
         self._keyframe_seq.clear()
         self._bytes = 0
+        self._sincronizar_f2(force=True)
         return {"paquetes_liberados": n, "bytes_liberados": libres,
                 "bytes": self._bytes}
 

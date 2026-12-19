@@ -549,6 +549,53 @@ def test_consumidor_compara_y_mejora_evidencia_definitiva(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 6b) Presupuesto F2 sincronizado en bloques (sin flock/fsync por paquete)
+# ---------------------------------------------------------------------------
+
+
+def test_presupuesto_f2_sincroniza_en_bloques_y_libera_al_cerrar(monkeypatch):
+    import motor.core.compressed_ring_buffer as crb
+
+    class _Pres:
+        def __init__(self):
+            self.limites = {"buffer": 10 * 1024 * 1024}
+            self.used = 0
+            self.calls = []
+
+        def reservar(self, owner, cat, cantidad, **kw):
+            self.calls.append(("reservar", int(cantidad)))
+            self.used += int(cantidad)
+            return {"ok": True}
+
+        def liberar(self, owner, cat=None, cantidad=None):
+            self.calls.append(("liberar", cantidad))
+            self.used = max(0, self.used - (int(cantidad) if cantidad else self.used))
+
+        def snapshot(self):
+            return {"usado": {"buffer": self.used}}
+
+    monkeypatch.setattr(crb, "F2_SYNC_BYTES", 500)
+    pres = _Pres()
+    ring = crb.CompressedRingBuffer(
+        pre_s=4, post_s=3, window_s=1000, budget_bytes=100000,
+        codec="h264", presupuesto=pres, owner_id="ring:bloques")
+    ring.configurar_codec(CodecParams("h264", 640, 480, b"SPS"))
+    n_pkts = 80
+    for i in range(n_pkts):
+        r = ring.append(_pkt(i * 0.1, keyframe=(i % 20 == 0), size=100))
+        assert r["ok"] is True
+    st = ring.stats()
+    assert pres.used == st["reservado_f2"]
+    # Muchas menos operaciones que paquetes (coalescencia).
+    reservas = [c for c in pres.calls if c[0] == "reservar"]
+    assert 0 < len(reservas) <= 20
+    ring.clear()
+    assert pres.used == 0
+    assert ring.stats()["reservado_f2"] == 0
+    assert ring.bytes == 0
+
+
+# ---------------------------------------------------------------------------
 # 7) Política global única (42) sin listas/pilotos
 # ---------------------------------------------------------------------------
 
