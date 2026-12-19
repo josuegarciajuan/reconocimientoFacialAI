@@ -7,7 +7,7 @@ Cubre:
   `_rescue_pump` y reintentos) y con governor NORMAL un caso elegible sí encola;
 - los flags ajenos conservan la lectura histórica de `.env` (no se integran los
   ~75 cambios booleanos del commit pendiente 0cfb2c8);
-- units systemd: OFF global de rescate, F6, F7, F10 y perfiles automáticos, y
+- units systemd: OFF global de rescate, F6, F10 y perfiles automáticos; F7 (S12) ON global, y
   retirada del piloto retrospectivo (sin lista por cámara);
 - informe de flags/fuentes sin volcar el entorno completo.
 """
@@ -388,7 +388,9 @@ def test_units_global_off_y_piloto_retirado():
         assert env.get("RF_MOTION_ADAPTIVE") == "1"
         assert env.get("RF_ADAPTIVE_FPS") == "0"
         assert env.get("RF_MOTION_SEGURIDAD_S") == "0"
-        assert env.get("RF_MULTISCALE_DETECT") == "0"
+        # V4/S12: F7 corregido se evalúa y activa globalmente (misma política).
+        assert env.get("RF_MULTISCALE_DETECT") == "1"
+        assert env.get("RF_MULTISCALE_MAX_JOBS_EVENT") == "1"
         # V4/S09: retrospectiva HQ activa con política única global (sin
         # pilotos ni listas de cámaras seleccionadas).
         assert env.get("RF_F4_RETRO_BUFFER") == "1"

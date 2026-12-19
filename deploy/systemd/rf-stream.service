@@ -52,9 +52,12 @@ Environment=RF_PRESERVE_NATIVE_RESOLUTION=1
 Environment=RF_MOTION_ADAPTIVE=1
 Environment=RF_ADAPTIVE_FPS=0
 Environment=RF_MOTION_SEGURIDAD_S=0
-# V3/F7: rollback por regresión en producción (sin detecciones recuperadas y
-# saturación). A 0 hasta revisar asociación/presupuesto en condiciones reales.
-Environment=RF_MULTISCALE_DETECT=0
+# V4/S12: detección adicional de casos no resueltos (F7) ACTIVA globalmente
+# con política única: solo regiones pendientes con indicios, recorte nativo por
+# evento antes de ampliar, sin repetir búsqueda equivalente y sujeta al
+# governor (prioridad extra; en CRÍTICO se deniega). Mismo valor en ambos locales.
+Environment=RF_MULTISCALE_DETECT=1
+Environment=RF_MULTISCALE_MAX_JOBS_EVENT=1
 # V3/F8 (activación): estados de evidencia V3 y conservación de baja calidad.
 Environment=RF_EVIDENCE_STATES_V3=1
 Environment=RF_KEEP_LOW_QUALITY=1

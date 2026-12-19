@@ -60,6 +60,9 @@ _ENV_DEF = {
     "RF_MULTISCALE_ADAPTIVE_MODE": "clahe",
     "RF_MULTISCALE_PRIORITY_EXTRA": "4",
     "RF_MULTISCALE_PRIORITY_ADAPTIVE": "5",
+    # V4/S12: trabajo C acotado por evento (un intento nativo antes de ampliar).
+    "RF_MULTISCALE_MAX_JOBS_EVENT": "1",
+    "RF_MULTISCALE_MIN_MOTION": "0.04",
 }
 
 
@@ -107,6 +110,49 @@ def multiscale_enabled() -> bool:
     return _env_bool("RF_MULTISCALE_DETECT", False)
 
 
+#: Rangos de tamaño para informe S12 (píxeles nativos; NO son permisos de
+#: identificación, solo clasificación diagnóstica).
+SIZE_BUCKET_LABELS = ("<16", "16-23", "24-39", "40-55", ">=56")
+
+
+def face_size_bucket(side) -> str:
+    """Devuelve el rango de tamaño (lado mayor en px) de una cara."""
+    try:
+        v = float(side)
+    except (TypeError, ValueError):
+        v = 0.0
+    if not math.isfinite(v):
+        v = 0.0
+    if v < 16.0:
+        return "<16"
+    if v < 24.0:
+        return "16-23"
+    if v < 40.0:
+        return "24-39"
+    if v < 56.0:
+        return "40-55"
+    return ">=56"
+
+
+def empty_size_hist() -> dict:
+    return {k: 0 for k in SIZE_BUCKET_LABELS}
+
+
+def add_size_hist(hist: dict | None, sides) -> dict:
+    """Suma lados (px) a un histograma de buckets; devuelve el histograma."""
+    out = empty_size_hist()
+    if isinstance(hist, dict):
+        for k, v in hist.items():
+            if k in out:
+                try:
+                    out[k] = int(v or 0)
+                except (TypeError, ValueError):
+                    out[k] = 0
+    for s in (sides or ()):
+        out[face_size_bucket(s)] = int(out.get(face_size_bucket(s), 0)) + 1
+    return out
+
+
 @dataclasses.dataclass(frozen=True)
 class MultiscaleConfig:
     """Parámetros F7 con defaults conservadores."""
@@ -130,6 +176,8 @@ class MultiscaleConfig:
     adaptive_gamma: float = 1.2
     priority_extra: int = 4
     priority_adaptive: int = 5
+    max_jobs_per_event: int = 1
+    min_motion_indication: float = 0.04
 
     def etapas(self) -> tuple[str, ...]:
         valid = {"economic", "motion", "body", "multiscale", "adaptive"}
@@ -190,6 +238,12 @@ class MultiscaleConfig:
             priority_adaptive=max(1, _env_int(
                 "RF_MULTISCALE_PRIORITY_ADAPTIVE",
                 int(_ENV_DEF["RF_MULTISCALE_PRIORITY_ADAPTIVE"]))),
+            max_jobs_per_event=max(1, _env_int(
+                "RF_MULTISCALE_MAX_JOBS_EVENT",
+                int(_ENV_DEF["RF_MULTISCALE_MAX_JOBS_EVENT"]))),
+            min_motion_indication=min(1.0, max(0.0, _env_float(
+                "RF_MULTISCALE_MIN_MOTION",
+                float(_ENV_DEF["RF_MULTISCALE_MIN_MOTION"])))),
         )
 
 
@@ -383,7 +437,23 @@ def _same_face(a, b, *, iou_threshold: float, center_ratio: float) -> bool:
         return False
     ca, cb = _center(ba), _center(bb)
     dist = math.hypot(ca[0] - cb[0], ca[1] - cb[1])
-    return dist <= float(center_ratio) * min(sa, sb)
+    if dist > float(center_ratio) * min(sa, sb):
+        return False
+    # Correspondencia por centro sin IoU alto: exigir contención mutua
+    # suficiente para no fusionar dos caras vecinas distintas.
+    try:
+        aa = max(0.0, float(ba[2]) - float(ba[0])) * max(
+            0.0, float(ba[3]) - float(ba[1]))
+        ab = max(0.0, float(bb[2]) - float(bb[0])) * max(
+            0.0, float(bb[3]) - float(bb[1]))
+        inter = _inter_norm(tuple(float(v) for v in ba),
+                            tuple(float(v) for v in bb))
+        menor = min(aa, ab)
+        if menor <= 0.0 or (inter / menor) < 0.6:
+            return False
+    except (TypeError, ValueError, IndexError):
+        return False
+    return True
 
 
 def merge_detections(faces, *, iou_threshold: float = 0.35,
@@ -411,6 +481,42 @@ def merge_detections(faces, *, iou_threshold: float = 0.35,
         if not replaced:
             out.append(f)
     return out
+
+
+def new_faces(base, extra, *, iou_threshold: float = 0.35,
+              center_ratio: float = 0.35):
+    """Devuelve solo las detecciones de ``extra`` que no existen en ``base``.
+
+    Sirve para que el camino opcional (C) procese únicamente caras nuevas y no
+    vuelva a manejar/duplicar las ya resueltas en la primera inferencia (B).
+    """
+    base_list = list(base or ())
+    nuevos = []
+    for f in (extra or ()):
+        fb = getattr(f, "bbox", None)
+        if fb is None:
+            continue
+        dup = any(_same_face(f, b, iou_threshold=iou_threshold,
+                             center_ratio=center_ratio)
+                  for b in base_list)
+        if dup:
+            continue
+        if any(_same_face(f, g, iou_threshold=iou_threshold,
+                          center_ratio=center_ratio) for g in nuevos):
+            continue
+        nuevos.append(f)
+    return nuevos
+
+
+def search_signature(region, *, upscale: bool = False,
+                     preprocess: bool = False):
+    """Firma estable de una búsqueda (región + ampliación + preprocesado)."""
+    bb = region.bbox if isinstance(region, Region) else region
+    try:
+        box = tuple(round(float(v), 4) for v in bb)
+    except (TypeError, ValueError):
+        box = ()
+    return (box, bool(upscale), bool(preprocess))
 
 
 # ---------------------------------------------------------------------------
@@ -538,12 +644,15 @@ def detect_region(img, detector, region, cfg: MultiscaleConfig | None = None,
 
 
 def run_tiled_detection(img, detector, cfg: MultiscaleConfig | None = None, *,
-                        unresolved_boxes=None, budget=None):
+                        unresolved_boxes=None, budget=None,
+                        resolve_check=None):
     """Ejecuta detección por mosaicos solapados priorizando no resueltas.
 
     Devuelve ``(faces, tiles_used, calls, duplicates_removed)``. Respeta
-    ``cfg.max_tiles`` y ``budget`` (callable con la prioridad F2; si devuelve
-    False se detiene la etapa).
+    ``cfg.max_tiles``, ``budget`` (prioridad F2; False detiene la etapa) y
+    ``resolve_check(faces)`` (si devuelve True se detiene al resolver todas las
+    regiones). Si hay regiones no resueltas solo se gastan mosaicos que las
+    solapan: no se barren zonas ya resueltas ni sin indicios.
     """
     cfg = cfg or MultiscaleConfig()
     arr = np.asarray(img)
@@ -552,9 +661,20 @@ def run_tiled_detection(img, detector, cfg: MultiscaleConfig | None = None, *,
     h, w = arr.shape[:2]
     tiles = generate_tiles(w, h, rows=cfg.tile_rows, cols=cfg.tile_cols,
                            overlap=cfg.overlap)
-    tiles = prioritize_tiles(tiles, unresolved_boxes, w, h)
+    boxes = []
+    for b in (unresolved_boxes or ()):
+        bb = getattr(b, "bbox", b)
+        if valid_bbox(bb):
+            boxes.append(tuple(float(v) for v in bb))
+    tiles = prioritize_tiles(tiles, boxes, w, h)
+    if boxes:
+        only = [t for t in tiles
+                if any(_inter_norm(t.norm(w, h), b) > 0.0 for b in boxes)]
+        if only:
+            tiles = only
     tiles = tiles[:max(1, int(cfg.max_tiles))]
-    raw = []
+    merged = []
+    raw_count = 0
     used = 0
     calls = 0
     for t in tiles:
@@ -570,11 +690,18 @@ def run_tiled_detection(img, detector, cfg: MultiscaleConfig | None = None, *,
         got = detector(crop) or []
         calls += 1
         used += 1
-        for f in got:
-            raw.append(map_face_to_original(f, t.x1, t.y1, 1.0))
-    merged = merge_detections(raw, iou_threshold=cfg.dedupe_iou,
-                              center_ratio=cfg.center_ratio)
-    return merged, used, calls, max(0, len(raw) - len(merged))
+        mapped = [map_face_to_original(f, t.x1, t.y1, 1.0) for f in got]
+        raw_count += len(mapped)
+        merged = merge_detections(merged + mapped,
+                                  iou_threshold=cfg.dedupe_iou,
+                                  center_ratio=cfg.center_ratio)
+        if resolve_check is not None:
+            try:
+                if bool(resolve_check(merged)):
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+    return merged, used, calls, max(0, raw_count - len(merged))
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +721,10 @@ class StagedResult:
     adaptive_used: bool = False
     duplicates_removed: int = 0
     calls: int = 0
+    added_faces: list = dataclasses.field(default_factory=list)
+    repeated_skipped: int = 0
+    native_crops: int = 0
+    budget_denied: int = 0
 
     def stats(self) -> dict:
         return {
@@ -606,6 +737,10 @@ class StagedResult:
             "adaptive_used": bool(self.adaptive_used),
             "duplicates_removed": int(self.duplicates_removed),
             "calls": int(self.calls),
+            "added_faces": len(self.added_faces),
+            "repeated_skipped": int(self.repeated_skipped),
+            "native_crops": int(self.native_crops),
+            "budget_denied": int(self.budget_denied),
         }
 
 
@@ -626,33 +761,52 @@ class StagedMultiscalePipeline:
         self.cfg = cfg or MultiscaleConfig()
         self.budget = budget
 
+    def _budget_check(self, prioridad: int, result: StagedResult) -> bool:
+        if self.budget is None:
+            return True
+        try:
+            if bool(self.budget(int(prioridad))):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        result.budget_denied += 1
+        return False
+
     def _allowed(self, nombre: str, prioridad: int, result: StagedResult) -> bool:
         if nombre not in self.cfg.etapas():
             result.stages_skipped.append(nombre)
             return False
-        if self.budget is not None:
-            try:
-                if not bool(self.budget(int(prioridad))):
-                    result.stages_skipped.append(nombre)
-                    return False
-            except Exception:  # noqa: BLE001
-                result.stages_skipped.append(nombre)
-                return False
+        if not self._budget_check(prioridad, result):
+            result.stages_skipped.append(nombre)
+            return False
         return True
 
     def _assoc(self, faces, regions, shape) -> Association:
         return associate_faces_to_regions(faces, regions, shape)
 
     def _merge(self, base, extra, result: StagedResult):
-        before = len(base) + len(extra)
-        merged = merge_detections(list(base) + list(extra),
+        base_list = list(base)
+        extra_list = list(extra)
+        before = len(base_list) + len(extra_list)
+        merged = merge_detections(base_list + extra_list,
                                   iou_threshold=self.cfg.dedupe_iou,
                                   center_ratio=self.cfg.center_ratio)
         result.duplicates_removed += max(0, before - len(merged))
+        # Nuevas = no equivalentes a ninguna cara ya presente en `base`.
+        for f in merged:
+            if any(_same_face(f, b, iou_threshold=self.cfg.dedupe_iou,
+                              center_ratio=self.cfg.center_ratio)
+                   for b in base_list):
+                continue
+            if any(_same_face(f, g, iou_threshold=self.cfg.dedupe_iou,
+                              center_ratio=self.cfg.center_ratio)
+                   for g in result.added_faces):
+                continue
+            result.added_faces.append(f)
         return merged
 
     def run(self, img, *, initial_faces=None, regions=None,
-            force_tiles: bool = False) -> StagedResult:
+            force_tiles: bool = False, pre_searched=None) -> StagedResult:
         cfg = self.cfg
         arr = np.asarray(img)
         result = StagedResult()
@@ -661,6 +815,7 @@ class StagedMultiscalePipeline:
         h, w = arr.shape[:2]
         shape = (h, w)
         regs = list(regions or [])
+        searched = set(pre_searched or ())
 
         # Etapa 1: detección económica.
         if "economic" in cfg.etapas():
@@ -681,6 +836,7 @@ class StagedMultiscalePipeline:
                     faces = list(self.detector(arr) or [])
                     result.calls += 1
                 result.stages_run.append("economic")
+                result.added_faces.extend(new_faces([], faces))
         else:
             faces = list(initial_faces or [])
             result.stages_skipped.append("economic")
@@ -702,7 +858,28 @@ class StagedMultiscalePipeline:
         def _resolved_all() -> bool:
             return bool(regs) and not _unresolved()
 
-        # Etapa 2: regiones de movimiento sin resolver.
+        def _search_region(r, *, detector, upscale, preprocess, priority):
+            nonlocal faces
+            sig = search_signature(r, upscale=upscale,
+                                   preprocess=preprocess)
+            if sig in searched:
+                result.repeated_skipped += 1
+                return "repeated"
+            if not self._budget_check(priority, result):
+                return "denied"
+            searched.add(sig)
+            got, called = detect_region(
+                arr, detector, r, cfg, upscale=upscale,
+                preprocess=preprocess)
+            if called:
+                result.regions_searched += 1
+                result.calls += 1
+                if not upscale and not preprocess:
+                    result.native_crops += 1
+            faces = self._merge(faces, got, result)
+            return "searched" if called else "empty"
+
+        # Etapa 2: regiones de movimiento sin resolver (indicio, no persona).
         if "motion" in cfg.etapas():
             pending = [r for r in _unresolved() if r.kind == "motion"]
             if not pending:
@@ -712,13 +889,10 @@ class StagedMultiscalePipeline:
             else:
                 result.stages_run.append("motion")
                 for r in pending[:max(1, cfg.max_regions)]:
-                    got, called = detect_region(
-                        arr, self.detector, r, cfg, upscale=False)
-                    if called:
-                        result.regions_searched += 1
-                        result.calls += 1
-                    faces = self._merge(faces, got, result)
-                    if _resolved_all():
+                    st = _search_region(
+                        r, detector=self.detector, upscale=False,
+                        preprocess=False, priority=cfg.priority_extra)
+                    if st == "denied" or _resolved_all():
                         break
         else:
             result.stages_skipped.append("motion")
@@ -733,24 +907,29 @@ class StagedMultiscalePipeline:
             else:
                 result.stages_run.append("body")
                 for r in pending[:max(1, cfg.max_regions)]:
-                    got, called = detect_region(
-                        arr, self.detector, r, cfg, upscale=False)
-                    if called:
-                        result.regions_searched += 1
-                        result.calls += 1
-                    faces = self._merge(faces, got, result)
-                    if _resolved_all():
+                    st = _search_region(
+                        r, detector=self.detector, upscale=False,
+                        preprocess=False, priority=cfg.priority_extra)
+                    if st == "denied" or _resolved_all():
                         break
         elif "body" in cfg.etapas():
             result.stages_skipped.append("body")
         else:
             result.stages_skipped.append("body")
 
+        # V4/S12: el ROI de movimiento NO equivale a persona. Si las únicas
+        # regiones son de movimiento (sin cuerpo fiable), tras el recorte
+        # nativo no se amplía presupuesto a mosaicos/adaptativo.
+        solo_movimiento = bool(regs) and not force_tiles and all(
+            getattr(r, "kind", "") == "motion" for r in regs)
+
         # Etapa 4: multiescala (mosaicos solapados + regiones pequeñas).
         if "multiscale" in cfg.etapas():
             unresolved = _unresolved()
             grande = max(w, h) >= int(cfg.tile_trigger_px)
-            if regs and not unresolved and not force_tiles:
+            if solo_movimiento:
+                result.stages_skipped.append("multiscale")
+            elif regs and not unresolved and not force_tiles:
                 result.stages_skipped.append("multiscale")
             elif not self._allowed("multiscale", cfg.priority_extra, result):
                 pass
@@ -763,20 +942,29 @@ class StagedMultiscalePipeline:
                     if max(x2 - x1, y2 - y1) < float(cfg.small_px):
                         pequeñas.append(r)
                 for r in pequeñas:
-                    got, called = detect_region(
-                        arr, self.detector, r, cfg, upscale=True)
-                    if called:
-                        result.regions_searched += 1
-                        result.calls += 1
-                    faces = self._merge(faces, got, result)
-                    if _resolved_all():
+                    st = _search_region(
+                        r, detector=self.detector, upscale=True,
+                        preprocess=False, priority=cfg.priority_extra)
+                    if st == "denied" or _resolved_all():
                         break
                 # 4b) mosaicos solapados en imágenes grandes (o forzados).
                 if (grande or force_tiles) and not _resolved_all():
                     boxes = [b.bbox for b in _unresolved()]
+                    if regs:
+                        def _resolved_merged(tile_faces):
+                            comb = merge_detections(
+                                list(faces) + list(tile_faces),
+                                iou_threshold=cfg.dedupe_iou,
+                                center_ratio=cfg.center_ratio)
+                            return not self._assoc(
+                                comb, regs, shape).unresolved
+                        resolve_check = _resolved_merged
+                    else:
+                        resolve_check = None
                     got, used, calls, dups = run_tiled_detection(
                         arr, self.detector, cfg,
-                        unresolved_boxes=boxes, budget=self.budget)
+                        unresolved_boxes=boxes, budget=self.budget,
+                        resolve_check=resolve_check)
                     result.tiles_used += used
                     result.calls += calls
                     result.duplicates_removed += dups
@@ -787,7 +975,9 @@ class StagedMultiscalePipeline:
         # Etapa 5: segunda evaluación con preprocesamiento adaptativo.
         if "adaptive" in cfg.etapas():
             unresolved = _unresolved()
-            if not unresolved and not force_tiles:
+            if solo_movimiento:
+                result.stages_skipped.append("adaptive")
+            elif not unresolved and not force_tiles:
                 result.stages_skipped.append("adaptive")
             elif not self._allowed("adaptive", cfg.priority_adaptive, result):
                 pass
@@ -796,14 +986,11 @@ class StagedMultiscalePipeline:
                 result.adaptive_used = True
                 if unresolved:
                     for r in unresolved[:max(1, cfg.max_regions)]:
-                        got, called = detect_region(
-                            arr, self.detector_high, r, cfg,
-                            upscale=True, preprocess=True)
-                        if called:
-                            result.regions_searched += 1
-                            result.calls += 1
-                        faces = self._merge(faces, got, result)
-                        if _resolved_all():
+                        st = _search_region(
+                            r, detector=self.detector_high, upscale=True,
+                            preprocess=True,
+                            priority=cfg.priority_adaptive)
+                        if st == "denied" or _resolved_all():
                             break
                 else:
                     # Sin regiones explícitas: una segunda pasada sobre el
