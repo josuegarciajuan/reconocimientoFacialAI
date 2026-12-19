@@ -955,6 +955,20 @@ class InferenceWorker:
         self.multiscale_adaptive = 0
         self.multiscale_duplicates = 0
         self.multiscale_calls = 0
+        # V4/S12: medición de trabajo adicional, denegaciones y tamaños.
+        self.multiscale_denied = 0
+        self.multiscale_native_crops = 0
+        self.multiscale_repeated_skipped = 0
+        self.multiscale_extra_jobs = 0
+        self.multiscale_extra_events = 0
+        self.multiscale_extra_wall_s = 0.0
+        self.multiscale_extra_cpu_s = 0.0
+        self.multiscale_face_sizes_native = {}
+        self.multiscale_face_sizes_effective = {}
+        self.optional_extra_valid = 0
+        self.optional_extra_denied = 0
+        self._extra_event_state: dict = {}
+        self._extra_event_lock = threading.Lock()
         self._hq_pending: dict[str, dict] = {}
         self.hq_queued = 0
         # V4/S09: consumo real, inferencia, comparación y mejora de evidencia
@@ -1039,6 +1053,32 @@ class InferenceWorker:
             self.optional_extra_faces = 0
         if not hasattr(self, "optional_extra_calls"):
             self.optional_extra_calls = 0
+        if not hasattr(self, "optional_extra_valid"):
+            self.optional_extra_valid = 0
+        if not hasattr(self, "optional_extra_denied"):
+            self.optional_extra_denied = 0
+        if not hasattr(self, "_extra_event_state"):
+            self._extra_event_state = {}
+        if not hasattr(self, "_extra_event_lock"):
+            self._extra_event_lock = threading.Lock()
+        if not hasattr(self, "multiscale_denied"):
+            self.multiscale_denied = 0
+        if not hasattr(self, "multiscale_native_crops"):
+            self.multiscale_native_crops = 0
+        if not hasattr(self, "multiscale_repeated_skipped"):
+            self.multiscale_repeated_skipped = 0
+        if not hasattr(self, "multiscale_extra_jobs"):
+            self.multiscale_extra_jobs = 0
+        if not hasattr(self, "multiscale_extra_events"):
+            self.multiscale_extra_events = 0
+        if not hasattr(self, "multiscale_extra_wall_s"):
+            self.multiscale_extra_wall_s = 0.0
+        if not hasattr(self, "multiscale_extra_cpu_s"):
+            self.multiscale_extra_cpu_s = 0.0
+        if not hasattr(self, "multiscale_face_sizes_native"):
+            self.multiscale_face_sizes_native = {}
+        if not hasattr(self, "multiscale_face_sizes_effective"):
+            self.multiscale_face_sizes_effective = {}
         if not hasattr(self, "stale_skipped"):
             self.stale_skipped = 0
         if not hasattr(self, "out_of_order"):
@@ -1169,9 +1209,16 @@ class InferenceWorker:
             self.multiscale_budget_ok = None
         for _c in ("multiscale_detected", "multiscale_regions",
                    "multiscale_tiles", "multiscale_adaptive",
-                   "multiscale_duplicates", "multiscale_calls"):
+                   "multiscale_duplicates", "multiscale_calls",
+                   "multiscale_denied", "multiscale_native_crops",
+                   "multiscale_repeated_skipped", "multiscale_extra_jobs",
+                   "multiscale_extra_events"):
             if not hasattr(self, _c):
                 setattr(self, _c, 0)
+        for _h in ("multiscale_face_sizes_native",
+                   "multiscale_face_sizes_effective"):
+            if not hasattr(self, _h):
+                setattr(self, _h, {})
         if not hasattr(self, "stage_profiler"):
             self.stage_profiler = (get_stage_profiler("stream")
                                    if stage_profile_enabled() else None)
@@ -2022,33 +2069,56 @@ class InferenceWorker:
             roi=tuple(roi) if roi is not None else None,
         )
 
-    def _enqueue_extra_search(self, candidate, img) -> None:
-        """Encola la búsqueda adicional (cuerpo/ROI) como trabajo C."""
+    def _enqueue_extra_search(self, candidate, img, *,
+                              initial_faces=(), pending=None) -> str:
+        """Encola la búsqueda adicional (cuerpo/región) como trabajo C.
+
+        V4/S12: solo se propone si hay regiones pendientes CON indicios
+        (cuerpo o ROI con movimiento); se reserva un cupo por evento para no
+        encolar trabajo repetido en cada fotograma.
+        """
+        self._ensure_runtime_attrs()
         cfg = self.cfg
-        if not bool(getattr(cfg, "body_redetect_enabled", True)):
-            return
+        cfg_ms = self._multiscale_cfg()
+        f7_on = bool(cfg_ms is not None
+                     and getattr(cfg_ms, "enabled", False))
+        if not f7_on and not bool(
+                getattr(cfg, "body_redetect_enabled", True)):
+            return "disabled"
         try:
             h, w = img.shape[:2]
         except (AttributeError, ValueError, TypeError):
-            return
+            return "no_shape"
         if h <= 0 or w <= 0:
-            return
-        has_box = bool(getattr(candidate, "body_tracks", None)
-                       or getattr(candidate, "roi", None))
-        if not has_box:
-            return
+            return "no_shape"
+        if pending is None:
+            pending = self._pending_extra_regions(
+                candidate, initial_faces, (h, w), cfg_ms)
+        pending = tuple(pending or ())
+        if not pending:
+            return "no_pending"
+        cam = str(getattr(candidate, "camera_id", "") or "")
+        event_id = str(getattr(candidate, "event_id", "") or "")
+        cid = str(getattr(candidate, "candidate_id", "") or "")
+        max_jobs = int(getattr(cfg_ms, "max_jobs_per_event", 1) or 1)             if f7_on else 1
+        if not self._extra_event_reserve(cam, event_id, cid, max_jobs):
+            self.optional_extra_skipped = int(
+                getattr(self, "optional_extra_skipped", 0) or 0) + 1
+            return "skipped_event_budget"
         nbytes = int(getattr(img, "nbytes", 0) or 0)
         try:
             geo = tuple(float(v) for v in (getattr(candidate, "roi", None) or ()))
         except (TypeError, ValueError):
             geo = ()
-        self._submit_optional(
+        return self._submit_optional(
             "extra_search",
-            {"candidate": self._candidate_snapshot(candidate), "img": img},
+            {"candidate": self._candidate_snapshot(candidate), "img": img,
+             "faces": tuple(initial_faces or ()),
+             "pending": pending, "f7": bool(f7_on)},
             priority=PRIORIDADES_OPCIONAL["extra_search"],
             mandatory=False,
-            event_id=str(getattr(candidate, "event_id", "") or ""),
-            camera_id=str(getattr(candidate, "camera_id", "") or ""),
+            event_id=event_id,
+            camera_id=cam,
             local_id=int(getattr(candidate, "local_id", 0) or 0),
             frame_idx=int(getattr(candidate, "frame_idx", 0) or 0),
             ts=float(getattr(candidate, "frame_ts", 0.0) or 0.0),
@@ -2204,8 +2274,75 @@ class InferenceWorker:
             ts=float(getattr(candidate, "frame_ts", 0.0) or 0.0),
             geometry=geo, size_bytes=size)
 
+    def _extra_f7_search(self, cand, img, initial_faces, pending, cfg_ms):
+        """F7 en camino C: 1 recorte nativo por evento y luego ampliación."""
+        self._ensure_runtime_attrs()
+        try:
+            h, w = img.shape[:2]
+        except (AttributeError, ValueError, TypeError):
+            return []
+        if h <= 0 or w <= 0:
+            return []
+        from motor.core.multiscale_detector import (
+            detect_region, merge_detections, new_faces, search_signature)
+        pending = list(pending or ())
+        if not pending:
+            pending = self._pending_extra_regions(
+                cand, initial_faces, (h, w), cfg_ms)
+        if not pending:
+            return []
+        prio_native = int(getattr(cfg_ms, "priority_extra", 4) or 4)
+        if not self._multiscale_budget_counted(prio_native):
+            self.optional_extra_denied = int(
+                getattr(self, "optional_extra_denied", 0) or 0) + 1
+            return []
+        # Preferir regiones corporales (indicio fuerte) sobre movimiento.
+        target = sorted(
+            pending, key=lambda r: (0 if getattr(r, "kind", "") == "body"
+                                    else 1))[0]
+
+        def _det_native(im):
+            self.multiscale_calls = int(
+                getattr(self, "multiscale_calls", 0) or 0) + 1
+            out = list(self.analyze_low(im) or [])
+            self._record_effective_sizes_raw(out, getattr(im, "shape", None))
+            return out
+
+        got, called = detect_region(
+            img, _det_native, target, cfg_ms,
+            upscale=False, preprocess=False)
+        if called:
+            self.multiscale_native_crops = int(
+                getattr(self, "multiscale_native_crops", 0) or 0) + 1
+            self.multiscale_regions = int(
+                getattr(self, "multiscale_regions", 0) or 0) + 1
+        nuevas_nativas = new_faces(initial_faces, got)
+        if nuevas_nativas:
+            self.multiscale_detected = int(
+                getattr(self, "multiscale_detected", 0) or 0) + len(
+                    nuevas_nativas)
+            self._record_native_sizes(nuevas_nativas)
+        iou = float(getattr(cfg_ms, "dedupe_iou", 0.35) or 0.35)
+        cr = float(getattr(cfg_ms, "center_ratio", 0.35) or 0.35)
+        all_faces = merge_detections(
+            list(initial_faces) + list(got),
+            iou_threshold=iou, center_ratio=cr)
+        searched = {search_signature(target, upscale=False,
+                                     preprocess=False)}
+        restantes = self._pending_extra_regions(
+            cand, all_faces, (h, w), cfg_ms)
+        nuevas_pipeline = []
+        if restantes:
+            out2, _res = self._run_staged_core(
+                img, cand, all_faces, cfg_ms, regions=restantes,
+                pre_searched=searched)
+            nuevas_pipeline = new_faces(all_faces, out2)
+        return new_faces(
+            initial_faces, list(nuevas_nativas) + list(nuevas_pipeline))
+
     def _optional_extra_search(self, msg: OptionalMessage) -> None:
-        """Búsqueda adicional (cuerpo/ROI) fuera de la primera inferencia."""
+        """Búsqueda adicional (cuerpo/región) fuera de la primera inferencia."""
+        self._ensure_runtime_attrs()
         p = msg.payload or {}
         cand = p.get("candidate")
         img = p.get("img")
@@ -2235,11 +2372,36 @@ class InferenceWorker:
             pass
         self.optional_extra_calls = int(
             getattr(self, "optional_extra_calls", 0) or 0) + 1
+        self.multiscale_extra_jobs = int(
+            getattr(self, "multiscale_extra_jobs", 0) or 0) + 1
+        initial_faces = tuple(p.get("faces") or ())
+        pending = p.get("pending") or ()
+        cfg_ms = self._multiscale_cfg()
+        f7_on = bool(cfg_ms is not None
+                     and getattr(cfg_ms, "enabled", False))
+        t_busq = time.perf_counter()
+        c_busq = cpu_now()
         try:
-            with (self.usar_camara(cam) if cam else _null_ctx()):
-                faces = self._redetect_body(img, cand)
+            if f7_on:
+                faces = self._extra_f7_search(
+                    cand, img, initial_faces, pending, cfg_ms)
+            else:
+                with (self.usar_camara(cam) if cam else _null_ctx()):
+                    raw = self._redetect_body(img, cand)
+                if initial_faces:
+                    from motor.core.multiscale_detector import new_faces
+                    faces = new_faces(initial_faces, raw)
+                else:
+                    faces = list(raw or ())
         except Exception:  # noqa: BLE001 — la búsqueda extra nunca rompe nada
             return
+        finally:
+            self.multiscale_extra_wall_s = float(getattr(
+                self, "multiscale_extra_wall_s", 0.0) or 0.0) + max(
+                    0.0, time.perf_counter() - t_busq)
+            self.multiscale_extra_cpu_s = float(getattr(
+                self, "multiscale_extra_cpu_s", 0.0) or 0.0) + max(
+                    0.0, cpu_now() - c_busq)
         if not faces:
             return
         self.body_redetected = int(getattr(self, "body_redetected", 0) or 0) + 1
@@ -2260,8 +2422,17 @@ class InferenceWorker:
         try:
             with (self.usar_camara(cam) if cam else _null_ctx()):
                 for fidx, face in enumerate(faces):
+                    antes_ok = (int(getattr(self, "matches", 0))
+                                + int(getattr(self, "provisional", 0))
+                                + int(getattr(self, "reinforced", 0)))
                     self._handle(cand, img, face, fidx)
                     self._drain_pending()
+                    despues_ok = (int(getattr(self, "matches", 0))
+                                  + int(getattr(self, "provisional", 0))
+                                  + int(getattr(self, "reinforced", 0)))
+                    if despues_ok > antes_ok:
+                        self.optional_extra_valid = int(
+                            getattr(self, "optional_extra_valid", 0) or 0) + 1
         finally:
             if acquired:
                 lock.release()
@@ -2321,6 +2492,10 @@ class InferenceWorker:
             getattr(self, "optional_extra_faces", 0) or 0)
         st["extra_search_skipped"] = int(
             getattr(self, "optional_extra_skipped", 0) or 0)
+        st["extra_search_valid"] = int(
+            getattr(self, "optional_extra_valid", 0) or 0)
+        st["extra_search_denied"] = int(
+            getattr(self, "optional_extra_denied", 0) or 0)
         st["paths"] = {
             "A_capture_evidence": "capture_worker+broker",
             "B_first_inference": "process_once",
@@ -2575,19 +2750,19 @@ class InferenceWorker:
                     try:
                         faces = self._detect(img, candidate.camera_id,
                                              roi=getattr(candidate, "roi", None))
+                        # V4/S12: la detección adicional (F7) es SIEMPRE camino
+                        # C opcional; B solo hace la detección inicial y decide
+                        # si quedan regiones pendientes con indicios. Una cara
+                        # grande no resuelve las demás regiones (asociación 1-1).
+                        self._record_native_sizes(faces)
                         f7_cfg = self._multiscale_cfg()
-                        if f7_cfg is not None and bool(
-                                getattr(f7_cfg, "enabled", False)):
-                            # V3/F7: asociación cara-región y búsqueda escalonada
-                            # (movimiento/cuerpo sin cara, multiescala, adaptativo).
-                            faces = self._detect_multiscale_staged(
-                                img, candidate, faces)
-                        elif not faces:
-                            # V4/S07: la búsqueda adicional sobre cuerpo/ROI es
-                            # camino C (opcional): no retiene la primera
-                            # oportunidad de otros eventos. El detector inicial
-                            # ya respondió (detector_ok_empty) en B.
-                            self._enqueue_extra_search(candidate, img)
+                        pendientes = self._pending_extra_regions(
+                            candidate, faces,
+                            getattr(img, "shape", None), f7_cfg)
+                        if pendientes:
+                            self._enqueue_extra_search(
+                                candidate, img, initial_faces=faces,
+                                pending=pendientes)
                     finally:
                         detect_s = max(0.0, time.perf_counter() - t_det_mono)
                     # Marcar detector_ok ANTES de procesar caras: un fallo de
@@ -2869,70 +3044,192 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001 — ante duda no gastar
             return False
 
-    def _detect_multiscale_staged(self, img, candidate, faces) -> list:
-        """Ejecuta las etapas 2-5 de F7 sobre regiones no resueltas.
+    def _multiscale_budget_counted(self, prioridad: int) -> bool:
+        ok = False
+        try:
+            ok = bool(self._multiscale_budget(int(prioridad)))
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok:
+            self.multiscale_denied = int(
+                getattr(self, "multiscale_denied", 0) or 0) + 1
+        return ok
 
-        Sustituye la regla «si no hay cara → reintento» por asociación
-        cara↔región: cada región corporal/movimiento sin cara recibe búsqueda
-        adicional; nunca se inventan personas si no hay regiones.
+    # -- V4/S12: tamaños, indicios y presupuesto por evento --------------
+
+    @staticmethod
+    def _bbox_side_px(face) -> float:
+        bb = getattr(face, "bbox", None)
+        if bb is None:
+            return 0.0
+        try:
+            return max(abs(float(bb[2]) - float(bb[0])),
+                       abs(float(bb[3]) - float(bb[1])))
+        except (TypeError, ValueError, IndexError):
+            return 0.0
+
+    def _add_size_hist(self, name: str, sides) -> None:
+        try:
+            from motor.core.multiscale_detector import add_size_hist
+            hist = add_size_hist(getattr(self, name, None), sides)
+            setattr(self, name, hist)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _record_native_sizes(self, faces) -> None:
+        sides = [self._bbox_side_px(f) for f in (faces or ())]
+        sides = [s for s in sides if s > 0.0]
+        if sides:
+            self._add_size_hist("multiscale_face_sizes_native", sides)
+
+    def _record_effective_sizes_raw(self, faces, shape) -> None:
+        """Registra tamaños en la entrada efectiva del detector.
+
+        ``faces`` están en coordenadas de la imagen ``shape`` que recibió
+        ``analyze_low``; el modelo reescala esa entrada a ``det_size_low``.
         """
-        cfg_ms = self._multiscale_cfg()
-        if cfg_ms is None or not bool(getattr(cfg_ms, "enabled", False)):
-            return faces
+        if not faces or shape is None:
+            return
+        try:
+            h, w = int(shape[0]), int(shape[1])
+        except (TypeError, ValueError, IndexError):
+            return
+        if h <= 0 or w <= 0:
+            return
+        det = float(getattr(self, "det_size_low", (640, 640))[0]
+                    if isinstance(getattr(self, "det_size_low", None), tuple)
+                    else getattr(self, "det_size_low", 640) or 640)
+        factor = det / float(max(h, w))
+        sides = [self._bbox_side_px(f) * factor for f in faces]
+        sides = [s for s in sides if s > 0.0]
+        if sides:
+            self._add_size_hist("multiscale_face_sizes_effective", sides)
+
+    def _pending_extra_regions(self, candidate, faces, shape, cfg_ms=None):
+        """Regiones pendientes con indicios (cuerpo o ROI con movimiento)."""
         try:
             from motor.core.face_body_association import (
-                select_person_regions)
-            from motor.core.multiscale_detector import (
-                StagedMultiscalePipeline)
+                pending_search_regions)
         except Exception:  # noqa: BLE001
-            return faces
+            return []
+        max_regs = int(getattr(cfg_ms, "max_regions", 4) or 4) if cfg_ms else 4
+        min_motion = float(getattr(cfg_ms, "min_motion_indication", 0.04)
+                           or 0.04) if cfg_ms else 0.04
+        return pending_search_regions(
+            getattr(candidate, "body_tracks", ()) or (),
+            getattr(candidate, "roi", None), shape, faces,
+            motion_ratio=float(getattr(candidate, "motion_ratio", 0.0) or 0.0),
+            min_motion=min_motion, max_regions=max_regs)
+
+    def _extra_event_reserve(self, camera_id: str, event_id: str,
+                             candidate_id: str, max_jobs: int) -> bool:
+        """Reserva el trabajo C adicional por evento (una vez por defecto)."""
+        key = (str(camera_id or ""), str(event_id or candidate_id or ""))
+        now = time.monotonic()
+        with self._extra_event_lock:
+            # Podar entradas viejas/cardinalidad acotada (sin crecimiento).
+            if len(self._extra_event_state) > 512:
+                cutoff = now - 120.0
+                for k, v in list(self._extra_event_state.items()):
+                    try:
+                        if float(v.get("ts", 0.0)) < cutoff:
+                            self._extra_event_state.pop(k, None)
+                    except Exception:  # noqa: BLE001
+                        self._extra_event_state.pop(k, None)
+                while len(self._extra_event_state) > 512:
+                    self._extra_event_state.pop(
+                        next(iter(self._extra_event_state)), None)
+            st = self._extra_event_state.get(key)
+            if st is None:
+                st = {"ts": now, "jobs": 0}
+                self._extra_event_state[key] = st
+                self.multiscale_extra_events = int(
+                    getattr(self, "multiscale_extra_events", 0) or 0) + 1
+            if int(st.get("jobs", 0)) >= max(1, int(max_jobs)):
+                return False
+            st["jobs"] = int(st.get("jobs", 0)) + 1
+            st["ts"] = now
+            return True
+
+    def _run_staged_core(self, img, candidate, inicial, cfg_ms, *,
+                         regions=None, pre_searched=None):
+        """Ejecuta F7 (etapas 2-5) sobre regiones pendientes con indicios."""
+        from motor.core.multiscale_detector import (
+            StagedMultiscalePipeline, new_faces)
         try:
             h, w = img.shape[:2]
         except (AttributeError, ValueError):
-            return faces
+            return list(inicial), None
         if h <= 0 or w <= 0:
-            return faces
-        regions = select_person_regions(
-            getattr(candidate, "body_tracks", ()) or (),
-            getattr(candidate, "roi", None), (h, w),
-            max_regions=int(getattr(cfg_ms, "max_regions", 4) or 4))
+            return list(inicial), None
+        if regions is None:
+            regions = self._pending_extra_regions(
+                candidate, inicial, (h, w), cfg_ms)
+        regions = list(regions or ())
+        if not regions:
+            return list(inicial), None
 
         def _det_low(im):
             self.multiscale_calls = int(
                 getattr(self, "multiscale_calls", 0) or 0) + 1
-            return list(self.analyze_low(im) or [])
+            out = list(self.analyze_low(im) or [])
+            self._record_effective_sizes_raw(out, getattr(im, "shape", None))
+            return out
 
         def _det_high(im):
             self.multiscale_calls = int(
                 getattr(self, "multiscale_calls", 0) or 0) + 1
-            return list(self.analyze_low(im) or [])
+            out = list(self.analyze_low(im) or [])
+            self._record_effective_sizes_raw(out, getattr(im, "shape", None))
+            return out
 
-        inicial = list(faces or [])
         pipe = StagedMultiscalePipeline(
             _det_low, cfg_ms, detector_high=_det_high,
-            budget=self._multiscale_budget)
-        res = pipe.run(img, initial_faces=inicial, regions=regions)
+            budget=self._multiscale_budget_counted)
+        res = pipe.run(img, initial_faces=list(inicial), regions=regions,
+                       pre_searched=pre_searched)
         out = list(res.faces or [])
-        added = max(0, len(out) - len(inicial))
+        nuevas = new_faces(inicial, out)
         self.multiscale_detected = int(
-            getattr(self, "multiscale_detected", 0) or 0) + added
+            getattr(self, "multiscale_detected", 0) or 0) + len(nuevas)
         self.multiscale_regions = int(
             getattr(self, "multiscale_regions", 0) or 0) + int(
                 res.regions_searched)
         self.multiscale_tiles = int(
             getattr(self, "multiscale_tiles", 0) or 0) + int(res.tiles_used)
+        self.multiscale_native_crops = int(
+            getattr(self, "multiscale_native_crops", 0) or 0) + int(
+                res.native_crops)
+        self.multiscale_repeated_skipped = int(
+            getattr(self, "multiscale_repeated_skipped", 0) or 0) + int(
+                res.repeated_skipped)
         if res.adaptive_used:
             self.multiscale_adaptive = int(
                 getattr(self, "multiscale_adaptive", 0) or 0) + 1
         self.multiscale_duplicates = int(
             getattr(self, "multiscale_duplicates", 0) or 0) + int(
                 res.duplicates_removed)
+        self._record_native_sizes(nuevas)
         # Compatibilidad de métrica antigua: recuperación con región corporal
         # cuando la detección inicial no vio ninguna cara.
         if not inicial and out and any(
                 getattr(r, "kind", "") == "body" for r in regions):
             self.body_redetected = int(
                 getattr(self, "body_redetected", 0) or 0) + 1
+        return out, res
+
+    def _detect_multiscale_staged(self, img, candidate, faces) -> list:
+        """Ejecuta las etapas 2-5 de F7 sobre regiones no resueltas.
+
+        Sustituye la regla «si no hay cara → reintento» por asociación
+        cara↔región: cada región corporal/movimiento sin cara recibe búsqueda
+        adicional; nunca se inventan personas si no hay regiones con indicios.
+        """
+        cfg_ms = self._multiscale_cfg()
+        if cfg_ms is None or not bool(getattr(cfg_ms, "enabled", False)):
+            return faces
+        out, _res = self._run_staged_core(
+            img, candidate, list(faces or ()), cfg_ms)
         return out
 
     def _redetect_body(self, img, candidate) -> list:
@@ -2997,6 +3294,9 @@ class InferenceWorker:
                 max_side=max_side)
             canal = factor if factor > 0 else 1.0
             faces = list(self.analyze_low(crop_in) or [])
+            if faces:
+                self._record_effective_sizes_raw(
+                    faces, getattr(crop_in, "shape", None))
             if not faces:
                 continue
             out.extend(self._map_face(f, x1, y1, canal) for f in faces)
@@ -3067,6 +3367,7 @@ class InferenceWorker:
         """
         t_low = self._prof_t0()
         low = list(self.analyze_low(img) or [])
+        self._record_effective_sizes_raw(low, getattr(img, "shape", None))
         self._prof_t1("detect_low", t_low)
         self.low_calls += 1
 
@@ -3093,6 +3394,8 @@ class InferenceWorker:
                     self.high_calls += 1
                     t_high = self._prof_t0()
                     high = list(self.analyze_high(img) or [])
+                    self._record_effective_sizes_raw(
+                        high, getattr(img, "shape", None))
                     self._prof_t1("detect_escalado", t_high)
                     if high:
                         return high
@@ -3110,7 +3413,10 @@ class InferenceWorker:
             self._negativas[camera_id] = 0
             self.high_calls += 1
             self.escalated += 1
-            return list(self.analyze_high(img) or [])
+            high = list(self.analyze_high(img) or [])
+            self._record_effective_sizes_raw(
+                high, getattr(img, "shape", None))
+            return high
         self._negativas[camera_id] = n
         return []
 
@@ -3188,6 +3494,7 @@ class InferenceWorker:
             crop_in = np.ascontiguousarray(crop)
 
         faces = list(self.analyze_low(crop_in) or [])
+        self._record_effective_sizes_raw(faces, getattr(crop_in, "shape", None))
         self.low_calls += 1
         return [self._map_face(f, rx1, ry1, factor) for f in faces]
 
@@ -3308,15 +3615,17 @@ class InferenceWorker:
         return sp.snapshot()
 
     def _detect_in_roi(self, img, cam: str, model, roi):
-        """Detecta sobre el recorte NATIVO de zona∩movimiento y MAPEA a nativo.
+        """Detecta sobre el recorte NATIVO de zona(s) indicada(s) y MAPEA.
 
         Devuelve la lista de caras con ``bbox``/``kps``/``landmarks`` en
         coordenadas del frame nativo, o ``None`` si debe caerse al frame
         completo (sin zonas, caja degenerada o movimiento fuera de las zonas).
 
-        Coste típico: 1 recorte pequeño + 1 resize (si amplía) + 1 pasada 640,
-        MÁS BARATO que el frame completo. La ampliación está topada a ~1280 px
-        de lado mayor para no encarecer la detección.
+        V4/S12: si el movimiento solapa varias zonas, se buscan TODAS las zonas
+        indicadas (1-3) y se fusionan las caras: una cara grande en una zona no
+        resuelve las demás regiones. Con ``roi`` ausente se mantiene la zona
+        mayor (evita multiplicar coste sin indicio). Coste por zona acotado
+        (1 recorte nativo + 1 resize topado a 1280 px + 1 pasada 640).
         """
         try:
             h, w = img.shape[:2]
@@ -3336,7 +3645,7 @@ class InferenceWorker:
                 exp = None
             if exp is not None:
                 area_exp = _area_norm(exp)
-                best = None
+                candidatas = []
                 for z in zonas:
                     inter = _intersect_norm(z, exp)
                     if inter is None:
@@ -3348,64 +3657,76 @@ class InferenceWorker:
                     # "la zona es grande y el movimiento la ocupa en parte".
                     denom = max(1e-9, min(area_exp, zarea))
                     score = a / denom
-                    if best is None or score > best[0]:
-                        best = (score, inter)
+                    if score >= 0.5:
+                        candidatas.append((score, zarea, inter))
                 # El movimiento debe caer MAYORITARIAMENTE dentro de alguna
                 # zona; si no, se vuelve al frame completo (no perder caras
                 # que aparezcan fuera de lo aprendido).
-                if best is None or best[0] < 0.5:
+                if not candidatas:
                     return None
-                caja = best[1]
+                candidatas.sort(key=lambda t: (-t[0], -t[1]))
+                cajas = [c[2] for c in candidatas[:max(1, int(
+                    getattr(model, "max_zonas", 3) or 3))]]
             else:
-                caja = max(zonas, key=_area_norm)
+                cajas = [max(zonas, key=_area_norm)]
         else:
-            caja = max(zonas, key=_area_norm)
-
-        x1 = int(round(max(0.0, min(1.0, float(caja[0]))) * w))
-        y1 = int(round(max(0.0, min(1.0, float(caja[1]))) * h))
-        x2 = int(round(max(0.0, min(1.0, float(caja[2]))) * w))
-        y2 = int(round(max(0.0, min(1.0, float(caja[3]))) * h))
-        x1, y1 = max(0, min(w, x1)), max(0, min(h, y1))
-        x2, y2 = max(0, min(w, x2)), max(0, min(h, y2))
-        if (x2 - x1) < 8 or (y2 - y1) < 8:
-            return None
-
-        crop = img[y1:y2, x1:x2]
-        crop_w, crop_h = x2 - x1, y2 - y1
+            cajas = [max(zonas, key=_area_norm)]
 
         objetivo = float(getattr(self.cfg, "facezone_target_side_px", 64.0))
         up_max = float(getattr(self.cfg, "facezone_upscale_max", 2.5))
-        med_px = model.median_side_px(caja, float(w))
-        if med_px and med_px > 0.0:
-            factor = min(max(objetivo / med_px, 1.0), max(1.0, up_max))
-        else:
-            factor = 1.0
-        # Tope de coste: el recorte ampliado no pasa de ~1280 px de lado mayor.
-        limit = 1280.0 / max(crop_w, crop_h) if max(crop_w, crop_h) > 0 else 1.0
-        factor = min(factor, max(1.0, limit))
+        out = []
+        for caja in cajas:
+            x1 = int(round(max(0.0, min(1.0, float(caja[0]))) * w))
+            y1 = int(round(max(0.0, min(1.0, float(caja[1]))) * h))
+            x2 = int(round(max(0.0, min(1.0, float(caja[2]))) * w))
+            y2 = int(round(max(0.0, min(1.0, float(caja[3]))) * h))
+            x1, y1 = max(0, min(w, x1)), max(0, min(h, y1))
+            x2, y2 = max(0, min(w, x2)), max(0, min(h, y2))
+            if (x2 - x1) < 8 or (y2 - y1) < 8:
+                continue
 
-        if factor > 1.001:
-            if bool(getattr(self.cfg, "prefilter_enabled", True)):
-                # Spec 50, Fase 1: denoise ligero + Lanczos en vez de
-                # INTER_LINEAR (más definición en el recorte que ve el detector).
-                from motor.core.prefilter import upscale_crop
+            crop = img[y1:y2, x1:x2]
+            crop_w, crop_h = x2 - x1, y2 - y1
 
-                crop_in = upscale_crop(
-                    crop, factor,
-                    denoise=bool(getattr(self.cfg, "prefilter_denoise", True)),
-                    max_side=float(getattr(self.cfg, "prefilter_max_side", 1280) or 0))
+            med_px = model.median_side_px(caja, float(w))
+            if med_px and med_px > 0.0:
+                factor = min(max(objetivo / med_px, 1.0), max(1.0, up_max))
             else:
-                import cv2
+                factor = 1.0
+            # Tope de coste: el recorte ampliado no pasa de ~1280 px de lado.
+            limit = (1280.0 / max(crop_w, crop_h)
+                     if max(crop_w, crop_h) > 0 else 1.0)
+            factor = min(factor, max(1.0, limit))
 
-                crop_in = cv2.resize(crop, None, fx=factor, fy=factor,
-                                     interpolation=cv2.INTER_LINEAR)
-        else:
-            # Vista sin ampliar: se hace contigua porque algunos backends de
-            # OpenCV/onnxruntime no aceptan recortes no contiguos.
-            crop_in = np.ascontiguousarray(crop)
+            if factor > 1.001:
+                if bool(getattr(self.cfg, "prefilter_enabled", True)):
+                    # Spec 50, Fase 1: denoise ligero + Lanczos en vez de
+                    # INTER_LINEAR (más definición en el recorte que ve el
+                    # detector).
+                    from motor.core.prefilter import upscale_crop
 
-        faces = self._two_stage(crop_in, cam)
-        return [self._map_face(f, x1, y1, factor) for f in faces]
+                    crop_in = upscale_crop(
+                        crop, factor,
+                        denoise=bool(getattr(
+                            self.cfg, "prefilter_denoise", True)),
+                        max_side=float(getattr(
+                            self.cfg, "prefilter_max_side", 1280) or 0))
+                else:
+                    import cv2
+
+                    crop_in = cv2.resize(
+                        crop, None, fx=factor, fy=factor,
+                        interpolation=cv2.INTER_LINEAR)
+            else:
+                # Vista sin ampliar: se hace contigua porque algunos backends
+                # de OpenCV/onnxruntime no aceptan recortes no contiguos.
+                crop_in = np.ascontiguousarray(crop)
+
+            faces = self._two_stage(crop_in, cam)
+            mapped = [self._map_face(f, x1, y1, factor) for f in faces]
+            if mapped:
+                out = self._merge_faces(out, mapped)
+        return out
 
     @staticmethod
     def _map_face(face, ox: int, oy: int, factor: float):
@@ -6341,7 +6662,7 @@ class InferenceWorker:
                 self._evidence_policy.stats()
                 if getattr(self, "_evidence_policy", None) is not None
                 else {}),
-            # V3/F7: detección multiescala/grupos.
+            # V3/F7 + V4/S12: detección adicional de casos no resueltos.
             "multiscale": {
                 "enabled": bool(getattr(
                     self._multiscale_cfg(), "enabled", False)),
@@ -6354,6 +6675,28 @@ class InferenceWorker:
                 "duplicates_removed": int(getattr(
                     self, "multiscale_duplicates", 0)),
                 "calls": int(getattr(self, "multiscale_calls", 0)),
+                "unique_detections": int(getattr(
+                    self, "multiscale_detected", 0)),
+                # V4/S12: llamadas extra/denegadas, recorte nativo por evento,
+                # repetidas evitadas, coste y distribución por tamaño (px
+                # nativos y entrada efectiva al detector; no son permisos de
+                # identidad).
+                "denied": int(getattr(self, "multiscale_denied", 0)),
+                "native_crops": int(getattr(
+                    self, "multiscale_native_crops", 0)),
+                "repeated_skipped": int(getattr(
+                    self, "multiscale_repeated_skipped", 0)),
+                "extra_jobs": int(getattr(self, "multiscale_extra_jobs", 0)),
+                "extra_events": int(getattr(
+                    self, "multiscale_extra_events", 0)),
+                "extra_wall_s": round(float(getattr(
+                    self, "multiscale_extra_wall_s", 0.0) or 0.0), 4),
+                "extra_cpu_s": round(float(getattr(
+                    self, "multiscale_extra_cpu_s", 0.0) or 0.0), 4),
+                "face_sizes_native": dict(getattr(
+                    self, "multiscale_face_sizes_native", {}) or {}),
+                "face_sizes_effective": dict(getattr(
+                    self, "multiscale_face_sizes_effective", {}) or {}),
             },
             "calidad_fiable_accepts": int(getattr(
                 getattr(self, "identity", None), "calidad_fiable_accepts", 0)),

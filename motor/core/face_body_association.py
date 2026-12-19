@@ -160,6 +160,8 @@ def select_person_regions(body_tracks=None, motion_roi=None, img_shape=None,
     """Elige regiones de persona: cuerpos fiables o, si faltan, movimiento.
 
     No inventa una persona si no hay ni cuerpos ni ROI de movimiento.
+    ``motion`` es solo un indicio de búsqueda, no una persona confirmada:
+    para decidir trabajo adicional usar ``pending_search_regions``.
     """
     regs = regions_from_body_tracks(body_tracks, img_shape)
     if not regs:
@@ -167,6 +169,65 @@ def select_person_regions(body_tracks=None, motion_roi=None, img_shape=None,
     if max_regions and int(max_regions) > 0:
         regs = regs[:int(max_regions)]
     return regs
+
+
+def has_person_indication(region: Region, *, motion_ratio: float = 0.0,
+                          min_motion: float = 0.04,
+                          min_area: float = 1e-4,
+                          max_area: float = 0.90) -> bool:
+    """¿La región tiene indicios suficientes para gastar trabajo adicional?
+
+    - ``body``: pista corporal válida (indicio fuerte de persona).
+    - ``motion``: ROI de movimiento NO equivale a persona; solo se admite como
+      indicio si hay movimiento observado y el área es plausible (ni ruido
+      diminuto ni el frame completo).
+    """
+    if not isinstance(region, Region) or not valid_bbox(region.bbox):
+        return False
+    area = _area(region.bbox)
+    if area < float(min_area):
+        return False
+    if region.kind == "body":
+        return True
+    if region.kind != "motion":
+        return False
+    try:
+        mr = float(motion_ratio or 0.0)
+    except (TypeError, ValueError):
+        mr = 0.0
+    if not math.isfinite(mr) or mr < float(min_motion):
+        return False
+    return float(min_area) <= area <= float(max_area)
+
+
+def pending_search_regions(body_tracks=None, motion_roi=None, img_shape=None,
+                           faces=(), *, motion_ratio: float = 0.0,
+                           min_motion: float = 0.04,
+                           max_regions: int = 4) -> list[Region]:
+    """Regiones pendientes CON indicios para trabajo adicional (camino C).
+
+    Asigna las caras existentes 1-a-1 a regiones compatibles: una cara grande
+    en una región no resuelve las demás. Si hay cuerpos, el ROI de movimiento
+    no se usa; si solo hay ROI, es un indicio (no una persona) y solo cuenta
+    si tiene movimiento/área plausibles y ninguna cara asociada.
+    """
+    regs = regions_from_body_tracks(body_tracks, img_shape)
+    if not regs:
+        motion = regions_from_motion(motion_roi, img_shape)
+        regs = [r for r in motion
+                if has_person_indication(r, motion_ratio=motion_ratio,
+                                         min_motion=min_motion)]
+    if not regs:
+        return []
+    assoc = associate_faces_to_regions(faces, regs, img_shape)
+    out = []
+    for r in assoc.unresolved:
+        if has_person_indication(r, motion_ratio=motion_ratio,
+                                 min_motion=min_motion):
+            out.append(r)
+    if max_regions and int(max_regions) > 0:
+        out = out[:int(max_regions)]
+    return out
 
 
 def face_bbox_norm(face, img_shape) -> tuple[float, float, float, float] | None:
