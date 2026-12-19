@@ -185,6 +185,11 @@ class CameraWorker:
         self.fps_omitidos = 0
         self._incipiente = False
         self._evento_por_seguridad = False
+        # V4/S11: desencadenante exclusivo por evento (normal, debil_persistente,
+        # seguridad, cruce, alarma o mixto) y contadores agregados para medir
+        # cada mecanismo sin confundirlos con los contadores históricos V3.
+        self._event_triggers: set[str] = set()
+        self.event_trigger_counts: dict[str, int] = {}
         try:
             from motor.core.stream_sampling import (
                 AdaptiveFpsController, AdaptiveFpsPolicy,
@@ -253,10 +258,19 @@ class CameraWorker:
     def mark_crossing(self) -> None:
         self._keep_evidence = True
         self._reasons.add("crossing")
+        self._event_triggers.add("cruce")
 
     def mark_alarm(self) -> None:
         self._keep_evidence = True
         self._reasons.add("alarm")
+        self._event_triggers.add("alarma")
+
+    def _motivo_movimiento(self) -> str:
+        """Clasifica el disparo de movimiento actual (normal vs débil)."""
+        motivo = str(getattr(self.motion, "ultimo_motivo", "") or "")
+        if motivo in ("persistente", "acumulacion"):
+            return "debil_persistente"
+        return "normal"
 
     # -- procesamiento -------------------------------------------------
 
@@ -294,6 +308,7 @@ class CameraWorker:
             self.seguridad_eventos = int(
                 getattr(self, "seguridad_eventos", 0)) + 1
             self._reasons.add("seguridad")
+            self._event_triggers.add("seguridad")
         # El JPEG solo hace falta para el búfer: fotograma del candidato y
         # evidencia del clip. Sin movimiento ni evento no se codifica nada. Con
         # movimiento/evento se codifica a `buffer_fps` (por defecto 2/s) y, si
@@ -344,6 +359,10 @@ class CameraWorker:
                 seguridad and not (hay or eventos_cruce
                                    or (self.early_motion_trigger
                                        and motion == 1)))
+        if self.event_open and motion == 1:
+            # Solo se atribuye movimiento cuando de verdad abre o mantiene un
+            # evento (con early_motion_trigger=False y hay=False no lo abre).
+            self._event_triggers.add(self._motivo_movimiento())
 
         if (self.event_open and self.max_event_s > 0
                 and (ts - self._event_started_ts) > self.max_event_s):
@@ -351,6 +370,8 @@ class CameraWorker:
             # se abre uno nuevo para no perder la continuidad de la vigilancia.
             self._close_event(ts)
             if hay:
+                self._event_triggers.add(
+                    self._motivo_movimiento() if motion == 1 else "normal")
                 self._open_event(ts)
 
         if self.event_open:
@@ -503,6 +524,35 @@ class CameraWorker:
                 return False
         return True
 
+    def adaptive_stats(self) -> dict:
+        """Estado agregado de los mecanismos F6/S11 por cámara."""
+        motion_adaptive = getattr(self, "motion_adaptive", None)
+        fps = getattr(self, "adaptive_fps", None)
+        fps_stats = {}
+        if fps is not None and hasattr(fps, "stats"):
+            try:
+                fps_stats = dict(fps.stats() or {})
+            except Exception:  # noqa: BLE001
+                fps_stats = {}
+        return {
+            "motion_adaptive": bool(motion_adaptive is not None),
+            "adaptive_fps": bool(getattr(self, "_fps_adaptativo_on", False)),
+            "fps_omitidos": int(getattr(self, "fps_omitidos", 0)),
+            "seguridad_interval_s": float(
+                getattr(self, "seguridad_interval_s", 0.0) or 0.0),
+            "seguridad_eventos": int(getattr(self, "seguridad_eventos", 0)),
+            "seguridad_candidatos": int(
+                getattr(self, "seguridad_candidatos", 0)),
+            "trigger_counts": dict(getattr(self, "event_trigger_counts", {})),
+            "motion_contadores": dict(
+                getattr(motion_adaptive, "contadores", {}) or {}),
+            "motion_ultimo_motivo": str(
+                getattr(motion_adaptive, "ultimo_motivo", "") or ""),
+            "motion_ultimo_brusco": bool(
+                getattr(motion_adaptive, "ultimo_brusco", False)),
+            "fps": fps_stats,
+        }
+
     def processed_fps(self, window_s: float = 60.0) -> float | None:
         """Frames procesados por segundo en la ventana (incluye cola ociosa).
 
@@ -563,6 +613,13 @@ class CameraWorker:
 
     def _close_event(self, ts: float) -> None:
         candidates = self.selector.end_event(ts) or list(self._event_candidates)
+        triggers = tuple(sorted(self._event_triggers))
+        if len(triggers) == 1:
+            trigger = triggers[0]
+        elif triggers:
+            trigger = "mixto"
+        else:
+            trigger = "desconocido"
         event = {
             "event_id": self.event_id,
             "local_id": self.local_id,
@@ -571,13 +628,18 @@ class CameraWorker:
             "ended_at": ts,
             "keep_evidence": bool(self._keep_evidence),
             "reasons": tuple(sorted(self._reasons)),
+            "trigger": trigger,
+            "triggers": triggers,
             "candidates": candidates,
         }
+        counts = self.event_trigger_counts
+        counts[trigger] = int(counts.get(trigger, 0)) + 1
         self.event_open = False
         self.event_id = None
         self._event_candidates = []
         self._keep_evidence = False
         self._reasons = set()
+        self._event_triggers = set()
         self._evento_por_seguridad = False
         self.on_event_closed(event)
 

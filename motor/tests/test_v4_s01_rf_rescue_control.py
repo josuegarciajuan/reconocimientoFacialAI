@@ -383,7 +383,9 @@ def test_units_global_off_y_piloto_retirado():
         assert env.get("RF_RESCUE") == "0"
         assert env.get("RF_AE_ENABLED") == "0"
         assert env.get("RF_AE") == "0"
-        assert env.get("RF_MOTION_ADAPTIVE") == "0"
+        # V4/S11: F6 re-evaluado; solo el disparo adaptativo (corregido) se
+        # activa globalmente. FPS adaptativo y muestreo de seguridad siguen OFF.
+        assert env.get("RF_MOTION_ADAPTIVE") == "1"
         assert env.get("RF_ADAPTIVE_FPS") == "0"
         assert env.get("RF_MOTION_SEGURIDAD_S") == "0"
         assert env.get("RF_MULTISCALE_DETECT") == "0"
