@@ -1986,6 +1986,10 @@ class StreamRunner:
                 "capture_lag_s": float(getattr(rt.worker, "capture_lag_s", 0.0)),
                 "processed_fps_15s": rt.worker.processed_fps(15.0),
                 "processed_fps_60s": rt.worker.processed_fps(60.0),
+                # V4/S10: trabajo real de codificación/calidad por cámara.
+                "jpeg_encodes": int(getattr(rt.worker, "jpeg_encodes", 0)),
+                "quality_calls": int(getattr(rt.worker, "quality_calls", 0)),
+                "quality_errors": int(getattr(rt.worker, "quality_errors", 0)),
                 "capture": dict(getattr(rt.worker, "capture_stats", {}) or {}),
             })
         spool_stats = self.spool.stats()
