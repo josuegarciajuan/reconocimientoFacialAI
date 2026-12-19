@@ -688,6 +688,7 @@ class InferenceWorker:
         candidates_path=None,
         profile_ms=None,
         on_sin_identidad=None,
+        on_retro_feedback=None,
         stage_profiler=None,
         resource_governor=None,
         resource_budget=None,
@@ -744,6 +745,7 @@ class InferenceWorker:
         # Spec 50, Fase 2: aviso al runner para pedir captura HQ cuando una
         # cara cae por calidad (disparo reactivo). Opcional.
         self.on_sin_identidad = on_sin_identidad
+        self.on_retro_feedback = on_retro_feedback
         # Frescura: un fotograma que ya no representa el presente no se infiere.
         # 0 desactiva la guarda (tests con timestamps históricos).
         self.max_frame_age_s = max(0.0, float(max_frame_age_s))
@@ -938,6 +940,18 @@ class InferenceWorker:
         self.multiscale_calls = 0
         self._hq_pending: dict[str, dict] = {}
         self.hq_queued = 0
+        # V4/S09: consumo real, inferencia, comparación y mejora de evidencia
+        # retro HQ; se compara la calidad contra la mejor evidencia publicada
+        # de la pista antes de aceptar una nueva foto retrospectiva.
+        self.retro_consumed = 0
+        self.retro_inferred = 0
+        self.retro_faces = 0
+        self.retro_compared = 0
+        self.retro_improved = 0
+        self.retro_not_improved = 0
+        self.retro_stale = 0
+        self.retro_failed = 0
+        self._evidence_best_quality: dict[str, float] = {}
         self.cascade = None
         if bool(getattr(cfg, "stream_cascade", True)):
             try:
@@ -1051,6 +1065,13 @@ class InferenceWorker:
             self._hq_pending = {}
         if not hasattr(self, "hq_queued"):
             self.hq_queued = 0
+        for _c in ("retro_consumed", "retro_inferred", "retro_faces",
+                   "retro_compared", "retro_improved", "retro_not_improved",
+                   "retro_stale", "retro_failed"):
+            if not hasattr(self, _c):
+                setattr(self, _c, 0)
+        if not hasattr(self, "_evidence_best_quality"):
+            self._evidence_best_quality = {}
         if not hasattr(self, "_rescue_material"):
             self._rescue_material = {}
         if not hasattr(self, "_rescue_executor"):
@@ -1196,6 +1217,46 @@ class InferenceWorker:
             det = 0.0
         # El tamaño manda en el ranking de "mejor candidata" (30 -> 60 px).
         return float(side) + min(1.0, max(0.0, sharp / 100.0)) * 0.5 + det * 0.1
+
+    def _notify_retro(self, kind: str, camera_id: str, n: int = 1) -> None:
+        fn = getattr(self, "on_retro_feedback", None)
+        if fn is None:
+            return
+        try:
+            fn(kind, str(camera_id or ""), int(n or 1))
+        except Exception:  # noqa: BLE001 — la métrica nunca rompe la inferencia
+            pass
+
+    def _best_evidence_quality_get(self, key: str) -> float | None:
+        d = getattr(self, "_evidence_best_quality", None)
+        if not isinstance(d, dict):
+            d = self._evidence_best_quality = {}
+        v = d.get(str(key or ""))
+        try:
+            return None if v is None else float(v)
+        except (TypeError, ValueError):
+            return None
+
+    def _best_evidence_quality_set(self, key: str, quality: float) -> None:
+        d = getattr(self, "_evidence_best_quality", None)
+        if not isinstance(d, dict):
+            d = self._evidence_best_quality = {}
+        k = str(key or "")
+        if not k:
+            return
+        try:
+            q = float(quality or 0.0)
+        except (TypeError, ValueError):
+            q = 0.0
+        prev = d.get(k)
+        if prev is not None:
+            try:
+                q = max(q, float(prev))
+            except (TypeError, ValueError):
+                pass
+        d[k] = q
+        if len(d) > 1024:
+            d.pop(next(iter(d)))
 
     # -- V3/F9: mejor fotografía del recorrido -------------------------
 
@@ -2070,6 +2131,12 @@ class InferenceWorker:
         except (TypeError, ValueError):
             frame_ts = started
         frame_age = max(0.0, started - frame_ts)
+        source = str(getattr(candidate, "source", "") or "")
+        es_hq = source == "hq"
+        es_retro = source == "retro"
+        es_extra = bool(es_hq or es_retro)
+        retro_consumed_ok = False
+        retro_inferred_ok = False
 
         outcome = AttemptResult.UNKNOWN
         post_failure = False
@@ -2089,26 +2156,43 @@ class InferenceWorker:
             # 1) Frescura: no se procesa trabajo obsoleto (ni se publica tarde).
             # El diferido conserva su timestamp original: su TTL se controla al
             # salir de la cola diferida, no por la guarda de frescura en vivo.
-            if (not deferred and self.max_frame_age_s > 0.0
-                    and frame_age > self.max_frame_age_s):
+            _max_age = float(self.max_frame_age_s or 0.0)
+            if es_retro:
+                # V4/S09: la recuperación retrospectiva es histórica por
+                # definición; se le da su propio TTL acotado, no la frescura
+                # en vivo del stream.
+                try:
+                    _retro_age = float(getattr(
+                        self.cfg, "retro_max_age_s", 60.0) or 60.0)
+                except Exception:  # noqa: BLE001
+                    _retro_age = 60.0
+                _max_age = max(_max_age, _retro_age) if _max_age > 0 else _retro_age
+            if (not deferred and _max_age > 0.0
+                    and frame_age > _max_age):
                 outcome = AttemptResult.STALE
                 self.stale_skipped += 1
+                if es_retro:
+                    self.retro_stale = int(
+                        getattr(self, "retro_stale", 0)) + 1
+                    self._notify_retro("fallida", camera_id, 1)
                 self._record(queue_wait_s, frame_age, 0.0, frame_age, started)
                 return 0
 
             # 2) Orden: nunca un fotograma anterior al ya resuelto de esa cámara.
-            # Los candidatos HQ (recorte del main, spec 50) usan su propio espacio
-            # de índices y no compiten con el orden del substream.
-            es_hq = str(getattr(candidate, "source", "") or "") == "hq"
+            # Los candidatos HQ (recorte del main, spec 50) y retro (V4/S09)
+            # usan su propio espacio de índices y no compiten con el orden del
+            # substream.
             last_done = self._last_done.get(camera_id)
             try:
                 frame_idx = int(candidate.frame_idx)
             except (TypeError, ValueError):
                 frame_idx = 0
-            if (not deferred and not es_hq and last_done is not None
+            if (not deferred and not es_extra and last_done is not None
                     and frame_idx < last_done):
                 outcome = AttemptResult.OUT_OF_ORDER
                 self.out_of_order += 1
+                if es_retro:
+                    self._notify_retro("fallida", camera_id, 1)
                 return 0
 
             count_processed = True
@@ -2123,6 +2207,8 @@ class InferenceWorker:
                     self._stage_t1("buffer_read", marca_buf)
                 if frame is None:
                     outcome = AttemptResult.MISSING_FRAME
+                    if es_retro:
+                        self._notify_retro("fallida", camera_id, 1)
                     return 0
                 t_decode = self._prof_t0()
                 phase = "decode"
@@ -2132,7 +2218,16 @@ class InferenceWorker:
                 self._prof_t1("decode", t_decode)
                 if img is None:
                     outcome = AttemptResult.DECODE_ERROR
+                    if es_retro:
+                        self._notify_retro("fallida", camera_id, 1)
                     return 0
+                if es_retro and not retro_consumed_ok:
+                    # Bytes HQ realmente leídos y decodificados por el
+                    # consumidor (no solo contados en el servicio).
+                    retro_consumed_ok = True
+                    self.retro_consumed = int(
+                        getattr(self, "retro_consumed", 0)) + 1
+                    self._notify_retro("consumida", camera_id, 1)
                 # V3/F5: conservar la referencia ORIGINAL mientras dure el
                 # procesado (el análisis usa derivados; el original no se reduce).
                 if getattr(self, "preserve_native", False):
@@ -2178,6 +2273,14 @@ class InferenceWorker:
                     outcome = (AttemptResult.DETECTOR_OK_FACES if faces
                                else AttemptResult.DETECTOR_OK_EMPTY)
                     self._mark_detector_ok(outcome)
+                    if es_retro and not retro_inferred_ok:
+                        retro_inferred_ok = True
+                        self.retro_inferred = int(
+                            getattr(self, "retro_inferred", 0)) + 1
+                        self._notify_retro("inferida", camera_id, 1)
+                        if faces:
+                            self.retro_faces = int(
+                                getattr(self, "retro_faces", 0)) + 1
                     if es_hq and faces:
                         self.hq_faces = int(getattr(self, "hq_faces", 0)) + 1
                     if faces and self.on_face_found is not None:
@@ -2209,6 +2312,11 @@ class InferenceWorker:
                     outcome = AttemptResult.DECODE_ERROR
                 elif phase == "read":
                     outcome = AttemptResult.MISSING_FRAME
+                if es_retro:
+                    self.retro_failed = int(
+                        getattr(self, "retro_failed", 0)) + 1
+                    if not retro_inferred_ok:
+                        self._notify_retro("fallida", camera_id, 1)
                 self.errors += 1
                 if self.errors <= 5 or self.errors % 100 == 0:
                     import traceback
@@ -2246,7 +2354,7 @@ class InferenceWorker:
                         getattr(self, "deferred_processed", 0)) + 1
                 else:
                     self.processed += 1
-                    if not es_hq:
+                    if not es_extra:
                         self._last_done[camera_id] = max(
                             self._last_done.get(camera_id, frame_idx), frame_idx)
                     latency = max(0.0, float(self.clock()) - started)
@@ -4307,7 +4415,26 @@ class InferenceWorker:
             return
         try:
             t0 = time.time()
-            tid = self._track_for(camera_id, bbox, frame_idx, ts)
+            source_c = str(getattr(candidate, "source", "") or "")
+            track_bbox = bbox
+            track_idx = getattr(candidate, "track_frame_idx", None)
+            track_frame_idx = (int(track_idx) if track_idx is not None
+                               else frame_idx)
+            if source_c == "retro":
+                # V4/S09: la imagen HQ nativa y el substream tienen tamaños
+                # distintos; se mapea la bbox a la geometría de referencia
+                # para asociar la MISMA pista/evidencia del evento original.
+                try:
+                    rs = tuple(getattr(candidate, "ref_size", ()) or ())
+                    shp = getattr(img, "shape", None)
+                    if len(rs) >= 2 and shp is not None and len(shp) >= 2:
+                        sx = float(rs[0]) / max(1.0, float(shp[1]))
+                        sy = float(rs[1]) / max(1.0, float(shp[0]))
+                        track_bbox = (float(bbox[0]) * sx, float(bbox[1]) * sy,
+                                      float(bbox[2]) * sx, float(bbox[3]) * sy)
+                except Exception:  # noqa: BLE001
+                    track_bbox = bbox
+            tid = self._track_for(camera_id, track_bbox, track_frame_idx, ts)
             session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
             # V3/F11B (C5): el material de rescate no depende de HQ (es barato
             # y debe existir antes de la decisión). V4/S07: HQ y mejor foto
@@ -4425,12 +4552,14 @@ class InferenceWorker:
                 "body_track_key": body_track_key,
                 "body_bbox": body_bbox,
                 "capture_ts": ts,
-                "source": str(getattr(candidate, "source", "") or ""),
+                "source": source_c,
+                "source_ref": str(getattr(candidate, "source_ref", "") or ""),
                 "p_fiable": _p_fiable_valor(obs, self.cfg),
                 "enhancement": ae_meta,
-                # V4/S04: el diferido publica como tardío (conserva su ts,
-                # evita la guarda de orden y es idempotente por rep_key).
-                "late": self._is_deferred_mode(),
+                # V4/S04/S09: el diferido y la recuperación retrospectiva
+                # publican como tardíos (conservan su ts histórico, evitan la
+                # guarda de orden y son idempotentes por clave de sesión).
+                "late": (self._is_deferred_mode() or source_c == "retro"),
             }
             # V4/S07: la publicación inmediata (admisión + escritura del sink)
             # es obligatoria pero puede ser lenta: se ejecuta en el camino
@@ -4617,7 +4746,8 @@ class InferenceWorker:
             "body_bbox": list(box) if box else None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
             "source": str(getattr(candidate, "source", "") or ""),
-            "late": self._is_deferred_mode(),
+            "late": (self._is_deferred_mode()
+                     or str(getattr(candidate, "source", "") or "") == "retro"),
         })
 
     def _publish_sin_rostro(self, candidate, img, face, bbox, decision,
@@ -4740,7 +4870,8 @@ class InferenceWorker:
             "face_bbox": None, "body_track_key": None, "body_bbox": None,
             "frame_shape": getattr(img, "shape", None), "capture_ts": ts,
             "enhancement": ae_meta,
-            "late": self._is_deferred_mode(),
+            "late": (self._is_deferred_mode()
+                     or str(getattr(candidate, "source", "") or "") == "retro"),
         })
         # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
         try:
@@ -4845,6 +4976,23 @@ class InferenceWorker:
         ev_original_ref = None
         ev_dropped = False
         ev_track_key = str(ctx.get("session_key") or "")
+        source_ev = str(ctx.get("source") or "")
+        retro_ev = source_ev == "retro"
+        # V4/S09: comparación explícita de la evidencia retrospectiva HQ con
+        # la mejor evidencia ya publicada de la pista. Solo se publica si
+        # mejora (no se sobrescribe ni se duplica evidencia peor).
+        if retro_ev and ev_track_key:
+            self.retro_compared = int(
+                getattr(self, "retro_compared", 0)) + 1
+            prev_q = self._best_evidence_quality_get(ev_track_key)
+            if prev_q is not None:
+                q_now = self._evidence_quality(ctx)
+                if q_now <= float(prev_q) + 1e-9:
+                    self.retro_not_improved = int(
+                        getattr(self, "retro_not_improved", 0)) + 1
+                    self._notify_retro("no_mejora", cam_pub, 1)
+                    self._release_decision(_dl, _held)
+                    return "retro_not_better"
         try:
             if not ev_state:
                 try:
@@ -4983,6 +5131,15 @@ class InferenceWorker:
                     pass
             self._release_decision(_dl, _held)
             return status
+
+        # V4/S09: la evidencia aplicada actualiza la mejor calidad conocida de
+        # la pista; si es retrospectiva y mejoró, se contabiliza la mejora.
+        self._best_evidence_quality_set(
+            ev_track_key, self._evidence_quality(ctx))
+        if retro_ev:
+            self.retro_improved = int(
+                getattr(self, "retro_improved", 0)) + 1
+            self._notify_retro("mejorada", cam_pub, 1)
 
         # Avistamiento sin identidad: la evidencia ya está publicada. No se
         # admite en galería, no se toca la sesión ni se cuentan matches.
@@ -5740,6 +5897,17 @@ class InferenceWorker:
                 getattr(self, "identity", None), "calidad_fiable_accepts", 0)),
             "apariencia_hits": int(getattr(self, "apariencia_hits", 0)),
             "hq_faces": int(getattr(self, "hq_faces", 0)),
+            # V4/S09: consumo/inferencia/comparación/mejora retro HQ real.
+            "retro": {
+                "consumed": int(getattr(self, "retro_consumed", 0)),
+                "inferred": int(getattr(self, "retro_inferred", 0)),
+                "faces": int(getattr(self, "retro_faces", 0)),
+                "compared": int(getattr(self, "retro_compared", 0)),
+                "improved": int(getattr(self, "retro_improved", 0)),
+                "not_improved": int(getattr(self, "retro_not_improved", 0)),
+                "stale": int(getattr(self, "retro_stale", 0)),
+                "failed": int(getattr(self, "retro_failed", 0)),
+            },
             # V3/F11B: embudo exacto del rescate multiframe + cola diferida.
             "rescue": self._rescue_stats(),
             "zones_ready": {

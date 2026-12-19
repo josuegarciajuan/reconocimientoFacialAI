@@ -483,25 +483,52 @@ class StreamRunner:
                 owner_id=f"storage:{self.instance}:{os.getpid()}",
                 pid=os.getpid())
             if prot_on else None)
-        # V3/F4B: recuperación retrospectiva end-to-end (flag off por defecto).
+        # V3/F4B -> V4/S09: recuperación retrospectiva end-to-end global.
         self.retro_service = None
+        self._retro_cand_reserved: dict = {}
+        self._retro_cand_owner = f"retro-cand:{self.instance}:{os.getpid()}"
         try:
             from motor.core.compressed_ring_buffer import retro_buffer_enabled
             from motor.core.hq_strategy import (HQStrategy,
-                                                retro_cameras_enabled)
+                                                retro_cameras_enabled,
+                                                retro_global_enabled)
             from motor.core.hq_frame_provider import (RetroRecoveryService,
                                                        retro_async_enabled,
                                                        retro_prioridad_governor)
             if retro_buffer_enabled():
                 activas = retro_cameras_enabled()
+                global_retro = False
+                if not activas and retro_global_enabled():
+                    # Política única para todo el inventario del proceso
+                    # (sin listas de cámaras piloto).
+                    global_retro = True
+                    activas = {str(getattr(s, "camera_id", ""))
+                               for s in (specs or [])
+                               if str(getattr(s, "camera_id", "") or "")}
+                try:
+                    _cfg_retro = self._capture_cfg()
+                    _max_frames = int(getattr(
+                        _cfg_retro, "stream_hq_frames", 8) or 8)
+                    _pw = float(getattr(
+                        _cfg_retro, "retro_post_wait_s", 0.5) or 0.5)
+                    _pwm = float(getattr(
+                        _cfg_retro, "retro_post_wait_max_s", 1.5) or 1.5)
+                except Exception:  # noqa: BLE001
+                    _max_frames, _pw, _pwm = 8, 0.5, 1.5
                 self.retro_service = RetroRecoveryService(
                     strategy=HQStrategy.desde_entorno(),
                     camaras_activas=activas,
+                    global_activo=global_retro,
+                    # V4/S09: UNA vía de entrega confirmada al almacén + C.
+                    deliver=self._retro_deliver,
                     presupuesto=getattr(self, "resource_budget", None),
                     owner_id=f"retro:{self.instance}:{os.getpid()}",
+                    max_frames=max(1, _max_frames),
                     # F4B-FIX5: decode fuera de la ruta caliente, acotado.
                     async_decode=retro_async_enabled(),
                     max_pendientes=2,
+                    post_wait_s=_pw,
+                    post_wait_max_s=_pwm,
                     governor=getattr(self, "resource_governor", None),
                     prioridad_governor=retro_prioridad_governor())
         except Exception:  # noqa: BLE001
@@ -609,10 +636,17 @@ class StreamRunner:
         self._iniciar_retro_taps(specs)
 
     def _iniciar_retro_taps(self, specs) -> None:
-        """Conecta la fuente REAL de paquetes comprimidos (ffmpeg demux) solo
-        para las cámaras de `RF_F4_RETRO_CAMERAS` (piloto gradual)."""
+        """Conecta la fuente REAL de paquetes comprimidos (ffmpeg demux).
+
+        V4/S09: política global única en todo el inventario (sin pilotos ni
+        listas). Se conserva `RF_F4_RETRO_CAMERAS` solo como compatibilidad
+        explícita en pruebas; producción usa lista vacía = todas.
+        """
         svc = getattr(self, "retro_service", None)
-        if svc is None or not getattr(svc, "camaras_activas", None):
+        if svc is None:
+            return
+        if not (getattr(svc, "global_activo", False)
+                or getattr(svc, "camaras_activas", None)):
             return
         try:
             from motor.core.hq_capture import is_main, main_url
@@ -634,9 +668,14 @@ class StreamRunner:
                 lambda pkg, t0, t1, _t=_to: decodificar_ventana_ffmpeg(
                     pkg, t0, t1, timeout_s=_t))
         activas = set(svc.camaras_activas)
+        global_retro = bool(getattr(svc, "global_activo", False))
         for spec in specs or []:
             cid = str(getattr(spec, "camera_id", ""))
-            if cid not in activas:
+            if not cid:
+                continue
+            if not global_retro and cid not in activas:
+                continue
+            if cid in getattr(self, "_retro_taps", {}):
                 continue
             url = str(getattr(spec, "url", "") or "")
             if not url:
@@ -670,6 +709,16 @@ class StreamRunner:
                 svc.close()
             except Exception:  # noqa: BLE001
                 pass
+        # Liberar reservas de candidatas retro pendientes de liberación.
+        mapa = getattr(self, "_retro_cand_reserved", None)
+        if mapa and getattr(self, "resource_budget", None) is not None:
+            for n in list(mapa.values()):
+                try:
+                    self.resource_budget.liberar(
+                        self._retro_cand_owner, "candidates", int(n or 0))
+                except Exception:  # noqa: BLE001
+                    pass
+            mapa.clear()
 
     # -- construcción ---------------------------------------------------
 
@@ -916,6 +965,16 @@ class StreamRunner:
         rt = self._runtime_for(candidate.camera_id)
         if rt is not None:
             rt.worker.release_candidate(candidate)
+        # V4/S09: liberar la reserva de candidatas del candidato retro.
+        mapa = getattr(self, "_retro_cand_reserved", None)
+        if mapa:
+            n = mapa.pop(candidate.candidate_id, None)
+            if n and getattr(self, "resource_budget", None) is not None:
+                try:
+                    self.resource_budget.liberar(
+                        self._retro_cand_owner, "candidates", int(n or 0))
+                except Exception:  # noqa: BLE001
+                    pass
 
     def retro_registrar_paquete(self, camera_id: str, packet, **kw) -> dict:
         """Alimenta el búfer comprimido de una cámara (fuente inyectable F4B)."""
@@ -927,6 +986,167 @@ class StreamRunner:
         except Exception as exc:  # noqa: BLE001 — nunca rompe la captura
             return {"ok": False, "motivo": f"error:{type(exc).__name__}"}
 
+    def _retro_deliver(self, camera_id: str, frames, meta: dict) -> dict:
+        """Vía ÚNICA de entrega confirmada de retro HQ (V4/S09).
+
+        Codifica cada fotograma a JPEG, lo conserva en el almacén de la cámara
+        (`StreamRingBuffer`) con pin (reserva transferida al candidato) y lo
+        encola en el broker como `source="retro"`. El acuse solo cuenta lo
+        aceptado, con bytes accesibles en el búfer; todo se ejecuta antes del
+        `finally` de `solicitar()`, que libera las referencias del servicio.
+        """
+        rt = self._runtime_for(camera_id)
+        if rt is None:
+            return {"ok": False, "delivered": 0, "bytes": 0,
+                    "bytes_accessible": False, "reserved": False,
+                    "motivo": "camara_sin_runtime"}
+        meta = dict(meta or {})
+        try:
+            import cv2
+            import numpy as np
+            q = int(getattr(self._capture_cfg(), "retro_jpeg_q", 92) or 92)
+        except Exception:  # noqa: BLE001
+            cv2 = np = None
+            q = 92
+        delivered = 0
+        bytes_tot = 0
+        motivo = ""
+        ref_size = meta.get("ref_size") or ()
+        ref_size = tuple(int(v) for v in ref_size) if len(ref_size) >= 2 else ()
+        roi = meta.get("roi")
+        roi_t = tuple(float(v) for v in roi) if roi else None
+        local_id = int(meta.get("local_id") or rt.spec.local_id or 1)
+        event_key = str(meta.get("event_key") or f"retro-{camera_id}")
+        frame_ref = str(meta.get("frame_ref") or event_key)
+        track_idx = meta.get("frame_idx")
+        for f in frames or []:
+            if not isinstance(f, dict):
+                continue
+            img = f.get("frame")
+            if img is None:
+                continue
+            if isinstance(img, (bytes, bytearray)):
+                jpeg = bytes(img)
+            else:
+                if cv2 is None or np is None:
+                    motivo = "sin_encoder"
+                    continue
+                try:
+                    ok, buf = cv2.imencode(
+                        ".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+                    jpeg = buf.tobytes() if ok else b""
+                except Exception:  # noqa: BLE001
+                    jpeg = b""
+            if not jpeg:
+                motivo = motivo or "encode_fallido"
+                continue
+            # Presupuesto de candidatas (F2) antes de conservar bytes.
+            if getattr(self, "resource_budget", None) is not None:
+                try:
+                    r = self.resource_budget.reservar(
+                        self._retro_cand_owner, "candidates", len(jpeg),
+                        pid=os.getpid())
+                except Exception:  # noqa: BLE001
+                    r = {"ok": False, "motivo": "error_presupuesto"}
+                if not r.get("ok"):
+                    motivo = "presupuesto_candidates"
+                    break
+            self._retro_seq = int(getattr(self, "_retro_seq", 0)) + 1
+            idx = 2_000_000 + self._retro_seq
+            try:
+                rt.buffer.push(
+                    idx, float(f.get("ts") or 0.0), jpeg, quality=0.5,
+                    motion_ratio=0.0, source="retro",
+                    original_size=ref_size or None)
+                pinned = rt.buffer.pin(idx)
+            except Exception:  # noqa: BLE001
+                pinned = False
+            if not pinned:
+                if getattr(self, "resource_budget", None) is not None:
+                    try:
+                        self.resource_budget.liberar(
+                            self._retro_cand_owner, "candidates", len(jpeg))
+                    except Exception:  # noqa: BLE001
+                        pass
+                motivo = motivo or "buffer_no_pin"
+                continue
+            cand = FrameCandidate(
+                candidate_id=f"retro-{camera_id}-{idx}",
+                event_id=event_key,
+                local_id=local_id,
+                camera_id=str(camera_id),
+                frame_idx=idx,
+                frame_ts=float(f.get("ts") or 0.0),
+                bucket_idx=0,
+                quality=0.5,
+                motion_ratio=0.0,
+                priority=(2 if getattr(self, "broker_v2", False)
+                          else int(CandidatePriority.QUALITY_IMPROVEMENT)),
+                keep_evidence=False,
+                reasons=("retro", "hq"),
+                roi=roi_t,
+                source="retro",
+                source_ref=frame_ref,
+                ref_size=ref_size,
+                track_frame_idx=(None if track_idx is None
+                                 else int(track_idx)),
+            )
+            try:
+                res = self.supervisor.submit(rt.worker, cand)
+                name = getattr(res, "value", str(res))
+            except Exception as exc:  # noqa: BLE001
+                name = f"error:{type(exc).__name__}"
+                try:
+                    rt.buffer.unpin(idx)
+                except Exception:  # noqa: BLE001
+                    pass
+            if name == "accepted":
+                delivered += 1
+                bytes_tot += len(jpeg)
+                if not hasattr(self, "_retro_cand_reserved"):
+                    self._retro_cand_reserved = {}
+                self._retro_cand_reserved[cand.candidate_id] = len(jpeg)
+            else:
+                # supervisor.submit ya libera (unpin) en no aceptados.
+                if getattr(self, "resource_budget", None) is not None:
+                    try:
+                        self.resource_budget.liberar(
+                            self._retro_cand_owner, "candidates", len(jpeg))
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not motivo:
+                    motivo = f"broker_{name}"
+        bytes_ok = bool(delivered > 0)
+        if bytes_ok:
+            # Verificación explícita: los bytes quedan accesibles en el búfer.
+            try:
+                for cid_ in list(getattr(self, "_retro_cand_reserved", {})):
+                    if not cid_.startswith(f"retro-{camera_id}-"):
+                        continue
+                    idx = int(cid_.rsplit("-", 1)[-1])
+                    if rt.buffer.get(idx) is None:
+                        bytes_ok = False
+                        break
+            except Exception:  # noqa: BLE001
+                bytes_ok = False
+        return {
+            "ok": bytes_ok,
+            "delivered": delivered if bytes_ok else 0,
+            "bytes": bytes_tot if bytes_ok else 0,
+            "bytes_accessible": bytes_ok,
+            "reserved": bool(delivered > 0 and bytes_ok),
+            "motivo": "" if bytes_ok else (motivo or "no_confirmado"),
+        }
+
+    def _retro_feedback(self, kind: str, camera_id: str, n: int = 1) -> None:
+        svc = getattr(self, "retro_service", None)
+        if svc is None:
+            return
+        try:
+            svc.notificar(camera_id, kind, n)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _retro_on_event(self, candidate) -> None:
         svc = getattr(self, "retro_service", None)
         if svc is None:
@@ -936,13 +1156,35 @@ class StreamRunner:
             if not svc.activa(cam):
                 return
             ts = float(candidate.frame_ts or 0.0)
+            rt = self._runtime_for(cam)
+            ref_size = ()
+            frame_idx = getattr(candidate, "frame_idx", None)
+            if rt is not None and frame_idx is not None:
+                try:
+                    fr = rt.buffer.get(int(frame_idx))
+                    if fr is not None:
+                        ref_size = (tuple(fr.original_size)
+                                    if getattr(fr, "original_size", None)
+                                    else tuple(getattr(fr, "analysis_size", ())
+                                               or ()))
+                except Exception:  # noqa: BLE001
+                    ref_size = ()
+            kw = dict(
+                motion_ts=ts, trigger_ts=ts,
+                local_id=int(getattr(candidate, "local_id", 1) or 1),
+                event_key=str(getattr(candidate, "event_id", "") or ""),
+                frame_ref=str(getattr(candidate, "candidate_id", "") or ""),
+                ref_size=ref_size or None,
+                roi=getattr(candidate, "roi", None),
+                frame_idx=(None if frame_idx is None else int(frame_idx)),
+            )
             if getattr(svc, "async_decode", False):
                 # F4B-FIX5: no bloquear `_on_candidate` (ruta caliente).
-                svc.solicitar_async(cam, ts, ts, motion_ts=ts, trigger_ts=ts,
-                                    local_id=candidate.local_id)
+                # V4/S09: event_end=None → selección al disponer del tramo
+                # posterior, en el worker asíncrono.
+                svc.solicitar_async(cam, ts, None, **kw)
             else:
-                svc.solicitar(cam, ts, ts, motion_ts=ts, trigger_ts=ts,
-                              local_id=candidate.local_id)
+                svc.solicitar(cam, ts, None, **kw)
         except Exception:  # noqa: BLE001 — HQ falla sin tumbar la captura
             pass
 
@@ -1033,6 +1275,7 @@ class StreamRunner:
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
             on_sin_identidad=lambda cam, roi=None: self._hq_request(cam, roi),
+            on_retro_feedback=self._retro_feedback,
             facezones_for=zones_for, facezones_save=zones_save,
             max_frame_age_s=self.max_frame_age_s,
             candidates_path=os.path.join(
@@ -1165,6 +1408,12 @@ class StreamRunner:
                 return
             if is_main(rt.spec.url):
                 # La cámara ya captura en main (p. ej. local 1): no hay HQ extra.
+                return
+            if str(camera_id) in getattr(self, "_retro_taps", {}):
+                # V4/S09: el tap retrospectivo ya mantiene el main comprimido;
+                # no se abre una segunda petición principal innecesaria.
+                self._hq_retro_skipped = int(
+                    getattr(self, "_hq_retro_skipped", 0)) + 1
                 return
             url = main_url(rt.spec.url)
             self._hq_manager().request(
@@ -1767,9 +2016,13 @@ class StreamRunner:
                           if self.inference_worker else {}),
             "consolidation": self.consolidation_status(),
             "hq": ({"manager": self._hq_mgr.snapshot(),
-                    "candidates": getattr(self, "_hq_counts", {})}
+                    "candidates": getattr(self, "_hq_counts", {}),
+                    "retro_skipped": int(getattr(
+                        self, "_hq_retro_skipped", 0))}
                    if getattr(self, "_hq_mgr", None) is not None
-                   else {"enabled": False}),
+                   else {"enabled": False,
+                         "retro_skipped": int(getattr(
+                             self, "_hq_retro_skipped", 0))}),
             "broker": self.broker.stats(),
             "spool": {
                 "pending": spool_stats.pending,
