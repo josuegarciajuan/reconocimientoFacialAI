@@ -366,13 +366,19 @@ class Config:
     # V4/S01: el rescate es opcional y nace OFF; solo se activa explícitamente
     # (entorno de proceso > `.env` > default) en su sesión de validación.
     rescue_enabled: bool = False              # RF_RESCUE
-    rescue_min_frames: int = 2                # RF_RESCUE_MIN_FRAMES
+    rescue_min_frames: int = 3                # RF_RESCUE_MIN_FRAMES
     rescue_min_cos: float = 0.45              # RF_RESCUE_MIN_COS (orig vs SR)
     rescue_min_score: float = 0.60            # RF_RESCUE_MIN_SCORE
     rescue_max_queue: int = 64                # RF_RESCUE_MAX_QUEUE
     rescue_max_age_s: float = 30.0            # RF_RESCUE_MAX_AGE_S (TTL material)
     rescue_max_load: float = 6.0              # RF_RESCUE_MAX_LOAD (loadavg1)
     rescue_breaker_fails: int = 50            # RF_RESCUE_BREAKER_FAILS
+    rescue_max_retries: int = 1               # RF_RESCUE_MAX_RETRIES
+    rescue_retry_delay_s: float = 0.0          # RF_RESCUE_RETRY_DELAY_S
+    rescue_fusion: bool = True                # RF_RESCUE_FUSION
+    rescue_fusion_min_frames: int = 3         # RF_RESCUE_FUSION_MIN_FRAMES
+    rescue_fusion_max_residual: float = 0.35  # RF_RESCUE_FUSION_MAX_RESIDUAL
+    rescue_fusion_min_corr: float = 0.25      # RF_RESCUE_FUSION_MIN_CORR
     # Fase 5: asignación tentativa por apariencia (torso).
     apariencia_enabled: bool = True           # RF_APARIENCIA
     apariencia_min_cos: float = 0.80          # RF_APARIENCIA_MIN_COS
@@ -1313,6 +1319,20 @@ class Config:
             ruta, "RF_RESCUE_MAX_LOAD", cfg.rescue_max_load)
         cfg.rescue_breaker_fails = get_int_pref(
             ruta, "RF_RESCUE_BREAKER_FAILS", cfg.rescue_breaker_fails)
+        cfg.rescue_max_retries = get_int_pref(
+            ruta, "RF_RESCUE_MAX_RETRIES", cfg.rescue_max_retries)
+        cfg.rescue_retry_delay_s = get_float_pref(
+            ruta, "RF_RESCUE_RETRY_DELAY_S", cfg.rescue_retry_delay_s)
+        cfg.rescue_fusion = get_bool_pref(
+            ruta, "RF_RESCUE_FUSION", cfg.rescue_fusion)
+        cfg.rescue_fusion_min_frames = get_int_pref(
+            ruta, "RF_RESCUE_FUSION_MIN_FRAMES",
+            cfg.rescue_fusion_min_frames)
+        cfg.rescue_fusion_max_residual = get_float_pref(
+            ruta, "RF_RESCUE_FUSION_MAX_RESIDUAL",
+            cfg.rescue_fusion_max_residual)
+        cfg.rescue_fusion_min_corr = get_float_pref(
+            ruta, "RF_RESCUE_FUSION_MIN_CORR", cfg.rescue_fusion_min_corr)
         cfg.apariencia_enabled = get_bool(
             ruta, "RF_APARIENCIA", cfg.apariencia_enabled)
         cfg.apariencia_min_cos = get_float(

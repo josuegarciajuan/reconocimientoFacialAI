@@ -8,8 +8,9 @@ Implementa la fusión multiframe del contrato F11A §6/§11.3:
 - rechazo de fotogramas excesivamente diferentes (residuo geométrico alto o
   apariencia incompatible),
 - ponderación por nitidez/calidad y combinación determinista (sin RNG),
-- cancelación de la fusión si no hay >=2 fotogramas compatibles fiables: se
-  devuelve el mejor recorte único como fallback (nunca se inventa detalle).
+- V4/S14: la fusión se cancela si no hay >=3 fotogramas compatibles fiables
+  (tope 4); en ese caso se devuelve el mejor recorte único como fallback y
+  nunca se promedian personas distintas ni se inventa detalle.
 
 Todo es OpenCV/NumPy clásico: no hay restauración generativa en la identidad.
 """
@@ -27,7 +28,7 @@ from motor.core.rescue_policy import (
 # Umbrales conservadores por defecto (configurables por parámetro/cfg).
 DEFAULT_MAX_RESIDUAL = 0.35
 DEFAULT_MIN_CORR = 0.25
-DEFAULT_MIN_FUSION_FRAMES = 2
+DEFAULT_MIN_FUSION_FRAMES = 3
 
 
 @dataclasses.dataclass
@@ -285,7 +286,7 @@ def fuse_material(material: Iterable[Any] | None, *,
     used_indices = [ref_idx]
     used_weights = [weights[ref_idx]]
     errors = [0.0]
-    min_required = max(2, int(min_frames or 2))
+    min_required = max(2, int(min_frames or DEFAULT_MIN_FUSION_FRAMES))
     for i, frame in enumerate(valid):
         if i == ref_idx:
             continue

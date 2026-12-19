@@ -897,6 +897,8 @@ class InferenceWorker:
         # embudo y executor de un hilo para el rescate asíncrono (prioridad
         # baja, gobernado por F2).
         self._rescue_material: dict[str, list[tuple[object, object, float]]] = {}
+        self._rescue_material_event: dict[str, str] = {}
+        self._rescue_results: list[dict] = []
         self._rescue_executor = None
         self._rescue_queue = None
         self._rescue_metrics = None
@@ -1136,6 +1138,10 @@ class InferenceWorker:
             self._evidence_best_quality = {}
         if not hasattr(self, "_rescue_material"):
             self._rescue_material = {}
+        if not hasattr(self, "_rescue_material_event"):
+            self._rescue_material_event = {}
+        if not hasattr(self, "_rescue_results"):
+            self._rescue_results = []
         if not hasattr(self, "_rescue_executor"):
             self._rescue_executor = None
         if not hasattr(self, "_rescue_queue"):
@@ -1802,6 +1808,9 @@ class InferenceWorker:
         try:
             if self._rescue_material.pop(key, None) is not None:
                 out["rescue_material"] = 1
+            evmap = getattr(self, "_rescue_material_event", None)
+            if isinstance(evmap, dict):
+                evmap.pop(key, None)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -4468,6 +4477,9 @@ class InferenceWorker:
             st["queue"] = q.stats() if q is not None else {}
             st["governor_skipped"] = int(
                 getattr(self, "rescue_governor_skipped", 0) or 0)
+            # V4/S14: resultados terminales verificables y acotados (sin
+            # datos biométricos ni imágenes).
+            st["results"] = list(getattr(self, "_rescue_results", []) or [])
             # V4/S01: flag/fuente efectivos (sin imprimir entorno completo).
             st["effective_flags"] = eff
             return st
@@ -4488,12 +4500,15 @@ class InferenceWorker:
                 "effective_flags": eff,
             }
 
-    def _remember_rescue_material(self, key: str, img, face, bbox) -> None:
+    def _remember_rescue_material(self, key: str, img, face, bbox,
+                                  event_id=None) -> None:
         """Guarda crop original + kps locales + ts de la pista para el rescate.
 
         V3/F11B (C5): se llama siempre desde `_handle`, independiente de HQ.
         El material es copia (nunca referencia el buffer vivo) y queda acotado
-        a 4 recortes por pista y 256 pistas (I5).
+        a 4 recortes por pista y 256 pistas (I5). V4/S14: el material queda
+        atado al evento de la pista; al cambiar de evento se reinicia el cubo
+        para no fusionar recortes de eventos/personas distintas.
         """
         try:
             if not self._rescue_enabled():
@@ -4542,12 +4557,20 @@ class InferenceWorker:
                     self.rescue_storage_rejected = int(
                         getattr(self, "rescue_storage_rejected", 0)) + 1
                     return
-            bucket = self._rescue_material.setdefault(str(key), [])
+            skey = str(key)
+            ev = None if event_id is None else str(event_id or "")
+            prev_ev = self._rescue_material_event.get(skey)
+            if ev is not None and prev_ev is not None and prev_ev != ev:
+                self._rescue_material[skey] = []
+            if ev is not None:
+                self._rescue_material_event[skey] = ev
+            bucket = self._rescue_material.setdefault(skey, [])
             bucket.append((crop, kk, float(self._rescue_now())))
             del bucket[int(MAX_FRAMES):]
             while len(self._rescue_material) > int(MAX_SESSIONS):
-                self._rescue_material.pop(
-                    next(iter(self._rescue_material)), None)
+                old_key = next(iter(self._rescue_material))
+                self._rescue_material.pop(old_key, None)
+                self._rescue_material_event.pop(old_key, None)
         except Exception:  # noqa: BLE001
             pass
 
@@ -4594,8 +4617,15 @@ class InferenceWorker:
             queue = self._rescue_queue_obj()
             now = self._rescue_now()
             reason_raw = str(getattr(decision, "reason", "") or "")
-            if material is None:
-                material = list(self._rescue_material.get(str(session_key)) or [])
+            skey = str(session_key or "")
+            stored_ev = self._rescue_material_event.get(skey)
+            if (stored_ev is not None and event_id
+                    and str(stored_ev) != str(event_id)):
+                material = []
+            elif material is None:
+                material = list(self._rescue_material.get(skey) or [])
+            else:
+                material = list(material or [])
             generation = str(getattr(self, "generation", "") or "")
             evidence_id = f"{generation}:{session_key}"
             already_seen = bool(generation and session_key
@@ -4652,6 +4682,56 @@ class InferenceWorker:
                 pass
             return False
 
+    def _rescue_record_result(self, job, status: str, cause: str) -> None:
+        """Guarda un resultado terminal verificable y acotado del rescate."""
+        try:
+            meta = dict(getattr(job, "meta", None) or {})
+            ctrl = meta.get("rescue_control") if isinstance(
+                meta.get("rescue_control"), dict) else {}
+            row = {
+                "evidence_id": str(getattr(job, "evidence_id", "") or ""),
+                "event_id": str(getattr(job, "event_id", "") or ""),
+                "camera_id": str(getattr(job, "camera_id", "") or ""),
+                "local_id": int(getattr(job, "local_id", 0) or 0),
+                "reason": str(getattr(job, "reason", "") or ""),
+                "status": str(status or ""),
+                "cause": str(cause or ""),
+                "improved": bool(ctrl.get("improved", False)),
+                "original_score": ctrl.get("original_score"),
+                "rescue_score": ctrl.get("rescue_score"),
+                "fused": bool(ctrl.get("fused", False)),
+                "frames": int(ctrl.get("frames", 0) or 0),
+                "ts": float(self._rescue_now()),
+            }
+            res = getattr(self, "_rescue_results", None)
+            if res is None:
+                res = self._rescue_results = []
+            res.append(row)
+            del res[:-32]
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _rescue_cancel_pending(self, cause: str = "shutdown") -> int:
+        """Cancela trabajos pendientes con terminal explícito (V4/S14)."""
+        n = 0
+        try:
+            q = getattr(self, "_rescue_queue", None)
+            if q is None:
+                return 0
+            metrics = self._rescue_metrics_obj()
+            for job in list(q.pending_jobs()):
+                if q.cancel(job.evidence_id, cause=cause):
+                    if not int(getattr(job, "attempts", 0) or 0):
+                        metrics.start()
+                    metrics.finish_deferred(str(cause or "cancelled"))
+                    self._rescue_record_result(job, "deferred", cause)
+                    n += 1
+            if n:
+                self._rescue_sync_legacy()
+        except Exception:  # noqa: BLE001
+            pass
+        return n
+
     def _rescue_pump(self) -> None:
         """Despacha trabajos listos a 1 trabajador; respeta pausa del governor."""
         try:
@@ -4660,19 +4740,22 @@ class InferenceWorker:
                 self._rescue_pump_lock = threading.Lock()
                 lock = self._rescue_pump_lock
             with lock:
-                if int(getattr(self, "_rescue_inflight", 0) or 0) >= 1:
-                    return
                 # V4/S01: con el rescate apagado no se drena ni se despacha nada.
                 if not self._rescue_enabled():
                     return
                 queue = self._rescue_queue_obj()
                 metrics = self._rescue_metrics_obj()
                 now = self._rescue_now()
-                # Caducados en cola: terminales deferred (I3/I7).
+                # Caducados en cola: terminales deferred (I3/I7), incluso si
+                # hay un trabajo en ejecución (TTL independiente del slot).
                 for job in queue.drain_expired(now):
                     if not int(getattr(job, "attempts", 0) or 0):
                         metrics.start()
                     metrics.finish_deferred("ttl")
+                    self._rescue_record_result(job, "deferred", "ttl")
+                if int(getattr(self, "_rescue_inflight", 0) or 0) >= 1:
+                    self._rescue_sync_legacy()
+                    return
                 gov = getattr(self, "resource_governor", None)
                 queue.update_governor(gov, now=now)
                 job = queue.pop(now=now, governor=gov)
@@ -4726,7 +4809,12 @@ class InferenceWorker:
                             status, cause = "rejected", "exception"
                 if status != "retry":
                     if status == "matched":
-                        metrics.finish_matched()
+                        ctrl = (getattr(job, "meta", None) or {}).get(
+                            "rescue_control") or {}
+                        metrics.finish_matched(
+                            improved=ctrl.get("improved"),
+                            original_score=ctrl.get("original_score"),
+                            rescue_score=ctrl.get("rescue_score"))
                         self._rescue_fail_streak = 0
                     elif status == "deferred":
                         metrics.finish_deferred(str(cause or "ttl"))
@@ -4739,6 +4827,7 @@ class InferenceWorker:
                     queue.complete(job, status, cause if status == "rejected"
                                    else (cause if status == "deferred" else ""),
                                    now=self._rescue_now())
+                    self._rescue_record_result(job, status, cause)
                     # Breaker por racha de rechazos (mismo comportamiento F4).
                     try:
                         lim = int(getattr(cfg, "rescue_breaker_fails", 50) or 50)
@@ -4823,12 +4912,15 @@ class InferenceWorker:
         # válido se procesa igual (SR + re-embedding), sin promediar nada.
         fusion = rf.FusionResult()
         try:
-            if rp.env_bool("RF_RESCUE_FUSION", True):
+            if rp.env_bool("RF_RESCUE_FUSION", bool(
+                    getattr(cfg, "rescue_fusion", True))):
                 fusion = rf.fuse_material(
                     material, max_frames=rp.MAX_FRAMES,
                     min_frames=rp.env_int(
                         "RF_RESCUE_FUSION_MIN_FRAMES",
-                        int(getattr(cfg, "rescue_fusion_min_frames", 2) or 2)),
+                        int(getattr(cfg, "rescue_fusion_min_frames",
+                                    rf.DEFAULT_MIN_FUSION_FRAMES)
+                            or rf.DEFAULT_MIN_FUSION_FRAMES)),
                     max_residual=rp.env_float(
                         "RF_RESCUE_FUSION_MAX_RESIDUAL",
                         float(getattr(
@@ -4845,19 +4937,20 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             fusion = rf.FusionResult()
 
+        # V4/S14: solo se fusionan >=3 recortes compatibles (tope 4). Si la
+        # fusión no es fiable (menos de 3, incompatible, movimiento/duda) se
+        # conserva el MEJOR ORIGINAL único como control; nunca se promedian
+        # embeddings de recortes/personas distintas.
         candidates = []
-        if (getattr(fusion, "fused", False)
-                and getattr(fusion, "image", None) is not None
+        if (getattr(fusion, "image", None) is not None
                 and getattr(fusion, "ref_kps", None) is not None):
             candidates.append((fusion.image, fusion.ref_kps))
         else:
-            # Sin fusión fiable: recortes válidos individuales (fallback de
-            # 1 recorte o cancelación de la alineación). Nunca se promedian
-            # imágenes desalineadas.
             sel = rp.select_material(material, now=now, max_age_s=max_age,
                                      max_frames=rp.MAX_FRAMES)
-            for item in sel.valid:
-                c, k, _t = rp.material_parts(item)
+            if sel.valid:
+                best = max(sel.valid, key=rf.frame_weight)
+                c, k, _t = rp.material_parts(best)
                 candidates.append((c, k))
         if not candidates:
             return "rejected", "no_embs"
@@ -4933,12 +5026,41 @@ class InferenceWorker:
 
         try:
             with ctx_lock:
+                # V4/S14: el ORIGINAL queda como control (se puntúa sin
+                # modificarlo) para medir mejora neta y resultado verificable.
+                orig = None
+                try:
+                    orig = self.identity._score(obs)
+                except Exception:  # noqa: BLE001
+                    orig = None
+                orig_person = getattr(orig, "person", None) if orig is not None else None
+                try:
+                    orig_score = float(getattr(orig, "best_score", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    orig_score = 0.0
                 res = self.identity._score(rescue_obs)
                 best = getattr(res, "person", None)
                 score = float(getattr(res, "best_score", 0.0) or 0.0)
                 second = float(getattr(res, "second_score", 0.0) or 0.0)
                 min_score = float(getattr(cfg, "rescue_min_score", 0.60)
                                   or 0.60)
+                improved = bool(
+                    best is not None and (
+                        orig is None
+                        or (orig_person is not None and str(best) != str(orig_person))
+                        or score > orig_score + 1e-6))
+                meta["rescue_control"] = {
+                    "original_person": (None if orig_person is None
+                                        else str(orig_person)),
+                    "original_score": round(float(orig_score), 6),
+                    "rescue_score": round(float(score), 6),
+                    "improved": improved,
+                    "fused": bool(getattr(fusion, "fused", False)),
+                    "frames": int(getattr(fusion, "used", 0) or 0),
+                    "fusion_reason": str(getattr(fusion, "reason", "") or ""),
+                    "rejected": dict(getattr(fusion, "rejected", {}) or {}),
+                }
+                job.meta = meta
                 # Conservador (I4): solo match a identidad existente, score
                 # seguro y margen >= 0.05; nunca crea persona ni admite.
                 if not best or score < min_score:
@@ -5429,7 +5551,9 @@ class InferenceWorker:
             # V3/F11B (C5): el material de rescate no depende de HQ (es barato
             # y debe existir antes de la decisión). V4/S07: HQ y mejor foto
             # pasan al camino opcional (C) con imagen propia en el mensaje.
-            self._remember_rescue_material(session_key, img, face, bbox)
+            self._remember_rescue_material(
+                session_key, img, face, bbox,
+                event_id=str(getattr(candidate, "event_id", "") or ""))
             hq_on = bool(getattr(self.cfg, "stream_hq_enabled", True))
             best_on = bool(self._f9_enabled())
             photo_ps = None
@@ -6751,6 +6875,15 @@ class InferenceWorker:
                     self.errors += 1
             self.loops += 1
             now = time.time()
+            # V4/S14: reanudación de la cola de rescate aunque no entren
+            # nuevas inferencias (governor vuelve a NORMAL, reintento due,
+            # TTL vencido). Un único consumidor/pump por worker/proceso.
+            try:
+                if (self._rescue_enabled()
+                        and getattr(self, "_rescue_queue", None) is not None):
+                    self._rescue_pump()
+            except Exception:  # noqa: BLE001
+                pass
             if tick_s > 0 and (now - last_tick) >= tick_s:
                 last_tick = now
                 try:
@@ -6845,6 +6978,12 @@ class InferenceWorker:
         try:
             q = getattr(self, "_rescue_queue", None)
             if q is not None:
+                # V4/S14: cancelación ordenada con resultado terminal por job
+                # pendiente (sin dejar cola colgada ni romper invariantes).
+                try:
+                    self._rescue_cancel_pending(cause="shutdown")
+                except Exception:  # noqa: BLE001
+                    pass
                 q.clear()
                 out["rescue_queue"] = q.stats()
         except Exception:  # noqa: BLE001

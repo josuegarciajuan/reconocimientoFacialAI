@@ -28,6 +28,8 @@ class RescueMetrics:
         self.started = 0
         self.done = 0
         self.matched = 0
+        self.improved = 0
+        self.not_improved = 0
         self.deferred = 0
         self.breaker_trips = 0
         self.retries = 0
@@ -65,9 +67,15 @@ class RescueMetrics:
         with self._lock:
             self.started += 1
 
-    def finish_matched(self) -> None:
+    def finish_matched(self, *, improved: bool | None = None,
+                       original_score: float | None = None,
+                       rescue_score: float | None = None) -> None:
         with self._lock:
             self.matched += 1
+            if improved is True:
+                self.improved += 1
+            elif improved is False:
+                self.not_improved += 1
             self.done += 1
 
     def finish_rejected(self, cause: str) -> None:
@@ -129,10 +137,13 @@ class RescueMetrics:
                 "considered": self.considered,
                 "skipped": skipped,
                 "queued": self.queued,
+                "eligible": self.queued,
                 "pending": max(0, self.queued - self.started),
                 "started": self.started,
                 "done": self.done,
                 "matched": self.matched,
+                "improved": self.improved,
+                "not_improved": self.not_improved,
                 "rejected": rejected,
                 "deferred": self.deferred,
                 "breaker_trips": self.breaker_trips,
@@ -150,9 +161,12 @@ class RescueMetrics:
                 "considered": self.considered,
                 "skipped": skipped,
                 "queued": self.queued,
+                "eligible": self.queued,
                 "started": self.started,
                 "done": self.done,
                 "matched": self.matched,
+                "improved": self.improved,
+                "not_improved": self.not_improved,
                 "rejected": rejected,
                 "rejected_total": int(sum(rejected.values())),
                 "deferred": self.deferred,

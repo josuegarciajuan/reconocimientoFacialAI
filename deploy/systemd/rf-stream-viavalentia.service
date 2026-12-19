@@ -66,10 +66,25 @@ Environment=RF_AE=1
 Environment=RF_AE_SHADOW=0
 Environment=RF_AE_MAX_VARIANTS=2
 Environment=RF_AE_TEMPORAL_FUSION=0
-# V3/F11B: rollback temporal por regresión en producción (health=degraded/
-# latencia p95 y governor CRITICO/shed en la ventana). A 0 hasta revisar.
-# V4/S01: OFF global; el worker comprueba el apagado antes de admitir/despachar.
-Environment=RF_RESCUE=0
+# V3/F11B: rescate multiframe (fusión alineada >=3 recortes, tope 4).
+# V4/S01: OFF global previo; el worker comprueba el apagado antes de admitir.
+# V4/S14: F11B ACTIVO globalmente (política única para las 42 cámaras de ambos
+# locales, sin listas/cohortes): un consumidor por proceso, TTL, idempotencia
+# por evidencia/versión, reintentos limitados, pausa por governor y resultado
+# terminal verificable; el original se conserva como control.
+Environment=RF_RESCUE=1
+Environment=RF_RESCUE_MIN_FRAMES=3
+Environment=RF_RESCUE_MIN_COS=0.45
+Environment=RF_RESCUE_MIN_SCORE=0.60
+Environment=RF_RESCUE_MAX_QUEUE=64
+Environment=RF_RESCUE_MAX_AGE_S=30
+Environment=RF_RESCUE_MAX_LOAD=0
+Environment=RF_RESCUE_BREAKER_FAILS=50
+Environment=RF_RESCUE_MAX_RETRIES=1
+Environment=RF_RESCUE_FUSION=1
+Environment=RF_RESCUE_FUSION_MIN_FRAMES=3
+Environment=RF_RESCUE_FUSION_MAX_RESIDUAL=0.35
+Environment=RF_RESCUE_FUSION_MIN_CORR=0.25
 # V4/S09: recuperación retrospectiva HQ ACTIVA globalmente (política única
 # para las 42 cámaras de ambos locales; sin pilotos ni listas seleccionadas).
 # Lista vacía = inventario completo. Presupuestos conjuntos F2 explícitos.
