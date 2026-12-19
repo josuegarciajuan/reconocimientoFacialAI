@@ -399,17 +399,22 @@ def test_s08_60_muestras_equivalentes_ok(tmp_path):
 def test_s08_retro_off_global_hasta_s09(monkeypatch):
     from motor.core.compressed_ring_buffer import retro_buffer_enabled
     from motor.core.hq_frame_provider import retro_async_enabled
-    from motor.core.hq_strategy import retro_cameras_enabled
+    from motor.core.hq_strategy import (retro_cameras_enabled,
+                                        retro_global_enabled)
     for k in ("RF_F4_RETRO_BUFFER", "RF_F4_RETRO_CAMERAS",
               "RF_F4_RETRO_CAMERAS_FORZAR", "RF_F4_RETRO_ASYNC"):
         monkeypatch.delenv(k, raising=False)
     assert retro_buffer_enabled() is False
     assert retro_cameras_enabled() == set()
+    assert retro_global_enabled() is False
     # El código del decodificador no cambia el flag (sigue explícito).
     assert retro_async_enabled() is True  # async no implica buffer ON
+    # V4/S09: activación global única en las 42 cámaras (sin listas/pilotos).
+    monkeypatch.setenv("RF_F4_RETRO_BUFFER", "1")
+    assert retro_global_enabled() is True
     root = Path(__file__).resolve().parents[2]
     for unit in ("rf-stream.service", "rf-stream-viavalentia.service"):
         text = (root / "deploy" / "systemd" / unit).read_text()
-        assert "RF_F4_RETRO_BUFFER=0" in text
+        assert "RF_F4_RETRO_BUFFER=1" in text
         assert "RF_F4_RETRO_CAMERAS=\n" in text
         assert "RF_F4_RETRO_CAMERAS_FORZAR=0" in text
