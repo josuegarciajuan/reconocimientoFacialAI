@@ -794,7 +794,9 @@ class StreamRunner:
                               cpu_now() - t_cpu)
 
             kwargs_worker["resize"] = _resize_perfilada
-            kwargs_worker["motion_detector"] = _MotionPerfilado(motion, prof)
+            # V4/S11: el perfilado de movimiento se aplica DESPUÉS de construir
+            # el worker; así mide también el detector adaptativo (antes el
+            # proxy quedaba como `base` del adaptativo y no ejecutaba process).
             kwargs_worker["buffer"] = _BufferPerfilado(buffer, prof)
             try:
                 import motor.stream_camera_worker as _scw
@@ -819,8 +821,7 @@ class StreamRunner:
                 selector=selector,
                 on_candidate=lambda c: self._on_candidate(holder["w"], c),
                 on_event_closed=lambda e: self._on_event_closed(holder["w"], e),
-                motion_detector=kwargs_worker.get(
-                    "motion_detector", motion),
+                motion_detector=motion,
                 resize=kwargs_worker.get("resize"),
                 resize_scale=self.resize,
                 fps=int(round(eff_fps)),
@@ -831,11 +832,17 @@ class StreamRunner:
                 buffer_fps=self.buffer_fps,
                 candidate_jpeg_quality=cand_q,
                 quality_fn=quality_fn,
+                # V4/S11: integración efectiva del governor F2 en el worker de
+                # captura (el muestreo de seguridad y el trabajo opcional deben
+                # consultar el estado real del proceso, no un fallback abierto).
+                governor=getattr(self, "resource_governor", None),
                 on_crossing=(
                     (lambda evs, frame, ts, cam=spec.camera_id:
                      self._on_crossings(cam, evs, frame, ts))
                     if tracker is not None else None),
             )
+            if prof_on:
+                worker.motion = _MotionPerfilado(worker.motion, prof)
         finally:
             if scw is not None and orig_default_encoder is not None:
                 try:
@@ -1964,6 +1971,18 @@ class StreamRunner:
             self._thread_limits_cache = cached
         return cached
 
+    def _events_trigger_status(self) -> dict:
+        """V4/S11: eventos cerrados por desencadenante exclusivo agregado."""
+        total: dict[str, int] = {}
+        for rt in getattr(self, "runtimes", []) or []:
+            counts = getattr(rt.worker, "event_trigger_counts", {}) or {}
+            for k, v in counts.items():
+                try:
+                    total[str(k)] = total.get(str(k), 0) + int(v)
+                except (TypeError, ValueError):
+                    continue
+        return total
+
     def status(self) -> dict:
         cameras = []
         now = time.time()
@@ -1990,6 +2009,8 @@ class StreamRunner:
                 "jpeg_encodes": int(getattr(rt.worker, "jpeg_encodes", 0)),
                 "quality_calls": int(getattr(rt.worker, "quality_calls", 0)),
                 "quality_errors": int(getattr(rt.worker, "quality_errors", 0)),
+                "adaptive": (rt.worker.adaptive_stats()
+                             if hasattr(rt.worker, "adaptive_stats") else {}),
                 "capture": dict(getattr(rt.worker, "capture_stats", {}) or {}),
             })
         spool_stats = self.spool.stats()
@@ -2009,7 +2030,9 @@ class StreamRunner:
                 "stale": self.stale,
                 "replaced": self.replaced,
             },
-            "events": {"total": self.events, "kept_evidence": self.events_kept},
+            "events": {"total": self.events,
+                       "kept_evidence": self.events_kept,
+                       "triggers": self._events_trigger_status()},
             "crossings": self._crossings_status(),
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
             "inference": self._inference_status(),

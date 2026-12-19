@@ -45,9 +45,11 @@ Environment=RF_STORAGE_PROTECTION=1
 Environment=RF_BROKER_PRIORITY_V2=1
 # V3/F5 (activación): conserva la resolución nativa original (análisis aparte).
 Environment=RF_PRESERVE_NATIVE_RESOLUTION=1
-# V3/F6: rollback temporal por regresión en producción (eventos vacíos/
-# saturación). Valores a 0; reactivar solo tras ajustar seguridad y presupuesto.
-Environment=RF_MOTION_ADAPTIVE=0
+# V4/S11: disparo adaptativo (regiones, persistencia por flanco, luz y ruido)
+# activo globalmente con governor integrado en CameraWorker; FPS adaptativo y
+# muestreo de seguridad quedan OFF (evaluados por separado: perdían pases
+# cortos / multiplicaban eventos vacíos sin beneficio demostrado).
+Environment=RF_MOTION_ADAPTIVE=1
 Environment=RF_ADAPTIVE_FPS=0
 Environment=RF_MOTION_SEGURIDAD_S=0
 # V3/F7: rollback por regresión en producción (sin detecciones recuperadas y
