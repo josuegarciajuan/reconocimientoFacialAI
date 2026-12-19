@@ -415,6 +415,25 @@ def retro_cameras_enabled() -> set[str]:
     return _parse_lista_camaras(texto)
 
 
+def retro_global_enabled() -> bool:
+    """Política global única de retrospectiva (V4/S09).
+
+    Con `RF_F4_RETRO_BUFFER=1` y sin lista explícita (`RF_F4_RETRO_CAMERAS`
+    ausente/vacía/`*`) la misma política se aplica al inventario completo,
+    sin pilotos ni listas de cámaras seleccionadas.
+    """
+    try:
+        from motor.core.compressed_ring_buffer import retro_buffer_enabled
+    except Exception:  # noqa: BLE001
+        retro_buffer_enabled = lambda: False  # noqa: E731
+    if not (retro_buffer_enabled() or _env_bool("RF_F4_RETRO_CAMERAS_FORZAR",
+                                                False)):
+        return False
+    crudo = _env_get("RF_F4_RETRO_CAMERAS")
+    texto = "" if crudo is None else str(crudo).strip()
+    return texto in ("", "*", "all", "todas")
+
+
 def plan_escalado(camaras=None) -> dict:
     """Plan de escalado gradual por tandas (sin activar todo globalmente)."""
     cams = [str(c if not isinstance(c, dict) else c.get("camera_id", ""))

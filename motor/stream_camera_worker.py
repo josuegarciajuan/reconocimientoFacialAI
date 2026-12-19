@@ -302,12 +302,18 @@ class CameraWorker:
         jpeg = self.encoder(frame) if need_bg else b""
         if need_bg:
             self._last_enc_ts = ts
+        _orig_size = None
+        try:
+            _orig_size = (int(frame.shape[1]), int(frame.shape[0]))
+        except Exception:  # noqa: BLE001
+            _orig_size = None
         self.buffer.push(
             self.frame_idx,
             ts,
             jpeg,
             quality=0.0,
             motion_ratio=float(motion or 0),
+            original_size=_orig_size,
         )
 
         emitted: list[FrameCandidate] = []
@@ -396,6 +402,7 @@ class CameraWorker:
                     self.buffer.push(
                         self.frame_idx, ts, jpeg, quality=0.0,
                         motion_ratio=float(motion or 0),
+                        original_size=_orig_size,
                     )
                     self._last_enc_ts = ts
                 self.buffer.pin(candidate.frame_idx)

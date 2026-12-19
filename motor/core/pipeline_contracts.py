@@ -543,8 +543,17 @@ class FrameCandidate:
     # de una única caja hereda esa pista. Fase opcional: dicts antiguos -> ().
     body_tracks: tuple[dict[str, Any], ...] = ()
     # Origen del candidato: "" = substream (captura normal), "hq" = recorte
-    # del stream principal captado bajo demanda (spec 50). Vacío = compat.
+    # del stream principal captado bajo demanda (spec 50), "retro" = imagen
+    # recuperada retrospectivamente del búfer comprimido (V4/S09). Vacío = compat.
     source: str = ""
+    # V4/S09: referencia a la evidencia original que motivó la recuperación
+    # (p. ej. candidate_id del disparo), tamaño (ancho, alto) del fotograma de
+    # referencia del substream para mapear geometría entre resoluciones, e
+    # índice de pista de referencia (evita avanzar la pista con índices
+    # sintéticos altos usados solo para el búfer).
+    source_ref: str = ""
+    ref_size: tuple[int, int] = ()
+    track_frame_idx: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -563,6 +572,9 @@ class FrameCandidate:
             "roi": list(self.roi) if self.roi is not None else None,
             "body_tracks": [dict(t) for t in self.body_tracks],
             "source": self.source,
+            "source_ref": self.source_ref,
+            "ref_size": list(self.ref_size or ()),
+            "track_frame_idx": self.track_frame_idx,
         }
 
     @classmethod
@@ -594,6 +606,15 @@ class FrameCandidate:
                 if isinstance(t, dict)
             ),
             source=str(d.get("source") or ""),
+            source_ref=str(d.get("source_ref") or ""),
+            ref_size=tuple(
+                int(v) for v in (d.get("ref_size") or ())
+                if v is not None
+            )[:2],
+            track_frame_idx=(
+                None if d.get("track_frame_idx") is None
+                else int(d.get("track_frame_idx"))
+            ),
         )
 
 

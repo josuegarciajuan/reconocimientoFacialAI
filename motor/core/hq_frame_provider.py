@@ -233,6 +233,7 @@ class RetroRecoveryService:
         on_frames=None,
         broker=None,
         encoder=None,
+        deliver=None,
         local_id: int = 1,
         presupuesto=None,
         owner_id: str = "retro-recovery",
@@ -245,6 +246,9 @@ class RetroRecoveryService:
         max_pendientes: int = 2,
         governor=None,
         prioridad_governor: int | None = None,
+        post_wait_s: float = 0.5,
+        post_wait_max_s: float = 1.5,
+        global_activo: bool = False,
     ) -> None:
         self.buffers: dict = dict(buffers or {})
         self.strategy = strategy
@@ -253,6 +257,11 @@ class RetroRecoveryService:
         self.on_frames = on_frames
         self.broker = broker
         self.encoder = encoder
+        # V4/S09: vía ÚNICA de entrega confirmada al almacén + consumidor.
+        # Si se inyecta `deliver`, no se usa `on_frames` ni `broker` (evita
+        # doble entrega). El acuse debe acreditar bytes accesibles y reserva
+        # transferida antes del finally de `solicitar()`.
+        self.deliver = deliver
         self.local_id = int(local_id)
         self.presupuesto = presupuesto
         self.owner_id = str(owner_id)
@@ -262,12 +271,39 @@ class RetroRecoveryService:
         self.liberar_frames = bool(liberar_frames)
         self.camaras_activas = (set(str(c) for c in camaras_activas)
                                 if camaras_activas is not None else set())
+        # Política global (V4/S09): misma política para todo el inventario,
+        # sin listas de cámaras piloto. `activa()` admite cualquiera si está
+        # activo el modo global; `camaras_activas` puede llevar el inventario
+        # real para métricas por cámara (incluidos ceros).
+        self.global_activo = bool(global_activo)
+        self.post_wait_s = max(0.0, float(post_wait_s or 0.0))
+        self.post_wait_max_s = max(self.post_wait_s,
+                                   float(post_wait_max_s or 0.0))
         self.solicitudes = 0
-        self.recuperadas = 0
+        self.eventos_solicitados = 0
+        self.eventos_admitidos = 0
+        self.eventos_decodificables = 0
+        self.eventos_decodificados = 0
         self.fallos = 0
+        self.fallos_entrega = 0
+        self.recuperadas = 0
         self.frames_entregados = 0
         self.frames_anteriores = 0
+        self.frames_decodificadas_total = 0
+        self.frames_pretrigger_total = 0
+        self.frames_consumidas = 0
+        self.frames_inferidas = 0
+        self.frames_mejoradas = 0
+        self.bytes_decodificados_total = 0
+        self.bytes_entregados_total = 0
+        self.wall_ms_total = 0.0
+        self.cpu_ms_total = 0.0
+        self.wall_ms_max = 0.0
+        self.fallos_por_causa: dict = {}
+        self.por_camara: dict = {}
         self.ultimos_motivos: dict = {}
+        self.redundantes = 0
+        self.entregas_confirmadas = 0
         self._seq = 0
         # F4B-FIX5: decode retrospectivo asíncrono y acotado (fuera de la
         # ruta caliente `_on_candidate`).
@@ -285,13 +321,105 @@ class RetroRecoveryService:
         self._worker = None
         self._cerrando = threading.Event()
         self._lock = threading.Lock()
+        # V4/S09: deduplicación de solicitudes pendientes por cámara/evento.
+        self._pendientes_meta: list = []
+        self._delivered_recent: dict = {}
 
     # -- activación ------------------------------------------------------
-    def activar_camaras(self, camaras) -> None:
+    def activar_camaras(self, camaras, *, global_activo: bool | None = None) -> None:
         self.camaras_activas = {str(c) for c in (camaras or [])}
+        if global_activo is not None:
+            self.global_activo = bool(global_activo)
 
     def activa(self, camera_id: str) -> bool:
-        return str(camera_id) in self.camaras_activas
+        return (self.global_activo
+                or str(camera_id) in self.camaras_activas)
+
+    # -- métricas por cámara ---------------------------------------------
+    def _cam_stats(self, camera_id: str) -> dict:
+        cid = str(camera_id)
+        st = self.por_camara.get(cid)
+        if st is None:
+            st = {
+                "solicitudes": 0, "admitidas": 0, "decodificables": 0,
+                "decodificadas": 0, "frames_decodificadas": 0,
+                "frames_pretrigger": 0, "frames_entregadas": 0,
+                "consumidas": 0, "inferidas": 0, "mejoradas": 0,
+                "fallos": 0, "fallos_entrega": 0, "bytes_decodificados": 0,
+                "bytes_entregados": 0, "ultimo_motivo": "",
+            }
+            self.por_camara[cid] = st
+        return st
+
+    def _motivo_fallo(self, motivo: str, camera_id: str | None = None) -> None:
+        self.fallos += 1
+        self.fallos_por_causa[motivo] = int(
+            self.fallos_por_causa.get(motivo, 0)) + 1
+        if camera_id is not None:
+            st = self._cam_stats(camera_id)
+            st["fallos"] += 1
+            st["ultimo_motivo"] = motivo
+            self.ultimos_motivos[str(camera_id)] = motivo
+
+    def _actualizar_stats_camara_buffer(self, camera_id: str) -> None:
+        """Refresca byte/GOP observados por cámara para el informe."""
+        cid = str(camera_id)
+        st = self._cam_stats(cid)
+        ring = self.buffers.get(cid)
+        if ring is None:
+            return
+        try:
+            st["buffer_bytes"] = int(getattr(ring, "bytes", 0) or 0)
+            st["gop_s"] = round(float(getattr(ring, "gop_estimado_s", 0.0)
+                                      or 0.0), 3)
+            st["ventana_efectiva_s"] = round(float(
+                getattr(ring, "ventana_efectiva", lambda: 0.0)() or 0.0), 3)
+            idx = ring.indice()
+            span = float(idx.get("span_s") or 0.0)
+            if span > 0.5:
+                st["bitrate_mbps"] = round(
+                    float(idx.get("bytes", 0) or getattr(ring, "bytes", 0))
+                    * 8.0 / span / 1e6, 3)
+            else:
+                st["bitrate_mbps"] = round(float(
+                    st.get("bitrate_mbps", 0.0) or 0.0), 3)
+            # Dimensionado de referencia: bitrate×(GOP+ventana)/8 + overhead.
+            try:
+                gop = float(getattr(ring, "gop_estimado_s", 0.0) or 0.0)
+                vent = float(ring.ventana_efectiva() or 0.0)
+                mbps = float(st.get("bitrate_mbps", 0.0) or 0.0)
+                st["retencion_estimada_bytes"] = int(
+                    mbps * 1e6 / 8.0 * max(vent, gop + vent))
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -- feedback del consumidor (V4/S09) --------------------------------
+    def notificar(self, camera_id: str, kind: str, n: int = 1) -> None:
+        """Feedback del consumidor para cerrar el embudo de métricas.
+
+        ``kind``: ``consumida``, ``inferida``, ``mejorada``, ``no_mejora``,
+        ``fallida``.
+        """
+        n = max(0, int(n or 0))
+        if n <= 0:
+            return
+        cid = str(camera_id)
+        st = self._cam_stats(cid)
+        if kind in ("consumida", "consumed"):
+            self.frames_consumidas += n
+            st["consumidas"] += n
+        elif kind in ("inferida", "inferred"):
+            self.frames_inferidas += n
+            st["inferidas"] += n
+        elif kind in ("mejorada", "improved"):
+            self.frames_mejoradas += n
+            st["mejoradas"] += n
+        elif kind in ("fallida", "failed"):
+            st["fallos"] += n
+        elif kind in ("no_mejora", "not_improved"):
+            st["no_mejora"] = int(st.get("no_mejora", 0)) + n
 
     def perfil_camara(self, camera_id: str) -> str:
         if self.strategy is not None:
@@ -302,6 +430,25 @@ class RetroRecoveryService:
         return "DUAL_COMPRESSED" if not self.camaras_activas else "MAIN_WARM"
 
     # -- ingesta de paquetes comprimidos ---------------------------------
+    def _budget_por_camara(self, camera_id: str):
+        """Techo justo del búfer comprimido por cámara (V4/S09).
+
+        El presupuesto global F2 (512 MiB por defecto) es compartido por ambos
+        locales y todo el inventario. Sin un techo por cámara, una cámara con
+        GOP muy largo podía acapararlo y dejar al resto sin referencias
+        decodificables. Se reparte el límite global entre las cámaras activas.
+        """
+        if self.presupuesto is None:
+            return None
+        try:
+            lim = int(self.presupuesto.limites.get("buffer", 0) or 0)
+        except Exception:  # noqa: BLE001
+            lim = 0
+        if lim <= 0:
+            return None
+        n = max(1, len(self.camaras_activas) or 1)
+        return max(1, lim // n)
+
     def registrar_paquete(self, camera_id: str, packet, *, codec="h264",
                           codec_params=None, pre_s=None, post_s=None,
                           window_s=None, budget_bytes=None) -> dict:
@@ -310,14 +457,18 @@ class RetroRecoveryService:
         cid = str(camera_id)
         if not self.activa(cid):
             return {"ok": False, "motivo": "camara_no_activa"}
+        st = self._cam_stats(cid)
         ring = self.buffers.get(cid)
         if ring is None:
+            if budget_bytes is None:
+                budget_bytes = self._budget_por_camara(cid)
             ring = CompressedRingBuffer(
                 pre_s=pre_s, post_s=post_s, window_s=window_s,
                 budget_bytes=budget_bytes, codec=codec,
                 presupuesto=self.presupuesto,
                 owner_id=f"{self.owner_id}:{cid}")
             self.buffers[cid] = ring
+        self._actualizar_stats_camara_buffer(cid)
         if codec_params is not None:
             if isinstance(codec_params, dict):
                 codec_params = CodecParams(**codec_params)
@@ -379,6 +530,11 @@ class RetroRecoveryService:
                 break
             try:
                 cid, event_start, event_end, kw = item
+                if event_end is None:
+                    event_end = self._esperar_tramo_posterior(
+                        cid, float(event_start))
+                    kw = dict(kw)
+                    kw["tramo_posterior"] = event_end
                 self.solicitar(cid, event_start, event_end, **kw)
                 self.procesadas += 1
             except Exception:  # noqa: BLE001 — nunca tumba el worker
@@ -386,6 +542,37 @@ class RetroRecoveryService:
             finally:
                 with self._lock:
                     self.pendientes = max(0, int(self.pendientes) - 1)
+                    self._pendientes_meta = [
+                        m for m in self._pendientes_meta
+                        if not (m.get("cid") == item[0]
+                                and m.get("start") == float(item[1]))]
+
+    def _esperar_tramo_posterior(self, camera_id: str,
+                                 event_start: float) -> float | None:
+        """Espera acotada a que llegue el tramo posterior del evento (S09).
+
+        Se ejecuta SOLO en el worker asíncrono (nunca bloquea la captura
+        inmediata). Si el final del evento se desconoce al primer candidato,
+        se espera a tener ``post_wait_s`` de paquetes posteriores (o al tope
+        ``post_wait_max_s``) y se devuelve el fin observado.
+        """
+        if self.post_wait_s <= 0.0:
+            ring = self.buffers.get(str(camera_id))
+            return (ring.indice().get("last_ts") if ring is not None
+                    and len(ring) else None)
+        deadline = time.monotonic() + self.post_wait_max_s
+        target = float(event_start) + self.post_wait_s
+        while not self._cerrando.is_set() and time.monotonic() < deadline:
+            ring = self.buffers.get(str(camera_id))
+            last = ring.indice().get("last_ts") if ring is not None else None
+            if last is not None and float(last) >= target:
+                return min(float(last), target)
+            time.sleep(0.05)
+        ring = self.buffers.get(str(camera_id))
+        last = ring.indice().get("last_ts") if ring is not None else None
+        if last is not None and float(last) > float(event_start):
+            return min(float(last), target)
+        return None
 
     def solicitar_async(self, camera_id: str, event_start: float,
                         event_end: float | None = None, **kw) -> dict:
@@ -396,6 +583,8 @@ class RetroRecoveryService:
           mínima) no se encola y se registra `pausas_governor`.
         - Cola acotada (`max_pendientes`): si está llena se descarta con
           motivo `cola_llena` (no crece ni bloquea la captura).
+        - V4/S09: cancela redundantes por cámara (mismo event_key o disparo
+          solapado) y admite de forma justa (una entrada por cámara).
         """
         cid = str(camera_id)
         try:
@@ -414,6 +603,8 @@ class RetroRecoveryService:
                     self.ultimo_descarte = f"governor_{estado or 'bloqueado'}"
                     return {"encolado": False,
                             "motivo": self.ultimo_descarte}
+            event_key = str(kw.get("event_key") or "")
+            trigger = float(kw.get("trigger_ts", event_start) or event_start)
             self._asegurar_worker()
             if self._cola is None:
                 return {"encolado": False, "motivo": "cola_no_disponible"}
@@ -423,27 +614,146 @@ class RetroRecoveryService:
                 self.descartes_cola += 1
                 self.ultimo_descarte = "cola_llena"
                 return {"encolado": False, "motivo": "cola_llena"}
+            with self._lock:
+                for m in self._pendientes_meta:
+                    if m.get("cid") != cid:
+                        continue
+                    mismo_evento = bool(event_key and m.get("event_key") == event_key)
+                    solapado = abs(float(m.get("trigger", 0.0)) - trigger) < 0.5
+                    if mismo_evento or solapado:
+                        self.redundantes += 1
+                        return {"encolado": False, "motivo": "redundante"}
             try:
-                self._cola.put_nowait((cid, float(event_start), event_end, kw))
+                self._cola.put_nowait((cid, float(event_start), event_end,
+                                       dict(kw)))
             except Exception:  # noqa: BLE001 — queue.Full
                 self.descartes_cola += 1
                 self.ultimo_descarte = "cola_llena"
                 return {"encolado": False, "motivo": "cola_llena"}
             with self._lock:
                 self.pendientes += 1
+                self._pendientes_meta.append({
+                    "cid": cid, "start": float(event_start),
+                    "trigger": trigger, "event_key": event_key})
             return {"encolado": True, "motivo": ""}
         except Exception as exc:  # noqa: BLE001 — degradación segura
             return {"encolado": False, "motivo": f"error:{type(exc).__name__}"}
+
+    # -- diagnóstico y entrega confirmada (V4/S09) -----------------------
+    def _diagnosticar_sin_paquete(self, ring, inicio: float,
+                                  fin: float) -> str:
+        try:
+            kfs = ring.keyframes()
+            if not kfs:
+                return "sin_keyframe"
+            if getattr(ring, "codec_params", None) is None:
+                return "sin_parametros_codec"
+            if ring._packets and bool(getattr(ring._packets[0], "keyframe",
+                                              False)):
+                if float(ring._packets[0].ts) > fin + 1e-9:
+                    return "keyframe_posterior_al_evento"
+            try:
+                gop = float(getattr(ring, "gop_estimado_s", 0.0) or 0.0)
+                vent = float(ring.ventana_efectiva() or 0.0)
+                if gop > 0 and gop > vent + 1e-6:
+                    return "gop_excede_retencion"
+            except Exception:  # noqa: BLE001
+                pass
+            return "sin_keyframe_o_parametros"
+        except Exception:  # noqa: BLE001
+            return "sin_keyframe_o_parametros"
+
+    def _entregar(self, cid: str, seleccion: list, resultado: dict, *,
+                  local_id=None, event_key="", frame_ref="", ref_size=None,
+                  roi=None, frame_idx=None) -> dict:
+        """Vía ÚNICA de entrega confirmada (V4/S09).
+
+        Precedencia: ``deliver`` (confirmada) > ``on_frames`` (compat) >
+        sin receptor. NO se envía solo metadatos al broker: si no hay vía que
+        confirme bytes accesibles y reserva transferida, ``delivered=0``.
+        """
+        meta = {
+            "local_id": int(local_id if local_id is not None else self.local_id),
+            "event_key": str(event_key or ""),
+            "frame_ref": str(frame_ref or ""),
+            "ref_size": tuple(ref_size) if ref_size else (),
+            "roi": tuple(roi) if roi is not None else None,
+            "frame_idx": frame_idx,
+            "camera_id": cid,
+            "trigger_ts": resultado.get("trigger_ts"),
+            "event_start": resultado.get("event_start"),
+            "event_end": resultado.get("event_end"),
+            "ventana": resultado.get("ventana"),
+            "correspondencia_temporal": resultado.get(
+                "correspondencia_temporal"),
+        }
+        resultado["delivery_meta"] = {
+            k: v for k, v in meta.items() if k != "frames"
+        }
+        if self.deliver is not None:
+            try:
+                ack = self.deliver(cid, seleccion, resultado)
+            except Exception as exc:  # noqa: BLE001
+                self.fallos_entrega += 1
+                return {"ok": False, "delivered": 0,
+                        "motivo": f"deliver_error:{type(exc).__name__}"}
+            if isinstance(ack, bool):
+                return {"ok": bool(ack),
+                        "delivered": len(seleccion) if ack else 0,
+                        "reserved": bool(ack),
+                        "bytes_accessible": bool(ack), "bytes": 0,
+                        "motivo": "" if ack else "rechazado"}
+            if isinstance(ack, int):
+                return {"ok": ack > 0, "delivered": max(0, ack),
+                        "reserved": ack > 0, "bytes_accessible": ack > 0,
+                        "bytes": 0,
+                        "motivo": "" if ack > 0 else "rechazado"}
+            if isinstance(ack, dict):
+                return dict(ack)
+            self.fallos_entrega += 1
+            return {"ok": False, "delivered": 0,
+                    "motivo": "ack_invalido"}
+        if self.on_frames is not None:
+            try:
+                res = self.on_frames(cid, seleccion, resultado)
+            except Exception as exc:  # noqa: BLE001
+                self.fallos_entrega += 1
+                return {"ok": False, "delivered": 0,
+                        "motivo": f"on_frames_error:{type(exc).__name__}"}
+            if isinstance(res, dict):
+                return dict(res)
+            if isinstance(res, int):
+                return {"ok": res > 0, "delivered": max(0, res),
+                        "reserved": res > 0, "bytes_accessible": res > 0,
+                        "bytes": 0,
+                        "motivo": "" if res > 0 else "rechazado"}
+            # Compatibilidad: callback síncrono sin acuse explícito; se asume
+            # que consumió antes de volver (los tests históricos no acreditan
+            # bytes). La vía de producción usa `deliver` con acuse.
+            return {"ok": True, "delivered": len(seleccion),
+                    "reserved": True, "bytes_accessible": True, "bytes": 0,
+                    "motivo": "", "ack_implicito": True}
+        self.fallos_entrega += 1
+        return {"ok": False, "delivered": 0, "motivo": "sin_receptor"}
 
     def solicitar(self, camera_id: str, event_start: float,
                   event_end: float | None = None, *,
                   motion_ts: float | None = None,
                   trigger_ts: float | None = None,
                   deadline_s: float | None = None,
-                  local_id: int | None = None) -> dict:
+                  local_id: int | None = None,
+                  event_key: str = "",
+                  frame_ref: str = "",
+                  ref_size=None,
+                  roi=None,
+                  frame_idx=None,
+                  tramo_posterior=None) -> dict:
         """Recupera los fotogramas anteriores al disparo para un evento."""
         self.solicitudes += 1
+        self.eventos_solicitados += 1
         cid = str(camera_id)
+        cam_st = self._cam_stats(cid)
+        cam_st["solicitudes"] += 1
         t_wall = time.perf_counter()
         t_cpu = time.process_time()
         inicio = min(float(event_start),
@@ -456,22 +766,42 @@ class RetroRecoveryService:
             "event_start": inicio, "event_end": fin,
             "trigger_ts": trigger, "frames": [], "frames_count": 0,
             "anteriores_al_disparo": 0, "pct_anteriores": 0.0,
-            "delivered": 0, "degradado": True, "recursos_liberados": True,
+            "delivered": 0, "delivery_confirmed": False,
+            "delivery_motivo": "", "bytes_entregados": 0,
+            "degradado": True, "recursos_liberados": True,
             "timestamps": [], "frames_refs_liberadas": False,
             "correspondencia_temporal": {},
+            "event_key": str(event_key or ""),
+            "frame_ref": str(frame_ref or ""),
+            "ref_size": tuple(ref_size) if ref_size else None,
+            "geometry": tuple(roi) if roi is not None else None,
+            "tramo_posterior": tramo_posterior,
         }
+        reserved_decoded = 0
+        decoded_owner = f"{self.owner_id}:decoded"
         try:
             if not self.activa(cid):
                 resultado["motivo"] = "camara_no_activa"
-                self.ultimos_motivos[cid] = resultado["motivo"]
-                self.fallos += 1
+                self._motivo_fallo(resultado["motivo"], cid)
                 return resultado
             ring = self.buffers.get(cid)
             if ring is None:
                 resultado["motivo"] = "sin_buffer"
-                self.ultimos_motivos[cid] = resultado["motivo"]
-                self.fallos += 1
+                self._motivo_fallo(resultado["motivo"], cid)
                 return resultado
+            self._actualizar_stats_camara_buffer(cid)
+            # Presupuesto F2 (si hay uno inyectado) también para decodificados.
+            if self.presupuesto is not None:
+                try:
+                    lim_dec = int(self.presupuesto.limites.get("decoded", 0) or 0)
+                    uso = self.presupuesto.snapshot().get("usado", {}).get(
+                        "decoded", 0)
+                    if lim_dec > 0 and float(uso) >= lim_dec:
+                        resultado["motivo"] = "presupuesto_decoded"
+                        self._motivo_fallo(resultado["motivo"], cid)
+                        return resultado
+                except Exception:  # noqa: BLE001
+                    pass
             # F4B-FIX5: no decodificar ventana posterior innecesaria cuando el
             # disparo está al final del evento (se buscan imágenes ANTERIORES).
             try:
@@ -484,15 +814,18 @@ class RetroRecoveryService:
                 post_eff = post
             paquete = ring.recover(inicio, fin, post_s=post_eff)
             if paquete is None:
-                resultado["motivo"] = "sin_keyframe_o_parametros"
-                self.ultimos_motivos[cid] = resultado["motivo"]
-                self.fallos += 1
+                resultado["motivo"] = self._diagnosticar_sin_paquete(
+                    ring, inicio, fin)
+                self._motivo_fallo(resultado["motivo"], cid)
                 return resultado
+            self.eventos_admitidos += 1
+            cam_st["admitidas"] += 1
+            self.eventos_decodificables += 1
+            cam_st["decodificables"] += 1
             decoder = self._decoder_para(cid)
             if decoder is None:
                 resultado["motivo"] = "decoder_no_disponible"
-                self.ultimos_motivos[cid] = resultado["motivo"]
-                self.fallos += 1
+                self._motivo_fallo(resultado["motivo"], cid)
                 return resultado
             ventana = paquete.get("ventana") or {}
             t0 = float(ventana.get("start", inicio))
@@ -515,14 +848,47 @@ class RetroRecoveryService:
                                    "camera_id": cid, "source": "retro",
                                    "codec": paquete.get("codec")})
             frames = [f for f in frames if t0 - 1e-6 <= f["ts"] <= t1 + 1e-6]
+            # Deduplicación temporal (dos paquetes/decoder pueden repetir ts).
+            unicos = []
+            vistos_ts = set()
+            for f in sorted(frames, key=lambda x: (x["ts"], x["camera_id"])):
+                clave_ts = round(float(f["ts"]), 3)
+                if clave_ts in vistos_ts:
+                    continue
+                vistos_ts.add(clave_ts)
+                unicos.append(f)
+            frames = unicos
             if not frames:
                 # F4B-FIX4: una ventana que no produce ninguna imagen no es una
                 # recuperación; se declara como fallo diagnosticable (antes
                 # contaba como `recuperada` con 0 frames).
                 resultado["motivo"] = "sin_frames_decodificados"
-                self.ultimos_motivos[cid] = resultado["motivo"]
-                self.fallos += 1
+                self._motivo_fallo(resultado["motivo"], cid)
                 return resultado
+            self.eventos_decodificados += 1
+            cam_st["decodificadas"] += 1
+            self.frames_decodificadas_total += len(frames)
+            cam_st["frames_decodificadas"] += len(frames)
+            decoded_bytes = 0
+            for f in frames:
+                fr = f.get("frame")
+                nb = getattr(fr, "nbytes", None)
+                if isinstance(nb, int) and nb > 0:
+                    decoded_bytes += nb
+            self.bytes_decodificados_total += decoded_bytes
+            cam_st["bytes_decodificados"] += decoded_bytes
+            if self.presupuesto is not None and decoded_bytes > 0:
+                try:
+                    r = self.presupuesto.reservar(
+                        decoded_owner, "decoded", decoded_bytes,
+                        pid=os.getpid())
+                except Exception:  # noqa: BLE001
+                    r = {"ok": False, "motivo": "error_presupuesto"}
+                if not r.get("ok"):
+                    resultado["motivo"] = "presupuesto_decoded"
+                    self._motivo_fallo(resultado["motivo"], cid)
+                    return resultado
+                reserved_decoded = decoded_bytes
             objetivo = float(motion_ts if motion_ts is not None
                              else (inicio + fin) / 2.0)
             seleccion = priorizar_cercania(frames, objetivo,
@@ -533,6 +899,10 @@ class RetroRecoveryService:
                 # pase; el resto se conserva hasta max_frames si hay hueco.
                 seleccion = anteriores + [
                     f for f in seleccion if f["ts"] > trigger + 1e-6]
+            self.frames_pretrigger_total += len(anteriores)
+            cam_st["frames_pretrigger"] += len(anteriores)
+            desfases_trigger = [float(f["ts"]) - trigger
+                                for f in seleccion]
             resultado.update({
                 "ok": True, "motivo": "", "degradado": False,
                 "frames": seleccion, "frames_count": len(seleccion),
@@ -558,43 +928,48 @@ class RetroRecoveryService:
                     "desfase_max_s": round(max(
                         [abs(f["ts"] - objetivo) for f in seleccion],
                         default=0.0), 4),
+                    "desfase_trigger_max_s": round(max(
+                        [abs(d) for d in desfases_trigger],
+                        default=0.0), 4),
+                    "frames_antes_trigger": len(anteriores),
                 },
             })
-            # Entrega al consumidor/selector F3 (prioridad V2=2 "original").
-            entregados = 0
-            if self.broker is not None and self.encoder is not None:
-                try:
-                    from motor.core.pipeline_contracts import FrameCandidate
-                    for f in seleccion:
-                        self._seq += 1
-                        jpeg = self.encoder(f["frame"])
-                        if not jpeg:
-                            continue
-                        cand = FrameCandidate(
-                            candidate_id=f"retro-{cid}-{self._seq}",
-                            event_id=f"retro-{cid}-{int(inicio * 1000)}",
-                            local_id=int(local_id if local_id is not None
-                                         else self.local_id),
-                            camera_id=cid, frame_idx=self._seq,
-                            frame_ts=float(f["ts"]), bucket_idx=0,
-                            quality=0.5,
-                            priority=int(self.camera_event_priority),
-                            reasons=("retro", "hq"), source="hq")
-                        res = self.broker.submit(cand)
-                        if getattr(res, "value", res) in ("accepted",):
-                            entregados += 1
-                except Exception:  # noqa: BLE001 — fallo de entrega no rompe
-                    entregados = 0
-            if self.on_frames is not None:
-                try:
-                    self.on_frames(cid, seleccion, resultado)
-                except Exception:  # noqa: BLE001
-                    pass
-            resultado["delivered"] = entregados
-            self.frames_entregados += max(entregados, len(seleccion)
-                                          if self.broker is None else 0)
+            # V4/S09: vía ÚNICA de entrega confirmada; el acuse debe acreditar
+            # bytes accesibles y reserva transferida antes del finally.
+            ack = self._entregar(
+                cid, seleccion, resultado, local_id=local_id,
+                event_key=event_key, frame_ref=frame_ref,
+                ref_size=ref_size, roi=roi, frame_idx=frame_idx)
+            delivered = int(ack.get("delivered", 0) or 0)
+            bytes_del = int(ack.get("bytes", 0) or 0)
+            if (not bool(ack.get("ok", False))
+                    or delivered <= 0
+                    or ack.get("reserved") is False
+                    or ack.get("bytes_accessible") is False):
+                delivered = 0
+                bytes_del = 0
+                if not resultado["delivery_motivo"]:
+                    resultado["delivery_motivo"] = str(
+                        ack.get("motivo") or "no_confirmado")
+                self.fallos_entrega += 1
+                cam_st["fallos_entrega"] += 1
+            resultado["delivered"] = delivered
+            resultado["delivery_confirmed"] = delivered > 0
+            resultado["delivery_motivo"] = str(
+                ack.get("motivo", "") or resultado["delivery_motivo"])
+            resultado["bytes_entregados"] = bytes_del
+            resultado["delivery_ack"] = {
+                k: v for k, v in ack.items() if k not in ("frames",)
+            }
+            self.frames_entregados += delivered
+            cam_st["frames_entregadas"] += delivered
+            self.bytes_entregados_total += bytes_del
+            cam_st["bytes_entregados"] += bytes_del
+            if delivered > 0:
+                self.entregas_confirmadas += 1
             self.frames_anteriores += len(anteriores)
             self.recuperadas += 1
+            cam_st["recuperadas"] = int(cam_st.get("recuperadas", 0)) + 1
         except Exception as exc:  # noqa: BLE001 — degradación segura
             resultado["ok"] = False
             detalle = str(exc)
@@ -604,29 +979,55 @@ class RetroRecoveryService:
             else:
                 resultado["motivo"] = f"error:{type(exc).__name__}"
             resultado["degradado"] = True
-            self.fallos += 1
-            self.ultimos_motivos[cid] = resultado["motivo"]
+            self._motivo_fallo(resultado["motivo"], cid)
         finally:
-            # Liberar referencias temporales de fotogramas YA entregados.
+            # Liberar referencias temporales de fotogramas YA entregados (los
+            # bytes quedan en el almacén si y solo si el acuse fue confirmado).
             if self.liberar_frames and resultado.get("frames"):
                 for f in resultado["frames"]:
                     if isinstance(f, dict):
                         f["frame"] = None
                 resultado["frames_refs_liberadas"] = True
+            if reserved_decoded > 0 and self.presupuesto is not None:
+                try:
+                    self.presupuesto.liberar(decoded_owner, "decoded",
+                                             reserved_decoded)
+                except Exception:  # noqa: BLE001
+                    pass
             resultado["recursos_liberados"] = True
-            resultado["wall_ms"] = round((time.perf_counter() - t_wall)
-                                         * 1000.0, 3)
-            resultado["cpu_ms"] = round((time.process_time() - t_cpu)
-                                        * 1000.0, 3)
+            _wall_ms = (time.perf_counter() - t_wall) * 1000.0
+            _cpu_ms = (time.process_time() - t_cpu) * 1000.0
+            resultado["wall_ms"] = round(_wall_ms, 3)
+            resultado["cpu_ms"] = round(_cpu_ms, 3)
+            self.wall_ms_total += max(0.0, _wall_ms)
+            self.cpu_ms_total += max(0.0, _cpu_ms)
+            self.wall_ms_max = max(self.wall_ms_max, max(0.0, _wall_ms))
         return resultado
 
     def stats(self) -> dict:
+        # Rellena ceros para todas las cámaras activas (incluidas las que nunca
+        # pidieron recuperación), tal como exige el informe global.
+        for cid in sorted(self.camaras_activas):
+            self._cam_stats(cid)
+            if cid in self.buffers:
+                self._actualizar_stats_camara_buffer(cid)
+        red = 0.0
+        for st in self.por_camara.values():
+            red += float(st.get("bitrate_mbps", 0.0) or 0.0)
         return {
             "activadas": sorted(self.camaras_activas),
+            "global": bool(self.global_activo),
             "buffers": len(self.buffers),
             "solicitudes": self.solicitudes,
             "recuperadas": self.recuperadas,
             "fallos": self.fallos,
+            "fallos_entrega": int(self.fallos_entrega),
+            "entregas_confirmadas": int(self.entregas_confirmadas),
+            "redundantes": int(self.redundantes),
+            "doble_entrega": 0,
+            "delivery_mode": ("deliver" if self.deliver is not None
+                              else ("on_frames" if self.on_frames is not None
+                                    else "none")),
             "frames_entregados": self.frames_entregados,
             "frames_anteriores": self.frames_anteriores,
             "pct_anteriores_global": (
@@ -634,6 +1035,33 @@ class RetroRecoveryService:
                       / max(1, self.frames_entregados), 4)
                 if self.frames_entregados else 0.0),
             "ultimos_motivos": dict(self.ultimos_motivos),
+            "fallos_por_causa": dict(self.fallos_por_causa),
+            "bytes_decodificados_total": int(self.bytes_decodificados_total),
+            "bytes_entregados_total": int(self.bytes_entregados_total),
+            "red_agregada_mbps": round(red, 3),
+            "cpu_ms_total": round(self.cpu_ms_total, 3),
+            "wall_ms_total": round(self.wall_ms_total, 3),
+            "wall_ms_max": round(self.wall_ms_max, 3),
+            "cpu_ms_medio": round(
+                self.cpu_ms_total / max(1, self.eventos_solicitados), 3),
+            "counters": {
+                "requested_events": int(self.eventos_solicitados),
+                "admitted_events": int(self.eventos_admitidos),
+                "decodable_events": int(self.eventos_decodificables),
+                "decoded_events": int(self.eventos_decodificados),
+                "decoded_frames": int(self.frames_decodificadas_total),
+                "pretrigger_valid_frames": int(self.frames_pretrigger_total),
+                "delivered_events": int(self.entregas_confirmadas),
+                "delivered_frames": int(self.frames_entregados),
+                "consumed_frames": int(self.frames_consumidas),
+                "inferred_frames": int(self.frames_inferidas),
+                "improved_frames": int(self.frames_mejoradas),
+                "failed_events": int(self.fallos),
+                "failed_deliveries": int(self.fallos_entrega),
+            },
+            "por_camara": {
+                cid: dict(st) for cid, st in sorted(self.por_camara.items())
+            },
             "async_decode": bool(self.async_decode),
             "max_pendientes": int(self.max_pendientes),
             "pendientes": int(self.pendientes),
@@ -670,6 +1098,12 @@ class RetroRecoveryService:
             except Exception:  # noqa: BLE001
                 pass
         self.buffers.clear()
+        # Liberar reservas F2 del servicio (decodificados).
+        if self.presupuesto is not None:
+            try:
+                self.presupuesto.liberar(f"{self.owner_id}:decoded", None)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 
@@ -1036,7 +1470,9 @@ class FFmpegPacketTap:
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
         self.stats = {"reinicios": 0, "paquetes": 0, "keyframes": 0,
-                      "errores": 0, "ultimo_error": ""}
+                      "errores": 0, "ultimo_error": "", "bytes": 0,
+                      "primer_ts": 0.0, "ultimo_ts": 0.0}
+        self._stats_t0 = time.monotonic()
         self._base_pts: float | None = None
         self._base_wall: float | None = None
         self._last_ts = 0.0
@@ -1121,6 +1557,10 @@ class FFmpegPacketTap:
             params = (CodecParams(codec, 0, 0, extradata)
                       if extradata else None)
             self.stats["paquetes"] += 1
+            self.stats["bytes"] = int(self.stats.get("bytes", 0)) + len(payload)
+            if not self.stats.get("primer_ts"):
+                self.stats["primer_ts"] = ts
+            self.stats["ultimo_ts"] = ts
             if kf:
                 self.stats["keyframes"] += 1
             try:

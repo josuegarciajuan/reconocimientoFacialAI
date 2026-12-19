@@ -317,6 +317,11 @@ class CandidateBroker:
     def _is_stale(self, candidate: FrameCandidate, now: float) -> bool:
         if self.max_frame_age_s <= 0.0:
             return False
+        # V4/S09: la recuperación retrospectiva HQ es histórica por definición;
+        # su TTL se controla en el servicio/consumidor (retro_max_age_s), no
+        # por la frescura en vivo del broker.
+        if str(getattr(candidate, "source", "") or "").lower() == "retro":
+            return False
         return self.frame_age_s(candidate, now) > self.max_frame_age_s
 
     # -- ingreso --------------------------------------------------------
@@ -591,6 +596,9 @@ class CandidateBroker:
 
     def _is_stale_v2(self, candidate: FrameCandidate, prioridad: int,
                      now: float) -> bool:
+        # V4/S09: la retrospectiva histórica no caduca por frescura del broker.
+        if str(getattr(candidate, "source", "") or "").lower() == "retro":
+            return False
         max_age = self._effective_max_age_v2(candidate, prioridad)
         if max_age <= 0.0:
             return False

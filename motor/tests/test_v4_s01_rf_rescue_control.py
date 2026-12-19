@@ -387,9 +387,17 @@ def test_units_global_off_y_piloto_retirado():
         assert env.get("RF_ADAPTIVE_FPS") == "0"
         assert env.get("RF_MOTION_SEGURIDAD_S") == "0"
         assert env.get("RF_MULTISCALE_DETECT") == "0"
-        assert env.get("RF_F4_RETRO_BUFFER") == "0"
+        # V4/S09: retrospectiva HQ activa con política única global (sin
+        # pilotos ni listas de cámaras seleccionadas).
+        assert env.get("RF_F4_RETRO_BUFFER") == "1"
         assert env.get("RF_F4_RETRO_CAMERAS", "") == ""
         assert env.get("RF_F4_RETRO_CAMERAS_FORZAR") == "0"
+        # Presupuestos conjuntos F2 explícitos (V4/S09).
+        assert env.get("RF_RESOURCE_BUFFER_MB") == "512"
+        assert env.get("RF_RESOURCE_DECODED_MB") == "2048"
+        assert env.get("RF_RESOURCE_CANDIDATES_MB") == "512"
+        assert env.get("RF_RESOURCE_DEFERRED_GB") == "5"
+        assert env.get("RF_DISK_RESERVE_GB") == "30"
         assert env.get("RF_CAPTURE_PROFILE_APPLY") == "0"
         # Se conservan captura ordinaria, F5/F8/F9 y protecciones.
         assert env.get("RF_PRESERVE_NATIVE_RESOLUTION") == "1"

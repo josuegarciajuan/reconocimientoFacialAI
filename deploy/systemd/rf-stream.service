@@ -67,11 +67,17 @@ Environment=RF_AE=0
 # latencia p95 y governor CRITICO/shed en la ventana). A 0 hasta revisar.
 # V4/S01: OFF global; el worker comprueba el apagado antes de admitir/despachar.
 Environment=RF_RESCUE=0
-# V3/F4B: piloto retrospectivo RETIRADO globalmente en V4/S01 hasta S09.
-# Ninguna cámara activa (sin lista de cámaras ni forzado).
-Environment=RF_F4_RETRO_BUFFER=0
+# V4/S09: recuperación retrospectiva HQ ACTIVA globalmente (política única
+# para las 42 cámaras de ambos locales; sin pilotos ni listas seleccionadas).
+# Lista vacía = inventario completo. Presupuestos conjuntos F2 explícitos.
+Environment=RF_F4_RETRO_BUFFER=1
 Environment=RF_F4_RETRO_CAMERAS=
 Environment=RF_F4_RETRO_CAMERAS_FORZAR=0
+Environment=RF_RESOURCE_BUFFER_MB=512
+Environment=RF_RESOURCE_DECODED_MB=2048
+Environment=RF_RESOURCE_CANDIDATES_MB=512
+Environment=RF_RESOURCE_DEFERRED_GB=5
+Environment=RF_DISK_RESERVE_GB=30
 # V3/F12: perfiles automáticos de captura OFF globalmente hasta su sesión.
 Environment=RF_CAPTURE_PROFILE_APPLY=0
 # V3/F1: tope de lecturas/decodificaciones RTSP por segundo y cámara. El

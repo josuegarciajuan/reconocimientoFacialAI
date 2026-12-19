@@ -357,6 +357,11 @@ class Config:
     hq_keepalive_s: float = 20.0              # RF_HQ_KEEPALIVE_S
     hq_open_timeout_ms: int = 8000            # RF_HQ_OPEN_TIMEOUT_MS
     hq_max_crop_side: float = 640.0           # RF_HQ_MAX_CROP_SIDE (coste de inferencia)
+    # V4/S09: recuperación retrospectiva HQ (imágenes anteriores al disparo).
+    retro_max_age_s: float = 60.0             # RF_F4_RETRO_MAX_AGE_S
+    retro_jpeg_q: int = 92                    # RF_F4_RETRO_JPEG_Q
+    retro_post_wait_s: float = 0.5            # RF_F4_RETRO_POST_WAIT_S
+    retro_post_wait_max_s: float = 1.5        # RF_F4_RETRO_POST_WAIT_MAX_S
     # Fase 4: rescate asíncrono con doble embedding (reglas conservadoras).
     # V4/S01: el rescate es opcional y nace OFF; solo se activa explícitamente
     # (entorno de proceso > `.env` > default) en su sesión de validación.
@@ -1269,6 +1274,14 @@ class Config:
             ruta, "RF_HQ_CAPTURE", cfg.hq_capture_enabled)
         cfg.hq_max_concurrent = get_int(
             ruta, "RF_HQ_MAX_CONCURRENT", cfg.hq_max_concurrent)
+        cfg.retro_max_age_s = get_float(
+            ruta, "RF_F4_RETRO_MAX_AGE_S", cfg.retro_max_age_s)
+        cfg.retro_jpeg_q = get_int(
+            ruta, "RF_F4_RETRO_JPEG_Q", cfg.retro_jpeg_q)
+        cfg.retro_post_wait_s = get_float(
+            ruta, "RF_F4_RETRO_POST_WAIT_S", cfg.retro_post_wait_s)
+        cfg.retro_post_wait_max_s = get_float(
+            ruta, "RF_F4_RETRO_POST_WAIT_MAX_S", cfg.retro_post_wait_max_s)
         cfg.hq_window_s = get_float(
             ruta, "RF_HQ_WINDOW_S", cfg.hq_window_s)
         cfg.hq_fps = get_float(
