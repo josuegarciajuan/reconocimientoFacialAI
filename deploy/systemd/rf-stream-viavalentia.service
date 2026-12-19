@@ -96,7 +96,9 @@ Environment=RF_RESOURCE_DECODED_MB=2048
 Environment=RF_RESOURCE_CANDIDATES_MB=512
 Environment=RF_RESOURCE_DEFERRED_GB=5
 Environment=RF_DISK_RESERVE_GB=30
-# V3/F12: perfiles automáticos de captura OFF globalmente hasta su sesión.
+# V3/F12: perfiles de captura por cámara quedan como DIAGNÓSTICO (sin
+# overrides efectivos ni cambios autónomos de identidad/algoritmo).
+# V4/S14b: política algorítmica global única 42 cámaras; aplicar OFF.
 Environment=RF_CAPTURE_PROFILE_APPLY=0
 # V3/F1: 31 cámaras decodificaban ~23,5 fps cada una (~728 fps) para procesar
 # ~1 fps/cámara. Tope 8 fps = 3× menos decodificación; 0 = sin límite.

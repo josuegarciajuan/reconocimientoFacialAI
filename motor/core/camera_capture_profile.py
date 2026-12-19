@@ -85,6 +85,15 @@ MIN_CHANGE_INTERVAL_S = 6.0 * 3600.0
 DEFAULT_LUMINANCE_THRESHOLD = 60.0
 ABSENT_FRAME_AGE_S = 30.0
 
+# V4/S14b: política algorítmica GLOBAL única para las 42 cámaras de ambos
+# locales. F12 queda como diagnóstico/categorización de entradas observadas:
+# los perfiles son etiquetas diagnósticas y NO aplican overrides por cámara
+# (ni umbrales de identidad ni algoritmos distintos, ni pilotos/experimentos).
+GLOBAL_POLICY_VERSION = "rf-v4-global-capture-1"
+GLOBAL_POLICY_ID = "global_unica_42_camaras"
+OVERRIDES_ENABLED = False
+# Se completa tras definir PROFILE_RANGES (abajo).
+
 # Rangos de captura permitidos (intersección con los límites del perfil).
 CAPTURE_RANGOS: dict[str, tuple[float, float]] = {
     "fps": (5.0, 15.0),
@@ -171,6 +180,45 @@ PROFILE_DESCRIPTIONS: dict[str, str] = {
     PROFILE_INESTABLE: "Inestable: reconexión/tolerancia a fallos (recon/h >= 10 o fallos >= 1 % / 50 errores).",
     PROFILE_ESTANDAR: "Default seguro: sin overrides (configuración global).",
 }
+
+# V4/S14b: claves de override que seleccionan algoritmo/comportamiento/identidad
+# por cámara. En política global ninguna se aplica ni persiste como efectiva.
+ALGORITHM_OVERRIDE_KEYS = frozenset(
+    k for ranges in PROFILE_RANGES.values() for k in ranges.keys()
+)
+
+
+def global_policy() -> dict:
+    """Descriptor determinista de la política global única (sin secretos)."""
+    return {
+        "version": GLOBAL_POLICY_VERSION,
+        "policy_id": GLOBAL_POLICY_ID,
+        "scope": "todas_las_camaras_ambos_locales",
+        "algorithm": "unico_global",
+        "identity_policy": "sin_cambios_autonomos_ni_umbrales_por_camara",
+        "overrides_enabled": bool(OVERRIDES_ENABLED),
+        "algorithm_override_keys": sorted(ALGORITHM_OVERRIDE_KEYS),
+        "profiles_diagnostic_only": list(ALL_PROFILES),
+        "safe_fallback_profile": PROFILE_ESTANDAR,
+        "limits": {
+            "min_faces": MIN_FACES,
+            "min_events": MIN_EVENTS,
+            "min_window_s": MIN_WINDOW_S,
+            "hysteresis_windows": HYSTERESIS_WINDOWS,
+            "hysteresis_confidence": HYSTERESIS_CONFIDENCE,
+            "min_change_interval_s": MIN_CHANGE_INTERVAL_S,
+            "luminance_threshold": DEFAULT_LUMINANCE_THRESHOLD,
+            "absent_frame_age_s": ABSENT_FRAME_AGE_S,
+            "fps": {"min": CAPTURE_RANGOS["fps"][0],
+                    "max": CAPTURE_RANGOS["fps"][1]},
+            "porcentaje_mov": {"min": CAPTURE_RANGOS["porcentaje_mov"][0],
+                               "max": CAPTURE_RANGOS["porcentaje_mov"][1]},
+            "dontCare": {"min": CAPTURE_RANGOS["dontCare"][0],
+                         "max": CAPTURE_RANGOS["dontCare"][1]},
+        },
+        "adaptive_rule": "misma_regla_global_con_valores_seguros_si_faltan_datos",
+        "missing_data": "estandar_sin_overrides",
+    }
 
 
 def _calib_ranges() -> dict:
@@ -571,6 +619,9 @@ class CaptureProfileDecision:
     accepted_change: bool = True
     rejected_overrides: list = dataclasses.field(default_factory=list)
     signals: dict = dataclasses.field(default_factory=dict)
+    # V4/S14b: overrides propuestos solo como diagnóstico; nunca efectivos.
+    diagnostic_overrides: dict = dataclasses.field(default_factory=dict)
+    policy_version: str = GLOBAL_POLICY_VERSION
 
     def to_dict(self) -> dict:
         return {
@@ -594,6 +645,10 @@ class CaptureProfileDecision:
                 [str(k), v, str(c)] for k, v, c in self.rejected_overrides
             ],
             "signals": dict(self.signals),
+            "diagnostic_overrides": dict(self.diagnostic_overrides or {}),
+            "overrides_effective": False if not OVERRIDES_ENABLED else True,
+            "policy_version": str(self.policy_version or
+                                  GLOBAL_POLICY_VERSION),
         }
 
 
@@ -825,6 +880,14 @@ def decide_profile(stats: Any, *, previous: dict | None = None,
     st = stats if isinstance(stats, CameraStats) else CameraStats.from_dict(
         stats, now=now)
     proposed.local_id = str(st.local_id)
+    # V4/S14b: política global única. El perfil propuesto y sus valores quedan
+    # como diagnóstico (diagnostic_overrides); los overrides efectivos son
+    # siempre {} y no se cambian algoritmos/umbrales por cámara.
+    proposed.diagnostic_overrides = copy.deepcopy(proposed.overrides or {})
+    proposed.overrides = {}
+    proposed.within_bounds = True
+    proposed.rejected_overrides = []
+    proposed.policy_version = GLOBAL_POLICY_VERSION
 
     if previous is not None and not isinstance(previous, dict) \
             and hasattr(previous, "to_dict"):
@@ -844,22 +907,25 @@ def decide_profile(stats: Any, *, previous: dict | None = None,
     old_profile = str(prev.get("profile") or PROFILE_ESTANDAR)
     if old_profile not in ALL_PROFILES:
         old_profile = PROFILE_ESTANDAR
-    old_overrides = (copy.deepcopy(prev.get("overrides"))
-                     if isinstance(prev.get("overrides"), dict) else {})
-    old_overrides, _ok_old, _rej_old = validate_overrides(
-        old_profile, old_overrides)
-    prev_snapshot = {"profile": old_profile,
-                     "overrides": copy.deepcopy(old_overrides)}
+    # V4/S14b: aunque exista un archivo runtime previo con overrides, la
+    # política global los desactiva efectivamente (diagnóstico preservado).
+    old_diag = (copy.deepcopy(prev.get("overrides"))
+                if isinstance(prev.get("overrides"), dict) else {})
+    old_overrides = {}
+    prev_snapshot = {"profile": old_profile, "overrides": {}}
+    _ = old_diag
 
     if proposed.insufficient_data:
         # I1: sin datos suficientes -> salida segura estándar; no recalcula.
         proposed.profile = PROFILE_ESTANDAR
         proposed.overrides = {}
+        proposed.diagnostic_overrides = {}
         proposed.within_bounds = True
         proposed.previous = prev_snapshot
         proposed.accepted_change = False
         proposed.pending_profile = None
         proposed.pending_count = 0
+        proposed.policy_version = GLOBAL_POLICY_VERSION
         return proposed
 
     def _keep_old(pending_profile: str | None = None,
@@ -881,20 +947,23 @@ def decide_profile(stats: Any, *, previous: dict | None = None,
                              and pending_profile != old_profile else None),
             pending_count=int(pending_count or 0),
             accepted_change=False, rejected_overrides=[],
-            signals=dict(proposed.signals))
+            signals=dict(proposed.signals),
+            diagnostic_overrides=dict(proposed.diagnostic_overrides or {}),
+            policy_version=GLOBAL_POLICY_VERSION)
 
     if proposed.profile == old_profile:
-        # Mismo perfil: se refrescan overrides/ventana; no se pisa previous.
-        clean = default_overrides(old_profile)
+        # Mismo perfil: se refrescan diagnóstico/ventana; no se pisa previous.
         return CaptureProfileDecision(
             camera_id=proposed.camera_id, profile=old_profile,
             confidence=proposed.confidence, reasons=list(proposed.reasons),
-            insufficient_data=False, overrides=clean, within_bounds=True,
+            insufficient_data=False, overrides={}, within_bounds=True,
             previous=prev_snapshot, window=proposed.window,
             day_night=proposed.day_night, local_id=proposed.local_id,
             proposed_profile=proposed.profile, pending_profile=None,
             pending_count=0, accepted_change=False, rejected_overrides=[],
-            signals=dict(proposed.signals))
+            signals=dict(proposed.signals),
+            diagnostic_overrides=dict(proposed.diagnostic_overrides or {}),
+            policy_version=GLOBAL_POLICY_VERSION)
 
     # Cooldown: como máximo un cambio por ventana >= 6 h.
     last_change = prev.get("last_change_ts", prev.get("updated_ts"))
@@ -918,7 +987,9 @@ def decide_profile(stats: Any, *, previous: dict | None = None,
             proposed_profile=proposed.profile, pending_profile=None,
             pending_count=0, accepted_change=True,
             rejected_overrides=list(proposed.rejected_overrides),
-            signals=dict(proposed.signals))
+            signals=dict(proposed.signals),
+            diagnostic_overrides=dict(proposed.diagnostic_overrides or {}),
+            policy_version=GLOBAL_POLICY_VERSION)
 
     # Histéresis: 2 ventanas consecutivas con la misma propuesta.
     prev_pending = prev.get("pending_profile")
@@ -938,7 +1009,9 @@ def decide_profile(stats: Any, *, previous: dict | None = None,
             proposed_profile=proposed.profile, pending_profile=None,
             pending_count=0, accepted_change=True,
             rejected_overrides=list(proposed.rejected_overrides),
-            signals=dict(proposed.signals))
+            signals=dict(proposed.signals),
+            diagnostic_overrides=dict(proposed.diagnostic_overrides or {}),
+            policy_version=GLOBAL_POLICY_VERSION)
     return _keep_old(proposed.profile, count, "hysteresis_1_ventana")
 
 
@@ -1013,7 +1086,8 @@ def _sanitize_entry(entry: dict) -> dict:
     clean, _ok, _rej = validate_overrides(
         prof, entry.get("overrides") if isinstance(entry.get("overrides"),
                                                    dict) else {})
-    out["overrides"] = clean
+    # V4/S14b: política global -> nunca se persisten overrides efectivos.
+    out["overrides"] = clean if OVERRIDES_ENABLED else {}
     prev = entry.get("previous")
     if isinstance(prev, dict):
         p_prof = str(prev.get("profile") or PROFILE_ESTANDAR)
@@ -1022,7 +1096,9 @@ def _sanitize_entry(entry: dict) -> dict:
         p_clean, _o, _r = validate_overrides(
             p_prof, prev.get("overrides")
             if isinstance(prev.get("overrides"), dict) else {})
-        out["previous"] = {"profile": p_prof, "overrides": p_clean}
+        out["previous"] = {
+            "profile": p_prof,
+            "overrides": p_clean if OVERRIDES_ENABLED else {}}
     if "pending_profile" in entry:
         out["pending_profile"] = entry.get("pending_profile")
     if "pending_count" in entry:
@@ -1053,7 +1129,8 @@ def decision_to_entry(decision: CaptureProfileDecision,
         return kept
     if old and old.get("profile"):
         old_profile = str(old.get("profile") or PROFILE_ESTANDAR)
-        old_overrides = dict(old.get("overrides") or {})
+        old_overrides = (dict(old.get("overrides") or {})
+                         if OVERRIDES_ENABLED else {})
         changed = (new_profile != old_profile
                    or new_overrides != old_overrides)
         if changed and dec.get("accepted_change", True):
@@ -1294,7 +1371,11 @@ def profile_summary(profile: str) -> dict:
     return {
         "profile": prof,
         "description": PROFILE_DESCRIPTIONS.get(prof, ""),
-        "default_overrides": default_overrides(prof),
+        "default_overrides": (default_overrides(prof)
+                              if OVERRIDES_ENABLED else {}),
+        "diagnostic_overrides": default_overrides(prof),
+        "overrides_enabled": bool(OVERRIDES_ENABLED),
+        "policy_version": GLOBAL_POLICY_VERSION,
         "ranges": {k: {"min": v[0], "max": v[1], "default": v[2]}
                    for k, v in PROFILE_RANGES.get(prof, {}).items()},
     }
