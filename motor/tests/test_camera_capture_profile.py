@@ -378,7 +378,10 @@ def test_entrada_corrupta_o_parcial_estandar_fail_safe():
                         "events": 50, "window_s": WINDOW}, now=0.0)
     assert d.insufficient_data is False
     assert d.profile == PROFILE_LEJANA
-    assert d.overrides["fps"] == 12
+    # V4/S14b: política global -> overrides efectivos {}; diagnóstico conserva
+    # el valor propuesto sin aplicarlo.
+    assert d.overrides == {}
+    assert d.diagnostic_overrides["fps"] == 12
 
 
 # --------------------------------------------- 10) informe CLI 42 cámaras

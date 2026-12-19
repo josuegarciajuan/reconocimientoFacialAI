@@ -38,11 +38,13 @@ from motor.core.camera_capture_profile import (  # noqa: E402
     MIN_WINDOW_S,
     PROFILE_DESCRIPTIONS,
     PROFILE_ESTANDAR,
+    GLOBAL_POLICY_VERSION,
     CameraStats,
     apply_profiles,
     decide_profile,
     default_overrides,
     get_profile_entry,
+    global_policy,
     load_profiles,
     profiles_path,
     propose_profile,
@@ -268,6 +270,45 @@ def _normalize_coverage(value) -> float | None:
     return max(0.0, min(1.0, v))
 
 
+def observed_inputs(stats: CameraStats) -> dict:
+    """Entradas observadas por cámara (solo agregados; política global)."""
+    return {
+        "local_id": str(stats.local_id),
+        "camera_id": str(stats.camera_id),
+        "window_s": round(float(stats.window_s or 0.0), 3),
+        "present": bool(stats.present),
+        "events": int(stats.events),
+        "faces_n": int(stats.faces_n),
+        "face_side_p50": stats.face_side_p50,
+        "face_side_p90": stats.face_side_p90,
+        "sharpness_p50": stats.sharpness_p50,
+        "day_faces": int(stats.day_faces),
+        "night_faces": int(stats.night_faces),
+        "day_side_p50": stats.day_side_p50,
+        "night_side_p50": stats.night_side_p50,
+        "luminance_mean": stats.luminance_mean,
+        "fps_processed": stats.fps_processed,
+        "frames_read": stats.frames_read,
+        "frames_per_event": stats.frames_per_event,
+        "reconnects": int(stats.reconnects),
+        "decode_errors": int(stats.decode_errors),
+        "read_failures": int(stats.read_failures),
+        "open_failures": int(stats.open_failures),
+        "failed_captures": int(stats.failed_captures),
+        "last_frame_age_s": stats.last_frame_age_s,
+        "resolution": (list(stats.resolution) if stats.resolution
+                       else None),
+        "stream_subtype": stats.stream_subtype,
+        "coverage": stats.coverage,
+        "hq_available": stats.hq_available,
+        "motion_events_per_h": stats.motion_events_per_h,
+        "zones_n": stats.zones_n,
+        "zones_ready": stats.zones_ready,
+        "open_ms_p50": stats.open_ms_p50,
+        "cpu_est_pct": stats.cpu_est_pct,
+    }
+
+
 def build_report(stats_list, *, now: float | None = None,
                  previous_profiles: dict | None = None,
                  title: str = "Informe de captura por cámara (F12)") -> dict:
@@ -351,6 +392,9 @@ def build_report(stats_list, *, now: float | None = None,
             "signals": dict(signatures),
             "decision": dec_dict,
             "stats": stats.to_dict(),
+            "policy_version": GLOBAL_POLICY_VERSION,
+            "inputs_observed": observed_inputs(stats),
+            "overrides_enabled": False,
             "risk": {
                 "baja_cobertura": bool(low_cov),
                 "escasa_resolucion_facial": bool(low_res),
@@ -405,12 +449,18 @@ def build_report(stats_list, *, now: float | None = None,
     return {
         "title": title,
         "generated_ts": float(now) if now is not None else 0.0,
+        "policy_version": GLOBAL_POLICY_VERSION,
+        "global_policy": global_policy(),
         "n_cameras": len(cameras_out),
         "summary": summary,
         "risk_lists": {k: sorted(set(v)) for k, v in risk_lists.items()},
-        "profiles": {p: {"description": PROFILE_DESCRIPTIONS.get(p, ""),
-                         "default_overrides": default_overrides(p)}
-                     for p in ALL_PROFILES},
+        "profiles": {
+            p: {"description": PROFILE_DESCRIPTIONS.get(p, ""),
+                "default_overrides": {},
+                "diagnostic_overrides": default_overrides(p),
+                "overrides_enabled": False}
+            for p in ALL_PROFILES
+        },
         "cameras": cameras_out,
         "privacy": "solo_agregados",
     }
@@ -425,6 +475,13 @@ def render_markdown(report: dict) -> str:
     lines.append(f"# {report.get('title') or 'Informe de captura por cámara'}")
     lines.append("")
     s = report.get("summary") or {}
+    gp = report.get("global_policy") or {}
+    lines.append("## Política global única")
+    lines.append(
+        f"- Versión: **{report.get('policy_version', GLOBAL_POLICY_VERSION)}**"
+        f" · overrides efectivos: **{bool(gp.get('overrides_enabled', False))}**"
+        f" · fallback seguro: **{gp.get('safe_fallback_profile', PROFILE_ESTANDAR)}**")
+    lines.append("")
     lines.append("## Resumen")
     lines.append(
         f"- Cámaras: **{s.get('n_cameras', 0)}** "
@@ -565,6 +622,8 @@ def main(argv: list[str] | None = None) -> int:
                 "requested": True, "dry_run": True,
                 "written": bool(res.get("written")),
                 "changed": list(res.get("changed") or []),
+                "policy_version": GLOBAL_POLICY_VERSION,
+                "overrides_enabled": False,
                 "profiles_file": profiles_path(args.ruta, profiles_rel),
             }
         else:
@@ -575,6 +634,8 @@ def main(argv: list[str] | None = None) -> int:
                 "requested": True, "dry_run": False,
                 "written": bool(res.get("written")),
                 "changed": list(res.get("changed") or []),
+                "policy_version": GLOBAL_POLICY_VERSION,
+                "overrides_enabled": False,
                 "profiles_file": profiles_path(args.ruta, profiles_rel),
             }
     else:
