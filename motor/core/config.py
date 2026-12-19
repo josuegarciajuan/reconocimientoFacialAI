@@ -366,7 +366,7 @@ class Config:
     # V4/S01: el rescate es opcional y nace OFF; solo se activa explícitamente
     # (entorno de proceso > `.env` > default) en su sesión de validación.
     rescue_enabled: bool = False              # RF_RESCUE
-    rescue_min_frames: int = 3                # RF_RESCUE_MIN_FRAMES
+    rescue_min_frames: int = 1                # RF_RESCUE_MIN_FRAMES
     rescue_min_cos: float = 0.45              # RF_RESCUE_MIN_COS (orig vs SR)
     rescue_min_score: float = 0.60            # RF_RESCUE_MIN_SCORE
     rescue_max_queue: int = 64                # RF_RESCUE_MAX_QUEUE

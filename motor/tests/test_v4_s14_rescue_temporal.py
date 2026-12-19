@@ -341,7 +341,10 @@ def test_reanuda_sin_nuevas_inferencias_al_volver_governor_normal(tmp_path):
 
 def test_fusion_default_requiere_3_y_fallback_mejor_original_sin_promediar(
         tmp_path, monkeypatch):
-    assert rp.RESCUE_FLAG_SPECS[1][3] == 3
+    specs = {k: (kind, attr, default)
+             for k, kind, attr, default in rp.RESCUE_FLAG_SPECS}
+    assert specs["RF_RESCUE_MIN_FRAMES"][2] == 1   # admite y conserva original
+    assert specs["RF_RESCUE_FUSION_MIN_FRAMES"][2] == 3
     assert rf.DEFAULT_MIN_FUSION_FRAMES == 3
     # 2 recortes compatibles: no fusiona; devuelve el mejor recorte único.
     res2 = rf.fuse_material([_frame(1000.0), _frame(1000.1, seed=1)])

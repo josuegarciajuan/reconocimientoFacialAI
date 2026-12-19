@@ -382,7 +382,7 @@ def test_units_global_off_y_piloto_retirado():
             env[k] = v
         # V4/S14: F11B se activa globalmente con fusión >=3 (tope 4).
         assert env.get("RF_RESCUE") == "1"
-        assert env.get("RF_RESCUE_MIN_FRAMES") == "3"
+        assert env.get("RF_RESCUE_MIN_FRAMES") == "1"
         assert env.get("RF_RESCUE_FUSION") == "1"
         assert env.get("RF_RESCUE_FUSION_MIN_FRAMES") == "3"
         assert env.get("RF_RESCUE_MAX_RETRIES") == "1"
