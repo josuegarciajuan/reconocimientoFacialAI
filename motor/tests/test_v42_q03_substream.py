@@ -291,8 +291,8 @@ def test_motion_dontcare_escala_con_resolucion_substream():
         motion_detector=motion, encoder=lambda f: b"j",
         resize=lambda f: f, quality_fn=lambda f: 0.0, clock=clock,
         motion_rescale_ref=(960, 540))
-    # Frame 704x576 (substream nativo, resize identidad): ratio ~0.196.
-    w.process_frame(np.zeros((576, 704, 3), dtype=np.uint8), ts=1000.0)
+    # Frame redimensionado 352x288 (704x576 con resize 0.5): ratio ~0.196.
+    w.process_frame(np.zeros((288, 352, 3), dtype=np.uint8), ts=1000.0)
     assert motion.calls == 1
     assert 20 <= motion.cfg.dontCare <= 25
 
