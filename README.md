@@ -100,6 +100,7 @@ php tests/datatables_date_range_test.php              # fechas de panel normaliz
 | `docs/specs/15-red-camaras-tailscale.md` | Red de cámaras: subred de la oficina (`172.16.51.0/24`) vía subnet router de Tailscale |
 | `docs/specs/17-recall-identificacion.md` | Recall: captura (disparador multicontorno), extracción (capturar≠admitir), reconciliación (co-ocurrencia + provisionales) y embudo de medición |
 | `docs/specs/31-calibracion-por-local.md` | Calibración por local: parámetros que dependen de la instalación física (tamaño de cara, pose/pitch, nitidez, pistas), overrides por cámara (`camaras.calib`), medición pasiva y ficha por local |
+| `docs/josvision/README.md` | JosVision: motor de percepción compartido (paquete aislado `packages/josvision`, laboratorio `labs/josvision`, plan de fases y estado). No afecta al motor facial |
 
 ## Seguridad
 

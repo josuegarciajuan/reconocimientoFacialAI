@@ -106,3 +106,7 @@ Lint PHP: php -l <archivo>
 3. Zero scripts legacy en ejecución; procesos bajo systemd.
 4. Enrolamiento multi-pose operativo desde el panel.
 5. Documentación al día (specs + README sin secretos).
+
+## 9. Iniciativa relacionada (no sustituye requisitos anteriores)
+
+**JosVision** — motor de percepción compartido, aislado del sistema facial: requisitos JV-01…JV-10, diseño y plan en [`docs/josvision/`](../josvision/README.md) (índice en [spec 51](51-josvision-motor-percepcion.md)). No altera los criterios de éxito de §8.

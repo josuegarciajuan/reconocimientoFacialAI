@@ -1,0 +1,1503 @@
+{
+  "schema": "josvision.estado/1",
+  "proyecto": "reconocimientoFacial / JosVision",
+  "esperado": {
+    "fases": 15,
+    "subfases": 56
+  },
+  "lab00_cerrado": false,
+  "revision_base": "7d4563f39c021e0ceff45101e2eeb839f41a9d3f",
+  "revision_historica_del_encargo": "f6f17eaaf2517356dfa6e1ebda23efca5424eebc",
+  "rama": "work/20261220T193416Z-josvision-motor-de-percepcion-y-plan-de",
+  "revision_comprobada": {
+    "commit": null,
+    "nota": "Se completa con la revisión del código probado; ver evidencia/lab00-resumen.json (tested_revision)."
+  },
+  "estados_posibles": [
+    "planificado",
+    "en_curso",
+    "bloqueado",
+    "implementado_sin_verificar",
+    "verificado"
+  ],
+  "revision_operador": {
+    "estado": "no_realizada"
+  },
+  "integracion": {
+    "estado": "pendiente",
+    "detalle": "rama aislada; sin merge, push ni despliegue"
+  },
+  "publicacion": {
+    "estado": "no_realizada"
+  },
+  "valores_de_cierre": {
+    "DOCUMENTACION_DEL_PLAN": "COMPLETA",
+    "LAB00": "PENDIENTE",
+    "VISION_SOBRE_VIDEO_REAL": "SIN_VALIDAR",
+    "LATENCIA_FISICA": "SIN_MEDIR",
+    "INTEGRACION_EN_APLICACIONES_REALES": "NO_REALIZADA",
+    "SIGUIENTE_SUBFASE_RECOMENDADA": "LAB01.1",
+    "SIGUIENTE_SUBFASE_INICIADA": "NO",
+    "ALCANCE_EJECUTABLE_RESTANTE": "NINGUNO"
+  },
+  "siguiente": {
+    "subfase": "LAB01.1",
+    "iniciada": false,
+    "primer_comando": "python3 labs/josvision/verify_lab00.py --out /tmp/opencode/<dir-nuevo>  # confirmar base, luego leer docs/josvision/fases/LAB01.md#lab011"
+  },
+  "pendientes": [
+    "Revisión humana del informe HTML en un navegador real",
+    "Integración de la rama en main (externa, no ejecutada)",
+    "Todo LAB01 en adelante",
+    "Medición de latencia física",
+    "Validación con vídeo real"
+  ],
+  "fases": [
+    {
+      "id": "LAB00",
+      "titulo": "Fundación y laboratorio sintético",
+      "ficha": "fases/LAB00.md",
+      "subfases": [
+        "LAB00.0",
+        "LAB00.1",
+        "LAB00.2",
+        "LAB00.3",
+        "LAB00.4",
+        "LAB00.5",
+        "LAB00.6",
+        "LAB00.7"
+      ]
+    },
+    {
+      "id": "LAB01",
+      "titulo": "Vídeo local y postura real",
+      "ficha": "fases/LAB01.md",
+      "subfases": [
+        "LAB01.1",
+        "LAB01.2",
+        "LAB01.3",
+        "LAB01.4",
+        "LAB01.5"
+      ]
+    },
+    {
+      "id": "LAB02",
+      "titulo": "Cámara de laboratorio y respuesta local",
+      "ficha": "fases/LAB02.md",
+      "subfases": [
+        "LAB02.1",
+        "LAB02.2",
+        "LAB02.3",
+        "LAB02.4"
+      ]
+    },
+    {
+      "id": "LAB03",
+      "titulo": "Quietud corporal y Dance Freeze",
+      "ficha": "fases/LAB03.md",
+      "subfases": [
+        "LAB03.1",
+        "LAB03.2",
+        "LAB03.3"
+      ]
+    },
+    {
+      "id": "LAB04",
+      "titulo": "Dos jugadores, suelo y 1, 2, 3, pared",
+      "ficha": "fases/LAB04.md",
+      "subfases": [
+        "LAB04.1",
+        "LAB04.2",
+        "LAB04.3",
+        "LAB04.4"
+      ]
+    },
+    {
+      "id": "LAB05",
+      "titulo": "Baile y evaluación de una secuencia",
+      "ficha": "fases/LAB05.md",
+      "subfases": [
+        "LAB05.1",
+        "LAB05.2",
+        "LAB05.3",
+        "LAB05.4"
+      ]
+    },
+    {
+      "id": "LAB06",
+      "titulo": "Dos aplicaciones independientes",
+      "ficha": "fases/LAB06.md",
+      "subfases": [
+        "LAB06.1",
+        "LAB06.2",
+        "LAB06.3",
+        "LAB06.4",
+        "LAB06.5"
+      ]
+    },
+    {
+      "id": "LAB07",
+      "titulo": "Objetos, acciones y memoria reciente",
+      "ficha": "fases/LAB07.md",
+      "subfases": [
+        "LAB07.1",
+        "LAB07.2",
+        "LAB07.3",
+        "LAB07.4",
+        "LAB07.5"
+      ]
+    },
+    {
+      "id": "LAB08",
+      "titulo": "Varias cámaras y espacio común",
+      "ficha": "fases/LAB08.md",
+      "subfases": [
+        "LAB08.1",
+        "LAB08.2",
+        "LAB08.3"
+      ]
+    },
+    {
+      "id": "MOV01",
+      "titulo": "Cámara en movimiento, distancia y cobertura",
+      "ficha": "fases/MOV01.md",
+      "subfases": [
+        "MOV01.1",
+        "MOV01.2"
+      ]
+    },
+    {
+      "id": "MOV02",
+      "titulo": "Coche de 10 × 10 cm",
+      "ficha": "fases/MOV02.md",
+      "subfases": [
+        "MOV02.1",
+        "MOV02.2"
+      ]
+    },
+    {
+      "id": "MOV03",
+      "titulo": "Dron y frontera con el controlador",
+      "ficha": "fases/MOV03.md",
+      "subfases": [
+        "MOV03.1",
+        "MOV03.2"
+      ]
+    },
+    {
+      "id": "EXT01",
+      "titulo": "Estado, memoria y consulta de evidencia",
+      "ficha": "fases/EXT01.md",
+      "subfases": [
+        "EXT01.1",
+        "EXT01.2"
+      ]
+    },
+    {
+      "id": "EXT02",
+      "titulo": "Descripción abierta, predicción y acción nueva",
+      "ficha": "fases/EXT02.md",
+      "subfases": [
+        "EXT02.1",
+        "EXT02.2",
+        "EXT02.3"
+      ]
+    },
+    {
+      "id": "VAL01",
+      "titulo": "Prueba final de reutilización",
+      "ficha": "fases/VAL01.md",
+      "subfases": [
+        "VAL01.1",
+        "VAL01.2",
+        "VAL01.3",
+        "VAL01.4"
+      ]
+    }
+  ],
+  "subfases": [
+    {
+      "id": "LAB00.0",
+      "fase": "LAB00",
+      "titulo": "Línea base y plan vivo",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [],
+      "requisitos": [
+        "JV-07",
+        "JV-10"
+      ],
+      "ficha": "fases/LAB00.md#lab000",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB00.1",
+      "fase": "LAB00",
+      "titulo": "Paquete autónomo",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "LAB00.0"
+      ],
+      "requisitos": [
+        "JV-01",
+        "JV-10"
+      ],
+      "ficha": "fases/LAB00.md#lab001",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB00.2",
+      "fase": "LAB00",
+      "titulo": "Tipos, reloj y serialización",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "LAB00.1"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-07",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB00.md#lab002",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB00.3",
+      "fase": "LAB00",
+      "titulo": "Fuente y escenarios sintéticos",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "LAB00.2"
+      ],
+      "requisitos": [
+        "JV-04",
+        "JV-07"
+      ],
+      "ficha": "fases/LAB00.md#lab003",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB00.4",
+      "fase": "LAB00",
+      "titulo": "Procesamiento compartido y acontecimientos",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "LAB00.3"
+      ],
+      "requisitos": [
+        "JV-03",
+        "JV-05",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB00.md#lab004",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB00.5",
+      "fase": "LAB00",
+      "titulo": "Dos consumidores diferentes y visibles",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "LAB00.4"
+      ],
+      "requisitos": [
+        "JV-02",
+        "JV-03",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB00.md#lab005",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB00.6",
+      "fase": "LAB00",
+      "titulo": "Reproducción y prueba de extensión",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "LAB00.5"
+      ],
+      "requisitos": [
+        "JV-02",
+        "JV-04",
+        "JV-07"
+      ],
+      "ficha": "fases/LAB00.md#lab006",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB00.7",
+      "fase": "LAB00",
+      "titulo": "Verificación, manual y cierre local",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "LAB00.6"
+      ],
+      "requisitos": [
+        "JV-01",
+        "JV-02",
+        "JV-03",
+        "JV-05",
+        "JV-07",
+        "JV-10"
+      ],
+      "ficha": "fases/LAB00.md#lab007",
+      "evidencia": [],
+      "origen": null,
+      "verificacion": "sintetica"
+    },
+    {
+      "id": "LAB01.1",
+      "fase": "LAB01",
+      "titulo": "Proveedor y toma de referencia",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB00.7"
+      ],
+      "requisitos": [
+        "JV-04",
+        "JV-05"
+      ],
+      "ficha": "fases/LAB01.md#lab011",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB01.2",
+      "fase": "LAB01",
+      "titulo": "Extracción de pose",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB01.1"
+      ],
+      "requisitos": [
+        "JV-03",
+        "JV-04",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB01.md#lab012",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB01.3",
+      "fase": "LAB01",
+      "titulo": "Reconocimiento temporal",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB01.2"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-07"
+      ],
+      "ficha": "fases/LAB01.md#lab013",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB01.4",
+      "fase": "LAB01",
+      "titulo": "Validación ciega",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB01.3"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-07"
+      ],
+      "ficha": "fases/LAB01.md#lab014",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB01.5",
+      "fase": "LAB01",
+      "titulo": "Reutilización con proveedor desactivado",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB01.4"
+      ],
+      "requisitos": [
+        "JV-02",
+        "JV-03",
+        "JV-04"
+      ],
+      "ficha": "fases/LAB01.md#lab015",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB02.1",
+      "fase": "LAB02",
+      "titulo": "Entrada en directo",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB01.2"
+      ],
+      "requisitos": [
+        "JV-06",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB02.md#lab021",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB02.2",
+      "fase": "LAB02",
+      "titulo": "Distribución de muestras",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.1"
+      ],
+      "requisitos": [
+        "JV-03",
+        "JV-05",
+        "JV-10"
+      ],
+      "ficha": "fases/LAB02.md#lab022",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB02.3",
+      "fase": "LAB02",
+      "titulo": "Demostración Human Pong",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.2",
+        "LAB01.3"
+      ],
+      "requisitos": [
+        "JV-02",
+        "JV-06",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB02.md#lab023",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB02.4",
+      "fase": "LAB02",
+      "titulo": "Medición física de latencia",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.3"
+      ],
+      "requisitos": [
+        "JV-06"
+      ],
+      "ficha": "fases/LAB02.md#lab024",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB03.1",
+      "fase": "LAB03",
+      "titulo": "Tronco, cadera, pies y movimiento relativo",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.2",
+        "LAB01.3"
+      ],
+      "requisitos": [
+        "JV-09"
+      ],
+      "ficha": "fases/LAB03.md#lab031",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB03.2",
+      "fase": "LAB03",
+      "titulo": "Calibración de la quietud",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB03.1"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB03.md#lab032",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB03.3",
+      "fase": "LAB03",
+      "titulo": "Paradas musicales (Dance Freeze)",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB03.2",
+        "LAB02.4"
+      ],
+      "requisitos": [
+        "JV-02",
+        "JV-06",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB03.md#lab033",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB04.1",
+      "fase": "LAB04",
+      "titulo": "Dos carriles y pistas de partida",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.2"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB04.md#lab041",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB04.2",
+      "fase": "LAB04",
+      "titulo": "Calibración del suelo",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB04.1"
+      ],
+      "requisitos": [
+        "JV-09"
+      ],
+      "ficha": "fases/LAB04.md#lab042",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB04.3",
+      "fase": "LAB04",
+      "titulo": "Sincronía con la señal audible",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.4",
+        "LAB04.1"
+      ],
+      "requisitos": [
+        "JV-06",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB04.md#lab043",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB04.4",
+      "fase": "LAB04",
+      "titulo": "Rondas conocidas con dos jugadores",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB04.2",
+        "LAB04.3"
+      ],
+      "requisitos": [
+        "JV-02",
+        "JV-05",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB04.md#lab044",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB05.1",
+      "fase": "LAB05",
+      "titulo": "Referencia de coreografía",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB01.3"
+      ],
+      "requisitos": [
+        "JV-08"
+      ],
+      "ficha": "fases/LAB05.md#lab051",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB05.2",
+      "fase": "LAB05",
+      "titulo": "Forma y amplitud",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB05.1",
+        "LAB03.1"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB05.md#lab052",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB05.3",
+      "fase": "LAB05",
+      "titulo": "Ritmo",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB05.2",
+        "LAB04.3"
+      ],
+      "requisitos": [
+        "JV-06",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB05.md#lab053",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB05.4",
+      "fase": "LAB05",
+      "titulo": "Validación de la secuencia",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB05.3"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB05.md#lab054",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB06.1",
+      "fase": "LAB06",
+      "titulo": "Contratos reales de las aplicaciones",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB00.7"
+      ],
+      "requisitos": [
+        "JV-08"
+      ],
+      "ficha": "fases/LAB06.md#lab061",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB06.2",
+      "fase": "LAB06",
+      "titulo": "Adaptador de reconocimientoFacial",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB06.1",
+        "LAB02.2"
+      ],
+      "requisitos": [
+        "JV-08",
+        "JV-10"
+      ],
+      "ficha": "fases/LAB06.md#lab062",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB06.3",
+      "fase": "LAB06",
+      "titulo": "Adaptador de JosPlay",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB06.1",
+        "LAB02.2"
+      ],
+      "requisitos": [
+        "JV-04",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB06.md#lab063",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB06.4",
+      "fase": "LAB06",
+      "titulo": "Elección de transporte",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB06.3",
+        "LAB02.4"
+      ],
+      "requisitos": [
+        "JV-04",
+        "JV-06"
+      ],
+      "ficha": "fases/LAB06.md#lab064",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB06.5",
+      "fase": "LAB06",
+      "titulo": "Independencia entre aplicaciones",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB06.2",
+        "LAB06.3",
+        "LAB06.4"
+      ],
+      "requisitos": [
+        "JV-01",
+        "JV-03",
+        "JV-10"
+      ],
+      "ficha": "fases/LAB06.md#lab065",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB07.1",
+      "fase": "LAB07",
+      "titulo": "Objetos observables",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.2"
+      ],
+      "requisitos": [
+        "JV-09"
+      ],
+      "ficha": "fases/LAB07.md#lab071",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB07.2",
+      "fase": "LAB07",
+      "titulo": "Relaciones temporales",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB07.1",
+        "LAB03.1"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB07.md#lab072",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB07.3",
+      "fase": "LAB07",
+      "titulo": "Acciones compuestas",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB07.2"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-07"
+      ],
+      "ficha": "fases/LAB07.md#lab073",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB07.4",
+      "fase": "LAB07",
+      "titulo": "Conteo y contraste con tickets",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB07.3"
+      ],
+      "requisitos": [
+        "JV-07",
+        "JV-08"
+      ],
+      "ficha": "fases/LAB07.md#lab074",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB07.5",
+      "fase": "LAB07",
+      "titulo": "FutbolLab: balón y diana física",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB07.1"
+      ],
+      "requisitos": [
+        "JV-06",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB07.md#lab075",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB08.1",
+      "fase": "LAB08",
+      "titulo": "Geometría y relojes de dos vistas",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.2"
+      ],
+      "requisitos": [
+        "JV-09"
+      ],
+      "ficha": "fases/LAB08.md#lab081",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB08.2",
+      "fase": "LAB08",
+      "titulo": "Asociación entre vistas",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB08.1",
+        "LAB04.1"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB08.md#lab082",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "LAB08.3",
+      "fase": "LAB08",
+      "titulo": "Fusión sin doble recuento",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB08.2"
+      ],
+      "requisitos": [
+        "JV-07",
+        "JV-09"
+      ],
+      "ficha": "fases/LAB08.md#lab083",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "MOV01.1",
+      "fase": "MOV01",
+      "titulo": "Movimiento de cámara",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.2"
+      ],
+      "requisitos": [
+        "JV-09"
+      ],
+      "ficha": "fases/MOV01.md#mov011",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "MOV01.2",
+      "fase": "MOV01",
+      "titulo": "Distancia y cobertura",
+      "estado": "planificado",
+      "depende_de": [
+        "MOV01.1"
+      ],
+      "requisitos": [
+        "JV-09"
+      ],
+      "ficha": "fases/MOV01.md#mov012",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "MOV02.1",
+      "fase": "MOV02",
+      "titulo": "Coche: inventario y reparto a bordo/auxiliar",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB02.2"
+      ],
+      "requisitos": [
+        "JV-06",
+        "JV-10"
+      ],
+      "ficha": "fases/MOV02.md#mov021",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "MOV02.2",
+      "fase": "MOV02",
+      "titulo": "Coche: banco de pruebas con motores deshabilitados",
+      "estado": "planificado",
+      "depende_de": [
+        "MOV02.1"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-06",
+        "JV-08"
+      ],
+      "ficha": "fases/MOV02.md#mov022",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "MOV03.1",
+      "fase": "MOV03",
+      "titulo": "Dron en simulador y registros",
+      "estado": "planificado",
+      "depende_de": [
+        "MOV01.2",
+        "MOV02.2"
+      ],
+      "requisitos": [
+        "JV-09"
+      ],
+      "ficha": "fases/MOV03.md#mov031",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "MOV03.2",
+      "fase": "MOV03",
+      "titulo": "Frontera con el controlador",
+      "estado": "planificado",
+      "depende_de": [
+        "MOV03.1"
+      ],
+      "requisitos": [
+        "JV-08",
+        "JV-10"
+      ],
+      "ficha": "fases/MOV03.md#mov032",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "EXT01.1",
+      "fase": "EXT01",
+      "titulo": "Estado y memoria de escena",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB07.2"
+      ],
+      "requisitos": [
+        "JV-07",
+        "JV-09"
+      ],
+      "ficha": "fases/EXT01.md#ext011",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "EXT01.2",
+      "fase": "EXT01",
+      "titulo": "Consulta de evidencia y proyección",
+      "estado": "planificado",
+      "depende_de": [
+        "EXT01.1"
+      ],
+      "requisitos": [
+        "JV-07",
+        "JV-10"
+      ],
+      "ficha": "fases/EXT01.md#ext012",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "EXT02.1",
+      "fase": "EXT02",
+      "titulo": "Descripción abierta",
+      "estado": "planificado",
+      "depende_de": [
+        "EXT01.2"
+      ],
+      "requisitos": [
+        "JV-07",
+        "JV-08"
+      ],
+      "ficha": "fases/EXT02.md#ext021",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "EXT02.2",
+      "fase": "EXT02",
+      "titulo": "Predicción y atención",
+      "estado": "planificado",
+      "depende_de": [
+        "EXT01.1",
+        "LAB04.2"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-06"
+      ],
+      "ficha": "fases/EXT02.md#ext022",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "EXT02.3",
+      "fase": "EXT02",
+      "titulo": "Acción nueva",
+      "estado": "planificado",
+      "depende_de": [
+        "EXT02.1",
+        "EXT02.2"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-07"
+      ],
+      "ficha": "fases/EXT02.md#ext023",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "VAL01.1",
+      "fase": "VAL01",
+      "titulo": "Aplicación nueva con versión congelada",
+      "estado": "planificado",
+      "depende_de": [
+        "LAB06.5"
+      ],
+      "requisitos": [
+        "JV-01",
+        "JV-02"
+      ],
+      "ficha": "fases/VAL01.md#val011",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "VAL01.2",
+      "fase": "VAL01",
+      "titulo": "Sustitución real de fuente y proveedor",
+      "estado": "planificado",
+      "depende_de": [
+        "VAL01.1",
+        "LAB01.5"
+      ],
+      "requisitos": [
+        "JV-04"
+      ],
+      "ficha": "fases/VAL01.md#val012",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "VAL01.3",
+      "fase": "VAL01",
+      "titulo": "Capacidad realmente nueva",
+      "estado": "planificado",
+      "depende_de": [
+        "VAL01.2"
+      ],
+      "requisitos": [
+        "JV-02",
+        "JV-10"
+      ],
+      "ficha": "fases/VAL01.md#val013",
+      "evidencia": [],
+      "origen": null
+    },
+    {
+      "id": "VAL01.4",
+      "fase": "VAL01",
+      "titulo": "Dictamen por perfil",
+      "estado": "planificado",
+      "depende_de": [
+        "VAL01.3"
+      ],
+      "requisitos": [
+        "JV-06",
+        "JV-07"
+      ],
+      "ficha": "fases/VAL01.md#val014",
+      "evidencia": [],
+      "origen": null
+    }
+  ],
+  "requisitos": [
+    {
+      "id": "JV-01",
+      "titulo": "Portabilidad",
+      "fases": [
+        "LAB00",
+        "LAB06",
+        "VAL01"
+      ],
+      "pruebas": [
+        {
+          "ruta": "labs/josvision/verify_lab00.py",
+          "paso": "install+import",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "docs/josvision/fases/VAL01.md",
+          "paso": "VAL01.1",
+          "estado": "propuesta"
+        }
+      ],
+      "metricas": [
+        "wheel instalada en venv sin paquetes del sistema (booleano)",
+        "origen de importación bajo el venv (ruta)",
+        "repo en sys.path (0)",
+        "motor importado (0)"
+      ],
+      "componentes": [
+        "packages/josvision/pyproject.toml",
+        "packages/josvision/src/josvision/"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-02",
+      "titulo": "Reutilización",
+      "fases": [
+        "LAB00",
+        "LAB06",
+        "VAL01"
+      ],
+      "pruebas": [
+        {
+          "ruta": "labs/josvision/tests/test_target_and_counts.py",
+          "paso": "tercer consumidor",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/examples/target_zone_consumer.py",
+          "paso": "ext",
+          "estado": "ejecutada"
+        }
+      ],
+      "metricas": [
+        "cambios en el paquete tras añadir consumidor (archivos, 0 esperado)",
+        "salidas de pala/quietud idénticas con y sin el tercero (booleano)"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/session.py",
+        "labs/josvision/examples/target_zone_consumer.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-03",
+      "titulo": "Procesamiento compartido",
+      "fases": [
+        "LAB00",
+        "LAB02",
+        "LAB06"
+      ],
+      "pruebas": [
+        {
+          "ruta": "labs/josvision/tests/test_target_and_counts.py",
+          "paso": "recuentos 1/2/3",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/examples/measure_counts.py",
+          "paso": "counts",
+          "estado": "ejecutada"
+        }
+      ],
+      "metricas": [
+        "llamadas al generador / muestras (=1)",
+        "llamadas a la etapa compartida / muestras admitidas (=1 ó 0 si no se pide)",
+        "llamadas al proveedor durante reproducción (=0)"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/session.py",
+        "packages/josvision/src/josvision/arms.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-04",
+      "titulo": "Sustitución",
+      "fases": [
+        "LAB00",
+        "LAB01",
+        "LAB06",
+        "VAL01"
+      ],
+      "pruebas": [
+        {
+          "ruta": "labs/josvision/tests/test_target_and_counts.py",
+          "paso": "T10 fuente sintética → grabación",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "docs/josvision/fases/VAL01.md",
+          "paso": "VAL01.2 (proveedor real)",
+          "estado": "propuesta"
+        }
+      ],
+      "metricas": [
+        "diferencia de resultado entre fuente original y grabación (0 discrepancias)",
+        "por proveedor real: error por articulación, cobertura, CPU (pendiente VAL01.2)"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/sources.py",
+        "labs/josvision/src/josvision_lab/synthetic.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-05",
+      "titulo": "Continuidad y prudencia",
+      "fases": [
+        "LAB00",
+        "LAB01",
+        "LAB03",
+        "LAB04"
+      ],
+      "pruebas": [
+        {
+          "ruta": "labs/josvision/tests/test_lab00_cases.py",
+          "paso": "T04–T06, T12, hombro oculto",
+          "estado": "ejecutada"
+        }
+      ],
+      "metricas": [
+        "episodios inventados tras ocultación (0)",
+        "proporción sin evaluar (informada, nunca oculta)",
+        "falsas sanciones sobre rondas legales (LAB04.4)"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/arms.py",
+        "packages/josvision/src/josvision/session.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-06",
+      "titulo": "Respuesta interactiva",
+      "fases": [
+        "LAB02",
+        "LAB04",
+        "LAB06"
+      ],
+      "pruebas": [
+        {
+          "ruta": "labs/josvision/tests/test_wall_and_report.py",
+          "paso": "política temporal de «pared» (solo lógica)",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "docs/josvision/fases/LAB02.md",
+          "paso": "LAB02.4 medición física",
+          "estado": "propuesta"
+        }
+      ],
+      "metricas": [
+        "latencia movimiento→pantalla p50/p95/máx (ms) — SIN MEDIR",
+        "edad del dato en entrega (µs)",
+        "muestras perdidas / emitidas"
+      ],
+      "componentes": [
+        "labs/josvision/src/josvision_lab/wall_timing.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-07",
+      "titulo": "Evidencia y repetibilidad",
+      "fases": [
+        "LAB00",
+        "LAB01",
+        "LAB07",
+        "EXT01"
+      ],
+      "pruebas": [
+        {
+          "ruta": "packages/josvision/tests/test_store.py",
+          "paso": "manifiesto, huellas, interrupciones",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_target_and_counts.py",
+          "paso": "T10 reproducción y comparador",
+          "estado": "ejecutada"
+        }
+      ],
+      "metricas": [
+        "discrepancias entre original y reproducción (0)",
+        "discrepancia introducida detectada (booleano)",
+        "eventos con refs a muestras (100 %)"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/store.py",
+        "labs/josvision/src/josvision_lab/compare.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-08",
+      "titulo": "Independencia del dominio",
+      "fases": [
+        "LAB00",
+        "LAB06",
+        "MOV03"
+      ],
+      "pruebas": [
+        {
+          "ruta": "labs/josvision/verify_lab00.py",
+          "paso": "static (el paquete no conoce palas ni juegos)",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_lab00_cases.py",
+          "paso": "consumidores con política propia",
+          "estado": "ejecutada"
+        }
+      ],
+      "metricas": [
+        "símbolos de dominio (pala, ronda, penalización, TPV) en el paquete (0)"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-09",
+      "titulo": "Entorno y contexto",
+      "fases": [
+        "LAB00",
+        "LAB04",
+        "LAB08",
+        "MOV01"
+      ],
+      "pruebas": [
+        {
+          "ruta": "packages/josvision/tests/test_types.py",
+          "paso": "aspecto, unidades, desconocido≠0",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "packages/josvision/tests/test_arms.py",
+          "paso": "invariancia de escala",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "docs/josvision/fases/LAB04.md",
+          "paso": "LAB04.2 suelo",
+          "estado": "propuesta"
+        }
+      ],
+      "metricas": [
+        "error espacial en suelo (cm) — SIN MEDIR",
+        "error de reproyección (px) — SIN MEDIR"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/types.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    },
+    {
+      "id": "JV-10",
+      "titulo": "Aislamiento y mantenimiento",
+      "fases": [
+        "LAB00",
+        "LAB02",
+        "LAB06"
+      ],
+      "pruebas": [
+        {
+          "ruta": "packages/josvision/tests/test_session.py",
+          "paso": "consumidor defectuoso, capacidades solicitadas",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/verify_lab00.py",
+          "paso": "regress (motor intacto)",
+          "estado": "ejecutada"
+        }
+      ],
+      "metricas": [
+        "archivos operativos modificados (0)",
+        "consumidores sanos afectados por uno defectuoso (0)",
+        "etapas ejecutadas sin pedirlas (0)"
+      ],
+      "componentes": [
+        "packages/josvision/src/josvision/session.py"
+      ],
+      "niveles_evidencia": {
+        "demostracion_sintetica": "implementado_sin_verificar",
+        "video_anotado": "sin_validar",
+        "laboratorio_fisico": "sin_medir",
+        "operacion": "sin_validar"
+      }
+    }
+  ]
+}
