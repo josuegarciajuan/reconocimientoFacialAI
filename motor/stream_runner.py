@@ -534,6 +534,14 @@ class StreamRunner:
         except Exception:  # noqa: BLE001
             self.retro_service = None
         self.governor_shed = 0
+        # V4.1/R02: latido y muestreo independiente del governor/estado.
+        self._last_gov_sample_mono: float | None = None
+        self._last_cycle_mono = time.monotonic()
+        self._last_status_ts = 0.0
+        self._gov_stop: threading.Event | None = None
+        self._gov_thread: threading.Thread | None = None
+        self._resource_cache: dict | None = None
+        self._resource_cache_mono = 0.0
         self.reconnect_jitter = max(0.0, min(1.0, float(reconnect_jitter)))
         self.startup_spread_s = max(0.0, float(startup_spread_s))
         # Ritmo de JPEG de fotogramas no candidatos (búfer/clip).
@@ -1634,16 +1642,19 @@ class StreamRunner:
             th.start()
             self._inf_threads.append(th)
 
+        # V4.1/R02.2: muestreo del governor y renovación del presupuesto en un
+        # ciclo PROPIO (2 s monotónico), independiente del estado y del bucle
+        # principal. Antes la renovación vivía en el bucle principal y podía
+        # bloquearlo si el flock compartido estaba ocupado.
+        self._start_governor_loop(stop)
+
         deadline = None if minutes is None else self.started_at + minutes * 60.0
         next_cleanup = time.time() + 600.0
-        next_budget = time.monotonic() + 5.0
         try:
             while not stop.is_set():
                 if deadline is not None and time.time() >= deadline:
                     break
-                if time.monotonic() >= next_budget:
-                    next_budget = time.monotonic() + 5.0
-                    self._renew_resource_budget()
+                self._last_cycle_mono = time.monotonic()
                 if self.clip_writer is not None:
                     self.clip_writer.drain()
                 if time.time() >= next_cleanup:
@@ -1870,6 +1881,7 @@ class StreamRunner:
             return
         try:
             gov.muestrear(self._resource_indicators())
+            self._last_gov_sample_mono = time.monotonic()
         except Exception:  # noqa: BLE001 — nunca romper el estado del runner
             pass
 
@@ -1886,23 +1898,111 @@ class StreamRunner:
         except Exception:  # noqa: BLE001 — nunca rompe el runner
             pass
 
-    def _resource_status(self) -> dict:
-        self._muestrear_recursos()
-        self._renew_resource_budget()
+    def _refresh_resource_cache(self) -> None:
+        """Refresca (fuera de status) las instantáneas de presupuesto/almacén.
+
+        Cualquier operación de disco o de flock compartido se hace aquí, en el
+        hilo del governor, para que ``status()`` nunca se bloquee por ellas.
+        """
+        sp = getattr(self, "storage_protection", None)
+        est = None
+        if sp is not None:
+            try:
+                est = {**sp.estado(), "enabled": True}
+            except Exception:  # noqa: BLE001
+                est = {"enabled": True}
+        pres = getattr(self, "resource_budget", None)
+        bud = None
+        if pres is not None:
+            try:
+                bud = pres.snapshot()
+            except Exception:  # noqa: BLE001
+                bud = {}
+        self._resource_cache = {"storage": est, "budget": bud}
+        self._resource_cache_mono = time.monotonic()
+
+    def _start_governor_loop(self, stop: threading.Event) -> None:
+        if self._gov_thread is not None:
+            return
         gov = getattr(self, "resource_governor", None)
+        pres = getattr(self, "resource_budget", None)
+        sp = getattr(self, "storage_protection", None)
+        if gov is None and pres is None and sp is None:
+            return
+        self._gov_stop = stop
+        self._gov_thread = threading.Thread(
+            target=self._governor_loop, args=(stop,),
+            name="governor", daemon=True)
+        self._gov_thread.start()
+
+    def _governor_loop(self, stop: threading.Event) -> None:
+        """Ciclo periódico independiente (reloj monotónico, ~2 s).
+
+        Muestrea el governor, renueva el presupuesto global y refresca las
+        instantáneas que lee el estado. Resistente a excepciones: un fallo de
+        una vuelta no detiene el ciclo ni bloquea a los demás hilos.
+        """
+        gov = getattr(self, "resource_governor", None)
+        try:
+            intervalo = (float(getattr(getattr(gov, "umbrales", None),
+                                       "intervalo_s", 2.0))
+                         if gov is not None else 2.0)
+        except Exception:  # noqa: BLE001
+            intervalo = 2.0
+        intervalo = max(0.5, min(10.0, intervalo))
+        while not stop.is_set():
+            try:
+                self._muestrear_recursos()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._renew_resource_budget()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._refresh_resource_cache()
+            except Exception:  # noqa: BLE001
+                pass
+            stop.wait(intervalo)
+
+    def _resource_status(self) -> dict:
+        """Estado de recursos para ``status()``: SIN muestrear ni renovar aquí.
+
+        ``status()`` debe ser rápido y no bloquearse en el flock compartido ni
+        en disco: usa las instantáneas que refresca el hilo del governor.
+        """
+        gov = getattr(self, "resource_governor", None)
+        age = None
+        if self._last_gov_sample_mono is not None:
+            age = round(max(0.0, time.monotonic() - self._last_gov_sample_mono), 2)
         out = {
             "governor": (gov.snapshot() if gov is not None
                          else {"enabled": False, "estado": "NORMAL"}),
             "governor_shed": int(getattr(self, "governor_shed", 0)),
+            "governor_sample_age_s": age,
+            "governor_effective_state": (gov.estado_efectivo()
+                                         if gov is not None else "NORMAL"),
         }
+        cache = getattr(self, "_resource_cache", None)
         sp = getattr(self, "storage_protection", None)
-        out["storage"] = ({**sp.estado(), "enabled": True}
-                          if sp is not None else {"enabled": False})
-        if getattr(self, "resource_budget", None) is not None:
+        pres = getattr(self, "resource_budget", None)
+        # Si el hilo del governor aún no ha publicado su primera instantánea
+        # (p. ej. status() llamado antes de run()), se refresca una vez aquí
+        # con operaciones acotadas (flock con timeout), nunca bloqueante.
+        need_budget = pres is not None and not (cache or {}).get("budget")
+        need_storage = sp is not None and (cache is None or "storage" not in cache)
+        if cache is None or need_budget or need_storage:
             try:
-                out["budget"] = self.resource_budget.snapshot()
+                self._refresh_resource_cache()
+                cache = self._resource_cache or {}
             except Exception:  # noqa: BLE001
-                out["budget"] = {}
+                cache = cache or {}
+        if sp is None:
+            out["storage"] = {"enabled": False}
+        else:
+            out["storage"] = cache.get("storage") or {"enabled": True}
+        if pres is not None:
+            out["budget"] = cache.get("budget") or {}
         return out
 
     def _stage_profile_status(self) -> dict:
@@ -1984,6 +2084,7 @@ class StreamRunner:
         return total
 
     def status(self) -> dict:
+        sample_started = time.time()
         cameras = []
         now = time.time()
         for rt in self.runtimes:
@@ -2053,8 +2154,15 @@ class StreamRunner:
             "broker": self.broker.stats(),
             "spool": {
                 "pending": spool_stats.pending,
+                "claimed": spool_stats.claimed,
+                "applied": spool_stats.applied,
+                "dead_letter": spool_stats.dead_letter,
                 "bytes": spool_stats.bytes_total,
                 "usage_pct": spool_stats.usage_pct,
+                "over_quota": spool_stats.over_quota,
+                "oldest_pending_s": spool_stats.oldest_pending_s,
+                "rejected": spool_stats.rejected,
+                "updated_at": spool_stats.updated_at,
             },
             # V3/F1: perfilado por etapa (wall+CPU, media/P50/P95/máx/n) y
             # evidencia de límites efectivos de hilos del proceso.
@@ -2074,10 +2182,52 @@ class StreamRunner:
             "capture_max_fps": self.capture_max_fps,
             # V4/S01: flags/fuentes efectivos (solo interruptores globales).
             "effective_flags": self._effective_flags_status(),
+            # V4.1/R02.4: latido ligero por componente (distingue proceso vivo,
+            # captura, cámara entregando, inferencia y monitorización).
+            "heartbeat": self._heartbeat_status(),
+            # V4.1/R02.5: inicio/fin del muestreo para detectar estados lentos.
+            "status_sample": {
+                "started_at": sample_started,
+                "ended_at": time.time(),
+                "duration_s": round(time.time() - sample_started, 3),
+            },
             "ts": time.time(),
         }
         status["health"] = evaluate_health(status, warmup_s=self.warmup_s)
+        self._last_status_ts = time.time()
         return status
+
+    def _heartbeat_status(self) -> dict:
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        cams_con_frames = []
+        for rt in self.runtimes:
+            lf = float(getattr(rt.worker, "last_frame_ts", 0.0) or 0.0)
+            if lf > 0 and (now_wall - lf) <= 30.0:
+                cams_con_frames.append(str(rt.spec.camera_id))
+        w = getattr(self, "inference_worker", None)
+        inf_hb = None
+        if w is not None:
+            try:
+                inf_hb = w.health().get("heartbeat_age_s")
+            except Exception:  # noqa: BLE001
+                inf_hb = None
+        return {
+            "pid": os.getpid(),
+            "generation": self.generation,
+            "runner_cycle_age_s": round(max(0.0, now_mono - self._last_cycle_mono), 2),
+            "governor_sample_age_s": (
+                round(max(0.0, now_mono - self._last_gov_sample_mono), 2)
+                if self._last_gov_sample_mono is not None else None),
+            "status_written_age_s": (
+                round(max(0.0, now_wall - self._last_status_ts), 2)
+                if self._last_status_ts else None),
+            "inference_heartbeat_age_s": inf_hb,
+            "cameras_con_frames_30s": len(cams_con_frames),
+            "inference_alive": (bool(self._inference_threads) and
+                                any(th.is_alive() for th in self._inference_threads)
+                                if getattr(self, "_inference_threads", None) else None),
+        }
 
 
 def write_status(path: str, status: dict) -> None:

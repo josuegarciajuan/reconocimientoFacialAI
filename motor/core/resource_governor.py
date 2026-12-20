@@ -258,6 +258,14 @@ class ResourceGovernor:
         self.muestras = 0
         self.transiciones: collections.deque = collections.deque(maxlen=100)
         self._ultima_muestra_ts: float | None = None
+        # V4.1/R02.2: instante del último muestreo válido (reloj monotónico).
+        # Si el ciclo de muestreo se detiene más allá de ``stale_after_s`` el
+        # estado efectivo se vuelve conservador (no se interpreta la ausencia
+        # de muestras como NORMAL).
+        self._ultimo_muestreo_reloj: float | None = None
+        self.stale_after_s = max(
+            2.0, float(_cfg_num("RF_GOVERNOR_STALE_S",
+                                4.0 * float(self.umbrales.intervalo_s or 2.0))))
         self._up_objetivo: str | None = None
         self._up_cuenta = 0
         self._down_desde: float | None = None
@@ -269,15 +277,38 @@ class ResourceGovernor:
     def indice(self) -> int:
         return _INDICE[self.estado]
 
+    def sample_age_s(self, ahora: float | None = None) -> float | None:
+        """Edad (s) de la última muestra válida; ``None`` si nunca hubo."""
+        if self._ultimo_muestreo_reloj is None:
+            return None
+        now = float(self.reloj() if ahora is None else ahora)
+        return max(0.0, now - self._ultimo_muestreo_reloj)
+
+    def estado_efectivo(self, ahora: float | None = None) -> str:
+        """Estado aplicable: el declarado, o conservador si el muestreo paró.
+
+        No se interpreta la ausencia de muestras como NORMAL: si hubo muestreo
+        y éste lleva más de ``stale_after_s`` sin renovarse, se eleva al menos a
+        ALTO para recortar trabajo opcional mientras se recupera el ciclo.
+        Antes del primer muestreo se respeta el estado declarado (arranque y
+        compatibilidad con pruebas que fijan ``estado`` directamente).
+        """
+        base = self.estado
+        age = self.sample_age_s(ahora)
+        if age is not None and age > self.stale_after_s:
+            if _INDICE[base] < _INDICE["ALTO"]:
+                return "ALTO"
+        return base
+
     def max_prioridad(self) -> int:
-        return int(PRIORIDAD_MAX.get(self.estado, 0))
+        return int(PRIORIDAD_MAX.get(self.estado_efectivo(), 0))
 
     def permite_prioridad(self, prioridad) -> bool:
-        return permite_prioridad(self.estado, prioridad)
+        return permite_prioridad(self.estado_efectivo(), prioridad)
 
     def pausar_mejoras(self) -> bool:
         """¿Deben pausarse las mejoras secundarias (resolución/HQ/restauración)?"""
-        return self.estado in ("ALTO", "CRITICO")
+        return self.estado_efectivo() in ("ALTO", "CRITICO")
 
     # -- transición ------------------------------------------------------
     def _anotar(self, ahora: float, nuevo: str, causa: str) -> None:
@@ -298,12 +329,14 @@ class ResourceGovernor:
         if not self.enabled:
             ev = evaluar_indicadores(indicadores, self.umbrales)
             self.indicadores = ev["normalizado"]
+            self._ultimo_muestreo_reloj = now
             return self.snapshot(ahora=now)
         if (not forzar and self._ultima_muestra_ts is not None
                 and (now - self._ultima_muestra_ts)
                 < self.umbrales.intervalo_s - 1e-9):
             return self.snapshot(ahora=now)
         self._ultima_muestra_ts = now
+        self._ultimo_muestreo_reloj = now
         self.muestras += 1
         self.actualizado_ts = now
         ev = evaluar_indicadores(indicadores, self.umbrales)
@@ -368,6 +401,11 @@ class ResourceGovernor:
             "enabled": self.enabled,
             "estado": self.estado,
             "indice": self.indice,
+            "estado_efectivo": self.estado_efectivo(ahora=now),
+            "sample_age_s": (round(age, 2)
+                             if (age := self.sample_age_s(ahora=now)) is not None
+                             else None),
+            "stale_after_s": round(float(self.stale_after_s), 2),
             "estado_candidato": self.ultimo_candidato,
             "motivos": list(self.motivos),
             "max_prioridad": self.max_prioridad(),
