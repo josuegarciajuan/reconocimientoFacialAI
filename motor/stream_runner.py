@@ -1723,17 +1723,21 @@ class StreamRunner:
                 pass
 
     def _storage_cleanup(self, *, final: bool = False) -> None:
-        """F14B: traza acotada (con rotación) y liberación de temporales."""
+        """F14B: traza acotada (con rotación) del estado de almacenamiento.
+
+        V4.1/R04: NO se llama aquí a ``release_temp_resources()``. Esa rutina es
+        de PARADA (``shutdown``): descarta la cola diferida
+        (``drop_all_deferred`` -> ``deferred_interrupted``), vacía
+        ``_hq_frames``/``_best_photo_pending_update`` y cancela el rescate.
+        Invocarla cada 600 s en el bucle principal (como hacía la rama
+        ``not final``) destruía trabajo en vuelo cada 10 min y explicaba los
+        contadores ``deferred_interrupted`` altos y las mejoras que nunca se
+        aplicaban. La liberación de temporales se hace solo en la parada real
+        (``run()`` finally / ``release_temp_resources``).
+        """
         sp = getattr(self, "storage_protection", None)
         if sp is None:
             return
-        if not final:
-            try:
-                w = getattr(self, "inference_worker", None)
-                if w is not None and hasattr(w, "release_temp_resources"):
-                    w.release_temp_resources()
-            except Exception:  # noqa: BLE001
-                pass
         try:
             base = os.path.join(self.project_root, "motor", "logs")
             os.makedirs(base, exist_ok=True)

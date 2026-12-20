@@ -6939,8 +6939,11 @@ class InferenceWorker:
     def release_temp_resources(self) -> dict:
         """F14B: libera referencias temporales, cachés, cola y presupuestos.
 
-        Idempotente; se invoca en el parado ordenado y también tras un cierre
-        inesperado del runner (sin esperar a que termine el bucle del worker).
+        Idempotente; se invoca SOLO en la parada ordenada (``shutdown``) y tras
+        un cierre inesperado del runner. NO debe llamarse periódicamente: aquí
+        se descarta la cola diferida (``deferred_interrupted``), se vacían
+        ``_hq_frames``/``_best_photo_pending_update`` y se cancela el rescate;
+        hacerlo cada 600 s destruía trabajo en vuelo (V4.1/R04).
         """
         out: dict = {}
         try:
