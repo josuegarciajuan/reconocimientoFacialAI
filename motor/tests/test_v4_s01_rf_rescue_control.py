@@ -380,15 +380,17 @@ def test_units_global_off_y_piloto_retirado():
         for ln in lines:
             k, _, v = ln[len("Environment="):].partition("=")
             env[k] = v
-        # V4/S14: F11B se activa globalmente con fusión >=3 (tope 4).
-        assert env.get("RF_RESCUE") == "1"
+        # V4.1/R03.2: configuracion global de bajo coste; los opcionales
+        # costosos quedan OFF (misma politica en ambos locales) hasta demostrar
+        # beneficio con capacidad libre. Los parametros se conservan.
+        assert env.get("RF_RESCUE") == "0"
         assert env.get("RF_RESCUE_MIN_FRAMES") == "1"
-        assert env.get("RF_RESCUE_FUSION") == "1"
+        assert env.get("RF_RESCUE_FUSION") == "0"
         assert env.get("RF_RESCUE_FUSION_MIN_FRAMES") == "3"
         assert env.get("RF_RESCUE_MAX_RETRIES") == "1"
-        # V4/S13: F10 (mejora clásica) activa globalmente y solo en C.
-        assert env.get("RF_AE_ENABLED") == "1"
-        assert env.get("RF_AE") == "1"
+        # V4/S13 -> V4.1/R03.2: F10 (mejora clasica) OFF global.
+        assert env.get("RF_AE_ENABLED") == "0"
+        assert env.get("RF_AE") == "0"
         assert env.get("RF_AE_SHADOW") == "0"
         assert env.get("RF_AE_MAX_VARIANTS") == "2"
         # V4/S11: F6 re-evaluado; solo el disparo adaptativo (corregido) se
@@ -396,12 +398,12 @@ def test_units_global_off_y_piloto_retirado():
         assert env.get("RF_MOTION_ADAPTIVE") == "1"
         assert env.get("RF_ADAPTIVE_FPS") == "0"
         assert env.get("RF_MOTION_SEGURIDAD_S") == "0"
-        # V4/S12: F7 corregido se evalúa y activa globalmente (misma política).
-        assert env.get("RF_MULTISCALE_DETECT") == "1"
-        assert env.get("RF_MULTISCALE_MAX_JOBS_EVENT") == "1"
-        # V4/S09: retrospectiva HQ activa con política única global (sin
-        # pilotos ni listas de cámaras seleccionadas).
-        assert env.get("RF_F4_RETRO_BUFFER") == "1"
+        # V4/S12 -> V4.1/R03.2: F7 OFF global.
+        assert env.get("RF_MULTISCALE_DETECT") == "0"
+        assert env.get("RF_MULTISCALE_MAX_JOBS_EVENT") == "0"
+        # V4/S09 -> V4.1/R03.2: retrospectiva HQ OFF global (politica unica; sin
+        # pilotos ni listas de camaras).
+        assert env.get("RF_F4_RETRO_BUFFER") == "0"
         assert env.get("RF_F4_RETRO_CAMERAS", "") == ""
         assert env.get("RF_F4_RETRO_CAMERAS_FORZAR") == "0"
         # Presupuestos conjuntos F2 explícitos (V4/S09).
