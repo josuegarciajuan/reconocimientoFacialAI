@@ -1,0 +1,15 @@
+{
+  "datos": {
+    "beat_period_us": 500000.0,
+    "errors": [],
+    "invalid_example_errors": [
+      "movements[0] articulación inexistente: 'third_arm'"
+    ],
+    "valid": true
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "Evidencia de SOFTWARE con datos sinteticos; no valida camara, modelo ni latencia fisica.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LAB05.1"
+}

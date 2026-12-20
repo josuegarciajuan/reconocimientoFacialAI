@@ -1,6 +1,21 @@
 # LAB05 · Baile y evaluación de una secuencia
 
-**Estado:** planificada (**propuesto**). **Procedimiento compartido.** Música con pulso conocido (BPM fijo, pistas de clic registradas), dos participantes, anotaciones independientes por componente (forma, amplitud, ritmo). El motor mide componentes; **la agregación en puntos y los empates pertenecen a JosPlay**. Comandos: **propuestos**.
+**Estado:** parcial (**implementado_sin_verificar** en sus cuatro subfases con datos sintéticos). **Procedimiento compartido.** Música con pulso conocido (BPM fijo, pistas de clic registradas), dos participantes, anotaciones independientes por componente (forma, amplitud, ritmo). El motor mide componentes; **la agregación en puntos y los empates pertenecen a JosPlay**. Comandos: `josvision_lab lab05-synthetic`.
+
+## Estado de ejecución (2026-12-20, sesión manual)
+
+Implementado en `labs/josvision/src/josvision_lab/lab05/` + `labs/josvision/choreo/` (sin
+tocar `packages/josvision`): `choreo.py` + `choreo/schema.json` + dos ejemplos (LAB05.1:
+validador propio stdlib; rechaza lado ambiguo, articulación inexistente, ventanas solapadas
+y BPM inválido), `shape.py` (LAB05.2: ángulos de codo/hombro y dirección normalizada por
+tronco, invariancia a escala, amplitud aparte, sin evaluar si falta articulación),
+`rhythm.py` (LAB05.3: desfase contra pulsos esperados o pulso más cercano, alineación para
+forma conservando el desfase original y abstención si `t_err_us` > tolerancia), `validate.py`
+(LAB05.4: acuerdo por componente 1:1, ambiguos sin puntuar, proporción sin evaluar y
+detección de sistema que siempre se abstiene). Pruebas sintéticas: `tests/test_lab05.py`;
+evidencia: `evidencia/lab05-1.json` … `lab05-4.json`; perfil `profiles/lab05.json`.
+**Pendiente físico:** dos participantes, pulso audible real, toma ciega anotada y
+revisión con JosPlay.
 
 ## Reversión y reanudación (fase)
 

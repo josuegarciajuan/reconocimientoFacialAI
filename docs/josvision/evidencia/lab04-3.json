@@ -1,0 +1,39 @@
+{
+  "datos": {
+    "audio_delay": {
+      "max_us": 62000,
+      "mean_us": 60980,
+      "median_us": 61000,
+      "n": 50,
+      "note": "mediana como retraso audio→vídeo; t_err=max(sigma,p95-mediana)",
+      "p95_us": 62000,
+      "sigma_us": 812,
+      "t_err_us": 1000,
+      "usable": true
+    },
+    "cases": [
+      {
+        "label": "touches_limit",
+        "reason": "interval_touches_limit",
+        "verdict": "no_penalty"
+      },
+      {
+        "label": "penalizable",
+        "reason": "interval_touches_limit",
+        "verdict": "no_penalty"
+      },
+      {
+        "label": "at_signal",
+        "reason": "before_signal",
+        "verdict": "no_penalty"
+      }
+    ],
+    "desfase_200ms_corrected_verdict": "no_penalty",
+    "desfase_200ms_verdict": "penalizable"
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "Evidencia de SOFTWARE con datos sinteticos; no valida camara, modelo ni latencia fisica.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LAB04.3"
+}

@@ -203,3 +203,58 @@ class SharedInferenceDistributor:
             "generations_seen": list(self.generations_seen),
             "consumers": consumers,
         }
+
+
+def parse_mailbox_specs(specs) -> list:
+    """``"nombre:capacidad[:politica]"`` -> ``[(nombre, capacidad, politica)]``."""
+    out = []
+    for spec in specs or []:
+        parts = str(spec).split(":")
+        if len(parts) < 2 or len(parts) > 3:
+            raise ValueError(f"especificación de buzón inválida: {spec!r} (usa nombre:capacidad[:politica])")
+        name, cap = parts[0], int(parts[1])
+        policy = parts[2] if len(parts) == 3 else DROP_OLDEST
+        if policy not in POLICIES:
+            raise ValueError(f"política desconocida en buzón {spec!r}: {policy}")
+        out.append((name, cap, policy))
+    return out
+
+
+class MailboxFanoutConsumer:
+    """Consumidor de laboratorio que reparte cada muestra/evento a buzones acotados (LAB02.2).
+
+    Se registra en ``Session`` (necesita ``observations`` y ``arm.episodes``) para conectar
+    los buzones de LAB02.2 con la ejecución en vivo de ``live-run``.
+    """
+
+    needs = ("observations", "arm.episodes")
+    name = "mailboxes"
+
+    def __init__(self, specs, name: str = "mailboxes"):
+        self.name = name
+        self.distributor = SharedInferenceDistributor(model="live", config="live-run", scope="lab02")
+        for n, cap, policy in parse_mailbox_specs(specs):
+            self.distributor.add_consumer(n, capacity=cap, policy=policy)
+        self.samples_offered = 0
+        self.events_offered = 0
+
+    @property
+    def mailboxes(self) -> dict:
+        return self.distributor.mailboxes
+
+    def on_sample(self, obs, ctx) -> None:
+        self.samples_offered += 1
+        for mb in self.mailboxes.values():
+            mb.offer(obs)
+
+    def on_event(self, event) -> None:
+        self.events_offered += 1
+        for mb in self.mailboxes.values():
+            mb.offer_episode(event)
+
+    def summary(self) -> dict:
+        return {n: mb.counters() for n, mb in self.mailboxes.items()}
+
+    def result(self) -> dict:
+        return {"consumer": self.name, "samples_offered": self.samples_offered,
+                "events_offered": self.events_offered, "mailboxes": self.summary()}

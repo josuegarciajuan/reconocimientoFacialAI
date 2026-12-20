@@ -10,9 +10,13 @@ Los archivos del repositorio son la fuente de verdad; ninguna conversación prev
 6. **Cerrar:** actualizar `estado.json` (estado, pruebas, evidencia, siguiente), la ficha, decisiones/ADR si cambian, y volver a pasar `labs/josvision/tools/check_plan.py`. Estados: `planificado → en_curso → implementado_sin_verificar → verificado` (o `bloqueado` con motivo). **No marcar** revisión del operador, integración ni publicación que no hayan ocurrido.
 7. **Si se interrumpe:** anotar en `estado.json → pendientes` qué quedó hecho, qué no se intentó, el último fallo reproducible y el primer comando útil. Una segunda ejecución del mismo encargo no debe duplicar carpetas, ADR, resultados ni commits equivalentes: comprobar antes con `git log --oneline -- docs/josvision` y `ls docs/josvision`.
 
-Siguiente subfase recomendada: **LAB01.1** (parcial: código offline y pruebas sintéticas
-hechos; bloqueada por puertas 1–3 — licencia/descarga de pesos, `<DIR_PRIVADO>`/voluntario/
-consentimiento y umbral de cobertura. Ver `estado.json → lab01` y `evidencia/lab01-*.json`).
+Siguiente paso recomendado: **prueba física de `live-run`** según
+[guia-demo-en-vivo.md](guia-demo-en-vivo.md) (puerta 1 PENDIENTE → modo `--synthetic`) y
+fijar los umbrales de operador de LAB03.2/LAB04. M1–M5 (live-run, LAB03–LAB05) están
+implementados y probados con datos sintéticos en la rama
+`work/20261220T211516Z-josvision-live-demo`; LAB02 está integrado en `main` (9f2bd62).
+Siguiente subfase no iniciada: **LAB06.1** (bloqueada hasta verificar lo anterior). Ver
+`estado.json → live_demo`, `lab03`, `lab04`, `lab05` y `evidencia/`.
 **LAB02.1–LAB02.4** están implementadas y probadas con datos sintéticos
 (`estado.json → lab02`, `evidencia/lab02-*.json`); solo falta la verificación física
 (cámara de laboratorio, voluntario y segunda cámara para la latencia). Reproducir el

@@ -204,3 +204,63 @@ def cmd_lab02_synthetic(args) -> int:
             json.dump(out, fh, indent=2, ensure_ascii=False)
     print(json.dumps(out, ensure_ascii=False))
     return 0
+
+
+def _write_json(path, out):
+    if path:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, indent=2, ensure_ascii=False)
+
+
+def cmd_lab02_flash(args) -> int:
+    """LAB02.1: calibración de retraso con destellos (pares directos o traza de brillo)."""
+    from .live_camera import estimate_capture_delay
+    from ..live.flash import calibrate_flash_delay, detect_flash_frames, pair_flash_events
+    if args.pairs_json:
+        with open(args.pairs_json, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        pairs = raw.get("pairs", raw) if isinstance(raw, dict) else raw
+        out = {"schema": "josvision.lab02.flash/1", "source": "pairs"}
+        out.update(calibrate_flash_delay(pairs))
+    elif args.trace_json:
+        with open(args.trace_json, encoding="utf-8") as fh:
+            tr = json.load(fh)
+        flashes = detect_flash_frames(tr["times_us"], tr["brightness"], threshold=args.threshold)
+        pairing = pair_flash_events(tr.get("event_times_us", []), flashes,
+                                    search_window_us=args.search_window_us)
+        out = {"schema": "josvision.lab02.flash/1", "source": "trace",
+               "detected_flashes": flashes, "pairing": pairing}
+        out.update(calibrate_flash_delay(pairing["pairs"]))
+    else:
+        print(json.dumps({"ok": False, "error": "indica --pairs-json o --trace-json"}))
+        return 2
+    _write_json(getattr(args, "out_json", None), out)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_lab02_latency(args) -> int:
+    """LAB02.4: análisis determinista de latencia física→pantalla."""
+    from .latency import analyze_latency, analyze_trace
+    if args.pairs_json:
+        with open(args.pairs_json, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        pairs = raw.get("pairs", raw) if isinstance(raw, dict) else raw
+        out = analyze_latency(pairs, expected_events=args.expected_events)
+        out["schema"] = "josvision.lab02.latency/1"
+        out["source"] = "pairs"
+    elif args.trace_json:
+        with open(args.trace_json, encoding="utf-8") as fh:
+            tr = json.load(fh)
+        out = analyze_trace(tr["times_us"], tr["physical"], tr["screen"],
+                            threshold=args.threshold, expected_events=args.expected_events,
+                            max_latency_us=args.max_latency_us)
+        out["schema"] = "josvision.lab02.latency/1"
+        out["source"] = "trace"
+    else:
+        print(json.dumps({"ok": False, "error": "indica --pairs-json o --trace-json"}))
+        return 2
+    _write_json(getattr(args, "out_json", None), out)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0

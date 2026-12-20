@@ -232,6 +232,8 @@ class LiveCameraSource:
         self.reconnections = 0
         self.inference_calls = 0
         self.closed = False
+        self._first_t_recv_us = None
+        self._last_t_recv_us = None
 
     def info(self) -> dict:
         return {
@@ -310,6 +312,9 @@ class LiveCameraSource:
                 )
                 seq += 1
                 self.frames_emitted += 1
+                if self._first_t_recv_us is None:
+                    self._first_t_recv_us = t_recv
+                self._last_t_recv_us = t_recv
                 yield obs
         finally:
             self.close()

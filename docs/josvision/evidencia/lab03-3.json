@@ -1,0 +1,24 @@
+{
+  "datos": {
+    "counts": {
+      "eliminated": 18,
+      "evaluated_ratio": 0.9,
+      "false_eliminations": 0,
+      "omissions": 0,
+      "rounds": 40,
+      "safe": 18,
+      "unevaluated": 4
+    },
+    "offsets": {
+      "-100000": "safe",
+      "-300000": "unevaluated",
+      "100000": "safe",
+      "300000": "unevaluated"
+    }
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "Evidencia de SOFTWARE con datos sinteticos; no valida camara, modelo ni latencia fisica.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LAB03.3"
+}

@@ -19,6 +19,31 @@ def default_consumers():
     return [PaddleConsumer("right", "paddle"), StillnessConsumer()]
 
 
+def consumers_for_names(names) -> list:
+    """Reconstruye los consumidores declarados en un manifiesto (reproducción sin proveedor)."""
+    out = []
+    for n in names or []:
+        if n == "live-hud":
+            from .live.hud import LiveHudConsumer
+            out.append(LiveHudConsumer("live-hud"))
+        elif n == "paddle":
+            from .lab02.pong import FilteredPaddleConsumer, make_filter
+            out.append(FilteredPaddleConsumer(make_filter("direct"), side="right", name="paddle"))
+        elif n == "stillness":
+            out.append(StillnessConsumer())
+        elif n.startswith("pong:"):
+            from .lab02.pong import FilteredPaddleConsumer, make_filter
+            parts = n.split(":")
+            side = parts[1] if len(parts) > 1 else "right"
+            filt = parts[2] if len(parts) > 2 else "ema"
+            out.append(FilteredPaddleConsumer(make_filter(filt), side=side, name="paddle"))
+        elif n.startswith("mailboxes:"):
+            from .lab02.distribution import MailboxFanoutConsumer
+            specs = [s for s in n.split(":", 1)[1].split(";") if s]
+            out.append(MailboxFanoutConsumer(specs))
+    return out
+
+
 def capabilities_for(consumers: Iterable) -> tuple:
     caps = {"observations", "arm.episodes"}
     for c in consumers:
@@ -84,12 +109,16 @@ def replay_run(run_dir: str, out_root: str, run_id: str, consumers=None, with_re
     m = reader.manifest
     cfg_d = m["config"]
     arm = ArmConfig(**cfg_d["arm"])
-    consumers = consumers if consumers is not None else default_consumers()
+    if consumers is None:
+        names = m.get("consumer_names")
+        consumers = consumers_for_names(names) if names is not None else default_consumers()
     source = RunReplaySource(run_dir)
     cfg = SessionConfig(session_id=cfg_d["session_id"], profile=cfg_d["profile"],
                         capabilities=tuple(cfg_d["capabilities"]), ttl_us=ttl_us or cfg_d["ttl_us"], arm=arm)
     writer = RunWriter(out_root, run_id, _manifest(cfg, m["source"], "replay", m["run_id"]))
-    session = Session(cfg, VirtualClock(CLOCK), writer)
+    # El dominio de reloj debe coincidir con el de las muestras guardadas (p. ej. mono:live).
+    clock_domain = m.get("clock") or CLOCK
+    session = Session(cfg, VirtualClock(clock_domain), writer)
     for c in consumers:
         session.add_consumer(c)
     t0 = time.perf_counter()

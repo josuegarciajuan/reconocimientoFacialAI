@@ -1,0 +1,137 @@
+{
+  "datos": {
+    "delay_calibration": {
+      "max_us": 43500,
+      "mean_us": 42000,
+      "median_us": 42000,
+      "n": 30,
+      "p95_us": 43400,
+      "sigma_us": 849
+    },
+    "distribution": {
+      "episodes_delivered": 2,
+      "isolated_instance_inferences": 1,
+      "isolated_shares_with_first": false,
+      "slow_max_age_us": 66666,
+      "slow_retained": [
+        "syn:8",
+        "syn:9"
+      ],
+      "summary": {
+        "config": "cfg-1",
+        "consumers": {
+          "episodes": {
+            "capacity": 2,
+            "connected": true,
+            "dropped": 8,
+            "episodes_delivered": 2,
+            "episodes_offered": 4,
+            "episodes_pending": 0,
+            "episodes_rejected": 2,
+            "name": "episodes",
+            "offered": 10,
+            "overflow_rejected": 0,
+            "pending": 2,
+            "policy": "drop_oldest",
+            "reconnects": 0
+          },
+          "fast": {
+            "capacity": 4,
+            "connected": true,
+            "dropped": 6,
+            "episodes_delivered": 0,
+            "episodes_offered": 4,
+            "episodes_pending": 4,
+            "episodes_rejected": 0,
+            "name": "fast",
+            "offered": 10,
+            "overflow_rejected": 0,
+            "pending": 0,
+            "policy": "drop_oldest",
+            "reconnects": 0
+          },
+          "slow": {
+            "capacity": 2,
+            "connected": true,
+            "dropped": 8,
+            "episodes_delivered": 0,
+            "episodes_offered": 4,
+            "episodes_pending": 2,
+            "episodes_rejected": 2,
+            "name": "slow",
+            "offered": 10,
+            "overflow_rejected": 0,
+            "pending": 0,
+            "policy": "drop_oldest",
+            "reconnects": 0
+          }
+        },
+        "generations_seen": [
+          0
+        ],
+        "inferences": 10,
+        "inferences_per_selected_frame": 1.0,
+        "model": "injected",
+        "scope": "lab02",
+        "selected_frames": 10,
+        "shared_hits": 0
+      }
+    },
+    "filters": {
+      "alpha_ema": 0.2,
+      "direct": {
+        "crossed": true,
+        "delay_us": 0
+      },
+      "ema": {
+        "crossed": true,
+        "delay_us": 99999
+      },
+      "ema_analytic_delay_us": 99999,
+      "one_euro_beta0": {
+        "crossed": true,
+        "delay_us": 33333
+      },
+      "one_euro_beta0_alpha_equivalent": 0.295216197,
+      "one_euro_beta0_analytic_delay_us": 33333,
+      "period_us": 33333
+    },
+    "latency_analysis": {
+      "drift_over_span_us": 5425.247524752476,
+      "expected_events": 100,
+      "increasing": true,
+      "lost": 0,
+      "max_us": 57950,
+      "mean_us": 51475.0,
+      "min_us": 45000,
+      "n": 100,
+      "p50_us": 51400.0,
+      "p95_us": 56700.0,
+      "slope_us_per_s": 456.6706670667067,
+      "span_us": 11880000
+    },
+    "live_camera": {
+      "admitted": 10,
+      "clock": "mono:live",
+      "contract_valid_observations": 10,
+      "degradations": 2,
+      "delay_us": 50000,
+      "frames_emitted": 10,
+      "frames_read": 10,
+      "frozen_frames": 1,
+      "inference_calls": 9,
+      "origin": "live",
+      "pose_fn_calls": 9,
+      "reconnections": 1,
+      "silent_ticks": 1,
+      "t_err_us": 2000
+    },
+    "nivel_evidencia": "demostracion_sintetica",
+    "schema": "josvision.lab02.synthetic/1"
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "Evidencia de SOFTWARE con datos sinteticos; no valida camara, modelo ni latencia fisica.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LAB02"
+}

@@ -1,0 +1,24 @@
+{
+  "schema": "josvision.profile/1",
+  "name": "lab05",
+  "version": "lab05-v1",
+  "description": "Perfil de LAB05 (coreografía, forma/amplitud, ritmo y validación). Propuesto.",
+  "frozen": false,
+  "choreo_schema": "josvision.choreo/1",
+  "shape": {
+    "min_quality": 0.5,
+    "components": ["elbow_angle_deg", "shoulder_angle_deg", "wrist_dir"],
+    "note": "Forma y amplitud se informan por separado; la agregación en puntos es de JosPlay."
+  },
+  "rhythm": {
+    "tolerance_us": 150000,
+    "align_step_us": 10000,
+    "align_max_shift_us": 500000,
+    "note": "La tolerancia y t_err_us se fijan con la toma real (LAB04.3/LAB05.3)."
+  },
+  "validation": {
+    "components": ["shape", "amplitude", "rhythm"],
+    "ambiguous": "sin evaluar, contado aparte",
+    "keep_blind_take": true
+  }
+}

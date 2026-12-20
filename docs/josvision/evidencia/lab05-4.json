@@ -1,0 +1,36 @@
+{
+  "datos": {
+    "always_abstains": false,
+    "ambiguous": [
+      "g7",
+      "g8"
+    ],
+    "extras": [],
+    "gestures": 10,
+    "missing_engine": [],
+    "per_component": {
+      "amplitude": {
+        "agreement": 1.0,
+        "agreements": 8,
+        "evaluated": 8
+      },
+      "rhythm": {
+        "agreement": 1.0,
+        "agreements": 7,
+        "evaluated": 7
+      },
+      "shape": {
+        "agreement": 1.0,
+        "agreements": 8,
+        "evaluated": 8
+      }
+    },
+    "scored": 8,
+    "unevaluated_ratio": 0.2
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "Evidencia de SOFTWARE con datos sinteticos; no valida camara, modelo ni latencia fisica.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LAB05.4"
+}
