@@ -48,6 +48,8 @@ def main(argv=None) -> int:
     np_.add_argument("--report", action="store_true")
     l02 = sub.add_parser("lab02-synthetic", help="LAB02: demostraciones sintéticas sin cámara ni datos reales")
     l02.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
+    l03 = sub.add_parser("lab03-synthetic", help="LAB03: movimiento corporal, quietud y rondas sintéticas")
+    l03.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
     lr = sub.add_parser("live-run", help="M1: demo en vivo (cámara+pose+HUD+registro); --synthetic sin puerta 1")
     lr.add_argument("--out", required=True, help="directorio raíz de resultados (se crea)")
     lr.add_argument("--run-id", required=True)
@@ -123,6 +125,9 @@ def main(argv=None) -> int:
     if a.cmd == "lab02-synthetic":
         from .lab02.commands import cmd_lab02_synthetic
         return cmd_lab02_synthetic(a)
+    if a.cmd == "lab03-synthetic":
+        from .lab03.commands import cmd_lab03_synthetic
+        return cmd_lab03_synthetic(a)
     if a.cmd == "live-run":
         from .live.run import cmd_live_run
         return cmd_live_run(a)

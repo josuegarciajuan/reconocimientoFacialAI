@@ -1,0 +1,28 @@
+{
+  "schema": "josvision.profile/1",
+  "name": "lab03",
+  "version": "lab03-v1",
+  "description": "Perfil de LAB03 (movimiento corporal relativo y quietud). Propuesto; umbral de quietud pendiente de decisión del operador.",
+  "frozen": false,
+  "frozen_note": "LAB03.2: el umbral final lo fija Josué con datos de calibración distintos de los de prueba (ver docs/josvision/fases/LAB03.md).",
+  "body_motion": {
+    "min_quality": 0.5,
+    "window_us": 200000,
+    "camera_speed_rel_s": 0.5,
+    "camera_coherence": 0.9,
+    "camera_relative_change": 0.10,
+    "max_window_samples": 64
+  },
+  "quietness": {
+    "threshold_rel_s": null,
+    "set_by": "operador",
+    "note": "Propuesta con calibrate_quietness() sobre reposo; NO congelar sin toma real.",
+    "required_regions": ["trunk", "arms"],
+    "min_coverage": 0.5,
+    "quiet_hold_us": 150000
+  },
+  "freeze": {
+    "grace_us": 150000,
+    "min_evaluable": 0.5
+  }
+}
