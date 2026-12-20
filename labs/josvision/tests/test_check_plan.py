@@ -47,7 +47,7 @@ def test_baseline_is_clean(sandbox):
     ("id duplicado", lambda d: d["subfases"].append(dict(d["subfases"][0])), "duplicado"),
     ("dependencia inexistente", lambda d: d["subfases"][3]["depende_de"].append("NOPE.9"), "dependencia inexistente"),
     ("ciclo", lambda d: d["subfases"][0]["depende_de"].append("LAB00.7"), "cíclicas"),
-    ("superada sin evidencia", lambda d: next(s for s in d["subfases"] if s["id"] == "LAB02.1").update(estado="verificado"), "verificado sin evidencia"),
+    ("superada sin evidencia", lambda d: next(s for s in d["subfases"] if s["id"] == "LAB02.1").update(estado="verificado", evidencia=[]), "verificado sin evidencia"),
     ("requisito sin prueba", lambda d: d["requisitos"][0].update(pruebas=[]), "sin pruebas"),
     ("requisito sin subfase", lambda d: [s.update(requisitos=[r for r in s["requisitos"] if r != "JV-09"]) for s in d["subfases"]], "ninguna subfase"),
     ("siguiente iniciada", lambda d: d["siguiente"].update(iniciada=True), "siguiente.iniciada"),

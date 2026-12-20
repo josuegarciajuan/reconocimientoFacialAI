@@ -46,6 +46,8 @@ def main(argv=None) -> int:
     np_.add_argument("--run-id", required=True)
     np_.add_argument("--out-json")
     np_.add_argument("--report", action="store_true")
+    l02 = sub.add_parser("lab02-synthetic", help="LAB02: demostraciones sintéticas sin cámara ni datos reales")
+    l02.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
     a = p.parse_args(argv)
     if a.cmd == "run":
         from .runner import run_scenario
@@ -76,6 +78,9 @@ def main(argv=None) -> int:
     if a.cmd == "no-provider":
         from .lab01.commands import cmd_no_provider
         return cmd_no_provider(a)
+    if a.cmd == "lab02-synthetic":
+        from .lab02.commands import cmd_lab02_synthetic
+        return cmd_lab02_synthetic(a)
     return 2
 
 
