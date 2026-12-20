@@ -5,4 +5,4 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 bash "$DIR/deploy/deploy_prod.sh" "$@"
-bash "$DIR/deploy/ojos/deploy_ojos.sh"
+bash "$DIR/deploy/ojos/deploy_ojos.sh" "$@"

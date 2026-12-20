@@ -1,0 +1,47 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB02.1",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "e82a1042dad4a17f9042775091debbc465cb0844",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/lab02/live_camera.py",
+    "labs/josvision/tests/test_lab02_live_camera.py"
+  ],
+  "pruebas_sinteticas": {
+    "archivo": "labs/josvision/tests/test_lab02_live_camera.py",
+    "resultado": "PASS",
+    "cubre": [
+      "Observation(origin=live) con t_recv_us, t_origin_us = t_recv - retraso y t_err_us declarado; contrato validado en ida y vuelta",
+      "fotograma repetido (hash) => status=degraded/frozen_frame sin nueva inferencia y sin inventar coordenadas",
+      "reconexion => nueva generation, seq reiniciado y obs_id distinto",
+      "camara muda => Tick y caducidad por reloj en la Session (validity=expired)",
+      "LatestFrameCapture: descarte del mas antiguo contado (frames_read/frames_dropped) e hilo propio opcional",
+      "estimacion de retraso con 30 destellos sinteticos: mediana/p95/sigma",
+      "JOSVISION_FORBID_PROVIDER=1 bloquea la fuente (misma guarda que LAB01)"
+    ]
+  },
+  "demostracion_sintetica": {
+    "comando": "PYTHONPATH=packages/josvision/src:labs/josvision/src python3 -m josvision_lab lab02-synthetic",
+    "frames_read": 10,
+    "frames_emitted": 10,
+    "frozen_frames": 1,
+    "reconnections": 1,
+    "silent_ticks": 1,
+    "inference_calls": 9,
+    "delay_us_declarado": 50000,
+    "t_err_us_declarado": 2000,
+    "admitted": 10,
+    "degradations": 2,
+    "contract_valid_observations": 10,
+    "reloj": "mono:live",
+    "calibracion_30_destellos": {"n": 30, "median_us": 42000, "p95_us": 43400, "sigma_us": 849}
+  },
+  "pendiente_fisico": [
+    "Decidir por el operador cual es la camara de laboratorio (USB/RTSP, no produccion)",
+    "Cadencia nominal vs efectiva sobre 5 min y 30 destellos reales para estimar retraso y su dispersion",
+    "Prueba negativa: desenchufar la camara",
+    "Montaje con LED/pantalla de destello y zumbador con marca de tiempo"
+  ],
+  "no_declarado": "Los FPS, el retraso de captura y la dispersion sobre hardware real NO se han medido; las cifras son de un doble de prueba con reloj virtual."
+}

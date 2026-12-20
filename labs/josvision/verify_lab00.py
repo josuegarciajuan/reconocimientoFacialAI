@@ -264,7 +264,10 @@ def main() -> int:
         wt = run(["git", "-C", ROOT, "status", "--porcelain", "-uall"]).stdout.splitlines()
         files += [l[3:] for l in wt]
         allowed = ("packages/josvision/", "labs/josvision/", "docs/josvision/", "docs/adr/", "docs/specs/51-", "README.md", "docs/specs/01-requisitos.md")
-        outside = sorted(f for f in set(files) if not f.startswith(allowed))
+        # Excepción puntual autorizada por el operador (2026-12-20): arreglo de --dry-run
+        # y reinicios por diff en los scripts de despliegue. No ampliar sin autorización.
+        authorized_deploy_fix = ("deploy/deploy_prod.sh", "deploy/ojos/deploy_all.sh", "deploy/ojos/deploy_ojos.sh")
+        outside = sorted(f for f in set(files) if not f.startswith(allowed) and f not in authorized_deploy_fix)
         return {"ok": r.returncode == 0 and not outside, "motor_tests": r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-200:],
                 "files_changed": len(set(files)), "outside_allowed_scope": outside, "merge_base": base[:12]}
 

@@ -58,7 +58,7 @@ PROD_PASS="$(env_get RF_PROD_SSH_PASS)"
 PROD_PORT="$(env_get RF_PROD_SSH_PORT 22)"
 PROD_PATH="${PATH_OVERRIDE:-$(env_get RF_PROD_PATH /root/reconocimientoFacial)}"
 
-if [ -z "$PROD_HOST" ]; then
+if [ "$DRY_RUN" != 1 ] && [ -z "$PROD_HOST" ]; then
     echo "ERROR: RF_PROD_HOST no configurado. Añádelo a ${ENV_FILE}:" >&2
     echo "       RF_PROD_HOST=194.233.67.64" >&2
     echo "       RF_PROD_SSH_USER=root" >&2
@@ -68,7 +68,7 @@ fi
 
 SSH_BASE=(ssh -p "$PROD_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 "${PROD_USER}@${PROD_HOST}")
 if [ -n "$PROD_PASS" ]; then
-    if ! command -v sshpass >/dev/null 2>&1; then
+    if [ "$DRY_RUN" != 1 ] && ! command -v sshpass >/dev/null 2>&1; then
         echo "ERROR: sshpass no instalado y RF_PROD_SSH_PASS definido." >&2
         exit 2
     fi
@@ -320,7 +320,11 @@ REMOTE_SCRIPT="${REMOTE_SCRIPT//__ALL__/$ALL}"
 REMOTE_SCRIPT="${REMOTE_SCRIPT//__NO_RESTART__/$NO_RESTART}"
 
 if [ "$DRY_RUN" = 1 ]; then
-    echo "===== dry-run: comandos que se ejecutarían en ${PROD_USER}@${PROD_HOST} ====="
+    if [ -z "$PROD_HOST" ]; then
+        echo "===== dry-run SIN .env: RF_PROD_HOST no configurado; no se ejecutará nada en remoto ====="
+    else
+        echo "===== dry-run: comandos que se ejecutarían en ${PROD_USER}@${PROD_HOST} ====="
+    fi
     printf '%s\n' "$REMOTE_SCRIPT"
     exit 0
 fi
