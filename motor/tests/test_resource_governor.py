@@ -46,15 +46,16 @@ def test_estados_por_indicador_y_efectivo_mas_restrictivo():
     assert rg.estado_por_cpu(50, u) == "NORMAL"
     assert rg.estado_por_cpu(75, u) == "MODERADO"
     assert rg.estado_por_cpu(90, u) == "ALTO"
-    assert rg.estado_por_cpu(96, u) == "CRITICO"
+    assert rg.estado_por_cpu(96, u) == "ALTO"  # V4.2/Q06: CPU no lleva a CRITICO
     assert rg.estado_por_cpu(None, u) is None
 
     assert rg.estado_por_psi(10, u) == "NORMAL"
     assert rg.estado_por_psi(30, u) == "ALTO"
-    assert rg.estado_por_psi(55, u) == "CRITICO"
+    assert rg.estado_por_psi(55, u) == "ALTO"  # V4.2/Q06: PSI sostenido no es CRITICO
     assert rg.estado_por_latencia(2.0, u) == "NORMAL"
     assert rg.estado_por_latencia(9.0, u) == "ALTO"
-    assert rg.estado_por_latencia(16.0, u) == "CRITICO"
+    assert rg.estado_por_latencia(16.0, u) == "ALTO"
+    assert rg.estado_por_latencia(50.0, u) == "CRITICO"
     assert rg.estado_por_broker(0.2, u) == "NORMAL"
     assert rg.estado_por_broker(0.65, u) == "ALTO"
     assert rg.estado_por_broker(0.90, u) == "CRITICO"
@@ -138,16 +139,19 @@ def test_subida_3_muestras_consecutivas_y_respeto_intervalo():
     for t in (12.0, 14.0, 16.0):
         gov.muestrear({"cpu_pct": 90}, ahora=t)
     assert gov.estado == "ALTO"
-    # Progresión a CRÍTICO tras 3 muestras de CPU 96
+    # CPU 96 no lleva a CRITICO (V4.2/Q06); la latencia extrema sí.
     for t in (18.0, 20.0, 22.0):
         gov.muestrear({"cpu_pct": 96}, ahora=t)
+    assert gov.estado == "ALTO"
+    for t in (24.0, 26.0, 28.0):
+        gov.muestrear({"latency_p95_s": 50.0}, ahora=t)
     assert gov.estado == "CRITICO"
 
 
 def test_bajada_un_nivel_tras_30s_estables_y_recuperacion_automatica():
     gov = ResourceGovernor(umbrales=_u(), reloj=Clock(0.0))
     for t in (0.0, 2.0, 4.0):
-        gov.muestrear({"cpu_pct": 96}, ahora=t)
+        gov.muestrear({"latency_p95_s": 50.0}, ahora=t)
     assert gov.estado == "CRITICO"
     # Carga baja: no baja antes de 30 s estables.
     gov.muestrear({"cpu_pct": 50}, ahora=6.0)
