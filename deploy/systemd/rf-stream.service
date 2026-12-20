@@ -116,6 +116,7 @@ Environment=RF_CAPTURE_PROFILE_APPLY=0
 Environment=RF_STREAM_CAPTURE_MAX_FPS=8
 Environment=RF_STREAM_MOTION_SUBSTREAM=1
 Environment=RF_MOTION_STABILIZE_S=2
+Environment=RF_MOTION_EARLY_MIN_FRAMES=2
 ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --local 1 --status-file /root/reconocimientoFacial/motor/logs/stream_status.json
 # Se reinicia también si el watchdog detiene el proceso por salud crítica
 # (sale con 0), pero con límite de intentos para no entrar en bucle si el

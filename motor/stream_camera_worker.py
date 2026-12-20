@@ -199,6 +199,18 @@ class CameraWorker:
         # altas/lejanas (hotel) el umbral antiguo exigía ~4,5 s continuos y
         # los pases cortos desaparecían antes de llegar al detector facial.
         self.early_motion_trigger = bool(early_motion_trigger)
+        # V4.2/Q04: persistencia mínima global para el disparo temprano por un
+        # solo fotograma con motion==1 (un pico aislado de ruido no abre
+        # evento). 1 = comportamiento histórico.
+        try:
+            self.motion_early_min_frames = max(
+                1, int(os.environ.get("RF_MOTION_EARLY_MIN_FRAMES") or 1))
+        except (TypeError, ValueError):
+            self.motion_early_min_frames = 1
+        self._motion_racha = 0
+        self.candidates_emitidos = 0
+        self._roi_area_sum = 0.0
+        self._roi_n = 0
         self._last_enc_ts = 0.0
         # V4/S10: medición real de trabajo: una sola codificación por
         # fotograma candidato (antes se codificaba a q80 para el búfer y se
@@ -374,6 +386,7 @@ class CameraWorker:
             self._proc_samples.popleft()
 
         motion_frame = self.resize(frame)
+        # (el bloque de reescalado de dontCare se aplica una sola vez)
         if not getattr(self, "_motion_rescaled", True):
             try:
                 ref_w, ref_h = self._motion_rescale_ref
@@ -388,6 +401,10 @@ class CameraWorker:
             except Exception:  # noqa: BLE001 — nunca romper el movimiento
                 self._motion_rescaled = True
         motion, hay = self.motion.process(motion_frame)
+        if motion == 1:
+            self._motion_racha = int(getattr(self, "_motion_racha", 0)) + 1
+        elif motion is not None:
+            self._motion_racha = 0
         self._incipiente = bool(getattr(self.motion, "incipiente", False))
         # Muestreo de seguridad (F6.4): comprobación periódica independiente del
         # movimiento, repartida en el tiempo entre cámaras (fase por camera_id)
@@ -444,15 +461,16 @@ class CameraWorker:
         # Disparo temprano: un fotograma con movimiento abre ya el evento.
         # `hay` (porcentaje sobre la ventana) se conserva para la histeresis y
         # para el cierre; no para retrasar la primera evidencia.
-        primera_evidencia = bool(hay or (self.early_motion_trigger and motion == 1)
-                                 or seguridad)
+        early_ok = bool(
+            self.early_motion_trigger and motion == 1
+            and self._motion_racha >= max(1, int(getattr(
+                self, "motion_early_min_frames", 1) or 1)))
+        primera_evidencia = bool(hay or early_ok or seguridad)
         if primera_evidencia and not self.event_open:
             self._open_event(ts)
             # ¿El evento se abrió EXCLUSIVAMENTE por muestreo de seguridad?
             self._evento_por_seguridad = bool(
-                seguridad and not (hay or eventos_cruce
-                                   or (self.early_motion_trigger
-                                       and motion == 1)))
+                seguridad and not (hay or eventos_cruce or early_ok))
         if self.event_open and motion == 1:
             # Solo se atribuye movimiento cuando de verdad abre o mantiene un
             # evento (con early_motion_trigger=False y hay=False no lo abre).
@@ -506,6 +524,14 @@ class CameraWorker:
                 roi = getattr(self.motion, "last_bbox_norm", None)
                 if roi is not None:
                     candidate = dataclasses.replace(candidate, roi=tuple(roi))
+                    try:
+                        self._roi_area_sum = float(getattr(
+                            self, "_roi_area_sum", 0.0)) + max(
+                            0.0, (float(roi[2]) - float(roi[0]))
+                            * (float(roi[3]) - float(roi[1])))
+                        self._roi_n = int(getattr(self, "_roi_n", 0)) + 1
+                    except (TypeError, ValueError, IndexError):
+                        pass
                 # Pistas corporales del detector de cruces: permiten asociar la
                 # cara que se detecte en este fotograma al cuerpo que cruzó.
                 if self.crossing_tracker is not None:
@@ -528,6 +554,8 @@ class CameraWorker:
                 self._last_enc_ts = ts
                 self.buffer.pin(candidate.frame_idx)
                 self._event_candidates.append(candidate)
+                self.candidates_emitidos = int(
+                    getattr(self, "candidates_emitidos", 0)) + 1
                 emitted.append(candidate)
                 if ("seguridad" in self._reasons
                         and getattr(self, "_evento_por_seguridad", False)):
@@ -645,6 +673,13 @@ class CameraWorker:
             "motion_ultimo_brusco": bool(
                 getattr(motion_adaptive, "ultimo_brusco", False)),
             "fps": fps_stats,
+            "candidates_emitidos": int(
+                getattr(self, "candidates_emitidos", 0)),
+            "motion_racha": int(getattr(self, "_motion_racha", 0)),
+            "roi_area_media": (
+                round(float(getattr(self, "_roi_area_sum", 0.0))
+                      / max(1, int(getattr(self, "_roi_n", 0))), 4)
+                if getattr(self, "_roi_n", 0) else None),
         }
 
     def processed_fps(self, window_s: float = 60.0) -> float | None:
