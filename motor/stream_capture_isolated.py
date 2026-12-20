@@ -337,18 +337,6 @@ class _ShmPair:
         try:
             vista = np.ndarray(self.shape, dtype=np.uint8,
                                buffer=self.slots[int(slot)].buf[:self.nbytes])
-            # V4.2/Q02: mide la transferencia/copia hijo→runner (shm→RAM).
-            prof = self.stage_profiler
-            if prof is not None and getattr(prof, "enabled", False):
-                from motor.core.profiling import cpu_now
-
-                t_wall = time.perf_counter()
-                t_cpu = cpu_now()
-                try:
-                    return vista.copy()
-                finally:
-                    prof.add("shm_transfer", time.perf_counter() - t_wall,
-                             cpu_now() - t_cpu)
             return vista.copy()
         finally:
             flags[2 + int(slot)] = 0
@@ -519,7 +507,21 @@ class IsolatedFrameCapture:
             seq, slot, ts = self._pending
             if pair is None:
                 return (False, None, 0.0, self.dropped)
-            frame = pair.read(slot)
+            # V4.2/Q02: mide la transferencia/copia hijo→runner (shm→RAM) en el
+            # consumidor (el par shm no conoce el perfilador).
+            prof = getattr(self, "stage_profiler", None)
+            if prof is not None and getattr(prof, "enabled", False):
+                from motor.core.profiling import cpu_now
+
+                t_wall = time.perf_counter()
+                t_cpu = cpu_now()
+                try:
+                    frame = pair.read(slot)
+                finally:
+                    prof.add("shm_transfer", time.perf_counter() - t_wall,
+                             cpu_now() - t_cpu)
+            else:
+                frame = pair.read(slot)
             if frame is None:
                 # Ranura ocupada por el hijo: se reintenta en la próxima vuelta
                 # sin consumir el pendiente (no se pierde frescura).
