@@ -1851,6 +1851,24 @@
     ],
     "puerta_1": "PENDIENTE: backend inyectable + --synthetic; sin pesos",
     "adr": "docs/adr/0012-josvision-ejecucion-en-vivo-backend-inyectable-y-hud-local.md",
-    "pendiente_fisico": true
+    "pendiente_fisico": true,
+    "ui": {
+      "url_local": "http://127.0.0.1:8790/rf/lab",
+      "comando": "python -m josvision_lab labui --port 8790",
+      "solo_loopback": true,
+      "evidencia": "docs/josvision/evidencia/labui.json",
+      "pruebas": "labs/josvision/tests/test_labui.py",
+      "checks": [
+        "live-synthetic",
+        "live-replay",
+        "lab02-synthetic",
+        "lab03-synthetic",
+        "lab04-synthetic",
+        "lab05-synthetic",
+        "tests",
+        "verify-lab00",
+        "live-real"
+      ]
+    }
   }
 }

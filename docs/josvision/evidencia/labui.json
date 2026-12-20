@@ -1,0 +1,77 @@
+{
+  "datos": {
+    "checks": [
+      {
+        "description": "Cámara y postura sintéticas por la misma tubería; escribe ejecución reproducible y HUD HTML.",
+        "heavy": false,
+        "id": "live-synthetic",
+        "needs_model": false,
+        "title": "M1 · live-run sintético (HUD + registro)"
+      },
+      {
+        "description": "Reproduce la ejecución sintética con el proveedor prohibido y compara (debe ser equivalente).",
+        "heavy": false,
+        "id": "live-replay",
+        "needs_model": false,
+        "title": "M1 · reproducción sin proveedor"
+      },
+      {
+        "description": "Valores esperados: 9 inferencias/10 fotogramas, 1 congelado, EMA 99 999 µs, 1-euro 33 333 µs.",
+        "heavy": false,
+        "id": "lab02-synthetic",
+        "needs_model": false,
+        "title": "M2 · LAB02 (destello, buzones, filtros, latencia)"
+      },
+      {
+        "description": "Oráculo de velocidad por brazo, sospecha de cámara, umbral de quietud y rondas sin falsas sanciones.",
+        "heavy": false,
+        "id": "lab03-synthetic",
+        "needs_model": false,
+        "title": "M3 · LAB03 (movimiento corporal y Dance Freeze)"
+      },
+      {
+        "description": "Carriles sin fusión, homografía <1e-6, cámara movida 5 cm, desfase 200 ms y rondas 1-2-3-pared.",
+        "heavy": false,
+        "id": "lab04-synthetic",
+        "needs_model": false,
+        "title": "M4 · LAB04 (carriles, suelo, sincronía, rondas)"
+      },
+      {
+        "description": "Coreografía como datos, invariancia a escala, +300 ms detectado, ambiguos sin puntuar.",
+        "heavy": false,
+        "id": "lab05-synthetic",
+        "needs_model": false,
+        "title": "M5 · LAB05 (coreografía, forma/amplitud, ritmo, validación)"
+      },
+      {
+        "description": "Ejecuta labs/josvision/tests contra el intérprete actual (requiere pytest y checkout).",
+        "heavy": true,
+        "id": "tests",
+        "needs_model": false,
+        "title": "Suite de pruebas del laboratorio (pytest)"
+      },
+      {
+        "description": "Build, instalación limpia, reproducibilidad, informe, tests, plan y regresión (≈2-3 min).",
+        "heavy": true,
+        "id": "verify-lab00",
+        "needs_model": false,
+        "title": "Verificador integral verify_lab00.py"
+      },
+      {
+        "description": "Solo si labui se arrancó con --model (pesos aprobados, puerta 1). Usa --camera y --profile.",
+        "heavy": false,
+        "id": "live-real",
+        "needs_model": true,
+        "title": "M1 · live-run con cámara real (10 s)"
+      }
+    ],
+    "comando": "python -m josvision_lab labui --port 8790",
+    "pruebas": "labs/josvision/tests/test_labui.py",
+    "url_local": "http://127.0.0.1:8790/rf/lab"
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "UI local en /rf/lab (solo 127.0.0.1) que ejecuta comprobaciones y muestra PASA/FALLA; no toca panel, Apache ni motor.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LABUI"
+}

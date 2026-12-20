@@ -48,6 +48,26 @@ real sin tocar código.
     no existe en el servidor sin escritorio).
   * `--hud none` → solo consola/JSON y registro.
 
+## 0-bis. UI de laboratorio en `/rf/lab` (recomendada para probar y ver PASS/FAIL)
+
+Interfaz local propria (NO toca el panel `admin/`, Apache ni el motor):
+
+```bash
+nice -n 19 python3 -m josvision_lab labui --port 8790 \
+    [--camera 0 --profile labs/josvision/profiles/lab01.json --model <pesos.onnx>]
+# URL: http://127.0.0.1:8790/rf/lab
+# si corre en liveyourdre2 y miras desde tu PC:
+#   ssh -L 8790:127.0.0.1:8790 root@92.113.151.136   ->  http://127.0.0.1:8790/rf/lab
+```
+
+En la página tienes una tarjeta por comprobación con **Ejecutar** (y **Ejecutar todo**):
+`live-synthetic`, `live-replay`, `lab02-synthetic`, `lab03-synthetic`, `lab04-synthetic`,
+`lab05-synthetic`, `tests`, `verify-lab00` y `live-real` (solo se habilita si arrancaste con
+`--model`; sin él se muestra omitida con nota «puerta 1 PENDIENTE»). Cada tarjeta enseña
+PASA/FALLA/OMITIDA, el resumen JSON y la salida. Las ejecuciones se guardan en
+`/tmp/opencode/josvision-labui/` (o `--out-root`). Sin `--model` todo es sintético; con
+`--model` la prueba real dura `--duration-s` (10 s por defecto) y usa `--camera`.
+
 ## 1. Prueba sintética primero (sin cámara, sin pesos) — debe dar valores conocidos
 
 ```bash

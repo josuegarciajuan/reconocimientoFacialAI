@@ -134,6 +134,25 @@ python3 -m josvision_lab lab04-synthetic
 python3 -m josvision_lab lab05-synthetic
 ```
 
+### UI local en `/rf/lab` (solo 127.0.0.1, sin tocar el panel/Apache)
+
+```bash
+nice -n 19 python3 -m josvision_lab labui --port 8790
+# abrir: http://127.0.0.1:8790/rf/lab
+# desde tu PC si corre en liveyourdre2: ssh -L 8790:127.0.0.1:8790 root@92.113.151.136
+#   y abrir http://127.0.0.1:8790/rf/lab
+# opcional con cámara real (puerta 1): añadir --model <pesos.onnx> --camera 0 --profile labs/josvision/profiles/lab01.json
+```
+
+La página muestra una tarjeta por comprobación con botón **Ejecutar** (y **Ejecutar todo**):
+`live-synthetic`, `live-replay`, `lab02-synthetic`, `lab03-synthetic`, `lab04-synthetic`,
+`lab05-synthetic`, `tests` (pytest), `verify-lab00` y `live-real` (solo si se arrancó con
+`--model`; si no, queda omitida con nota «puerta 1 PENDIENTE»). Cada tarjeta muestra
+**PASA/FALLA/OMITIDA**, el resumen JSON y la salida; las salidas de laboratorio van a
+`/tmp/opencode/josvision-labui/` (o `--out-root`). Rutas API: `GET /rf/lab/api/status`,
+`POST /rf/lab/api/run` con `{"check":"<id>"}`, `GET /rf/lab/api/job/<id>`. El servidor solo
+acepta `--host 127.0.0.1` y no sirve ficheros del repositorio ni toca el motor o servicios.
+
 Valores esperados de `live-run --synthetic`: `samples ≈ 466`, `effective_fps = 30.0`,
 `inference_calls == samples`, `calls_per_emitted_frame = 1.0`; episodios derecha (~1 s),
 izquierda (~5 s), bilateral (~9–12 s, con ocultación que provoca `signal_lost`) y escena

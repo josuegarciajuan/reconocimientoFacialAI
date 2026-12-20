@@ -54,6 +54,15 @@ def main(argv=None) -> int:
     l04.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
     l05 = sub.add_parser("lab05-synthetic", help="LAB05: coreografía, forma/amplitud, ritmo y validación sintéticas")
     l05.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
+    ui = sub.add_parser("labui", help="UI local de laboratorio en /rf/lab (solo 127.0.0.1)")
+    ui.add_argument("--host", default="127.0.0.1")
+    ui.add_argument("--port", type=int, default=8790)
+    ui.add_argument("--model", help="pesos RTMPose ONNX (si se pasa, habilita la prueba real)")
+    ui.add_argument("--camera", default="0", help="índice USB o URL RTSP de la cámara")
+    ui.add_argument("--profile", default="labs/josvision/profiles/lab01.json")
+    ui.add_argument("--out-root", default="/tmp/opencode/josvision-labui")
+    ui.add_argument("--repo-root", help="raíz del checkout (se autodetecta si se omite)")
+    ui.add_argument("--duration-s", type=float, default=10.0)
     lr = sub.add_parser("live-run", help="M1: demo en vivo (cámara+pose+HUD+registro); --synthetic sin puerta 1")
     lr.add_argument("--out", required=True, help="directorio raíz de resultados (se crea)")
     lr.add_argument("--run-id", required=True)
@@ -147,6 +156,9 @@ def main(argv=None) -> int:
     if a.cmd == "lab02-latency":
         from .lab02.commands import cmd_lab02_latency
         return cmd_lab02_latency(a)
+    if a.cmd == "labui":
+        from .labui.server import cmd_labui
+        return cmd_labui(a)
     return 2
 
 
