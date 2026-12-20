@@ -321,6 +321,13 @@ def test_buffer_concurrente_sin_keyerror():
     assert buf.stats()["frames"] >= 0
 
 
+def test_hq_fps_respeta_entorno_systemd(monkeypatch, tmp_path):
+    from motor.core.config import Config
+    monkeypatch.setenv("RF_HQ_FPS", "1")
+    cfg = Config.from_env(str(tmp_path))
+    assert cfg.hq_fps == 1.0
+
+
 def test_estabilizacion_tras_error_o_reconexion():
     clock = Clock()
     w, motion = _worker(clock)
