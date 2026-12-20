@@ -49,6 +49,7 @@ Environment=RF_PRESERVE_NATIVE_RESOLUTION=1
 # activo globalmente con governor integrado en CameraWorker; FPS adaptativo y
 # muestreo de seguridad quedan OFF (evaluados por separado: perdían pases
 # cortos / multiplicaban eventos vacíos sin beneficio demostrado).
+# V4.1/R03.2: configuracion global de bajo coste (opcionales OFF)
 Environment=RF_MOTION_ADAPTIVE=1
 Environment=RF_ADAPTIVE_FPS=0
 Environment=RF_MOTION_SEGURIDAD_S=0
@@ -56,8 +57,8 @@ Environment=RF_MOTION_SEGURIDAD_S=0
 # con política única: solo regiones pendientes con indicios, recorte nativo por
 # evento antes de ampliar, sin repetir búsqueda equivalente y sujeta al
 # governor (prioridad extra; en CRÍTICO se deniega). Mismo valor en ambos locales.
-Environment=RF_MULTISCALE_DETECT=1
-Environment=RF_MULTISCALE_MAX_JOBS_EVENT=1
+Environment=RF_MULTISCALE_DETECT=0
+Environment=RF_MULTISCALE_MAX_JOBS_EVENT=0
 # V3/F8 (activación): estados de evidencia V3 y conservación de baja calidad.
 Environment=RF_EVIDENCE_STATES_V3=1
 Environment=RF_KEEP_LOW_QUALITY=1
@@ -69,8 +70,8 @@ Environment=RF_BEST_PHOTO_V3=1
 # V4/S13: F10 (mejora adaptativa clásica) activa globalmente SOLO en el
 # camino opcional C (diagnóstico + variantes conservadoras). Misma política
 # para las 42 cámaras; nunca sustituye originales ni decide identidad.
-Environment=RF_AE_ENABLED=1
-Environment=RF_AE=1
+Environment=RF_AE_ENABLED=0
+Environment=RF_AE=0
 Environment=RF_AE_SHADOW=0
 Environment=RF_AE_MAX_VARIANTS=2
 Environment=RF_AE_TEMPORAL_FUSION=0
@@ -80,7 +81,7 @@ Environment=RF_AE_TEMPORAL_FUSION=0
 # locales, sin listas/cohortes): un consumidor por proceso, TTL, idempotencia
 # por evidencia/versión, reintentos limitados, pausa por governor y resultado
 # terminal verificable; el original se conserva como control.
-Environment=RF_RESCUE=1
+Environment=RF_RESCUE=0
 Environment=RF_RESCUE_MIN_FRAMES=1
 Environment=RF_RESCUE_MIN_COS=0.45
 Environment=RF_RESCUE_MIN_SCORE=0.60
@@ -89,14 +90,14 @@ Environment=RF_RESCUE_MAX_AGE_S=30
 Environment=RF_RESCUE_MAX_LOAD=0
 Environment=RF_RESCUE_BREAKER_FAILS=50
 Environment=RF_RESCUE_MAX_RETRIES=1
-Environment=RF_RESCUE_FUSION=1
+Environment=RF_RESCUE_FUSION=0
 Environment=RF_RESCUE_FUSION_MIN_FRAMES=3
 Environment=RF_RESCUE_FUSION_MAX_RESIDUAL=0.35
 Environment=RF_RESCUE_FUSION_MIN_CORR=0.25
 # V4/S09: recuperación retrospectiva HQ ACTIVA globalmente (política única
 # para las 42 cámaras de ambos locales; sin pilotos ni listas seleccionadas).
 # Lista vacía = inventario completo. Presupuestos conjuntos F2 explícitos.
-Environment=RF_F4_RETRO_BUFFER=1
+Environment=RF_F4_RETRO_BUFFER=0
 Environment=RF_F4_RETRO_CAMERAS=
 Environment=RF_F4_RETRO_CAMERAS_FORZAR=0
 Environment=RF_RESOURCE_BUFFER_MB=512
