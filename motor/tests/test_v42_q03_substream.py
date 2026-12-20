@@ -278,6 +278,25 @@ def test_fallback_si_substream_no_reduce_resolucion():
     assert "sin_reduccion" in w.stream_motion_note
 
 
+def test_motion_dontcare_escala_con_resolucion_substream():
+    from types import SimpleNamespace
+    clock = Clock()
+    buf = StreamRingBuffer(max_seconds=60, max_bytes=10_000_000)
+    sel = CandidateSelector(SelectorConfig(bucket_ms=500))
+    motion = _Motion()
+    motion.cfg = SimpleNamespace(dontCare=120)
+    w = CameraWorker(
+        local_id=1, camera_id="15", buffer=buf, selector=sel,
+        on_candidate=lambda c: None, on_event_closed=lambda e: None,
+        motion_detector=motion, encoder=lambda f: b"j",
+        resize=lambda f: f, quality_fn=lambda f: 0.0, clock=clock,
+        motion_rescale_ref=(960, 540))
+    # Frame redimensionado 352x288 (704x576 con resize 0.5): ratio ~0.196.
+    w.process_frame(np.zeros((288, 352, 3), dtype=np.uint8), ts=1000.0)
+    assert motion.calls == 1
+    assert 20 <= motion.cfg.dontCare <= 25
+
+
 def test_estabilizacion_tras_error_o_reconexion():
     clock = Clock()
     w, motion = _worker(clock)

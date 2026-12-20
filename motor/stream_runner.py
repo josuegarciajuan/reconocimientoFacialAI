@@ -907,6 +907,9 @@ class StreamRunner:
                 # consultar el estado real del proceso, no un fallback abierto).
                 governor=getattr(self, "resource_governor", None),
                 fallback_url=fallback_url,
+                motion_rescale_ref=(
+                    (960, 540) if (fallback_url and self._motion_substream_enabled)
+                    else None),
                 on_crossing=(
                     (lambda evs, frame, ts, cam=spec.camera_id:
                      self._on_crossings(cam, evs, frame, ts))
@@ -1540,6 +1543,15 @@ class StreamRunner:
         rt = self._runtime_for(camera_id)
         if rt is None or not jpeg:
             return
+        # V4.2/Q03: no inundar el broker/spool con fotogramas HQ de la misma
+        # cámara si ya hay un candidato pendiente (la evidencia HQ es una
+        # alternativa por evento, no un flujo continuo).
+        try:
+            if int(self.broker.pending_by_camera().get(str(camera_id), 0)) >= 1:
+                self._hq_throttled = int(getattr(self, "_hq_throttled", 0)) + 1
+                return
+        except Exception:  # noqa: BLE001
+            pass
         if not hasattr(self, "_hq_seq"):
             self._hq_seq = 0
         self._hq_seq += 1

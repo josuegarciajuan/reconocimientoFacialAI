@@ -111,6 +111,7 @@ class CameraWorker:
         presupuesto_ok: Callable | None = None,
         governor=None,
         fallback_url: str | None = None,
+        motion_rescale_ref: tuple[int, int] | None = None,
     ):
         self.local_id = int(local_id)
         self.camera_id = str(camera_id)
@@ -119,6 +120,13 @@ class CameraWorker:
         # abrir/entregar en un tiempo acotado, se vuelve a la URL original
         # (único stream) y se registra el motivo. Sin listas de cámaras.
         self.fallback_url = str(fallback_url or "")
+        # V4.2/Q03: preservar el área mínima efectiva (dontCare) al cambiar de
+        # main a substream: el detector de movimiento trabaja sobre el frame
+        # redimensionado y el área en px² debe escalar con la resolución.
+        self._motion_rescale_ref = (
+            (int(motion_rescale_ref[0]), int(motion_rescale_ref[1]))
+            if motion_rescale_ref else None)
+        self._motion_rescaled = self._motion_rescale_ref is None
         self.fallback_active = False
         self._fallback_checked = not bool(self.fallback_url)
         self.stream_motion_note = ""
@@ -366,6 +374,19 @@ class CameraWorker:
             self._proc_samples.popleft()
 
         motion_frame = self.resize(frame)
+        if not getattr(self, "_motion_rescaled", True):
+            try:
+                ref_w, ref_h = self._motion_rescale_ref
+                mf_h, mf_w = motion_frame.shape[:2]
+                ratio = (float(mf_w) * float(mf_h)) / max(1.0, float(ref_w) * float(ref_h))
+                cfg = getattr(self.motion, "cfg", None)
+                base_cfg = getattr(getattr(self.motion, "base", None), "cfg", None)
+                for c in (cfg, base_cfg):
+                    if c is not None and hasattr(c, "dontCare"):
+                        c.dontCare = max(1, int(round(float(c.dontCare) * ratio)))
+                self._motion_rescaled = True
+            except Exception:  # noqa: BLE001 — nunca romper el movimiento
+                self._motion_rescaled = True
         motion, hay = self.motion.process(motion_frame)
         self._incipiente = bool(getattr(self.motion, "incipiente", False))
         # Muestreo de seguridad (F6.4): comprobación periódica independiente del
