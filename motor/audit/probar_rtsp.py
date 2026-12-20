@@ -212,11 +212,18 @@ def main(argv=None) -> int:
             print(f"error: cámara {args.cam} sin URL RTSP en la BD", file=sys.stderr)
             return 2
         if args.profile == "main":
-            # Piloto de alta resolución: mismo host/credenciales, subtype=0.
-            if re.search(r"([?&]subtype=)\d+", url):
-                url = re.sub(r"([?&]subtype=)\d+", r"\g<1>0", url)
-            else:
-                url += ("&" if "?" in url else "?") + "subtype=0"
+            # Piloto de alta resolución: mismo host/credenciales, stream principal.
+            from motor.core.hq_capture import main_url
+
+            url = main_url(url)
+        else:
+            # V4.2/Q03: --profile sub fuerza el substream (subtype=1 /
+            # streamType=sub) cuando la URL lo declara.
+            from motor.core.hq_capture import substream_url
+
+            sub, _motivo = substream_url(url)
+            if sub:
+                url = sub
         if args.decode:
             res = sondear_decode(url, segundos=args.segundos,
                                  transport=args.transport,
