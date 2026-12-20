@@ -1,0 +1,13 @@
+# Cómo reanudar (p. ej. «continúa con LAB01.1»)
+
+Los archivos del repositorio son la fuente de verdad; ninguna conversación previa es necesaria.
+
+1. **Leer, en este orden:** `AGENTS.md` → `spec/git-workflow.md` → `.opencode-git-workflow.json` → [README](README.md) → [estado.json](estado.json) → [auditoria.md](auditoria.md) → ADR 0005–0009 → ficha de la fase en [fases/](fases/) → evidencia citada.
+2. **Aislar el trabajo:** en sesión manual `workflow_start` (slug de la subfase); dentro de josueCode, usar el worktree asignado. **No** ejecutar `workflow_finish` salvo que se pida integrar y publicar (ver [operacion.md](operacion.md#9-integración-y-publicación)).
+3. **Comparar revisiones:** `git rev-parse HEAD` contra `estado.json → revision_comprobada` y `evidencia/lab00-resumen.json → tested_revision`; `git diff --stat <tested_revision>..HEAD -- packages labs docs/josvision`. Si cambió una dependencia, repetir las pruebas afectadas y explicar por qué.
+4. **Confirmar la base:** `python3 labs/josvision/verify_lab00.py --out /tmp/opencode/<nuevo>` (12 pasos, ~2 min). Si falla, arreglar eso antes de avanzar.
+5. **Ejecutar la subfase:** preparar datos y oráculo → modificación mínima → pruebas → registrar discrepancias → conservar el último escenario que funcionaba.
+6. **Cerrar:** actualizar `estado.json` (estado, pruebas, evidencia, siguiente), la ficha, decisiones/ADR si cambian, y volver a pasar `labs/josvision/tools/check_plan.py`. Estados: `planificado → en_curso → implementado_sin_verificar → verificado` (o `bloqueado` con motivo). **No marcar** revisión del operador, integración ni publicación que no hayan ocurrido.
+7. **Si se interrumpe:** anotar en `estado.json → pendientes` qué quedó hecho, qué no se intentó, el último fallo reproducible y el primer comando útil. Una segunda ejecución del mismo encargo no debe duplicar carpetas, ADR, resultados ni commits equivalentes: comprobar antes con `git log --oneline -- docs/josvision` y `ls docs/josvision`.
+
+Siguiente subfase recomendada: **LAB01.1** (no iniciada).

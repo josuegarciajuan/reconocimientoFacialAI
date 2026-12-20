@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "josvision-lab"
+version = "0.1.0"
+description = "Laboratorio JosVision (LAB00): fuente sintética, oráculos, consumidores de demostración, informe y comparador. Separable del paquete josvision."
+requires-python = ">=3.10"
+dependencies = ["josvision==0.1.0"]
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,71 @@
+# LAB02 · Cámara de laboratorio y respuesta local
+
+**Estado:** planificada (**propuesto**). **Procedimiento compartido.** Equipo: una cámara de laboratorio local (USB o RTSP en red de laboratorio), **no** las cámaras de producción ni las de las instancias; ordenador de pruebas declarado (CPU, RAM, SO). Red: ninguna salida a Internet. Datos: solo el voluntario; nada de imágenes se guarda salvo permiso explícito. Presupuesto de latencia **preliminar**: movimiento físico → cambio visible ≤ 100 ms en p95, sin retraso creciente (se confirma o se rectifica en LAB02.4). Comandos: **propuestos**.
+
+## Reversión y reanudación (fase)
+
+La captura vive en un proceso aparte que se detiene con `stop()` sin efectos persistentes; revertir = detener el proceso y borrar `<DIR_PRIVADO>/…/lab02/`. Reanudar desde `estado.json`; repetir LAB02.1 si cambia cámara o decodificador.
+
+<a id="lab021"></a>
+### LAB02.1 · Entrada en directo
+
+**Finalidad.** Una fuente en directo con tiempos honestos. Pregunta: ¿cuál es la cadencia efectiva y qué retraso oculto añaden cámara y decodificador?
+**Requisitos JV.** JV-06, JV-09.
+**Dependencias.** LAB01.2. Paralelo: preparar el montaje con destello y pitido. Decisión del operador: cuál es la cámara de laboratorio.
+**Entradas y datos.** Cámara fija a 2,5 m, LED/pantalla de destello y zumbador con marca de tiempo propia (Arduino/teléfono con reloj conocido).
+**Alcance.** `providers/live_camera.py` (propuesto): captura con último fotograma y descarte contado, inspirada en `LatestFrameCapture` (**sin importarla**). Sella `t_recv_us` (monotónico) y estima `t_origin_us = t_recv − retraso_calibrado`, con `t_err_us` medido. Exclusión: audio en tiempo real, varias cámaras.
+**Integración.** Emite `Observation(origin="live")` por `Source`; el pose proviene de LAB01.
+**Implementación.** Bucle de lectura en hilo propio; contadores `frames_read/dropped`; procedimiento de calibración: destello en un instante conocido → fotograma en que aparece → retraso de captura; repetir ×30.
+**Comportamiento.** Cámara muda ⇒ `expired` por reloj; reconexión ⇒ nueva `generation`; señal congelada ⇒ detección por repetición de fotograma (hash) y aviso.
+**Pruebas.** Automática (sin cámara): doble de prueba que simula congelación y reconexión con reloj virtual. Física: cadencia nominal vs efectiva sobre 5 min; 30 destellos para estimar el retraso y su dispersión. Negativo: desenchufar la cámara.
+**Métricas.** FPS efectivos (fotogramas/s), retraso de captura (ms, mediana/p95/σ), `t_err_us` resultante.
+**Entregables.** `evidencia/lab02-1.json` (sin imágenes), ficha del equipo.
+**Cierre.** Error temporal acotado y documentado; si no se puede acotar, el perfil declara «no apto para decisiones temporales». Siguiente: LAB02.2. Repetible: destello visible en el informe con la edad medida.
+
+<a id="lab022"></a>
+### LAB02.2 · Distribución de muestras
+
+**Finalidad.** Compartir captura e inferencia entre consumidores con colas acotadas. Pregunta: ¿se paga una sola inferencia por configuración compatible y un consumidor lento no acumula latencia?
+**Requisitos JV.** JV-03, JV-05, JV-10.
+**Dependencias.** LAB02.1.
+**Entradas y datos.** Directo LAB02.1 y consumidores de LAB00.
+**Alcance.** Plan de adquisición por fuente (qué fotogramas se infieren), colas por consumidor con política «reemplazar el más antiguo» para estado y «sin pérdida silenciosa» para episodios, contadores, reconexión de consumidores, compartición del resultado solo si coinciden fuente, fotograma, modelo, configuración y ámbito. Exclusiones: transporte entre procesos (LAB06.4).
+**Integración.** Extensión de `Session` (colas) **sin cambiar la API pública**; si lo exige, se documenta migración.
+**Implementación.** Cada consumidor recibe un buzón con límite; ante saturación descarta lo antiguo y lo cuenta; `state()` nunca rejuvenece; la etapa de postura se invoca por fotograma seleccionado, no por consumidor.
+**Comportamiento.** Consumidor lento: cuenta descartes y avisa; reinicio de fuente: nueva generación sin recontar; señal congelada: caducidad.
+**Pruebas.** Automáticas: consumidor que duerme 10× el periodo (descartes contados, edad acotada), reinicio de fuente, congelación, desconexión/reconexión de un consumidor. Negativo: dos instalaciones aisladas **no** comparten resultado. Física: 15 min con tres consumidores.
+**Métricas.** Inferencias/fotograma seleccionado = 1; edad máx. de la cola (ms); descartes/emitidos por consumidor.
+**Entregables.** `evidencia/lab02-2.json`; contadores en `summary()`.
+**Cierre.** Distribución estable bajo carga. Riesgo: sobrecarga de CPU. Siguiente: LAB02.3. Repetible: pausar un consumidor y ver el contador de descartes.
+
+<a id="lab023"></a>
+### LAB02.3 · Demostración Human Pong
+
+**Finalidad.** Una pala controlada por una mano sin identidad. Pregunta: ¿qué ruido, suavidad y retraso añade cada suavizado respecto de la señal directa?
+**Requisitos JV.** JV-02, JV-06, JV-08.
+**Dependencias.** LAB02.2, LAB01.3.
+**Entradas y datos.** Un voluntario; `PaddleConsumer` con filtros opcionales (directo vs media exponencial vs 1-euro).
+**Alcance.** Pantalla local con pala y bola mínima; indicador de suspensión. Exclusión: reglas de Human Pong completas, marcador (JosPlay).
+**Integración.** Solo API pública; no modifica JosPlay.
+**Implementación.** Filtros en el **consumidor** (el núcleo entrega la medición); registro de entrada y salida con tiempos.
+**Comportamiento.** Sin dato fiable la pala se detiene con motivo visible (no conserva el último valor).
+**Pruebas.** Automática: entrada escalonada sintética → retraso del filtro medido por cruce del 50 % (oráculo analítico). Manual: 2 minutos de uso, valoración de suavidad por Josué. Negativo: ocultar la mano.
+**Métricas.** Retraso añadido (ms), σ del ruido en reposo (unidades normalizadas), tiempo en `suspended`/total.
+**Entregables.** Aplicación demo en `labs/josvision/demos/pong/` (propuesto), `evidencia/lab02-3.json`.
+**Cierre.** Compromiso suavidad/retraso documentado. Siguiente: LAB02.4. Repetible: alternar filtros y ver el retraso en el HUD.
+
+<a id="lab024"></a>
+### LAB02.4 · Medición física
+
+**Finalidad.** Medir el retraso real físico→imagen. Pregunta: ¿se cumple p95 ≤ 100 ms sin retraso creciente?
+**Requisitos JV.** JV-06.
+**Dependencias.** LAB02.3.
+**Entradas y datos.** Segunda cámara (teléfono 120/240 FPS) que ve a la vez el movimiento (mano pasando por un haz/LED) y la pantalla; ≥ 15 min.
+**Alcance.** Extracción de pares (evento físico, cambio en pantalla) por revisión fotograma a fotograma o detección por brillo; análisis de percentiles. Exclusión: audio (LAB04.3).
+**Integración.** Resultados alimentan el presupuesto de LAB04.3 y LAB06.4.
+**Implementación.** Reloj común = fotogramas de la cámara externa; marcar t_físico y t_pantalla; histograma.
+**Comportamiento.** Si falla, descomponer por etapa (captura, decodificación, inferencia, análisis, transporte, pantalla) con las marcas de LAB00.
+**Pruebas.** Física: 100 eventos como mínimo repartidos en el periodo; repetir con carga extra (consumidor lento). Negativo: bloquear la CPU y ver crecer el retraso.
+**Métricas.** p50, p95, máximo (ms); muestras perdidas/emitidas; CPU y memoria; pendiente del retraso en el tiempo.
+**Entregables.** `evidencia/lab02-4.json`, tabla por etapa. Se rectifica el objetivo si el equipo lo exige, con constancia.
+**Cierre.** `LATENCIA_FISICA` pasa de SIN_MEDIR a un valor declarado con equipo. Riesgo: el resultado no se transfiere a otro equipo. Siguiente: LAB03/LAB04.3. Repetible: ver el vídeo de la cámara externa con las marcas.
