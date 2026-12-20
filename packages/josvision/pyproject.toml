@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "josvision"
+version = "0.1.0"
+description = "Motor de percepción compartido (JosVision): contrato de observaciones, sesión, análisis de brazos y registro reproducible. Solo biblioteca estándar."
+requires-python = ">=3.10"
+dependencies = []
+license = { text = "Proprietary" }
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+josvision = ["py.typed"]
