@@ -1025,6 +1025,7 @@ class StreamRunner:
             q = 92
         delivered = 0
         bytes_tot = 0
+        delivered_ts: list[float] = []
         motivo = ""
         ref_size = meta.get("ref_size") or ()
         ref_size = tuple(int(v) for v in ref_size) if len(ref_size) >= 2 else ()
@@ -1118,6 +1119,10 @@ class StreamRunner:
             if name == "accepted":
                 delivered += 1
                 bytes_tot += len(jpeg)
+                try:
+                    delivered_ts.append(float(f.get("ts") or 0.0))
+                except (TypeError, ValueError):
+                    pass
                 if not hasattr(self, "_retro_cand_reserved"):
                     self._retro_cand_reserved = {}
                 self._retro_cand_reserved[cand.candidate_id] = len(jpeg)
@@ -1151,6 +1156,10 @@ class StreamRunner:
             "bytes_accessible": bytes_ok,
             "reserved": bool(delivered > 0 and bytes_ok),
             "motivo": "" if bytes_ok else (motivo or "no_confirmado"),
+            # V4.1/R05.6: timestamps de los fotogramas realmente aceptados,
+            # para poder contar "anteriores entregados" con un conjunto
+            # compatible con "entregados" (no mezclar seleccionados/entregados).
+            "delivered_ts": list(delivered_ts) if bytes_ok else [],
         }
 
     def _retro_feedback(self, kind: str, camera_id: str, n: int = 1) -> None:
