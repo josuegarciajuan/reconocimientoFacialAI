@@ -28,10 +28,14 @@ def test_ok():
 
 def test_spool_degraded_and_critical():
     assert evaluate(_status(spool={"usage_pct": 86, "oldest_pending_s": 0}))["state"] == "degraded"
-    # Disco lleno: no se puede persistir nada -> fallo real.
+    # V4.1/R01.7: cuota persistente llena -> critical pero SIN reinicio (reiniciar
+    # no libera espacio y provocaba un bucle de reinicios).
     out = evaluate(_status(spool={"usage_pct": 96, "oldest_pending_s": 0}))
     assert out["state"] == "critical"
-    assert out["restart_required"] is True
+    assert out["restart_required"] is False
+    out2 = evaluate(_status(spool={"usage_pct": 146, "oldest_pending_s": 0}))
+    assert out2["state"] == "critical"
+    assert out2["restart_required"] is False
 
 
 def test_pending_packet_age_is_recoverable():
@@ -199,8 +203,11 @@ def test_todas_estancadas_recomienda_reiniciar():
 
 
 def test_spool_critico_recomienda_reiniciar():
+    # V4.1/R01.7: saturación persistente de spool -> critical SIN reinicio
+    # (reiniciar no libera la cuota). Solo los fallos reales reinician.
     out = evaluate(_status(spool={"usage_pct": 96, "oldest_pending_s": 0}))
-    assert out["restart_recommended"] is True
+    assert out["state"] == "critical"
+    assert out["restart_recommended"] is False
 
 
 def test_sin_camaras_recomienda_reiniciar():
