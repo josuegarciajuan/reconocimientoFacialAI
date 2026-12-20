@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import os
 import re
 import time
 from typing import Callable
@@ -109,10 +110,28 @@ class CameraWorker:
         early_motion_trigger: bool = True,
         presupuesto_ok: Callable | None = None,
         governor=None,
+        fallback_url: str | None = None,
     ):
         self.local_id = int(local_id)
         self.camera_id = str(camera_id)
         self.url = url
+        # V4.2/Q03: degradación por fuente. Si el substream forzado no se puede
+        # abrir/entregar en un tiempo acotado, se vuelve a la URL original
+        # (único stream) y se registra el motivo. Sin listas de cámaras.
+        self.fallback_url = str(fallback_url or "")
+        self.fallback_active = False
+        self._fallback_checked = not bool(self.fallback_url)
+        self.stream_motion_note = ""
+        try:
+            self.substream_fallback_s = max(
+                1.0, float(os.environ.get("RF_SUBSTREAM_FALLBACK_S") or 15.0))
+        except (TypeError, ValueError):
+            self.substream_fallback_s = 15.0
+        try:
+            self.substream_max_width = max(
+                320.0, float(os.environ.get("RF_SUBSTREAM_MAX_WIDTH") or 1280.0))
+        except (TypeError, ValueError):
+            self.substream_max_width = 1280.0
         self.buffer = buffer
         self.selector = selector
         self.on_candidate = on_candidate
@@ -155,6 +174,18 @@ class CameraWorker:
         # 10 fps x 11 cámaras costaba varios núcleos: medido 2026-12-07. Los
         # fotogramas que sí son candidatos se codifican SIEMPRE (a su calidad).
         self.buffer_fps = max(0.0, float(buffer_fps or 0.0))
+        # V4.2/Q03.5: un fotograma con error de decodificación, o los inmediatos
+        # tras una reconexión, no alimentan el detector de movimiento hasta
+        # agotar el periodo de estabilización (keyframe/recuperación).
+        try:
+            self.motion_stabilize_s = max(
+                0.0, float(os.environ.get("RF_MOTION_STABILIZE_S") or 2.0))
+        except (TypeError, ValueError):
+            self.motion_stabilize_s = 2.0
+        self._motion_suppress_until = 0.0
+        self.motion_suppressed_frames = 0
+        self._cap_last_decode_errors = 0
+        self._cap_last_reconnects = 0
         # Captura: abrir el evento en el PRIMER fotograma con movimiento, sin
         # esperar a que la ventana de `porcentaje_mov` se llene. En cámaras
         # altas/lejanas (hotel) el umbral antiguo exigía ~4,5 s continuos y
@@ -274,10 +305,52 @@ class CameraWorker:
 
     # -- procesamiento -------------------------------------------------
 
-    def process_frame(self, frame, ts: float | None = None) -> list[FrameCandidate]:
-        """Procesa un fotograma y devuelve los candidatos emitidos."""
+    def _note_capture_health(self, stats_like, ts: float) -> None:
+        """V4.2/Q03.5: activa la supresión de movimiento tras error/reconexión.
+
+        ``stats_like`` puede ser el capturador o su dict de ``stats()``. Un
+        aumento de ``decode_errors`` o ``reconnects`` (respecto a la última
+        lectura) marca un periodo de estabilización: los fotogramas siguientes
+        hasta su vencimiento no alimentan el detector de movimiento.
+        """
+        if float(getattr(self, "motion_stabilize_s", 0.0) or 0.0) <= 0:
+            return
+        try:
+            stats = stats_like.stats() if hasattr(stats_like, "stats") else stats_like
+        except Exception:  # noqa: BLE001
+            stats = None
+        if not isinstance(stats, dict):
+            return
+        try:
+            decerr = int(stats.get("decode_errors") or 0)
+            recon = int(stats.get("reconnects") or 0)
+        except (TypeError, ValueError):
+            return
+        prev_errors = int(getattr(self, "_cap_last_decode_errors", 0))
+        prev_recon = int(getattr(self, "_cap_last_reconnects", 0))
+        if decerr > prev_errors or recon > prev_recon:
+            self._motion_suppress_until = max(
+                float(getattr(self, "_motion_suppress_until", 0.0) or 0.0),
+                float(ts) + float(getattr(self, "motion_stabilize_s", 0.0)))
+        self._cap_last_decode_errors = decerr
+        self._cap_last_reconnects = recon
+
+    def process_frame(self, frame, ts: float | None = None,
+                      corrupt: bool = False) -> list[FrameCandidate]:
+        """Procesa un fotograma y devuelve los candidatos emitidos.
+
+        Un fotograma marcado ``corrupt`` (error de decodificación) o dentro del
+        periodo de estabilización tras un error/reconexión no alimenta el
+        detector de movimiento (V4.2/Q03.5).
+        """
         ts = self.clock() if ts is None else float(ts)
         self.last_frame_ts = ts
+        suppress_until = float(getattr(self, "_motion_suppress_until", 0.0) or 0.0)
+        if corrupt or (suppress_until and ts <= suppress_until):
+            self.frames += 1
+            self.motion_suppressed_frames = int(
+                getattr(self, "motion_suppressed_frames", 0)) + 1
+            return []
         # V3/F6: FPS de ANÁLISIS adaptativo (procesamiento, no adquisición).
         # En inactividad no se analiza movimiento/selector en cada fotograma;
         # el capturador sigue entregando el último fotograma fresco.
@@ -703,11 +776,50 @@ class CameraWorker:
         intervalo = 1.0 / self.fps
         ultimo = 0.0
         stopped = False
+        inicio_captura = self.clock()
         try:
             while True:
                 if stop is not None and stop():
                     stopped = True
                     break
+                # Fallback por fuente si el substream no entrega o no reduce
+                # resolución (Q03; regla genérica, sin listas de cámaras).
+                if (self.fallback_url and not self.fallback_active
+                        and not getattr(self, "_fallback_checked", False)):
+                    try:
+                        st_cap = capture.stats() if hasattr(capture, "stats") else {}
+                    except Exception:  # noqa: BLE001
+                        st_cap = {}
+                    frames_cap = int((st_cap or {}).get("frames_read") or 0)
+                    open_fail = int((st_cap or {}).get("open_failures") or 0)
+                    width_cap = int((st_cap or {}).get("width") or 0)
+                    motivo = ""
+                    elapsed_cap = self.clock() - inicio_captura
+                    if frames_cap <= 0 and elapsed_cap >= self.substream_fallback_s:
+                        motivo = ("substream_no_utilizable_fallback_main"
+                                  + (f" (open_failures={open_fail})"
+                                     if open_fail else ""))
+                    elif frames_cap > 0 and width_cap >= int(
+                            getattr(self, "substream_max_width", 1280)):
+                        motivo = (f"substream_sin_reduccion_fallback_main"
+                                  f" (width={width_cap})")
+                    elif frames_cap > 0:
+                        self._fallback_checked = True
+                    if motivo:
+                        self.fallback_active = True
+                        self._fallback_checked = True
+                        self.stream_motion_note = motivo
+                        try:
+                            capture.stop()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._sync_capture(capture)
+                        self.url = self.fallback_url
+                        capture = capture_factory(
+                            self.url, self.open_timeout_ms, self.read_timeout_ms)
+                        self._sync_capture(capture)
+                        inicio_captura = self.clock()
+                        continue
 
                 # Tope de fps de proceso ANTES de leer: así se procesa el frame
                 # más fresco posible (el capturador sigue quedándose con el
@@ -724,6 +836,9 @@ class CameraWorker:
                     continue
 
                 ultimo = self.clock()
+                # V4.2/Q03.5: errores de decodificación/reconexión recientes
+                # suprimen la alimentación del detector de movimiento.
+                self._note_capture_health(capture, ts)
                 # Retraso real captura->proceso (debe ser ~0 sin acumulación).
                 self.capture_lag_s = round(max(0.0, self.clock() - ts), 3)
                 self.process_frame(frame, ts=ts)
@@ -822,6 +937,7 @@ class CameraWorker:
                     stopped = True
                     break
                 ultimo = time.time()
+                self._note_capture_health(cap, time.time())
                 self.process_frame(frame)
                 processed += 1
                 if max_frames is not None and processed >= max_frames:

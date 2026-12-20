@@ -29,22 +29,91 @@ import threading
 import time
 
 _SUBTYPE_RE = re.compile(r"([?&]subtype=)\d+")
+_STREAMTYPE_RE = re.compile(r"([?&]?streamType=)(sub|main)", re.IGNORECASE)
 
 
 def main_url(url: str) -> str:
-    """URL RTSP del stream principal (subtype=0) a partir de la del substream."""
+    """URL RTSP del stream principal (subtype=0 o streamType=main)."""
     u = str(url or "")
     if not u:
         return ""
     if _SUBTYPE_RE.search(u):
         return _SUBTYPE_RE.sub(r"\g<1>0", u)
+    if _STREAMTYPE_RE.search(u):
+        return _STREAMTYPE_RE.sub(r"\g<1>main", u)
     return u + ("&" if "?" in u else "?") + "subtype=0"
+
+
+def substream_url(url: str) -> tuple[str, str]:
+    """URL del substream (análisis) y motivo de degradación si no se identifica.
+
+    Política global V4.2/Q03 (``RF_STREAM_MOTION_SUBSTREAM``): el análisis usa
+    siempre el substream del que disponga la fuente. Si la URL no declara
+    ``subtype=`` ni ``streamType=``, se devuelve la misma URL (único stream) y
+    un motivo no vacío para registrarlo (degradación por fuente, sin listas de
+    cámaras).
+    """
+    u = str(url or "")
+    if not u:
+        return "", "sin_url"
+    if _SUBTYPE_RE.search(u):
+        return _SUBTYPE_RE.sub(r"\g<1>1", u), ""
+    if _STREAMTYPE_RE.search(u):
+        return _STREAMTYPE_RE.sub(r"\g<1>sub", u), ""
+    return u, "sin_substream_identificable"
 
 
 def is_main(url: str) -> bool:
     """¿La URL ya es el stream principal?"""
-    m = re.search(r"[?&]subtype=(\d+)", str(url or ""))
-    return bool(m and m.group(1) == "0")
+    u = str(url or "")
+    m = re.search(r"[?&]subtype=(\d+)", u)
+    if m:
+        return m.group(1) == "0"
+    m2 = re.search(r"streamType=(sub|main)", u, re.IGNORECASE)
+    return bool(m2 and m2.group(1).lower() == "main")
+
+
+def motion_substream_enabled() -> bool:
+    """Flag global ``RF_STREAM_MOTION_SUBSTREAM`` (entorno > .env > False)."""
+    raw = os.environ.get("RF_STREAM_MOTION_SUBSTREAM")
+    if raw is None:
+        try:
+            from motor.core.env import load_env
+
+            raw = load_env(None).get("RF_STREAM_MOTION_SUBSTREAM")
+        except Exception:  # noqa: BLE001
+            raw = None
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+
+
+def bbox_a_principal(bbox, origen, destino):
+    """Convierte un bbox en píxeles de ``origen`` (w,h) a ``destino`` (w,h).
+
+    La ROI normalizada (0..1) es independiente de la resolución; esta utilidad
+    convierte coordenadas en píxeles (p. ej. detección en substream 704x576 →
+    recorte en main 1920x1080 o 2688x1520) con error de redondeo ≤ 1 px/eje.
+    """
+    sx, sy = float(origen[0]), float(origen[1])
+    dx, dy = float(destino[0]), float(destino[1])
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    if sx <= 0 or sy <= 0:
+        return (int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)))
+    return (
+        int(round(x1 * dx / sx)),
+        int(round(y1 * dy / sy)),
+        int(round(x2 * dx / sx)),
+        int(round(y2 * dy / sy)),
+    )
+
+
+def roi_normalizada_a_px(roi, width, height):
+    """ROI normalizada 0..1 → píxeles (x1,y1,x2,y2) en la imagen destino."""
+    w, h = float(width), float(height)
+    x1, y1, x2, y2 = (float(v) for v in roi)
+    return (
+        int(round(x1 * w)), int(round(y1 * h)),
+        int(round(x2 * w)), int(round(y2 * h)),
+    )
 
 
 @dataclasses.dataclass
@@ -56,6 +125,7 @@ class _Session:
     deadline: float
     stop: threading.Event
     thread: threading.Thread | None = None
+    bypass_governor: bool = False
 
 
 class HQCaptureManager:
@@ -108,8 +178,12 @@ class HQCaptureManager:
             return str(camera_id) in self._sessions
 
     def request(self, camera_id: str, local_id: int, url: str,
-                roi=None) -> str:
+                roi=None, *, bypass_governor: bool = False) -> str:
         """Pide (o refresca) una sesión HQ para una cámara.
+
+        ``bypass_governor`` (V4.2/Q03): la HQ del primer candidato de evento ya
+        está autorizada por el presupuesto con token bucket del runner y no se
+        bloquea por ``permite_prioridad(5)`` en estado CRÍTICO.
 
         Devuelve el resultado: "active", "started", "cooldown", "budget",
         "paused", "disabled", "no_url" o "error".
@@ -128,7 +202,8 @@ class HQCaptureManager:
                 self.stats["storage_limited"] += 1
                 return "storage"
         gov = self.governor
-        if gov is not None and not gov.permite_prioridad(5):
+        if (not bypass_governor and gov is not None
+                and not gov.permite_prioridad(5)):
             self.stats["governor_limited"] += 1
             return "governor"
         if self.paused():
@@ -157,7 +232,8 @@ class HQCaptureManager:
                 camera_id=cam, local_id=int(local_id), url=url,
                 roi=tuple(roi) if roi is not None else None,
                 deadline=now + window + keep,
-                stop=threading.Event())
+                stop=threading.Event(),
+                bypass_governor=bool(bypass_governor))
             self._sessions[cam] = sess
         try:
             t = threading.Thread(
@@ -223,7 +299,7 @@ class HQCaptureManager:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _open(self, url: str):
+    def _open(self, url: str, max_read_fps: float = 0.0):
         if self._opener is not None:
             return self._opener(url)
         from motor.core.stream_capture import LatestFrameCapture
@@ -232,6 +308,9 @@ class HQCaptureManager:
         return LatestFrameCapture(
             url, rtsp_transport="tcp", n_threads=1,
             open_timeout_ms=open_ms, read_timeout_ms=open_ms,
+            # V4.2/Q03: el main bajo demanda se decodifica solo al ritmo de HQ
+            # (4 fps por defecto), no a los 25 fps completos del stream.
+            max_read_fps=float(max_read_fps or 0.0),
             backoff_s=0.2, backoff_max_s=1.0, name="hq-capture")
 
     def _run(self, sess: _Session) -> None:
@@ -240,10 +319,10 @@ class HQCaptureManager:
         t_open = self.clock()
         first = False
         try:
-            cap = self._open(sess.url)
+            fps = max(0.5, float(self._cfg("hq_fps", 4.0) or 4.0))
+            cap = self._open(sess.url, max_read_fps=fps)
             if hasattr(cap, "start"):
                 cap.start()
-            fps = max(0.5, float(self._cfg("hq_fps", 4.0) or 4.0))
             period = 1.0 / fps
             import cv2
 

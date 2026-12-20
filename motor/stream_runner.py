@@ -30,7 +30,7 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Sequence
 
 # Permite ejecutar el runner como script (`python motor/stream_runner.py`)
@@ -61,6 +61,7 @@ from motor.core.stream_crossings import (
     load_lineas_from_ws,
     persist_crossing,
 )
+from motor.core.hq_capture import motion_substream_enabled
 from motor.core.stream_health import evaluate as evaluate_health
 from motor.evidence_clip_writer import ClipWriter
 from motor.stream_camera_worker import CameraWorker, sanitize_error
@@ -207,6 +208,10 @@ class CameraSpec:
     threshold: int | None = None
     blur: int | None = None
     dilate: int | None = None
+    # V4.2/Q03: motivo de degradación por fuente (sin substream identificable).
+    stream_motion_note: str = ""
+    # URL original (main/único stream) para fallback si el substream falla.
+    analysis_fallback_url: str = ""
 
     @classmethod
     def from_dict(cls, d: dict) -> "CameraSpec":
@@ -243,12 +248,15 @@ class CameraSpec:
         return {"channel": str(canal), "subtype": str(subtipo)}
 
     def public(self) -> dict:
-        return {
+        out = {
             "camera_id": self.camera_id,
             "local_id": self.local_id,
             "fps": self.fps,
             "stream_profile": self.stream_profile(),
         }
+        if self.stream_motion_note:
+            out["stream_motion_note"] = self.stream_motion_note
+        return out
 
 
 def load_specs_from_casa(filtro: set[str] | None = None,
@@ -409,6 +417,11 @@ class StreamRunner:
                 "proceso por local" % sorted(locales))
         else:
             self._forced_local = None
+        # V4.2/Q03: política global de análisis sobre substream (misma regla
+        # para las 42 cámaras; sin listas). El principal queda para HQ.
+        self._motion_substream_enabled = bool(motion_substream_enabled())
+        if self._motion_substream_enabled:
+            specs = [self._spec_con_substream(s) for s in (specs or [])]
         # Cruces de línea: sin proveedor de líneas no se activa nada (tests y
         # hosts sin BD siguen funcionando igual que antes).
         self.lines_provider = lines_provider
@@ -534,6 +547,20 @@ class StreamRunner:
         except Exception:  # noqa: BLE001
             self.retro_service = None
         self.governor_shed = 0
+        # V4.2/Q03: presupuesto de la HQ del primer candidato de evento.
+        # Token bucket global (por proceso/local) que autoriza la apertura del
+        # main sin quedar bloqueada por el governor en CRÍTICO; el resto de
+        # prioridades 5+ siguen sujetas al governor. Regla idéntica en ambos
+        # locales (mismos parámetros).
+        self._hq_first_rate = max(
+            0.0, _env_flag_float("RF_HQ_FIRST_RATE_PER_S", 0.5))
+        self._hq_first_burst = max(
+            1.0, _env_flag_float("RF_HQ_FIRST_BURST", 2.0))
+        self._hq_first_tokens = float(self._hq_first_burst)
+        self._hq_first_last = time.monotonic()
+        self._hq_gov_bypass_until: dict[str, float] = {}
+        self._hq_first_bypassed = 0
+        self._hq_first_rate_limited = 0
         # V4.1/R02: latido y muestreo independiente del governor/estado.
         self._last_gov_sample_mono: float | None = None
         self._last_cycle_mono = time.monotonic()
@@ -730,6 +757,40 @@ class StreamRunner:
 
     # -- construcción ---------------------------------------------------
 
+    @staticmethod
+    def _spec_con_substream(spec: CameraSpec) -> CameraSpec:
+        """Aplica la política global de análisis sobre substream a una cámara.
+
+        Si la URL permite derivar el substream, se usa para análisis. Si no, se
+        conserva la URL original y se registra el motivo (degradación por
+        fuente, nunca lista de cámaras).
+        """
+        from motor.core.hq_capture import substream_url
+
+        url, motivo = substream_url(getattr(spec, "url", ""))
+        if url and url != spec.url:
+            return replace(spec, url=url,
+                           stream_motion_note=str(motivo or ""),
+                           analysis_fallback_url=spec.url)
+        if motivo and motivo != getattr(spec, "stream_motion_note", ""):
+            return replace(spec, stream_motion_note=str(motivo))
+        return spec
+
+    def _hq_first_token(self, now: float | None = None) -> bool:
+        """Consume 1 token del presupuesto global de HQ de primer candidato."""
+        if self._hq_first_rate <= 0:
+            return False
+        now = time.monotonic() if now is None else float(now)
+        dt = max(0.0, now - self._hq_first_last)
+        self._hq_first_last = now
+        self._hq_first_tokens = min(
+            self._hq_first_burst,
+            self._hq_first_tokens + dt * self._hq_first_rate)
+        if self._hq_first_tokens >= 1.0:
+            self._hq_first_tokens -= 1.0
+            return True
+        return False
+
     def _capture_cfg(self):
         """Config del `.env` para la captura (perezosa, una vez por proceso)."""
         cfg = getattr(self, "_cap_cfg", None)
@@ -820,6 +881,7 @@ class StreamRunner:
             except Exception:  # noqa: BLE001 — sin perfilado no se rompe nada
                 scw = None
                 orig_default_encoder = None
+        fallback_url = getattr(spec, "analysis_fallback_url", "") or None
         try:
             worker = CameraWorker(
                 local_id=spec.local_id,
@@ -844,6 +906,7 @@ class StreamRunner:
                 # captura (el muestreo de seguridad y el trabajo opcional deben
                 # consultar el estado real del proceso, no un fallback abierto).
                 governor=getattr(self, "resource_governor", None),
+                fallback_url=fallback_url,
                 on_crossing=(
                     (lambda evs, frame, ts, cam=spec.camera_id:
                      self._on_crossings(cam, evs, frame, ts))
@@ -1383,13 +1446,9 @@ class StreamRunner:
             return False
 
         gov = getattr(self, "resource_governor", None)
-        if gov is not None:
-            _pausar_base = _paused
-
-            def _paused():  # noqa: F811 — incluye el estado del gestor
-                if not gov.permite_prioridad(PRIORIDADES["mejora_resolucion"]):
-                    return True
-                return _pausar_base()
+        # V4.2/Q03: el gobernador se consulta dentro de HQCaptureManager.request
+        # (permite bypass acotado para la HQ del primer candidato). `_paused`
+        # mantiene solo los frenos de saturación/almacenamiento.
 
         sp = getattr(self, "storage_protection", None)
         if sp is not None:
@@ -1415,8 +1474,14 @@ class StreamRunner:
         self._hq_seq = 0
         return mgr
 
-    def _hq_request(self, camera_id: str, roi=None) -> None:
-        """Pide una sesión HQ (main) para la cámara si procede."""
+    def _hq_request(self, camera_id: str, roi=None, *, first: bool = False) -> None:
+        """Pide una sesión HQ (main) para la cámara si procede.
+
+        V4.2/Q03: la petición del primer candidato de evento (``first=True``)
+        se autoriza con un token bucket global aunque el governor esté en
+        CRÍTICO (no queda bloqueada por ``permite_prioridad(5)``); las demás
+        peticiones siguen sujetas al governor.
+        """
         try:
             if self.mode != "authority":
                 return
@@ -1426,12 +1491,33 @@ class StreamRunner:
             from motor.core.hq_capture import is_main, main_url
 
             gov = getattr(self, "resource_governor", None)
+            bypass = False
             if gov is not None and not gov.permite_prioridad(
                     PRIORIDADES["mejora_resolucion"]):
-                self.governor_shed = int(getattr(self, "governor_shed", 0)) + 1
-                return
+                if not first:
+                    self.governor_shed = int(
+                        getattr(self, "governor_shed", 0)) + 1
+                    return
+                mgr = self._hq_manager()
+                cam_s = str(camera_id)
+                if not mgr.is_active(cam_s):
+                    if not self._hq_first_token():
+                        self._hq_first_rate_limited = int(
+                            getattr(self, "_hq_first_rate_limited", 0)) + 1
+                        return
+                # Mantén permitidos los candidatos HQ de esta sesión mientras
+                # dure su ventana/keepalive (la sesión refresca su deadline).
+                keep = float(getattr(self._capture_cfg(),
+                                     "hq_keepalive_s", 20.0) or 20.0)
+                window = float(getattr(self._capture_cfg(),
+                                       "hq_window_s", 3.0) or 3.0)
+                self._hq_gov_bypass_until[cam_s] = (
+                    time.monotonic() + keep + window + 5.0)
+                self._hq_first_bypassed = int(
+                    getattr(self, "_hq_first_bypassed", 0)) + 1
+                bypass = True
             if is_main(rt.spec.url):
-                # La cámara ya captura en main (p. ej. local 1): no hay HQ extra.
+                # La cámara ya captura en main: no hay HQ extra.
                 return
             if str(camera_id) in getattr(self, "_retro_taps", {}):
                 # V4/S09: el tap retrospectivo ya mantiene el main comprimido;
@@ -1441,7 +1527,8 @@ class StreamRunner:
                 return
             url = main_url(rt.spec.url)
             self._hq_manager().request(
-                camera_id, rt.spec.local_id, url, roi=roi)
+                camera_id, rt.spec.local_id, url, roi=roi,
+                bypass_governor=bypass)
         except Exception:  # noqa: BLE001 — el HQ nunca rompe la captura normal
             pass
 
@@ -1500,12 +1587,20 @@ class StreamRunner:
         gov = getattr(self, "resource_governor", None)
         if (gov is not None
                 and int(getattr(candidate, "priority", 0)) >
-                int(CandidatePriority.NEW_EVENT)
-                and not gov.permite_prioridad(
-                    PRIORIDADES["mejora_resolucion"])):
-            self.supervisor.drop_candidate(worker, candidate)
-            self.governor_shed = int(getattr(self, "governor_shed", 0)) + 1
-            return
+                int(CandidatePriority.NEW_EVENT)):
+            permitido = bool(gov.permite_prioridad(
+                PRIORIDADES["mejora_resolucion"]))
+            if (not permitido
+                    and getattr(candidate, "source", "") == "hq"):
+                # V4.2/Q03: candidatos HQ de una sesión de primer candidato
+                # autorizada por el token bucket (no bloqueados por el governor).
+                hasta = self._hq_gov_bypass_until.get(
+                    str(candidate.camera_id), 0.0)
+                permitido = time.monotonic() < hasta
+            if not permitido:
+                self.supervisor.drop_candidate(worker, candidate)
+                self.governor_shed = int(getattr(self, "governor_shed", 0)) + 1
+                return
         # Backpressure de origen: si la inferencia va muy retrasada se descartan
         # los fotogramas de mejora, nunca el primero de un evento. La evidencia
         # visual sigue garantizada por el clip del evento.
@@ -1522,7 +1617,7 @@ class StreamRunner:
         try:
             if self._es_primer_candidato(candidate):
                 self._hq_request(candidate.camera_id,
-                                 getattr(candidate, "roi", None))
+                                 getattr(candidate, "roi", None), first=True)
         except Exception:  # noqa: BLE001
             pass
         if (self._es_primer_candidato(candidate)):
@@ -2115,8 +2210,12 @@ class StreamRunner:
         now = time.time()
         for rt in self.runtimes:
             last_frame_ts = float(getattr(rt.worker, "last_frame_ts", 0.0) or 0.0)
+            cam_pub = dict(rt.spec.public())
+            worker_note = getattr(rt.worker, "stream_motion_note", "")
+            if worker_note:
+                cam_pub["stream_motion_note"] = worker_note
             cameras.append({
-                **rt.spec.public(),
+                **cam_pub,
                 "frames": rt.worker.frames,
                 "events": rt.worker.events,
                 "crossings": int(getattr(rt.worker, "crossings", 0)),
@@ -2177,6 +2276,13 @@ class StreamRunner:
                    else {"enabled": False,
                          "retro_skipped": int(getattr(
                              self, "_hq_retro_skipped", 0))}),
+            "hq_first": {
+                "bypassed": int(getattr(self, "_hq_first_bypassed", 0)),
+                "rate_limited": int(getattr(self, "_hq_first_rate_limited", 0)),
+                "tokens": round(float(getattr(self, "_hq_first_tokens", 0.0)), 3),
+                "rate_per_s": float(getattr(self, "_hq_first_rate", 0.0)),
+                "burst": float(getattr(self, "_hq_first_burst", 0.0)),
+            },
             "broker": self.broker.stats(),
             "spool": {
                 "pending": spool_stats.pending,

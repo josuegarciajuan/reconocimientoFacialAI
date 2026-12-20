@@ -239,8 +239,10 @@ want '^motor/(pipeline_service|pipeline_dispatcher|pipeline_collector|pipeline_r
 # Pipeline de stream: un cambio en sus módulos DEBE reiniciar rf-stream (si no,
 # el proceso sigue con el código viejo hasta el siguiente reinicio manual).
 want '^motor/(stream_runner|stream_inference_worker|stream_camera_worker|stream_service|local_publication_sink|evidence_clip_writer|consolidar_nacidos)\.py$' 'rf-stream rf-stream-viavalentia'
-# Captura/métricas/aislamiento: sólo afectan al stream.
-want '^motor/(stream_capture_isolated|stream_capture_metrics)\.py$' 'rf-stream'
+# Captura/métricas/aislamiento: afectan a AMBOS runners de stream (local 1 y
+# viavalentia usan el mismo módulo; antes solo se reiniciaba rf-stream y el
+# otro local seguía con el código viejo).
+want '^motor/(stream_capture_isolated|stream_capture_metrics)\.py$' 'rf-stream rf-stream-viavalentia'
 want '^motor/core/(stream_capture|stream_health)\.py$' 'rf-stream'
 # El detector de cruces es compartido por el pipeline clásico y el stream.
 want '^motor/cruces\.py$' 'rf-stream'
