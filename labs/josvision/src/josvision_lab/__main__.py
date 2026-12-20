@@ -76,6 +76,20 @@ def main(argv=None) -> int:
     lr.add_argument("--pong-side", choices=["left", "right"], default="right")
     lr.add_argument("--filter", choices=["direct", "ema", "one_euro"], default="ema")
     lr.add_argument("--mailbox", action="append", help="M2: nombre:capacidad[:politica] (repetible)")
+    lr.add_argument("--flash-pairs-json", help="M2: pares destello (evento, fotograma) µs para calibrar el retraso")
+    fl = sub.add_parser("lab02-flash", help="LAB02.1: calibración de retraso con destellos (pares o traza de brillo)")
+    fl.add_argument("--pairs-json", help="JSON {\"pairs\": [[t_evento_us, t_fotograma_us], ...]} o lista")
+    fl.add_argument("--trace-json", help="JSON {\"times_us\":[...], \"brightness\":[...], \"event_times_us\":[...]}")
+    fl.add_argument("--threshold", type=float)
+    fl.add_argument("--search-window-us", type=int, default=500_000)
+    fl.add_argument("--out-json")
+    lt = sub.add_parser("lab02-latency", help="LAB02.4: análisis de latencia física p50/p95/máx (pares o trazas)")
+    lt.add_argument("--pairs-json", help="JSON {\"pairs\": [[t_fisico_us, t_pantalla_us], ...]} o lista")
+    lt.add_argument("--trace-json", help="JSON {times_us, physical, screen} de la segunda cámara")
+    lt.add_argument("--threshold", type=float, default=5.0)
+    lt.add_argument("--expected-events", type=int)
+    lt.add_argument("--max-latency-us", type=int, default=2_000_000)
+    lt.add_argument("--out-json")
     a = p.parse_args(argv)
     if a.cmd == "run":
         from .runner import run_scenario
@@ -112,6 +126,12 @@ def main(argv=None) -> int:
     if a.cmd == "live-run":
         from .live.run import cmd_live_run
         return cmd_live_run(a)
+    if a.cmd == "lab02-flash":
+        from .lab02.commands import cmd_lab02_flash
+        return cmd_lab02_flash(a)
+    if a.cmd == "lab02-latency":
+        from .lab02.commands import cmd_lab02_latency
+        return cmd_lab02_latency(a)
     return 2
 
 

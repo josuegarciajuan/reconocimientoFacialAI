@@ -39,6 +39,65 @@ def _slope_us_per_s(pairs: list) -> tuple:
     return slope, slope * span_s
 
 
+def detect_change_frames(times_us: Iterable, values: Iterable, *, threshold: float) -> list:
+    """Instantes del primer fotograma en que una señal cambia al menos ``threshold``.
+
+    Útil con las ROI de la segunda cámara (movimiento físico y pantalla). Cada cambio
+    requiere volver a cruzar el umbral tras bajar de él (histéresis simple).
+    """
+    ts = [int(t) for t in times_us]
+    vs = [float(v) for v in values]
+    if len(ts) != len(vs):
+        raise ValueError("times_us y values deben tener la misma longitud")
+    if threshold <= 0:
+        raise ValueError("threshold debe ser > 0")
+    out = []
+    armed = True
+    prev = vs[0] if vs else None
+    # línea base: primer valor estable
+    for t, v in zip(ts, vs):
+        if armed and prev is not None and abs(v - prev) >= threshold:
+            out.append(t)
+            armed = False
+        elif not armed and prev is not None and abs(v - prev) < threshold / 2.0:
+            armed = True
+        prev = v
+    return out
+
+
+def pair_physical_screen(physical_times_us: Iterable, screen_times_us: Iterable, *,
+                         max_latency_us: int = 2_000_000) -> dict:
+    """Empareja cada evento físico con el primer cambio de pantalla en ``[físico, físico+max]``."""
+    phys = sorted(int(t) for t in physical_times_us)
+    scr = sorted(int(t) for t in screen_times_us)
+    pairs, missed = [], []
+    j = 0
+    for p in phys:
+        while j < len(scr) and scr[j] < p:
+            j += 1
+        if j < len(scr) and scr[j] <= p + int(max_latency_us):
+            pairs.append((p, scr[j]))
+            j += 1
+        else:
+            missed.append(p)
+    return {"pairs": pairs, "missed_physical": missed, "n_physical": len(phys),
+            "n_pairs": len(pairs), "max_latency_us": int(max_latency_us)}
+
+
+def analyze_trace(times_us: Iterable, physical_values: Iterable, screen_values: Iterable, *,
+                  threshold: float, expected_events: Optional[int] = None,
+                  max_latency_us: int = 2_000_000) -> dict:
+    """Detecta cambios físicos y de pantalla en trazas de una segunda cámara y los analiza."""
+    ts = [int(t) for t in times_us]
+    phys_t = detect_change_frames(ts, physical_values, threshold=threshold)
+    scr_t = detect_change_frames(ts, screen_values, threshold=threshold)
+    pairing = pair_physical_screen(phys_t, scr_t, max_latency_us=max_latency_us)
+    res = analyze_latency(pairing["pairs"], expected_events=expected_events)
+    res.update({"detected_physical": len(phys_t), "detected_screen": len(scr_t),
+                "missed_physical": pairing["missed_physical"], "threshold": float(threshold)})
+    return res
+
+
 def analyze_latency(pairs: Iterable, *, expected_events: Optional[int] = None) -> dict:
     """Calcula p50/p95/máx, pendiente del retraso y muestras perdidas de los pares dados.
 

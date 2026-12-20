@@ -94,7 +94,8 @@ class LiveHudConsumer(Consumer):
                 "wrist_speed_rel_s": (None if m.wrist_speed_rel_s is None
                                       else round(float(m.wrist_speed_rel_s), 4))}
 
-    def snapshot(self, now_us: int, source=None, fps: Optional[float] = None) -> dict:
+    def snapshot(self, now_us: int, source=None, fps: Optional[float] = None,
+                 mailboxes=None) -> dict:
         obs = self.last_obs
         arm = self.last_arm
         age_us = None if obs is None else int(now_us) - int(obs.t_origin_us)
@@ -159,6 +160,12 @@ class LiveHudConsumer(Consumer):
                 "state": self.pong.state, "reason": self.pong.reason,
                 "pos": self.pong.paddle_pos,
             }
+        if mailboxes is not None:
+            snap["mailboxes"] = {
+                n: {"offered": c["offered"], "dropped": c["dropped"], "pending": c["pending"],
+                    "episodes_rejected": c["episodes_rejected"]}
+                for n, c in mailboxes.summary().items()
+            }
         return snap
 
 
@@ -192,6 +199,10 @@ def format_lines(snap: dict) -> list:
         pos = "—" if p.get("pos") is None else f"{p['pos']:.2f}"
         lines.append(f"Pala [{p.get('filter')}]: {p.get('state')} pos={pos}"
                      + (f" ({p.get('reason')})" if p.get("reason") else ""))
+    if snap.get("mailboxes"):
+        parts = [f"{n}(drop={m.get('dropped')},pend={m.get('pending')})"
+                 for n, m in snap["mailboxes"].items()]
+        lines.append("Buzones: " + ", ".join(parts))
     return lines
 
 
@@ -273,6 +284,7 @@ function lines(snap){
     'Episodios abiertos: '+open,
     'ESTADO: '+(snap.suspended?('SUSPENDIDO ('+snap.suspend_reason+')'):'OK')];
   if(snap.paddle){const p=snap.paddle; out.push('Pala ['+p.filter+']: '+p.state+(p.pos!=null?' pos='+p.pos.toFixed(2):'')+(p.reason?' ('+p.reason+')':''));}
+  if(snap.mailboxes){const parts=Object.keys(snap.mailboxes).map(function(n){const m=snap.mailboxes[n];return n+'(drop='+m.dropped+',pend='+m.pending+')';});out.push('Buzones: '+parts.join(', '));}
   return out;
 }
 async function poll(){
@@ -381,11 +393,13 @@ function draw(){
  const f=function(v){return v==null?'—':(v>=0?'+':'')+v.toFixed(2);};
  const age=(snap.obs&&snap.obs.age_us!=null)?Math.round(snap.obs.age_us/1000)+' ms':'—';
  const open=(snap.episodes_open||[]).map(function(e){return e.type+':'+e.side;}).join(', ')||'ninguno';
- document.getElementById('lines').textContent=[
- 'FPS: '+(snap.fps==null?'—':snap.fps.toFixed(1))+'  |  edad del dato: '+age,
+ const out=['FPS: '+(snap.fps==null?'—':snap.fps.toFixed(1))+'  |  edad del dato: '+age,
  'Brazo IZQ: '+l.phase+' ('+l.cls+', h='+f(l.h_rel)+')'+(l.usable?'':' [no usable: '+l.reason+']'),
  'Brazo DER: '+r.phase+' ('+r.cls+', h='+f(r.h_rel)+')'+(r.usable?'':' [no usable: '+r.reason+']'),
- 'Episodios abiertos: '+open,'ESTADO: '+(snap.suspended?('SUSPENDIDO ('+snap.suspend_reason+')'):'OK')].join('\\n');
+ 'Episodios abiertos: '+open,'ESTADO: '+(snap.suspended?('SUSPENDIDO ('+snap.suspend_reason+')'):'OK')];
+ if(snap.paddle){const p=snap.paddle;out.push('Pala ['+p.filter+']: '+p.state+(p.pos!=null?' pos='+p.pos.toFixed(2):'')+(p.reason?' ('+p.reason+')':''));}
+ if(snap.mailboxes){const parts=Object.keys(snap.mailboxes).map(function(n){const m=snap.mailboxes[n];return n+'(drop='+m.dropped+',pend='+m.pending+')';});out.push('Buzones: '+parts.join(', '));}
+ document.getElementById('lines').textContent=out.join('\\n');
  document.getElementById('t').textContent=' t='+snap.t_us+' µs · '+(i+1)+'/'+S.length;
 }
 sl.oninput=function(){i=parseInt(sl.value,10);draw();};

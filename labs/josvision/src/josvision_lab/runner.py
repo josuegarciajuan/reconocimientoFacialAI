@@ -27,15 +27,20 @@ def consumers_for_names(names) -> list:
             from .live.hud import LiveHudConsumer
             out.append(LiveHudConsumer("live-hud"))
         elif n == "paddle":
-            out.append(PaddleConsumer("right", "paddle"))
+            from .lab02.pong import FilteredPaddleConsumer, make_filter
+            out.append(FilteredPaddleConsumer(make_filter("direct"), side="right", name="paddle"))
         elif n == "stillness":
             out.append(StillnessConsumer())
-        elif n.startswith("pong"):
+        elif n.startswith("pong:"):
             from .lab02.pong import FilteredPaddleConsumer, make_filter
             parts = n.split(":")
             side = parts[1] if len(parts) > 1 else "right"
             filt = parts[2] if len(parts) > 2 else "ema"
             out.append(FilteredPaddleConsumer(make_filter(filt), side=side, name="paddle"))
+        elif n.startswith("mailboxes:"):
+            from .lab02.distribution import MailboxFanoutConsumer
+            specs = [s for s in n.split(":", 1)[1].split(";") if s]
+            out.append(MailboxFanoutConsumer(specs))
     return out
 
 

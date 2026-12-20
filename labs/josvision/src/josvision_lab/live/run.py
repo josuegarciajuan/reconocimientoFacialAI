@@ -59,6 +59,7 @@ class LiveRunConfig:
     pong_side: str = "right"
     filter: str = "ema"
     mailbox_specs: list = field(default_factory=list)   # M2: ["nombre:capacidad[:politica]"]
+    flash_pairs_json: Optional[str] = None              # M2: pares (evento, fotograma) µs
 
 
 def load_profile(path: Optional[str]) -> dict:
@@ -198,6 +199,17 @@ def run_live(config: LiveRunConfig) -> dict:
             profile = load_profile(config.profile)
         elif not config.synthetic:
             raise FileNotFoundError(f"no existe el perfil: {config.profile}")
+    flash_calibration = None
+    delay_us, delay_err_us = config.delay_us, config.delay_err_us
+    if config.flash_pairs_json:
+        from .flash import calibrate_flash_delay
+        with open(config.flash_pairs_json, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        pairs = raw.get("pairs", raw) if isinstance(raw, dict) else raw
+        flash_calibration = calibrate_flash_delay(pairs)
+        if flash_calibration.get("usable"):
+            delay_us = int(flash_calibration["median_us"])
+            delay_err_us = int(flash_calibration["t_err_us"])
     arm_cfg = ArmConfig(**profile["arm"]) if profile.get("arm") else ArmConfig()
     caps = ("observations", "arm.metrics", "arm.episodes")
     if config.synthetic:
@@ -221,8 +233,8 @@ def run_live(config: LiveRunConfig) -> dict:
     from ..lab02.live_camera import LiveCameraSource
     source = LiveCameraSource(
         camera, pose_fn, source_id=source_id, session_id=config.session_id,
-        clock_domain=CLOCK_DOMAIN_LIVE, delay_us=config.delay_us,
-        delay_err_us=config.delay_err_us, track_id=config.track_id,
+        clock_domain=CLOCK_DOMAIN_LIVE, delay_us=delay_us,
+        delay_err_us=delay_err_us, track_id=config.track_id,
         provider_name=provider_info.get("provider", "injected-pose"),
         provider_version=provider_info.get("provider_version", "1"),
     )
@@ -234,20 +246,41 @@ def run_live(config: LiveRunConfig) -> dict:
         "replay_of": None, "session_id": config.session_id, "profile": "lab.arms",
         "capabilities": list(caps), "config": cfg.to_dict(), "source": source.info(),
         "joint_schema": list(JOINTS), "clock": CLOCK_DOMAIN_LIVE,
-        "calibration": ({"status": "declared", "delay_us": config.delay_us,
-                         "delay_err_us": config.delay_err_us,
-                         "note": "retraso declarado manualmente; calibrar con destello (lab02-flash)"}
-                        if config.delay_us or config.delay_err_us else {"status": "absent"}),
+        "calibration": ({"status": "flash_calibrated", "delay_us": delay_us,
+                         "delay_err_us": delay_err_us, "flash": flash_calibration}
+                        if flash_calibration is not None else
+                        ({"status": "declared", "delay_us": delay_us,
+                          "delay_err_us": delay_err_us,
+                          "note": "retraso declarado manualmente; calibrar con destello (lab02-flash)"}
+                         if delay_us or delay_err_us else {"status": "absent"})),
         "provider": provider_info,
         "synthetic": bool(config.synthetic),
-        "consumer_names": ["live-hud"],
+        "consumer_names": [],   # se rellena tras crear los consumidores
         "results": {"consumers": "consumers/*.json", "diagnostics": "diagnostics.json",
                     "metrics.json": "metrics.json", "live_hud": "live-hud.html"},
     }
+    pong_consumer = None
+    mailboxes = None
+    consumer_names = []
+    if config.pong:
+        from ..lab02.pong import FilteredPaddleConsumer, make_filter
+        pong_consumer = FilteredPaddleConsumer(make_filter(config.filter), side=config.pong_side,
+                                               name="paddle")
+        consumer_names.append(f"pong:{config.pong_side}:{config.filter}")
+    if config.mailbox_specs:
+        from ..lab02.distribution import MailboxFanoutConsumer
+        mailboxes = MailboxFanoutConsumer(config.mailbox_specs)
+        consumer_names.append("mailboxes:" + ";".join(config.mailbox_specs))
+    hud_consumer = LiveHudConsumer("live-hud", ttl_us=config.ttl_us, pong=pong_consumer)
+    consumer_names.append("live-hud")
+    manifest["consumer_names"] = consumer_names
+
     writer = RunWriter(config.out, config.run_id, manifest)
     session = Session(cfg, clock, writer)
-    hud_consumer = LiveHudConsumer("live-hud", ttl_us=config.ttl_us)
-    added = session.add_consumer(hud_consumer)
+    consumers = ([pong_consumer] if pong_consumer is not None else []) + \
+                ([mailboxes] if mailboxes is not None else []) + [hud_consumer]
+    for c in consumers:
+        session.add_consumer(c)
 
     server = None
     snapshots = []
@@ -272,7 +305,8 @@ def run_live(config: LiveRunConfig) -> dict:
             session.ingest(item)
             frame_idx += 1
             if frame_idx % snap_every == 0:
-                snap = hud_consumer.snapshot(clock.now_us(), source=source, fps=_effective_fps(source))
+                snap = hud_consumer.snapshot(clock.now_us(), source=source,
+                                             fps=_effective_fps(source), mailboxes=mailboxes)
                 snapshots.append(snap)
                 if server is not None:
                     server.update(snap)
@@ -306,7 +340,9 @@ def run_live(config: LiveRunConfig) -> dict:
         if server is not None:
             server.close()
         # últimos auxiliares
-        writer.write_aux("consumers/live-hud.json", hud_consumer.result())
+        for c in consumers:
+            if hasattr(c, "result"):
+                writer.write_aux(f"consumers/{c.name}.json", c.result())
         wall = time.monotonic() - t_start
         writer.write_aux("metrics.json", {"volatile": True, "timing": {"wall_s": wall},
                                           "stage_time_ns": session.diag["stage_time_ns"]})
@@ -317,9 +353,14 @@ def run_live(config: LiveRunConfig) -> dict:
             "frames_emitted": source.frames_emitted, "inference_calls": source.inference_calls,
             "frozen_frames": source.frozen_frames, "reconnections": source.reconnections,
             "effective_fps": None if _effective_fps(source) is None else round(_effective_fps(source), 2),
-            "delay_us": config.delay_us, "delay_err_us": config.delay_err_us,
+            "delay_us": delay_us, "delay_err_us": delay_err_us,
+            "flash_calibration": flash_calibration,
+            "calls_per_emitted_frame": (
+                round(source.inference_calls / source.frames_emitted, 6)
+                if source.frames_emitted else None),
             "hud": config.hud, "hud_url": server.url if server is not None else None,
             "consumers": summary.get("consumers", {}),
+            "mailboxes": mailboxes.summary() if mailboxes is not None else None,
         }
         if snapshots:
             hud_path = config.hud_out or os.path.join(writer.dir, "live-hud.html")
@@ -349,7 +390,7 @@ def cmd_live_run(args) -> int:
         ttl_us=args.ttl_us, fps=args.fps, intra_op_threads=args.intra_op_threads,
         report=not args.no_report, hud_every_n=args.hud_every_n, quiet=args.quiet,
         pong=args.pong, pong_side=args.pong_side, filter=args.filter,
-        mailbox_specs=list(args.mailbox or []),
+        mailbox_specs=list(args.mailbox or []), flash_pairs_json=args.flash_pairs_json,
     )
     try:
         res = run_live(cfg)
