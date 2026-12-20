@@ -561,6 +561,19 @@ class StreamRunner:
         self._hq_gov_bypass_until: dict[str, float] = {}
         self._hq_first_bypassed = 0
         self._hq_first_rate_limited = 0
+        # V4.2/Q06: presupuesto mínimo y acotado para el SEGUNDO candidato de
+        # cada evento (mejor foto): máximo 1 mejora por evento + token bucket
+        # global, incluso cuando el governor está en ALTO/CRÍTICO.
+        self._gov_second_rate = max(
+            0.0, _env_flag_float("RF_GOV_SECOND_RATE_PER_S", 0.5))
+        self._gov_second_burst = max(
+            1.0, _env_flag_float("RF_GOV_SECOND_BURST", 2.0))
+        self._gov_second_tokens = float(self._gov_second_burst)
+        self._gov_second_last = time.monotonic()
+        self._gov_second_granted: dict[str, float] = {}
+        self._gov_second_allowed = 0
+        self._gov_second_rate_limited = 0
+        self._gov_second_duplicate_blocked = 0
         # V4.1/R02: latido y muestreo independiente del governor/estado.
         self._last_gov_sample_mono: float | None = None
         self._last_cycle_mono = time.monotonic()
@@ -775,6 +788,48 @@ class StreamRunner:
         if motivo and motivo != getattr(spec, "stream_motion_note", ""):
             return replace(spec, stream_motion_note=str(motivo))
         return spec
+
+    def _gov_second_token(self, now: float | None = None) -> bool:
+        """Consume 1 token del presupuesto global de mejoras (2º candidato)."""
+        if self._gov_second_rate <= 0:
+            return False
+        now = time.monotonic() if now is None else float(now)
+        dt = max(0.0, now - self._gov_second_last)
+        self._gov_second_last = now
+        self._gov_second_tokens = min(
+            self._gov_second_burst,
+            self._gov_second_tokens + dt * self._gov_second_rate)
+        if self._gov_second_tokens >= 1.0:
+            self._gov_second_tokens -= 1.0
+            return True
+        return False
+
+    def _gov_permite_segundo(self, candidate, now: float | None = None) -> bool:
+        """¿Se concede la mejora del segundo candidato de este evento?
+
+        Máximo 1 por evento (independiente de la prioridad) y tasa global
+        acotada por token bucket. Las primeras capturas no pasan por aquí.
+        """
+        ev = str(getattr(candidate, "event_id", "") or "")
+        if ev and ev in self._gov_second_granted:
+            self._gov_second_duplicate_blocked = int(
+                getattr(self, "_gov_second_duplicate_blocked", 0)) + 1
+            return False
+        if not self._gov_second_token(now):
+            self._gov_second_rate_limited = int(
+                getattr(self, "_gov_second_rate_limited", 0)) + 1
+            return False
+        if ev:
+            self._gov_second_granted[ev] = time.monotonic() if now is None else float(now)
+            if len(self._gov_second_granted) > 4096:
+                try:
+                    self._gov_second_granted.pop(
+                        next(iter(self._gov_second_granted)))
+                except KeyError:
+                    pass
+        self._gov_second_allowed = int(
+            getattr(self, "_gov_second_allowed", 0)) + 1
+        return True
 
     def _hq_first_token(self, now: float | None = None) -> bool:
         """Consume 1 token del presupuesto global de HQ de primer candidato."""
@@ -1611,6 +1666,10 @@ class StreamRunner:
                 hasta = self._hq_gov_bypass_until.get(
                     str(candidate.camera_id), 0.0)
                 permitido = time.monotonic() < hasta
+            if not permitido and getattr(candidate, "source", "") != "hq":
+                # V4.2/Q06: presupuesto acotado para el segundo candidato de
+                # cada evento (mejor foto) aunque el governor esté restrictivo.
+                permitido = self._gov_permite_segundo(candidate)
             if not permitido:
                 self.supervisor.drop_candidate(worker, candidate)
                 self.governor_shed = int(getattr(self, "governor_shed", 0)) + 1
@@ -2300,6 +2359,13 @@ class StreamRunner:
                 "tokens": round(float(getattr(self, "_hq_first_tokens", 0.0)), 3),
                 "rate_per_s": float(getattr(self, "_hq_first_rate", 0.0)),
                 "burst": float(getattr(self, "_hq_first_burst", 0.0)),
+            },
+            "gov_second": {
+                "allowed": int(getattr(self, "_gov_second_allowed", 0)),
+                "rate_limited": int(getattr(self, "_gov_second_rate_limited", 0)),
+                "duplicate_blocked": int(getattr(
+                    self, "_gov_second_duplicate_blocked", 0)),
+                "tokens": round(float(getattr(self, "_gov_second_tokens", 0.0)), 3),
             },
             "broker": self.broker.stats(),
             "spool": {

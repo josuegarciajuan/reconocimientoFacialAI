@@ -91,7 +91,9 @@ class Umbrales:
     psi_alto: float = 25.0
     psi_critico: float = 50.0
     latencia_alto_s: float = 8.0
-    latencia_critico_s: float = 15.0
+    # V4.2/Q06: CRITICO solo si la latencia supera ampliamente el objetivo
+    # (oficina <5 s, hotel <8 s; 45 s = "muy por encima").
+    latencia_critico_s: float = 45.0
     broker_alto: float = 0.60
     broker_critico: float = 0.85
     mem_alto_gb: float = 8.0
@@ -110,7 +112,7 @@ class Umbrales:
             psi_alto=_cfg_num("RF_RESOURCE_PSI_ALTO", 25.0),
             psi_critico=_cfg_num("RF_RESOURCE_PSI_CRITICO", 50.0),
             latencia_alto_s=_cfg_num("RF_RESOURCE_LATENCIA_ALTO_S", 8.0),
-            latencia_critico_s=_cfg_num("RF_RESOURCE_LATENCIA_CRITICO_S", 15.0),
+            latencia_critico_s=_cfg_num("RF_RESOURCE_LATENCIA_CRITICO_S", 45.0),
             broker_alto=_cfg_num("RF_RESOURCE_BROKER_ALTO", 0.60),
             broker_critico=_cfg_num("RF_RESOURCE_BROKER_CRITICO", 0.85),
             mem_alto_gb=_cfg_num("RF_RESOURCE_MEM_ALTO_GB", 8.0),
@@ -136,8 +138,9 @@ def estado_por_cpu(cpu_pct, u: Umbrales) -> str | None:
     v = _num(cpu_pct)
     if v is None:
         return None
-    if v >= u.cpu_critico:
-        return "CRITICO"
+    # V4.2/Q06: CPU alta sostenida es saturación que drena, no riesgo real:
+    # el máximo por CPU es ALTO. CRITICO se reserva a memoria/disco/latencia
+    # extrema/broker (riesgo de pérdida o colapso).
     if v >= u.cpu_alto:
         return "ALTO"
     if v >= u.cpu_moderado:
@@ -149,8 +152,7 @@ def estado_por_psi(psi_pct, u: Umbrales) -> str | None:
     v = _num(psi_pct)
     if v is None:
         return None
-    if v >= u.psi_critico:
-        return "CRITICO"
+    # V4.2/Q06: PSI sostenido alto (servidor al límite pero que drena) → ALTO.
     if v >= u.psi_alto:
         return "ALTO"
     return "NORMAL"
@@ -271,6 +273,9 @@ class ResourceGovernor:
         self._down_desde: float | None = None
         self._down_objetivo: str | None = None
         self.actualizado_ts: float | None = None
+        # V4.2/Q06: tiempo acumulado en cada estado (medición de saturación).
+        self.tiempo_estados_s: dict[str, float] = {e: 0.0 for e in ESTADOS}
+        self._estado_desde: float | None = None
 
     # -- prioridades -----------------------------------------------------
     @property
@@ -326,6 +331,13 @@ class ResourceGovernor:
         rápidas no cambian el estado salvo ``forzar=True``.
         """
         now = float(self.reloj() if ahora is None else ahora)
+        # Acumula tiempo en el estado actual antes de evaluar la transición.
+        if self._estado_desde is not None:
+            dt = max(0.0, now - self._estado_desde)
+            if dt < 86400.0:
+                self.tiempo_estados_s[self.estado] = float(
+                    self.tiempo_estados_s.get(self.estado, 0.0)) + dt
+        self._estado_desde = now
         if not self.enabled:
             ev = evaluar_indicadores(indicadores, self.umbrales)
             self.indicadores = ev["normalizado"]
@@ -420,6 +432,12 @@ class ResourceGovernor:
             "bajada_objetivo": self._down_objetivo,
             "actualizado_ts": self.actualizado_ts,
             "transiciones": list(self.transiciones)[-10:],
+            "tiempo_estados_s": {
+                e: round(float(self.tiempo_estados_s.get(e, 0.0)), 1)
+                for e in ESTADOS},
+            "tiempo_estado_actual_s": (
+                round(max(0.0, now - self._estado_desde), 1)
+                if self._estado_desde is not None else 0.0),
             "umbrales": dataclasses.asdict(self.umbrales),
         }
 
