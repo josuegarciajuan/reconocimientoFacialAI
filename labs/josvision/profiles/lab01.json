@@ -1,0 +1,60 @@
+{
+  "schema": "josvision.profile/1",
+  "name": "lab01",
+  "version": "lab01-v1",
+  "description": "Perfil de LAB01 (vídeo local y postura real). Parámetros fuera del código.",
+  "frozen": false,
+  "frozen_note": "No congelado: pendiente de (1) aprobación de licencia y sha256 de pesos RTMPose y (2) umbral de aceptación de cobertura fijado por el operador antes de ver la toma A. Congelar antes de mirar la toma reservada B.",
+  "provider": {
+    "name": "rtmpose-onnx",
+    "input_size": [192, 256],
+    "channel_order": "rgb",
+    "mean": [0.485, 0.456, 0.406],
+    "std": [0.229, 0.224, 0.225],
+    "simcc_split_ratio": 2.0,
+    "min_visible_q": 0.05
+  },
+  "scene": {
+    "min_body_height": 0.30,
+    "min_mean_q": 0.5,
+    "border_tol": 0.02,
+    "reject_reasons": ["multiple_persons", "body_cut", "low_quality"]
+  },
+  "video": {
+    "every_n": 1,
+    "pts_t_err_us": 1000,
+    "fallback_t_err_periods": 1,
+    "clock_prefix": "pts:"
+  },
+  "arm": {
+    "margin_in_rel": 0.2,
+    "margin_out_rel": 0.2,
+    "min_raise_us": 150000,
+    "min_lower_us": 200000,
+    "max_gap_us": 250000,
+    "min_quality": 0.5,
+    "min_scale": 0.05,
+    "window_us": 2000000,
+    "max_window_samples": 256,
+    "rule_version": "arms-1"
+  },
+  "evaluation": {
+    "iou_threshold": 0.5,
+    "match": "1:1 por lado maximizando IoU con desempate determinista por inicio más temprano",
+    "denominator_zero": "no calculable",
+    "pilot": {
+      "min_hits_per_type": 9,
+      "expected_per_type": 10,
+      "types": ["left", "right", "both"],
+      "max_duplicates_sustained": 0,
+      "max_episodes_control_minute": 0,
+      "max_missing_data_penalties": 0
+    }
+  },
+  "coverage_acceptance": {
+    "threshold": null,
+    "set_by": "operador",
+    "gate": "puerta 3",
+    "note": "Umbral de cobertura de puntos (q>=0,5 en fotogramas con cuerpo entero) que debe fijar Josué ANTES de ver la toma A."
+  }
+}
