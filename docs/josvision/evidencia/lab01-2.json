@@ -1,0 +1,30 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB01.2",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "527969d0a76951816fed7fda66e5a2834672f6ce",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/providers/video_pose.py",
+    "labs/josvision/src/josvision_lab/lab01/commands.py (video-extract)",
+    "labs/josvision/tests/test_lab01_video_pose.py",
+    "labs/josvision/tests/test_lab01_geometry.py"
+  ],
+  "pruebas_sinteticas": {
+    "resultado": "PASS",
+    "geometria": "letterbox y recorte ida/vuelta con error < 1e-6 px (normalizado < 1e-6); casos 16:9, 1:1 y 4:3",
+    "adaptador": "every_n=3 sobre 10 fotogramas => 4 observaciones y 4 inferencias; PTS => t_origin_us exacto y t_err_us=1000; fallback indice/FPS => t_err_us >= 1 periodo; fotograma ilegible => hueco declarado en gaps y seq con salto; no_subject y degraded respetados; Observation serializable y validada por RunWriter/RunReader",
+    "revision": "review_draw_plan devuelve esqueleto, puntos no fiables y tiempo; annotate_frame dibuja si OpenCV esta disponible"
+  },
+  "entregables_en_codigo": {
+    "adaptador": "VideoPoseSource -> Observation(origin=recorded, frame=image_norm, clock=pts:<toma>)",
+    "tiempo": "PTS via ffprobe o indice/FPS con t_err_us declarado",
+    "contador": "provider_calls == selected_frames == 1 por fotograma seleccionado",
+    "copia_revision": "opcion --review-video (ruta fuera de Git; solo se escribe al ejecutar con video real)"
+  },
+  "pendiente": [
+    "Ejecucion sobre la toma A real (requiere puertas 1 y 2: pesos y directorio privado/voluntario/consentimiento)",
+    "Error medio por articulacion en 20 fotogramas anotados a mano",
+    "Proporcion de fotogramas sin sujeto y llamadas/fotograma sobre el video real"
+  ]
+}

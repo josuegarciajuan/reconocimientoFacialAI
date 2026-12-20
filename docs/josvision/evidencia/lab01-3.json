@@ -1,0 +1,29 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB01.3",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "527969d0a76951816fed7fda66e5a2834672f6ce",
+  "implementado": [
+    "labs/josvision/profiles/lab01.json (version lab01-v1, NO congelado)",
+    "labs/josvision/src/josvision_lab/lab01/evaluate.py (metricas y evaluacion)",
+    "labs/josvision/src/josvision_lab/lab01/commands.py (evaluate)"
+  ],
+  "parametros_fuera_del_codigo": {
+    "perfil": "labs/josvision/profiles/lab01.json",
+    "version": "lab01-v1",
+    "congelado": false,
+    "motivo_no_congelado": "faltan la huella/licencia de pesos (puerta 1) y el umbral de cobertura (puerta 3); se congela antes de mirar la toma reservada B"
+  },
+  "pruebas_sinteticas": {
+    "archivo": "labs/josvision/tests/test_lab01_evaluate.py",
+    "resultado": "PASS",
+    "cubre": "IoU de intervalos, emparejamiento 1:1, aciertos/FP/omisiones, precision/sensibilidad, error de limites, denominador cero = no calculable, bilateral absorbido, criterio piloto y proporcion sin evaluar"
+  },
+  "pendiente": [
+    "Reproducir la toma A con proveedor real (bloqueado por puertas 1 y 2)",
+    "Comparar con referencia de A y ajustar margenes/histeresis registrando cada cambio",
+    "Congelar perfil con version y hash antes de B",
+    "Cobertura temporal evaluable (escala fiable / tiempo total) e IoU de intervalos sobre A"
+  ]
+}

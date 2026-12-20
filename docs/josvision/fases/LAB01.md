@@ -3,6 +3,34 @@
 **Estado:** planificada (todo **propuesto**, nada ejecutado). Cierra el primer ciclo de investigación junto con LAB00.
 **Procedimiento compartido.** Entorno: venv propio de JosVision con `onnxruntime` CPU (NO el `motor/venv` ni el Python del sistema; regla R6); los pesos se descargan **solo en esta fase** y con licencia comprobada. Datos: grabaciones propias de un voluntario con consentimiento escrito, almacenadas en `<DIR_PRIVADO>/josvision/lab01/` **fuera de Git y de rutas web**; cada toma lleva `toma.json` (cámara, resolución, FPS declarado, fecha, sala, voluntario anónimo). Etiquetas de referencia en `<toma>.intervalos.json` (inicio/fin de cada elevación en ms del vídeo, lado). Comandos: **propuestos**.
 
+## Estado de ejecución (2026-12-20, sesión manual)
+
+**Parcial, bloqueada por puertas de parada 1–3.** Implementado y probado **con datos
+sintéticos** (sin tocar `packages/josvision`, que sigue solo biblioteca estándar):
+
+* `providers/geometry.py` (geometría recorte/escala/relleno invertible < 1 px),
+  `providers/pose_onnx.py` (mapeo COCO-17→`JOINTS` con lados anatómicos, contador de
+  inferencias, rechazo de escena `multiple_persons`/`body_cut`/`low_quality`,
+  `no_subject`, modelo ausente explícito, `JOSVISION_FORBID_PROVIDER`),
+  `providers/video_pose.py` (PTS o índice/FPS con `t_err_us`, `every_n`, huecos
+  declarados, copia de revisión con esqueleto/puntos no fiables/tiempo).
+* `labs/josvision/profiles/lab01.json` (versión `lab01-v1`, **no congelado**).
+* `labs/josvision/src/josvision_lab/lab01/evaluate.py` (emparejamiento 1:1 por lado,
+  IoU ≥ 0,50, desempate por inicio más temprano, denominador 0 = «no calculable»,
+  criterio piloto y proporción sin evaluar).
+* Ficha del modelo: [modelos/rtmpose.md](../modelos/rtmpose.md) (licencia y sha256
+  pendientes de la puerta 1); ADR-0010 (proveedor fuera del núcleo, extra
+  `josvision-lab[pose]`).
+* CLI: `josvision_lab video-extract`, `evaluate`, `no-provider`,
+  `josvision_lab.provider_smoke`.
+* Evidencias: `evidencia/lab01-1.json` … `lab01-5.json`. La mecánica sin proveedor se
+  verificó en un venv limpio sin `onnxruntime` sobre una ejecución sintética.
+
+**Pendiente (no inventar):** puerta 1 (licencia y descarga de pesos RTMPose), puerta 2
+(`<DIR_PRIVADO>`, voluntario, sala, consentimiento escrito) y puerta 3 (umbral de
+cobertura que fija el operador antes de ver A). Hasta entonces no hay grabaciones, ni
+toma A/B, ni métricas de modelo sobre vídeo real. No se ha ejecutado LAB02.1.
+
 ## Reversión y reanudación (fase)
 
 Nada de LAB01 toca `main` salvo documentación y código bajo `packages/josvision` (adaptador) y `labs/josvision`. Revertir = borrar el entorno propio y las tomas del directorio privado; los commits se revierten con `git revert`. Reanudar: leer `estado.json`, ejecutar `verify_lab00.py` y continuar en la primera subfase no verificada.
