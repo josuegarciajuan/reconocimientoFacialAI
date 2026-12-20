@@ -289,6 +289,12 @@ class RetroRecoveryService:
         self.recuperadas = 0
         self.frames_entregados = 0
         self.frames_anteriores = 0
+        # V4.1/R05.6: "anteriores" en conjuntos compatibles. `frames_anteriores`
+        # = seleccionados; `anteriores_entregados` = realmente entregados de
+        # entre los anteriores. El porcentaje usa entregados/entregados.
+        self.anteriores_entregados = 0
+        self.eventos_con_anterior_disponible = 0
+        self.eventos_con_anterior_entregada = 0
         self.frames_decodificadas_total = 0
         self.frames_pretrigger_total = 0
         self.frames_consumidas = 0
@@ -344,6 +350,8 @@ class RetroRecoveryService:
                 "solicitudes": 0, "admitidas": 0, "decodificables": 0,
                 "decodificadas": 0, "frames_decodificadas": 0,
                 "frames_pretrigger": 0, "frames_entregadas": 0,
+                "anteriores_entregadas": 0,
+                "eventos_con_anterior": 0, "eventos_con_anterior_entregada": 0,
                 "consumidas": 0, "inferidas": 0, "mejoradas": 0,
                 "fallos": 0, "fallos_entrega": 0, "bytes_decodificados": 0,
                 "bytes_entregados": 0, "ultimo_motivo": "",
@@ -968,6 +976,35 @@ class RetroRecoveryService:
             if delivered > 0:
                 self.entregas_confirmadas += 1
             self.frames_anteriores += len(anteriores)
+            if anteriores:
+                self.eventos_con_anterior_disponible += 1
+                cam_st["eventos_con_anterior"] = int(
+                    cam_st.get("eventos_con_anterior", 0)) + 1
+            # V4.1/R05.6: contar anteriores ENTREGADOS con conjunto compatible
+            # (timestamps entregados del acuse). Si el acuse no detalla y no se
+            # entregó toda la selección, queda "desconocido" (no se cuenta como
+            # éxito). Nunca se divide seleccionados/entregados.
+            delivered_ts = ack.get("delivered_ts")
+            ant_ent: int | None
+            if isinstance(delivered_ts, list) and delivered_ts:
+                ant_ent = sum(
+                    1 for ts in delivered_ts
+                    if float(ts) <= float(trigger) + 1e-6)
+            elif delivered <= 0:
+                ant_ent = 0
+            elif delivered >= len(seleccion):
+                ant_ent = len(anteriores)
+            else:
+                ant_ent = None
+            resultado["anteriores_entregados"] = ant_ent
+            if ant_ent is not None:
+                self.anteriores_entregados += int(ant_ent)
+                cam_st["anteriores_entregadas"] = int(
+                    cam_st.get("anteriores_entregadas", 0)) + int(ant_ent)
+                if ant_ent > 0:
+                    self.eventos_con_anterior_entregada += 1
+                    cam_st["eventos_con_anterior_entregada"] = int(
+                        cam_st.get("eventos_con_anterior_entregada", 0)) + 1
             self.recuperadas += 1
             cam_st["recuperadas"] = int(cam_st.get("recuperadas", 0)) + 1
         except Exception as exc:  # noqa: BLE001 — degradación segura
@@ -1030,10 +1067,22 @@ class RetroRecoveryService:
                                     else "none")),
             "frames_entregados": self.frames_entregados,
             "frames_anteriores": self.frames_anteriores,
+            "frames_anteriores_entregados": int(self.anteriores_entregados),
+            "eventos_con_anterior_disponible": int(
+                self.eventos_con_anterior_disponible),
+            "eventos_con_anterior_entregada": int(
+                self.eventos_con_anterior_entregada),
+            # V4.1/R05.6: proporción con conjuntos COMPATIBLES (anteriores
+            # entregados / frames entregados). Sin denominador -> sin datos
+            # (None), no 0/éxito.
             "pct_anteriores_global": (
-                round(self.frames_anteriores
-                      / max(1, self.frames_entregados), 4)
-                if self.frames_entregados else 0.0),
+                round(self.anteriores_entregados
+                      / self.frames_entregados, 4)
+                if self.frames_entregados else None),
+            "pct_eventos_con_anterior": (
+                round(self.eventos_con_anterior_entregada
+                      / self.eventos_con_anterior_disponible, 4)
+                if self.eventos_con_anterior_disponible else None),
             "ultimos_motivos": dict(self.ultimos_motivos),
             "fallos_por_causa": dict(self.fallos_por_causa),
             "bytes_decodificados_total": int(self.bytes_decodificados_total),
