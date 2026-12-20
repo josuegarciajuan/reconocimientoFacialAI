@@ -84,8 +84,13 @@ def evaluate(
     spool = status.get("spool") or {}
     pct = float(spool.get("usage_pct") or 0.0)
     if pct >= spool_critical_pct:
-        # Disco lleno: sí es un fallo real (se deja de poder persistir).
-        mark("critical", f"spool al {pct:.0f}%", restart=True)
+        # V4.1/R01.7: una cuota persistente llena NO se resuelve reiniciando el
+        # motor; el reinicio solo añadía un bucle de reinicios (spool 145%
+        # -> restart_required=True cada ciclo). Se alerta como `critical` pero
+        # SIN `restart`: la saturación se gestiona con cuota/rechazo visible y
+        # reducción de trabajo opcional. Los fallos reales (sin workers, pool
+        # bloqueado, captura caída) siguen solicitando reinicio.
+        mark("critical", f"spool al {pct:.0f}% (saturación persistente, sin reinicio)")
     elif pct >= spool_degraded_pct:
         mark("degraded", f"spool al {pct:.0f}%")
 

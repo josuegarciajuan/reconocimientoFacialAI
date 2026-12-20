@@ -42,6 +42,18 @@ VERSION = 1
 MB = 1024 * 1024
 GB = 1024 * 1024 * 1024
 
+#: Tiempo máximo de espera para adquirir el ``flock`` compartido (V4.1/R02).
+#: Antes el ``flock`` era bloqueante sin límite: si otro motor lo retenía (o se
+#: auto-bloqueaba) TODOS los hilos —incluido el bucle principal y el de estado—
+#: quedaban colgados, el estado se volvía obsoleto y el watchdog reiniciaba en
+#: bucle. Ahora la adquisición es acotada y, si vence, se devuelve una respuesta
+#: conservadora (no se reserva / no se libera) en lugar de bloquear.
+DEFAULT_LOCK_TIMEOUT_S = 2.0
+
+
+class LockTimeout(Exception):
+    """No se pudo adquirir el ``flock`` del presupuesto dentro del tiempo máximo."""
+
 DEFAULT_BUFFER_MB = 512
 MAX_BUFFER_MB = 2048
 DEFAULT_DECODED_MB = 2048
@@ -171,13 +183,40 @@ class PresupuestoGlobal:
         self.reloj = reloj
         self.pid_vivo = comprobador_pid
         self._lock_path = self.ruta + ".lock"
+        # V4.1/R02: espera acotada para el flock (configurable por entorno).
+        self.lock_timeout_s = max(
+            0.0, float(_cfg("RF_BUDGET_LOCK_TIMEOUT_S", DEFAULT_LOCK_TIMEOUT_S)))
 
     # -- bloqueo atómico -------------------------------------------------
-    def _con_bloqueo(self, fn):
+    @staticmethod
+    def _adquirir(lf, timeout_s: float) -> bool:
+        """``flock`` exclusivo con espera acotada (devuelve False si vence)."""
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+        except OSError:
+            return False
+        limite = time.monotonic() + max(0.0, float(timeout_s))
+        while time.monotonic() < limite:
+            time.sleep(0.005)
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                continue
+            except OSError:
+                return False
+        return False
+
+    def _con_bloqueo(self, fn, *, timeout_s: float | None = None):
         directorio = os.path.dirname(self.ruta) or "."
         os.makedirs(directorio, exist_ok=True)
+        tope = self.lock_timeout_s if timeout_s is None else max(0.0, float(timeout_s))
         with open(self._lock_path, "a+", encoding="utf-8") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            if not self._adquirir(lf, tope):
+                raise LockTimeout("presupuesto global ocupado")
             try:
                 estado = _leer_json(self.ruta, {"version": VERSION,
                                                 "owners": {}})
@@ -187,7 +226,10 @@ class PresupuestoGlobal:
                 _escribir_json_atomico(self.ruta, estado)
                 return res
             finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
     def limite_efectivo(self, categoria: str,
                         solicitado: int | None = None) -> int:
@@ -317,7 +359,13 @@ class PresupuestoGlobal:
                     "categoria": categoria,
                     "expires_at": rec["expires_at"]}
 
-        return self._con_bloqueo(_op)
+        try:
+            return self._con_bloqueo(_op)
+        except LockTimeout:
+            return {"ok": False, "concedido": 0, "motivo": "lock_timeout",
+                    "usado": 0,
+                    "limite": int(self.limites.get(categoria, 0) or 0),
+                    "disponible": 0, "categoria": categoria}
 
     def fijar(self, owner_id: str, categoria: str, cantidad: int, *,
               pid: int | None = None, ttl_s: float | None = None,
@@ -361,7 +409,13 @@ class PresupuestoGlobal:
                     "disponible": max(0, limite - usado[categoria]),
                     "categoria": categoria, "expires_at": rec["expires_at"]}
 
-        return self._con_bloqueo(_op)
+        try:
+            return self._con_bloqueo(_op)
+        except LockTimeout:
+            return {"ok": False, "concedido": 0, "motivo": "lock_timeout",
+                    "usado": 0,
+                    "limite": int(self.limites.get(categoria, 0) or 0),
+                    "disponible": 0, "categoria": categoria}
 
     def liberar(self, owner_id: str, categoria: str | None = None,
                 cantidad: int | None = None) -> dict:
@@ -392,7 +446,11 @@ class PresupuestoGlobal:
             return {"liberado": liberado, "owner": str(owner_id),
                     "categoria": categoria, "usado": usado}
 
-        return self._con_bloqueo(_op)
+        try:
+            return self._con_bloqueo(_op)
+        except LockTimeout:
+            return {"liberado": 0, "owner": str(owner_id),
+                    "categoria": categoria, "motivo": "lock_timeout"}
 
     def renovar(self, owner_id: str, *, pid: int | None = None,
                 ttl_s: float | None = None) -> dict:
@@ -407,7 +465,11 @@ class PresupuestoGlobal:
             return {"ok": True, "owner": str(owner_id),
                     "expires_at": rec["expires_at"]}
 
-        return self._con_bloqueo(_op)
+        try:
+            return self._con_bloqueo(_op)
+        except LockTimeout:
+            return {"ok": False, "owner": str(owner_id),
+                    "motivo": "lock_timeout"}
 
     def renovar_proceso(self, *, pid: int | None = None,
                         prefijo=None, ttl_s: float | None = None) -> dict:
@@ -451,18 +513,21 @@ class PresupuestoGlobal:
                 estado["stats"] = st
             return {"ok": True, "renovados": n}
 
-        return self._con_bloqueo(_op)
+        try:
+            return self._con_bloqueo(_op)
+        except LockTimeout:
+            return {"ok": False, "renovados": 0, "motivo": "lock_timeout"}
 
     def recuperar(self) -> dict:
         """Fuerza la recuperación de reservas caducadas o de procesos muertos."""
-        def _op(estado):
-            return {}
-
-        # `_con_bloqueo` ya purga; necesitamos el resultado de la purga.
+        # `_con_bloqueo` ya purga; devolvemos el resultado de esa purga con
+        # adquisición acotada del flock.
         directorio = os.path.dirname(self.ruta) or "."
         os.makedirs(directorio, exist_ok=True)
         with open(self._lock_path, "a+", encoding="utf-8") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            if not self._adquirir(lf, self.lock_timeout_s):
+                return {"owners_liberados": [], "bytes_liberados": 0,
+                        "motivo": "lock_timeout"}
             try:
                 estado = _leer_json(self.ruta, {"version": VERSION,
                                                 "owners": {}})
@@ -471,7 +536,10 @@ class PresupuestoGlobal:
                 _escribir_json_atomico(self.ruta, estado)
                 return res
             finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
     def snapshot(self) -> dict:
         """Estado actual: límites, usado, disponible y propietarios."""
@@ -494,7 +562,17 @@ class PresupuestoGlobal:
                 "stats": dict(estado.get("stats") or {}),
             }
 
-        return self._con_bloqueo(_op)
+        try:
+            return self._con_bloqueo(_op)
+        except LockTimeout:
+            return {
+                "ok": False, "motivo": "lock_timeout",
+                "limites": {k: int(v) for k, v in self.limites.items()},
+                "usado": {c: 0 for c in CATEGORIAS},
+                "disponible": {c: int(self.limites.get(c, 0))
+                               for c in CATEGORIAS},
+                "propietarios": {}, "stats": {},
+            }
 
 
 #: Alias en español usado por el governor/runner.

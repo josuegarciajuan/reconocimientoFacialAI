@@ -58,6 +58,8 @@ class StreamSupervisor:
         self._persisted_order: "collections.deque[str]" = collections.deque()
         self.max_persisted = max(100, int(max_persisted or 20000))
         self.persisted_evicted = 0
+        # V4.1/R01.5: escrituras rechazadas por cuota/reserva (visibilidad).
+        self.spool_rejected = 0
         self.events_closed = 0
         self.clips_submitted = 0
         self.clips_dropped = 0
@@ -222,7 +224,11 @@ class StreamSupervisor:
             reasons=tuple(reasons),
             created_at=self.clock(),
         )
-        self.spool.write_packet(packet, jpegs)
+        res = self.spool.write_packet(packet, jpegs)
+        if res is None and hasattr(self.spool, "rejected"):
+            # Cuota llena / reserva de disco / lock ocupado: no se persistió
+            # (no se confirma falsamente). Se cuenta de forma visible.
+            self.spool_rejected += 1
         for c in fresh:
             self._remember_persisted(c.candidate_id)
         return packet
@@ -239,6 +245,7 @@ class StreamSupervisor:
             "persisted": len(self._persisted),
             "persisted_max": self.max_persisted,
             "persisted_evicted": self.persisted_evicted,
+            "spool_rejected": self.spool_rejected,
             "events_closed": self.events_closed,
             "evicted_stale": self.evicted_stale,
             "evicted_replaced": self.evicted_replaced,
