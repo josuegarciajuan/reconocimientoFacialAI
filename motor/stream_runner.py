@@ -1759,6 +1759,19 @@ class StreamRunner:
                 os.path.join(base, "storage_protection.jsonl"), linea)
         except Exception:  # noqa: BLE001
             pass
+        # V4.2/Q01.6: retención automática del spool en la limpieza periódica
+        # (nunca en el apagado). Acotada y con lock: un solo proceso limpia.
+        if not final:
+            try:
+                spool = getattr(self, "spool", None)
+                fn = getattr(spool, "cleanup_pending_expired", None)
+                if callable(fn):
+                    removed = int(fn() or 0)
+                    if removed:
+                        self.spool_retention_removed = int(
+                            getattr(self, "spool_retention_removed", 0)) + removed
+            except Exception:  # noqa: BLE001 — la retención nunca rompe el flujo
+                pass
 
     # -- consolidación automática ---------------------------------------
 
@@ -2175,6 +2188,7 @@ class StreamRunner:
                 "over_quota": spool_stats.over_quota,
                 "oldest_pending_s": spool_stats.oldest_pending_s,
                 "rejected": spool_stats.rejected,
+                "expired_retention": spool_stats.expired_retention,
                 "updated_at": spool_stats.updated_at,
                 "reconciled": spool_stats.reconciled,
             },
