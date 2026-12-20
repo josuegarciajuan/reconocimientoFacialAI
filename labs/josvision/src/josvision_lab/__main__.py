@@ -52,6 +52,8 @@ def main(argv=None) -> int:
     l03.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
     l04 = sub.add_parser("lab04-synthetic", help="LAB04: carriles, suelo, sincronía audible y rondas sintéticas")
     l04.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
+    l05 = sub.add_parser("lab05-synthetic", help="LAB05: coreografía, forma/amplitud, ritmo y validación sintéticas")
+    l05.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
     lr = sub.add_parser("live-run", help="M1: demo en vivo (cámara+pose+HUD+registro); --synthetic sin puerta 1")
     lr.add_argument("--out", required=True, help="directorio raíz de resultados (se crea)")
     lr.add_argument("--run-id", required=True)
@@ -133,6 +135,9 @@ def main(argv=None) -> int:
     if a.cmd == "lab04-synthetic":
         from .lab04.commands import cmd_lab04_synthetic
         return cmd_lab04_synthetic(a)
+    if a.cmd == "lab05-synthetic":
+        from .lab05.commands import cmd_lab05_synthetic
+        return cmd_lab05_synthetic(a)
     if a.cmd == "live-run":
         from .live.run import cmd_live_run
         return cmd_live_run(a)

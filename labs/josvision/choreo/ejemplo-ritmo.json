@@ -1,0 +1,16 @@
+{
+  "schema": "josvision.choreo/1",
+  "name": "ejemplo-ritmo",
+  "bpm": 96,
+  "beats_per_window": 4,
+  "movements": [
+    {"id": "der-arriba", "side": "right", "joints": ["right_wrist"],
+     "amplitude": {"min_rel": 0.3, "max_rel": 1.5}, "window_pulses": [0, 4]},
+    {"id": "izq-arriba", "side": "left", "joints": ["left_wrist"],
+     "amplitude": {"min_rel": 0.3, "max_rel": 1.5}, "window_pulses": [4, 8]},
+    {"id": "ambos-arriba", "side": "both", "joints": ["left_wrist", "right_wrist"],
+     "amplitude": {"min_rel": 0.3, "max_rel": 1.5}, "window_pulses": [8, 12]},
+    {"id": "der-arriba-2", "side": "right", "joints": ["right_wrist"],
+     "amplitude": {"min_rel": 0.3, "max_rel": 1.5}, "window_pulses": [12, 16]}
+  ]
+}
