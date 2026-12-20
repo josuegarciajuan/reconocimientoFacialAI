@@ -1,0 +1,21 @@
+{
+  "datos": {
+    "arm_only_camera_flag": false,
+    "arm_peak_speed_rel_s_measured": 0.8771,
+    "arm_peak_speed_rel_s_oracle": 0.8836,
+    "arm_speed_within_20pct": true,
+    "coherent_translation_flagged": true,
+    "regions": [
+      "arms",
+      "feet",
+      "head",
+      "legs",
+      "trunk"
+    ]
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "Evidencia de SOFTWARE con datos sinteticos; no valida camara, modelo ni latencia fisica.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LAB03.1"
+}

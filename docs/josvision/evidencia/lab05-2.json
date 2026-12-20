@@ -1,0 +1,16 @@
+{
+  "datos": {
+    "hidden_shape_score": null,
+    "hidden_unevaluated": [
+      "right:right_wrist"
+    ],
+    "opposite_side_shape": 0.2776,
+    "scale_invariant_amplitude": 0.5625,
+    "scale_invariant_same": 1.0
+  },
+  "nivel_evidencia": "demostracion_sintetica",
+  "nota": "Evidencia de SOFTWARE con datos sinteticos; no valida camara, modelo ni latencia fisica.",
+  "resultado": "PASS",
+  "schema": "josvision.evidencia/1",
+  "subfase": "LAB05.2"
+}

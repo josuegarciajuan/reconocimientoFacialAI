@@ -29,12 +29,13 @@ Detalle y valores esperados (T01: 1 150 / 15 000 / 31 200 ms) en [operacion.md](
 | [plan.md](plan.md) · [fases/](fases/) | Ruta crítica y fichas de las 15 fases / 56 subfases |
 | [validacion.md](validacion.md) | Banco, oráculos, tolerancias, matriz JV-01…JV-10 |
 | [operacion.md](operacion.md) | Instalación limpia, ejemplos, diagnóstico, reversión, privacidad |
+| [guia-demo-en-vivo.md](guia-demo-en-vivo.md) | **Guía de prueba física** de `live-run` (cámara real / `--synthetic`) y LAB03–LAB05 |
 | [aceptacion.md](aceptacion.md) | Página de aceptación para programador y propietario |
 | [guia-autores.md](guia-autores.md) | Cómo conectar un consumidor nuevo (ejecutable) |
 | [reanudar.md](reanudar.md) | Cómo retomar («continúa con LAB01.1») |
 | [estado.json](estado.json) | **Registro canónico** (única fuente de estados) |
 | [modelos/rtmpose.md](modelos/rtmpose.md) | Ficha del proveedor de pose (licencia/sha256 pendientes de la puerta 1) |
-| ADR | [0005](../adr/0005-josvision-aislamiento-paquete-y-laboratorio.md) · [0006](../adr/0006-josvision-contratos-y-tiempos.md) · [0007](../adr/0007-josvision-politica-de-persistencia.md) · [0008](../adr/0008-josvision-transporte.md) · [0009](../adr/0009-josvision-perfiles-de-capacidad.md) · [0010](../adr/0010-josvision-proveedor-pose-fuera-del-nucleo.md) |
+| ADR | [0005](../adr/0005-josvision-aislamiento-paquete-y-laboratorio.md) · [0006](../adr/0006-josvision-contratos-y-tiempos.md) · [0007](../adr/0007-josvision-politica-de-persistencia.md) · [0008](../adr/0008-josvision-transporte.md) · [0009](../adr/0009-josvision-perfiles-de-capacidad.md) · [0010](../adr/0010-josvision-proveedor-pose-fuera-del-nucleo.md) · [0011](../adr/0011-josvision-distribucion-por-buzones-en-el-laboratorio.md) · [0012](../adr/0012-josvision-ejecucion-en-vivo-backend-inyectable-y-hud-local.md) |
 
 ## Fases
 
@@ -60,19 +61,22 @@ Fuente única: [estado.json](estado.json). Resumen al cierre de esta ejecución:
 ```
 DOCUMENTACION_DEL_PLAN = COMPLETA
 LAB00 = VERIFICADA_CON_DATOS_SINTETICOS
-LAB01 = PARCIAL_BLOQUEADA_POR_PUERTAS_1_3
-LAB02 = IMPLEMENTADO_SIN_VERIFICAR_SINTETICO (software LAB02.1-LAB02.4; fisico pendiente)
+LAB01 = PARCIAL_BLOQUEADA_POR_PUERTAS_1_3 (puerta 1 PENDIENTE -> live-run en --synthetic)
+LAB02 = IMPLEMENTADO_SIN_VERIFICAR_SINTETICO (software + conexion con live-run; fisico pendiente)
+LAB03 = IMPLEMENTADO_SIN_VERIFICAR_SINTETICO (body.motion, quietud y Dance Freeze)
+LAB04 = IMPLEMENTADO_SIN_VERIFICAR_SINTETICO (carriles, suelo, sincronia y rondas)
+LAB05 = IMPLEMENTADO_SIN_VERIFICAR_SINTETICO (coreografia, forma/amplitud, ritmo y validacion)
+LIVE_DEMO = IMPLEMENTADO_SIN_VERIFICAR (live-run + HUD local + registro; prueba fisica pendiente)
 VISION_SOBRE_VIDEO_REAL = SIN_VALIDAR
 LATENCIA_FISICA = SIN_MEDIR
 INTEGRACION_EN_APLICACIONES_REALES = NO_REALIZADA
-SIGUIENTE_SUBFASE_RECOMENDADA = LAB03.1 (bloqueada hasta verificar LAB02.2/LAB01.3 y puertas 1-3)
+SIGUIENTE_SUBFASE_RECOMENDADA = LAB06.1 (bloqueada: falta prueba fisica de M1 y LAB03-05)
 SIGUIENTE_SUBFASE_INICIADA = NO
-ALCANCE_EJECUTABLE_RESTANTE = LAB01 bloqueado por puertas 1-3; LAB02.1-LAB02.4 con datos sinteticos
+ALCANCE_EJECUTABLE_RESTANTE = M1-M5 con datos sinteticos; nada fisico verificado
 ```
-Revisión del operador: **no realizada**. LAB01 integrado en `main`; LAB02 en rama aislada
-pendiente de revisión e integración.
+Revisión del operador: **no realizada**. LAB01 y LAB02 integrados en `main` (LAB02 en
+9f2bd62); M1-M5 (live-run y LAB03–LAB05) en la rama
+`work/20261220T211516Z-josvision-live-demo`, pendiente de integración.
 
-**Siguiente paso:** LAB01.1 · [Proveedor y toma de referencia](fases/LAB01.md#lab011) — código
-offline, geometría, evaluador y pruebas sintéticas ya implementados; faltan las puertas 1–3.
-LAB02.1–LAB02.4 tienen ya software y pruebas sintéticas; su verificación es física (cámara,
-voluntario y segunda cámara).
+**Siguiente paso:** prueba física de `live-run` según [guia-demo-en-vivo.md](guia-demo-en-vivo.md)
+(cuando la puerta 1 esté aprobada) y fijar los umbrales de operador de LAB03.2/LAB04.

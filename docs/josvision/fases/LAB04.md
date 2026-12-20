@@ -1,6 +1,20 @@
 # LAB04 · Dos jugadores, suelo y 1, 2, 3, pared
 
-**Estado:** planificada (**propuesto**). **Procedimiento compartido.** Sala con suelo marcado con cinta (cuadrícula de 50 cm y 6 marcas medidas con distanciómetro), dos voluntarios, señal audible con registro. Pistas **sin datos faciales**. Cualquier calibración se invalida si la cámara se mueve (comprobación activa). Comandos: **propuestos**.
+**Estado:** parcial (**implementado_sin_verificar** en sus cuatro subfases con datos sintéticos). **Procedimiento compartido.** Sala con suelo marcado con cinta (cuadrícula de 50 cm y 6 marcas medidas con distanciómetro), dos voluntarios, señal audible con registro. Pistas **sin datos faciales**. Cualquier calibración se invalida si la cámara se mueve (comprobación activa). Comandos: `josvision_lab lab04-synthetic`.
+
+## Estado de ejecución (2026-12-20, sesión manual)
+
+Implementado en `labs/josvision/src/josvision_lab/lab04/` (sin tocar `packages/josvision`):
+`tracking.py` (LAB04.1: asignación óptima por proximidad de caderas, duda explícita que
+crea pistas separadas sin fusionar, recuperación tras oclusión y cambios de carril),
+`floor.py` (LAB04.2: homografía pura sin numpy, validación con puntos independientes,
+invalidación por `check_references` y solo tobillos como apoyo), `sync.py` (LAB04.3: retraso
+audio→vídeo con mediana/sigma/p95 y compensación separada de reacción/caducidad reutilizando
+`wall_timing.evaluate_wall_move`), `rounds.py` (LAB04.4: `ParedRoundConsumer` y evaluador de
+rondas por jugador con abstención por ambigüedad/cobertura). Pruebas sintéticas:
+`tests/test_lab04.py`; evidencia: `evidencia/lab04-1.json` … `lab04-4.json`; perfil
+`profiles/lab04.json`. **Pendiente físico:** 20 pasadas reales, 6 puntos de suelo, umbral de
+cámara movida, pitido+destello reales y 30 rondas de dos jugadores.
 
 ## Reversión y reanudación (fase)
 

@@ -104,6 +104,44 @@ Valores esperados en `lab02-synthetic`: `inference_calls=9` sobre 10 fotogramas 
 EMA `99 999 µs`, 1-euro(β=0) `33 333 µs` (coinciden con su oráculo analítico).
 Nada de esto mide una cámara real: la verificación física de LAB02.1–LAB02.4 está pendiente.
 
+## 3-quater. Demo en vivo (`live-run`) y LAB03–LAB05 — software sintético
+
+Guía física completa (montaje de cámara, qué hacer, discrepancias, comprobación del motor):
+[guia-demo-en-vivo.md](guia-demo-en-vivo.md).
+
+```bash
+# M1/M2 sin cámara ni pesos (puerta 1 pendiente)
+nice -n 19 python3 -m josvision_lab live-run --synthetic \
+    --out /tmp/opencode/live-demo --run-id syn-1 --hud html
+#   opciones M2: --pong --filter ema --mailbox fast:4 --flash-pairs-json pares.json
+# reproducción sin proveedor
+JOSVISION_FORBID_PROVIDER=1 python3 -m josvision_lab replay \
+    --run-dir /tmp/opencode/live-demo/syn-1 --out /tmp/opencode/live-demo --run-id rep-1
+python3 -m josvision_lab compare /tmp/opencode/live-demo/syn-1 /tmp/opencode/live-demo/rep-1
+
+# con cámara + pesos (solo con puerta 1 aprobada; venv propio con [pose])
+nice -n 19 <venv>/bin/python -m josvision_lab live-run --camera 0 --model <pesos.onnx> \
+    --profile labs/josvision/profiles/lab01.json --out <DIR_PRIVADO>/josvision/live \
+    --run-id live-1 --hud html --hud-port 8765        # o --hud window
+
+# LAB02.1 destello y LAB02.4 latencia
+python3 -m josvision_lab lab02-flash --pairs-json pares.json --out-json flash.json
+python3 -m josvision_lab lab02-latency --pairs-json pares.json --expected-events 100
+
+# LAB03–LAB05 sintéticos
+python3 -m josvision_lab lab03-synthetic
+python3 -m josvision_lab lab04-synthetic
+python3 -m josvision_lab lab05-synthetic
+```
+
+Valores esperados de `live-run --synthetic`: `samples ≈ 466`, `effective_fps = 30.0`,
+`inference_calls == samples`, `calls_per_emitted_frame = 1.0`; episodios derecha (~1 s),
+izquierda (~5 s), bilateral (~9–12 s, con ocultación que provoca `signal_lost`) y escena
+vacía final (`SUSPENDIDO (no_subject)`). Con `--pong` y `--mailbox` aparecen `Pala` y
+`Buzones` en el HUD; `--flash-pairs-json` fija `delay_us`/`delay_err_us`.
+Evidencias: `evidencia/live-run-m1.json`, `live-run-m2.json`, `lab03-*.json`,
+`lab04-*.json`, `lab05-*.json`. **Nada de esto mide cámara, modelo ni latencia reales.**
+
 ## 4. Tests
 
 ```bash
@@ -143,8 +181,16 @@ Volver al estado anterior = no integrar la rama (o revertir sus commits con `git
 
 ## 9. Integración y publicación
 
-**No ejecutadas.** El trabajo está en la rama `work/20261220T193416Z-josvision-motor-de-percepcion-y-plan-de` como avance local pendiente de integración.
-La configuración vigente (`.opencode-git-workflow.json`) haría `push` y `bash deploy/ojos/deploy_all.sh` al ejecutar `workflow_finish`. Esta ejecución no lo invoca y no modifica esa configuración.
-Efectos reales de integrar: añadir ficheros nuevos y dos enlaces en documentos; el despliegue copiaría código sin referencias desde el motor. No se registra nada en el arranque del motor.
+* **LAB01** integrado en `main` (merge e82a104).
+* **LAB02** (f599dcb, 1de6159, f77dd6c) integrado en `main` en 9f2bd62 con push y
+  `deploy_all.sh`; el arreglo puntual de `deploy/deploy_prod.sh`, `deploy/ojos/deploy_all.sh`
+  y `deploy/ojos/deploy_ojos.sh` (flags `--dry-run`/`--no-restart` y reinicios solo por diff)
+  se incluyó autorizado y no reinició ningún servicio.
+* **M1-M5** (`live-run`, LAB03–LAB05) están en la rama
+  `work/20261220T211516Z-josvision-live-demo`; **no** se ha ejecutado `workflow_finish` final
+  ni despliegue. La configuración vigente haría `push` y `deploy_all.sh` (ahora sin reiniciar
+  servicios para diffs que solo tocan `labs/`, `docs/` o scripts de deploy).
+* Efectos reales de integrar: añadir ficheros en `labs/josvision`, `docs/josvision` y
+  `docs/adr`; el despliegue copiaría código sin referencias desde el motor.
 
 **Prueba frente a despliegue:** una prueba JosVision usa directorios temporales y no toca servicios; un despliegue (futuro) instalaría la rueda en el entorno de cada instancia (laboral y `ojos` por separado) tras LAB06.5 y con aprobación expresa.

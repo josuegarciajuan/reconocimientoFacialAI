@@ -36,6 +36,17 @@ Comando de repetición sintética:
 `python3 -m josvision_lab lab02-synthetic` (en venv propio del laboratorio).
 Evidencias: `evidencia/lab02-1.json` … `lab02-4.json` (nivel `demostracion_sintetica`).
 
+**Conexión con `live-run` (M1/M2, 2026-12-20, `implementado_sin_verificar`):**
+`josvision_lab live-run` (en `labs/josvision/src/josvision_lab/live/`) une OpenCVCamera +
+proveedor RTMPose inyectable + `LiveCameraSource` + `Session(arm.episodes)` + HUD local
+(`--hud html` en 127.0.0.1 o `--hud window` OpenCV) + `RunWriter`. Opciones M2:
+`--flash-pairs-json` (retraso calibrado con destello), `--mailbox nombre:capacidad[:politica]`
+(buzones LAB02.2), `--pong --filter direct|ema|one_euro` (LAB02.3, pala en consumidor) y
+comandos `lab02-flash` (pares o traza de brillo) y `lab02-latency` (pares o trazas de ROI).
+Modo `--synthetic` sin cámara ni pesos. Evidencia sintética: `evidencia/live-run-m1.json`,
+`live-run-m2.json`; pruebas: `test_live_run.py`, `test_live_run_lab02.py`. Guía física:
+[guia-demo-en-vivo.md](../guia-demo-en-vivo.md).
+
 **Pendiente (no inventar):** cámara de laboratorio elegida por el operador, 5 min de
 cadencia efectiva, 30 destellos reales, prueba negativa de desenchufe, 15 min con tres
 consumidores, 2 min de Human Pong con voluntario, y medición física con segunda cámara

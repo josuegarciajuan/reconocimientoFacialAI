@@ -1,6 +1,20 @@
 # LAB03 · Quietud corporal y Dance Freeze
 
-**Estado:** planificada (**propuesto**). **Procedimiento compartido.** Equipo y datos de LAB02; voluntarios ≥ 2 con consentimiento; música/pitidos reproducidos con registro de instante. El motor entrega **movimiento por región corporal**; la regla de eliminación y la puntuación son del consumidor (Dance Freeze / JosPlay). Comandos: **propuestos**.
+**Estado:** parcial (**implementado_sin_verificar** en sus tres subfases con datos sintéticos). **Procedimiento compartido.** Equipo y datos de LAB02; voluntarios ≥ 2 con consentimiento; música/pitidos reproducidos con registro de instante. El motor entrega **movimiento por región corporal**; la regla de eliminación y la puntuación son del consumidor (Dance Freeze / JosPlay). Comandos: `josvision_lab lab03-synthetic`.
+
+## Estado de ejecución (2026-12-20, sesión manual)
+
+Implementado en `labs/josvision/src/josvision_lab/lab03/` (sin tocar `packages/josvision`):
+`body_motion.py` (LAB03.1: regiones cabeza/tronco/brazos/piernas/pies, velocidad relativa a
+la altura de tronco, centro de masas y `camera_motion_suspected` por puntos de referencia o
+traslación coherente; sin escala de tronco se abstiene), `quietness.py` (LAB03.2: p95/p99
+del reposo, propuesta de umbral y decisión con cobertura; `profiles/lab03.json` deja
+`threshold_rel_s: null` para que lo fije el operador), `freeze.py` (LAB03.3:
+`FreezeRoundConsumer` por pista con pista señuelo aislada y `evaluate_freeze_rounds` con
+gracia, cobertura, desfases ±100/±300 ms y conteo de falsas eliminaciones/omisiones).
+Pruebas sintéticas: `tests/test_lab03.py`; evidencia:
+`evidencia/lab03-1.json` … `lab03-3.json`. **Pendiente físico:** tomas de calibración
+(reposo 60 s, respiración, maniquí, pasos), fijar umbral, 40 rondas reales con voluntarios.
 
 ## Reversión y reanudación (fase)
 
