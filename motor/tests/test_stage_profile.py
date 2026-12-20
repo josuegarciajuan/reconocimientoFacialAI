@@ -681,7 +681,8 @@ def test_unidades_systemd_aplican_topos_y_afinidad_reversible():
         assert "Environment=RF_PRESERVE_NATIVE_RESOLUTION=1" in unido
         # Estrategia 2: CPUs compartidas con pesos (sin afinidad fija).
         assert "CPUAccounting=true" in unido
-        assert "CPUShares=" in unido
+        assert "CPUWeight=" in unido
+        assert "CPUShares=" not in unido
         assert not any(ln.startswith("CPUAffinity=") for ln in activas)
     assert "CPUAffinity=0-1" in photo and "CPUShares=256" in photo
     assert "CPUAffinity=0-1" in snaps and "Nice=15" in snaps

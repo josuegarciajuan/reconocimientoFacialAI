@@ -117,8 +117,11 @@ Nice=10
 # Medido en producción: viavalentia 287 % CPU en 3 cores y oficina 481 % en 5;
 # ambos saturados. Compartir 0-9 con pesos evita bloquear a uno cuando el otro
 # tiene hueco; los pesos solo actúan bajo contención.
+# V4.2/Q05: reparto global proporcional a la carga medida (L3 ~41 % del CPU
+# del proyecto frente a L1 ~59 %; mismo criterio en ambos locales).
+# CPUWeight (cgroup v2) reparte solo bajo contención; sin afinidad rígida.
 CPUAccounting=true
-CPUShares=1024
+CPUWeight=400
 
 [Install]
 WantedBy=multi-user.target
