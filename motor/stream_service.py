@@ -60,6 +60,8 @@ class StreamSupervisor:
         self.persisted_evicted = 0
         # V4.1/R01.5: escrituras rechazadas por cuota/reserva (visibilidad).
         self.spool_rejected = 0
+        # V4.2/Q01.7: motivo agregado de cada rechazo del spool.
+        self.spool_rejected_reasons: dict[str, int] = {}
         self.events_closed = 0
         self.clips_submitted = 0
         self.clips_dropped = 0
@@ -226,9 +228,15 @@ class StreamSupervisor:
         )
         res = self.spool.write_packet(packet, jpegs)
         if res is None and hasattr(self.spool, "rejected"):
-            # Cuota llena / reserva de disco / lock ocupado: no se persistió
-            # (no se confirma falsamente). Se cuenta de forma visible.
+            # V4.2/Q01.7 (H5): write_packet devolvió None (cuota llena / reserva
+            # de disco / lock ocupado / índice pendiente). NO se ha persistido:
+            # no marcar los candidatos como persistidos, no devolver paquete y
+            # contar el rechazo con su motivo. Antes se confirmaba falsamente.
             self.spool_rejected += 1
+            reason = str(getattr(self.spool, "last_reject_reason", "") or "desconocido")
+            self.spool_rejected_reasons[reason] = (
+                self.spool_rejected_reasons.get(reason, 0) + 1)
+            return None
         for c in fresh:
             self._remember_persisted(c.candidate_id)
         return packet
@@ -246,6 +254,7 @@ class StreamSupervisor:
             "persisted_max": self.max_persisted,
             "persisted_evicted": self.persisted_evicted,
             "spool_rejected": self.spool_rejected,
+            "spool_rejected_reasons": dict(self.spool_rejected_reasons),
             "events_closed": self.events_closed,
             "evicted_stale": self.evicted_stale,
             "evicted_replaced": self.evicted_replaced,
