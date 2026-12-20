@@ -13,3 +13,7 @@ Los archivos del repositorio son la fuente de verdad; ninguna conversación prev
 Siguiente subfase recomendada: **LAB01.1** (parcial: código offline y pruebas sintéticas
 hechos; bloqueada por puertas 1–3 — licencia/descarga de pesos, `<DIR_PRIVADO>`/voluntario/
 consentimiento y umbral de cobertura. Ver `estado.json → lab01` y `evidencia/lab01-*.json`).
+**LAB02.1–LAB02.4** están implementadas y probadas con datos sintéticos
+(`estado.json → lab02`, `evidencia/lab02-*.json`); solo falta la verificación física
+(cámara de laboratorio, voluntario y segunda cámara para la latencia). Reproducir el
+software con `python3 -m josvision_lab lab02-synthetic`.

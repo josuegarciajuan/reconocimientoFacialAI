@@ -1,0 +1,42 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB02.4",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "e82a1042dad4a17f9042775091debbc465cb0844",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/lab02/latency.py",
+    "labs/josvision/tests/test_lab02_latency.py"
+  ],
+  "pruebas_sinteticas": {
+    "archivo": "labs/josvision/tests/test_lab02_latency.py",
+    "resultado": "PASS",
+    "cubre": [
+      "percentiles por rango mas cercano con literales conocidos (p50=50 ms, p95=100 ms, max=100 ms)",
+      "eventos perdidos informados (lost = esperados - n)",
+      "retraso constante: pendiente 0 y increasing=false",
+      "retraso creciente: pendiente y deriva detectadas (1000 us/s)",
+      "conjunto vacio: p50/p95/max = null (no calculable)"
+    ]
+  },
+  "demostracion_sintetica": {
+    "comando": "PYTHONPATH=packages/josvision/src:labs/josvision/src python3 -m josvision_lab lab02-synthetic",
+    "n": 100,
+    "expected_events": 100,
+    "lost": 0,
+    "p50_us": 51400.0,
+    "p95_us": 56700.0,
+    "max_us": 57950,
+    "slope_us_per_s": 456.67,
+    "increasing": true,
+    "aviso": "Cifras de un conjunto sintetico con deriva conocida; NO son una medicion fisica"
+  },
+  "latencia_fisica": "SIN_MEDIR",
+  "pendiente_fisico": [
+    "Segunda camara (telefono 120/240 FPS) viendo a la vez el evento fisico y la pantalla; >= 15 min",
+    "100 eventos minimos repartidos en el periodo; repetir con carga extra y con CPU bloqueada",
+    "p50/p95/max reales (ms), muestras perdidas/emitidas, CPU y memoria, pendiente del retraso",
+    "Descomponer por etapa con las marcas de LAB00 si no se cumple p95 <= 100 ms"
+  ],
+  "no_declarado": "LATENCIA_FISICA sigue SIN_MEDIR: solo se ha probado el software de analisis con oraculo sintetico."
+}

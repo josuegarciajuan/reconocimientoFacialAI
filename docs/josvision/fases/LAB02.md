@@ -1,6 +1,45 @@
 # LAB02 · Cámara de laboratorio y respuesta local
 
-**Estado:** planificada (**propuesto**). **Procedimiento compartido.** Equipo: una cámara de laboratorio local (USB o RTSP en red de laboratorio), **no** las cámaras de producción ni las de las instancias; ordenador de pruebas declarado (CPU, RAM, SO). Red: ninguna salida a Internet. Datos: solo el voluntario; nada de imágenes se guarda salvo permiso explícito. Presupuesto de latencia **preliminar**: movimiento físico → cambio visible ≤ 100 ms en p95, sin retraso creciente (se confirma o se rectifica en LAB02.4). Comandos: **propuestos**.
+**Estado:** parcial (**implementado_sin_verificar** en sus cuatro subfases: software de
+laboratorio probado con datos sintéticos; verificación física pendiente). **Procedimiento compartido.** Equipo: una cámara de laboratorio local (USB o RTSP en red de laboratorio), **no** las cámaras de producción ni las de las instancias; ordenador de pruebas declarado (CPU, RAM, SO). Red: ninguna salida a Internet. Datos: solo el voluntario; nada de imágenes se guarda salvo permiso explícito. Presupuesto de latencia **preliminar**: movimiento físico → cambio visible ≤ 100 ms en p95, sin retraso creciente (se confirma o se rectifica en LAB02.4). Comandos: **propuestos**.
+
+## Estado de ejecución (2026-12-20, sesión manual)
+
+**LAB02.1–LAB02.4: software implementado y probado con datos sintéticos; nada físico
+medido.** `packages/josvision` sigue sin cambios (solo biblioteca estándar); todo vive en
+`labs/josvision`:
+
+* `lab02/live_camera.py` (LAB02.1): `LiveCameraSource` emite `Observation(origin="live")`
+  con `t_recv_us` monótono (`mono:live`), `t_origin_us = t_recv − retraso` y `t_err_us`
+  declarado; congelación por hash ⇒ `degraded/frozen_frame` sin reinferir; reconexión ⇒
+  nueva `generation`; cámara muda ⇒ `Tick`. `LatestFrameCapture` (propia, hilo opcional)
+  cuenta `frames_read/frames_dropped`. `estimate_capture_delay` resume 30 destellos
+  (mediana/p95/sigma). `OpenCVCamera` importa `cv2` de forma perezosa y **no se ha probado
+  con hardware**. `JOSVISION_FORBID_PROVIDER=1` bloquea la fuente.
+* `lab02/distribution.py` (LAB02.2): `ConsumerMailbox` acotado (estado: reemplazar el más
+  antiguo, descartes contados; episodios: sin pérdida silenciosa, rechazo explícito) y
+  `SharedInferenceDistributor` (una inferencia por fotograma seleccionado por clave
+  fuente/generación/fotograma/modelo/configuración/ámbito; instancias aisladas no
+  comparten; reinicio de fuente = nueva generación sin recontar; desconexión/reconexión
+  contadas). Sin cambios en la API de `Session` (ADR-0011).
+* `lab02/filters.py` + `demos/pong/pong_demo.py` (LAB02.3): `DirectFilter`, `EmaFilter`,
+  `OneEuroFilter` en el consumidor; `FilteredPaddleConsumer` registra entrada/salida con
+  tiempos y se suspende con motivo visible al perder el dato fiable (no conserva el último
+  valor); demo HTML local con pala por muñeca sin identidad ni reglas completas de juego.
+  Oráculo analítico: EMA coincide con `1-(1-alpha)^k`; 1-euro(β=0) con EMA del corte
+  (retrasos sintéticos: directo 0, EMA 99 999 µs, 1-euro(β=0) 33 333 µs con T=33 333 µs).
+* `lab02/latency.py` (LAB02.4): análisis determinista de pares (evento físico, cambio en
+  pantalla): p50/p95/máx por rango más cercano, muestras perdidas, pendiente y deriva del
+  retraso. **`LATENCIA_FISICA` sigue SIN_MEDIR** (requiere segunda cámara).
+
+Comando de repetición sintética:
+`python3 -m josvision_lab lab02-synthetic` (en venv propio del laboratorio).
+Evidencias: `evidencia/lab02-1.json` … `lab02-4.json` (nivel `demostracion_sintetica`).
+
+**Pendiente (no inventar):** cámara de laboratorio elegida por el operador, 5 min de
+cadencia efectiva, 30 destellos reales, prueba negativa de desenchufe, 15 min con tres
+consumidores, 2 min de Human Pong con voluntario, y medición física con segunda cámara
+(100 eventos, p50/p95/máx reales). Nada de esto se ha ejecutado.
 
 ## Reversión y reanudación (fase)
 

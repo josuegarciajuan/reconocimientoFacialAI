@@ -1,0 +1,41 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB02.3",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "e82a1042dad4a17f9042775091debbc465cb0844",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/lab02/filters.py",
+    "labs/josvision/demos/pong/pong_demo.py",
+    "labs/josvision/tests/test_lab02_filters_pong.py"
+  ],
+  "pruebas_sinteticas": {
+    "archivo": "labs/josvision/tests/test_lab02_filters_pong.py",
+    "resultado": "PASS",
+    "cubre": [
+      "DirectFilter: retraso 0 en escalon sintetico",
+      "EmaFilter(alpha=0.2, periodo 33333 us): retraso 99999 us coincide con oraculo analitico ceil(ln(0.5)/ln(1-alpha))-1 muestras; salida = 1-(1-alpha)^k",
+      "OneEuroFilter(beta=0) equivale a EMA con alpha del corte (33333 us, mismo oraculo)",
+      "OneEuroFilter reduce el ruido de una senal oscilante (sigma < sigma cruda/5)",
+      "FilteredPaddleConsumer (consumidor): registro de entrada/salida con tiempos; al ocultarse la muneca se suspende con motivo y paddle_pos no conserva el ultimo valor",
+      "demo Human Pong ejecuta los tres filtros sobre escenario sintetico T01; sin identidad ni reglas completas"
+    ]
+  },
+  "demostracion_sintetica": {
+    "comando": "PYTHONPATH=packages/josvision/src:labs/josvision/src python3 -m josvision_lab lab02-synthetic",
+    "period_us": 33333,
+    "alpha_ema": 0.2,
+    "direct_delay_us": 0,
+    "ema_delay_us": 99999,
+    "ema_analytic_delay_us": 99999,
+    "one_euro_beta0_delay_us": 33333,
+    "one_euro_beta0_analytic_delay_us": 33333,
+    "demo_html": "labs/josvision/demos/pong/pong_demo.py --out /tmp/opencode/pong.html --filter ema"
+  },
+  "pendiente_manual": [
+    "2 minutos de uso con un voluntario y valoracion de suavidad por Josue",
+    "Prueba negativa: ocultar la mano delante de la camara",
+    "Medir tiempo en suspended/total y sigma del ruido en reposo con datos reales"
+  ],
+  "no_declarado": "El suavizado y el retraso medidos son de filtros sinteticos; no se declara calidad de experiencia con una persona real."
+}

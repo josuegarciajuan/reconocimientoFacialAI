@@ -60,14 +60,19 @@ Fuente única: [estado.json](estado.json). Resumen al cierre de esta ejecución:
 ```
 DOCUMENTACION_DEL_PLAN = COMPLETA
 LAB00 = VERIFICADA_CON_DATOS_SINTETICOS
+LAB01 = PARCIAL_BLOQUEADA_POR_PUERTAS_1_3
+LAB02 = IMPLEMENTADO_SIN_VERIFICAR_SINTETICO (software LAB02.1-LAB02.4; fisico pendiente)
 VISION_SOBRE_VIDEO_REAL = SIN_VALIDAR
 LATENCIA_FISICA = SIN_MEDIR
 INTEGRACION_EN_APLICACIONES_REALES = NO_REALIZADA
-SIGUIENTE_SUBFASE_RECOMENDADA = LAB01.1 (reanudar tras puertas 1-3)
+SIGUIENTE_SUBFASE_RECOMENDADA = LAB03.1 (bloqueada hasta verificar LAB02.2/LAB01.3 y puertas 1-3)
 SIGUIENTE_SUBFASE_INICIADA = NO
-ALCANCE_EJECUTABLE_RESTANTE = LAB01 offline implementado; lab real bloqueado por puertas 1-3
+ALCANCE_EJECUTABLE_RESTANTE = LAB01 bloqueado por puertas 1-3; LAB02.1-LAB02.4 con datos sinteticos
 ```
-Revisión del operador: **no realizada**. Integración y publicación: **pendientes** (rama aislada).
+Revisión del operador: **no realizada**. LAB01 integrado en `main`; LAB02 en rama aislada
+pendiente de revisión e integración.
 
 **Siguiente paso:** LAB01.1 · [Proveedor y toma de referencia](fases/LAB01.md#lab011) — código
 offline, geometría, evaluador y pruebas sintéticas ya implementados; faltan las puertas 1–3.
+LAB02.1–LAB02.4 tienen ya software y pruebas sintéticas; su verificación es física (cámara,
+voluntario y segunda cámara).

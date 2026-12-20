@@ -84,6 +84,26 @@ Formato de `<toma>.intervalos.json`: `{"intervalos": [{"side": "left|right|both"
 "sustained_window_ms": [a, b], "gaps_ms": [[a, b]]}`. Los intervalos detectados salen de
 `events.jsonl` (`arm.raised`, `arms.raised_both`) y se emparejan 1:1 por lado con IoU ≥ 0,50.
 
+## 3-ter. LAB02 (cámara de laboratorio y respuesta local) — software sintético
+
+Todo vive en `labs/josvision`; `packages/josvision` no cambia. Sin cámara ni datos reales:
+
+```bash
+# desde la raíz del worktree/checkout, con el laboratorio importable (o en el venv propio)
+PYTHONPATH=packages/josvision/src:labs/josvision/src \
+  python3 -m josvision_lab lab02-synthetic --out-json /tmp/opencode/lab02-synthetic.json
+
+# demo Human Pong (pala por muñeca, filtros en el consumidor) -> HTML autocontenido
+PYTHONPATH=packages/josvision/src:labs/josvision/src \
+  python3 labs/josvision/demos/pong/pong_demo.py --out /tmp/opencode/pong.html --filter ema
+```
+
+Valores esperados en `lab02-synthetic`: `inference_calls=9` sobre 10 fotogramas leídos
+(1 congelado), `frozen_frames=1`, `reconnections=1`, `admitted=10`; reparto
+`inferences_per_selected_frame=1.0`; filtros con `T=33 333 µs`, `alpha=0.2`: directo `0`,
+EMA `99 999 µs`, 1-euro(β=0) `33 333 µs` (coinciden con su oráculo analítico).
+Nada de esto mide una cámara real: la verificación física de LAB02.1–LAB02.4 está pendiente.
+
 ## 4. Tests
 
 ```bash

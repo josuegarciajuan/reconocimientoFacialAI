@@ -37,20 +37,21 @@
     "VISION_SOBRE_VIDEO_REAL": "SIN_VALIDAR",
     "LATENCIA_FISICA": "SIN_MEDIR",
     "INTEGRACION_EN_APLICACIONES_REALES": "NO_REALIZADA",
-    "SIGUIENTE_SUBFASE_RECOMENDADA": "LAB01.1 (reanudar tras puertas 1-3)",
+    "SIGUIENTE_SUBFASE_RECOMENDADA": "LAB03.1 (bloqueada hasta verificar LAB02.2/LAB01.3 y puertas 1-3)",
     "SIGUIENTE_SUBFASE_INICIADA": "NO",
-    "ALCANCE_EJECUTABLE_RESTANTE": "LAB01 offline implementado; lab real bloqueado por puertas 1-3",
-    "LAB01": "PARCIAL_BLOQUEADA_POR_PUERTAS_1_3"
+    "ALCANCE_EJECUTABLE_RESTANTE": "LAB01 bloqueado por puertas 1-3; LAB02.1-LAB02.4 implementados y probados con datos sinteticos; medicion fisica pendiente",
+    "LAB01": "PARCIAL_BLOQUEADA_POR_PUERTAS_1_3",
+    "LAB02": "IMPLEMENTADO_SIN_VERIFICAR_SINTETICO (software LAB02.1-LAB02.4; fisico pendiente)"
   },
   "siguiente": {
-    "subfase": "LAB01.1",
+    "subfase": "LAB03.1",
     "iniciada": false,
     "bloqueada_por": [
-      "1_licencia_y_descarga_pesos",
-      "2_dir_privado_voluntario_sala_consentimiento",
-      "3_umbral_cobertura_puntos"
+      "puertas_1_3_LAB01",
+      "verificacion_fisica_LAB02",
+      "LAB01.3_sin_verificar"
     ],
-    "primer_comando": "python3 labs/josvision/verify_lab00.py --out /tmp/opencode/<dir-nuevo>  # base PASS; LAB01 offline ya implementado, faltan las puertas 1-3"
+    "primer_comando": "python3 labs/josvision/verify_lab00.py --out /tmp/opencode/<dir-nuevo>  # base PASS; LAB02 sintetico ya en labs/josvision/lab02"
   },
   "pendientes": [
     "Puerta 1: aprobación de licencia de pesos RTMPose y descarga única (sha256 a ficha)",
@@ -60,7 +61,11 @@
     "Ejecutar humo (10 fotogramas), video-extract A, congelar perfil lab01-v1, evaluación ciega B y repetición sin proveedor sobre A y B",
     "Revisión humana del informe HTML en un navegador real",
     "Medición de latencia física (LAB02.4, no iniciada)",
-    "Validación con vídeo real (LAB01, en curso parcial)"
+    "Validación con vídeo real (LAB01, en curso parcial)",
+    "LAB02.1 fisico: elegir camara de laboratorio, cadencia 5 min, 30 destellos reales, desenchufe",
+    "LAB02.2 fisico: 15 min con tres consumidores reales y contador de descartes visible",
+    "LAB02.3 manual: 2 min de Human Pong con voluntario y prueba negativa de ocultar la mano",
+    "LAB02.4 fisico: segunda camara 120/240 FPS, 100 eventos, p50/p95/max reales (LATENCIA_FISICA SIN_MEDIR)"
   ],
   "fases": [
     {
@@ -513,7 +518,7 @@
       "id": "LAB02.1",
       "fase": "LAB02",
       "titulo": "Entrada en directo",
-      "estado": "planificado",
+      "estado": "implementado_sin_verificar",
       "depende_de": [
         "LAB01.2"
       ],
@@ -522,14 +527,18 @@
         "JV-09"
       ],
       "ficha": "fases/LAB02.md#lab021",
-      "evidencia": [],
-      "origen": null
+      "evidencia": [
+        "docs/josvision/evidencia/lab02-1.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica",
+      "nota": "Entrada en directo (LiveCameraSource, LatestFrameCapture, estimacion de retraso) implementada y probada con camara doble y reloj virtual; pendiente la verificacion fisica (camara de laboratorio, 5 min, 30 destellos, desenchufe)."
     },
     {
       "id": "LAB02.2",
       "fase": "LAB02",
       "titulo": "Distribución de muestras",
-      "estado": "planificado",
+      "estado": "implementado_sin_verificar",
       "depende_de": [
         "LAB02.1"
       ],
@@ -539,14 +548,18 @@
         "JV-10"
       ],
       "ficha": "fases/LAB02.md#lab022",
-      "evidencia": [],
-      "origen": null
+      "evidencia": [
+        "docs/josvision/evidencia/lab02-2.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica",
+      "nota": "Buzones acotados y reparto con una inferencia por fotograma en el laboratorio (ADR-0011), sin cambios en packages/josvision; pruebas sinteticas PASS (consumidor lento, episodios, generacion, aislacion); pendiente 15 min con tres consumidores reales."
     },
     {
       "id": "LAB02.3",
       "fase": "LAB02",
       "titulo": "Demostración Human Pong",
-      "estado": "planificado",
+      "estado": "implementado_sin_verificar",
       "depende_de": [
         "LAB02.2",
         "LAB01.3"
@@ -557,14 +570,18 @@
         "JV-08"
       ],
       "ficha": "fases/LAB02.md#lab023",
-      "evidencia": [],
-      "origen": null
+      "evidencia": [
+        "docs/josvision/evidencia/lab02-3.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica",
+      "nota": "Filtros directo/EMA/1-euro en el consumidor y demo Human Pong sin identidad en labs/josvision/demos/pong/; oraculo analitico PASS; pendiente valoracion manual con voluntario y prueba negativa de ocultar la mano."
     },
     {
       "id": "LAB02.4",
       "fase": "LAB02",
       "titulo": "Medición física de latencia",
-      "estado": "planificado",
+      "estado": "implementado_sin_verificar",
       "depende_de": [
         "LAB02.3"
       ],
@@ -572,8 +589,12 @@
         "JV-06"
       ],
       "ficha": "fases/LAB02.md#lab024",
-      "evidencia": [],
-      "origen": null
+      "evidencia": [
+        "docs/josvision/evidencia/lab02-4.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica",
+      "nota": "Analisis de latencia (p50/p95/max, perdidas, pendiente) implementado y probado con oraculo sintetico; LATENCIA_FISICA sigue SIN_MEDIR: falta la segunda camara y los 100 eventos reales."
     },
     {
       "id": "LAB03.1",
@@ -1272,6 +1293,11 @@
           "ruta": "labs/josvision/tests/test_lab01_no_provider.py",
           "paso": "reproducción sin proveedor / sin onnxruntime (sintético)",
           "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_lab02_filters_pong.py",
+          "paso": "demo Human Pong con filtros en el consumidor (sintetico)",
+          "estado": "ejecutada"
         }
       ],
       "metricas": [
@@ -1311,6 +1337,11 @@
         {
           "ruta": "labs/josvision/tests/test_lab01_video_pose.py",
           "paso": "una inferencia por fotograma seleccionado + contador",
+          "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_lab02_distribution.py",
+          "paso": "una inferencia por fotograma seleccionado compartida por consumidores (sintetico)",
           "estado": "ejecutada"
         }
       ],
@@ -1400,6 +1431,11 @@
           "ruta": "labs/josvision/tests/test_lab01_evaluate.py",
           "paso": "evaluador ciego y criterio piloto (oráculo sintético)",
           "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_lab02_live_camera.py",
+          "paso": "congelacion/silencio/reconexion sin datos inventados (sintetico)",
+          "estado": "ejecutada"
         }
       ],
       "metricas": [
@@ -1436,6 +1472,11 @@
           "ruta": "docs/josvision/fases/LAB02.md",
           "paso": "LAB02.4 medición física",
           "estado": "propuesta"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_lab02_latency.py",
+          "paso": "analisis de latencia p50/p95/max y perdidas (oraculo sintetico)",
+          "estado": "ejecutada"
         }
       ],
       "metricas": [
@@ -1562,6 +1603,11 @@
           "ruta": "labs/josvision/tests/test_lab01_geometry.py",
           "paso": "geometría recorte/escala/relleno invertible (<1 px)",
           "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_lab02_live_camera.py",
+          "paso": "reloj monotono y retraso calibrado en directo (sintetico)",
+          "estado": "ejecutada"
         }
       ],
       "metricas": [
@@ -1596,6 +1642,11 @@
           "ruta": "labs/josvision/verify_lab00.py",
           "paso": "regress (motor intacto)",
           "estado": "ejecutada"
+        },
+        {
+          "ruta": "labs/josvision/tests/test_lab02_distribution.py",
+          "paso": "instalaciones aisladas no comparten resultado; consumidores desconectados/reconectados",
+          "estado": "ejecutada"
         }
       ],
       "metricas": [
@@ -1628,5 +1679,20 @@
       "2_dir_privado_voluntario_sala_consentimiento": "pendiente_operador",
       "3_umbral_cobertura_puntos": "pendiente_operador"
     }
+  },
+  "lab02": {
+    "estado": "implementado_sin_verificar_sintetico",
+    "nivel_evidencia": "demostracion_sintetica",
+    "evidencias": [
+      "docs/josvision/evidencia/lab02-1.json",
+      "docs/josvision/evidencia/lab02-2.json",
+      "docs/josvision/evidencia/lab02-3.json",
+      "docs/josvision/evidencia/lab02-4.json"
+    ],
+    "nucleo_sin_cambios": true,
+    "adr": "docs/adr/0011-josvision-distribucion-por-buzones-en-el-laboratorio.md",
+    "latencia_fisica": "SIN_MEDIR",
+    "comando_sintetico": "python3 -m josvision_lab lab02-synthetic",
+    "pendiente_fisico": true
   }
 }

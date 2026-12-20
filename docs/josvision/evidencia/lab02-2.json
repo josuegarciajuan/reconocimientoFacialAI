@@ -1,0 +1,44 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB02.2",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "e82a1042dad4a17f9042775091debbc465cb0844",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/lab02/distribution.py",
+    "labs/josvision/tests/test_lab02_distribution.py",
+    "docs/adr/0011-josvision-distribucion-por-buzones-en-el-laboratorio.md"
+  ],
+  "pruebas_sinteticas": {
+    "archivo": "labs/josvision/tests/test_lab02_distribution.py",
+    "resultado": "PASS",
+    "cubre": [
+      "una inferencia por fotograma seleccionado compartida por 3 consumidores (inferences_per_selected_frame=1.0)",
+      "misma clave (fuente, generacion, fotograma, modelo, configuracion, ambito) => shared_hits sin reinferir",
+      "consumidor lento: descartes contados y edad maxima acotada a capacity*periodo (200 ms con 2 plazas)",
+      "episodios con politica sin perdida silenciosa: rechazo explicito contado (episodes_rejected), nunca descarte",
+      "reinicio de fuente (nueva generation): nueva clave, no reutiliza cache y no reinicia contadores",
+      "desconexion/reconexion de consumidor: descartes contados y contadores conservados",
+      "dos instalaciones aisladas no comparten resultado (2 inferencias, shared_hits=0)",
+      "politica no_silent_loss para estado rechaza explicitamente con overflow_rejected"
+    ]
+  },
+  "demostracion_sintetica": {
+    "comando": "PYTHONPATH=packages/josvision/src:labs/josvision/src python3 -m josvision_lab lab02-synthetic",
+    "selected_frames": 10,
+    "inferences": 10,
+    "inferences_per_selected_frame": 1.0,
+    "consumidores": {
+      "fast": {"capacity": 4, "offered": 10, "dropped": 6, "pending": 0},
+      "slow": {"capacity": 2, "offered": 10, "dropped": 8, "pending": 2, "max_age_us": 66666, "episodes_rejected": 2},
+      "episodes": {"capacity": 2, "episodes_rejected": 2, "episodes_delivered": 2}
+    },
+    "aislamiento": {"instancia_aislada_inferences": 1, "comparte_con_la_primera": false}
+  },
+  "nota_nucleo": "packages/josvision NO se modifica; la distribucion por buzones vive en el laboratorio (ADR-0011). La API publica de Session no cambia.",
+  "pendiente_fisico": [
+    "15 min con tres consumidores sobre camara real y contadores en summary()",
+    "Pausar un consumidor y observar el contador de descartes"
+  ],
+  "no_declarado": "No hay medicion de carga de CPU ni de estabilidad sobre hardware real."
+}
