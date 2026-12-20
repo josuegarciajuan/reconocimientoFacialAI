@@ -1737,6 +1737,10 @@ class StreamRunner:
                     rt.worker.run(stop=stop.is_set)
                 except Exception as exc:  # noqa: BLE001
                     rt.error = sanitize_error(exc, rt.spec.url)
+                    try:
+                        traceback.print_exception(type(exc), exc, exc.__traceback__)
+                    except Exception:  # noqa: BLE001
+                        pass
                 else:
                     # El hilo murió (p. ej. captura sin timeouts agotada). Si
                     # no fue una parada pedida, la cámara debe contar como

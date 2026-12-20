@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import functools
 import os
+import threading
 
 
 @dataclasses.dataclass(slots=True)
@@ -60,6 +62,9 @@ class StreamRingBuffer:
         self._bytes = 0
         self.overflow_events = 0
         self.evicted = 0
+        # V4.2/Q03: el búfer lo escriben ahora el hilo de la cámara y el hilo
+        # de sesiones HQ (y lo leen inferencia/supervisor): proteger el estado.
+        self._lock = threading.RLock()
 
     # -- escritura ------------------------------------------------------
 
@@ -185,6 +190,20 @@ class StreamRingBuffer:
 
     def __len__(self) -> int:
         return len(self._frames)
+
+
+def _lock_seguro(fn):
+    @functools.wraps(fn)
+    def _envuelto(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return _envuelto
+
+
+for _metodo in ("push", "pin", "unpin", "get", "frames_between", "clear",
+                "stats", "_drop"):
+    setattr(StreamRingBuffer, _metodo, _lock_seguro(getattr(StreamRingBuffer, _metodo)))
 
 
 
