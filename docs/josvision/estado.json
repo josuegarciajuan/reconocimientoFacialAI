@@ -24,11 +24,12 @@
     "estado": "no_realizada"
   },
   "integracion": {
-    "estado": "pendiente",
-    "detalle": "rama aislada; sin merge, push ni despliegue"
+    "estado": "integrada",
+    "detalle": "merge 6c155a5 en main"
   },
   "publicacion": {
-    "estado": "no_realizada"
+    "estado": "realizada",
+    "detalle": "push a origin y deploy_all.sh (6c155a5); el diff solo añadía ficheros nuevos de JosVision, docs y dos enlaces"
   },
   "valores_de_cierre": {
     "DOCUMENTACION_DEL_PLAN": "COMPLETA",
@@ -47,7 +48,6 @@
   },
   "pendientes": [
     "Revisión humana del informe HTML en un navegador real",
-    "Integración de la rama en main (externa, no ejecutada)",
     "Todo LAB01 en adelante",
     "Medición de latencia física",
     "Validación con vídeo real"
