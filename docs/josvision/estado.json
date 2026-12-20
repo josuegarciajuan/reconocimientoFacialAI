@@ -10,8 +10,8 @@
   "revision_historica_del_encargo": "f6f17eaaf2517356dfa6e1ebda23efca5424eebc",
   "rama": "work/20261220T211516Z-josvision-live-demo",
   "revision_comprobada": {
-    "commit": "5343e12",
-    "nota": "Revision del codigo probada por verify_lab00.py PASS (12/12) con M1-M5 sinteticos; commit de docs/evidencia posterior."
+    "commit": "66fa23e",
+    "nota": "verify_lab00.py PASS 12/12 con M1-M5, LABUI (/rf/lab) y pruebas sinteticas; commit solo de docs posterior."
   },
   "estados_posibles": [
     "planificado",
