@@ -72,6 +72,7 @@ class SpoolStats:
     usage_pct: float
     updated_at: float = 0.0
     rejected: int = 0
+    reconciled: bool = True
 
 
 def _safe(name: str) -> str:
@@ -196,6 +197,16 @@ class EvidenceSpool:
         self.rejected = 0
         self.last_reject_reason = ""
         self._last_reject_write_mono = 0.0
+        # V4.1/R01.2: el recorrido completo del histórico (~27k paquetes) puede
+        # tardar minutos bajo carga. NO debe ejecutarse en el hilo de estado ni
+        # de captura: se construye en segundo plano (un solo constructor entre
+        # procesos) y mientras tanto se responde de forma conservadora.
+        self._usage_build_started = False
+        self._usage_build_lock_path = self._meta_path("usage-build.lock")
+        # Máximo de paquetes que se recorren de forma síncrona al inicializar el
+        # contador; por encima se construye en segundo plano.
+        self.usage_scan_limit = max(
+            1, int(_env_float("RF_SPOOL_SCAN_LIMIT", 200)))
 
     # -- metadata externa (fuera del árbol del spool) -------------------
 
@@ -280,10 +291,15 @@ class EvidenceSpool:
                 return False
         return False
 
-    def _scan_usage_unlocked(self) -> dict:
-        """Reconstruye el contador recorriendo el árbol (una vez / reconciliar)."""
+    def _scan_usage_unlocked(self, limit: int | None = None) -> dict | None:
+        """Reconstruye el contador recorriendo el árbol.
+
+        Con ``limit`` devuelve ``None`` si hay más paquetes que ``limit`` (el
+        llamador decide entonces construir en segundo plano en vez de bloquear).
+        """
         usage = _empty_usage()
         oldest = 0.0
+        count = 0
         for state in STATES:
             base = str(self.root / state)
             for local in self._scandir_list(base):
@@ -306,6 +322,9 @@ class EvidenceSpool:
                                 continue
                         except OSError:
                             continue
+                        count += 1
+                        if limit is not None and count > limit:
+                            return None
                         size, mtime = self._packet_size_mtime(pkt.path)
                         usage["counts"][state] += 1
                         usage["bytes"][state] += int(size)
@@ -316,7 +335,15 @@ class EvidenceSpool:
         usage["updated_at"] = time.time()
         return usage
 
-    def _ensure_usage(self) -> dict:
+    def _ensure_usage(self) -> dict | None:
+        """Devuelve el contador si existe; si no lo construye de forma acotada.
+
+        - Spool pequeño/vacío: el recorrido acotado (``usage_scan_limit``) es
+          barato y se completa de forma síncrona.
+        - Histórico grande (~27k): se lanza la construcción en segundo plano y
+          se devuelve ``None`` (el llamador responde conservador) para no
+          bloquear estado ni captura.
+        """
         u = self._read_usage()
         if u is not None:
             return u
@@ -324,19 +351,60 @@ class EvidenceSpool:
             u = self._read_usage()
             if u is not None:
                 return u
-            u = self._scan_usage_unlocked()
+            bounded = self._scan_usage_unlocked(limit=self.usage_scan_limit)
+            if bounded is None:
+                self._start_usage_build()
+                return None
             try:
                 with self._quota_lock():
                     cur = self._read_usage()
-                    if cur is None:
-                        self._write_usage(u)
-                    else:
-                        u = cur
+                    if cur is not None:
+                        return cur
+                    self._write_usage(bounded)
             except SpoolError:
+                pass
+            self._usage_cache = bounded
+            self._usage_cache_mono = time.monotonic()
+            return bounded
+
+    def _start_usage_build(self) -> None:
+        if self._usage_build_started:
+            return
+        self._usage_build_started = True
+        threading.Thread(target=self._build_usage_bg, name="spool-usage-build",
+                         daemon=True).start()
+
+    def _build_usage_bg(self) -> None:
+        """Construye el contador una sola vez por spool (entre procesos)."""
+        lf = None
+        try:
+            lf = open(self._usage_build_lock_path, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                return  # otro proceso ya está construyendo el contador
+            u = self._scan_usage_unlocked()
+            prev = self._read_usage()
+            if prev is not None:
+                u["rejected"] = int(prev.get("rejected", 0) or 0)
+            try:
+                self._write_usage(u)
+            except OSError:
                 pass
             self._usage_cache = u
             self._usage_cache_mono = time.monotonic()
-            return u
+        except Exception:  # noqa: BLE001 — un fallo del constructor no rompe nada
+            pass
+        finally:
+            if lf is not None:
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lf.close()
+                except OSError:
+                    pass
 
     def reconcile(self) -> SpoolStats:
         """Reconstruye y persiste el contador desde el árbol (no borra nada)."""
@@ -359,12 +427,13 @@ class EvidenceSpool:
                       reset_oldest_if_empty: bool = False,
                       oldest_pending_mtime: float | None = None) -> None:
         """Ajusta contadores de forma best-effort (nunca bloquea el flujo)."""
-        u = self._ensure_usage()
+        if self._read_usage() is None:
+            return
         try:
             with self._quota_lock():
                 cur = self._read_usage()
                 if cur is None:
-                    cur = u
+                    return
                 for state, delta in counts_delta.items():
                     cur["counts"][state] = max(
                         0, int(cur["counts"].get(state, 0)) + int(delta))
@@ -406,6 +475,7 @@ class EvidenceSpool:
             usage_pct=round(pct, 1),
             updated_at=float(usage.get("updated_at", 0.0) or 0.0),
             rejected=int(usage.get("rejected", 0) or 0),
+            reconciled=True,
         )
 
     # -- escritura ------------------------------------------------------
@@ -427,7 +497,12 @@ class EvidenceSpool:
         self._last_reject_write_mono = now
         try:
             with self._quota_lock():
-                cur = self._read_usage() or _norm_usage(usage or {})
+                cur = self._read_usage()
+                if cur is None:
+                    # No crear un contador falso: si el índice aún se está
+                    # construyendo no se persiste el rechazo (se conserva en
+                    # memoria y se contabiliza cuando exista el índice).
+                    return
                 cur["rejected"] = int(cur.get("rejected", 0)) + 1
                 cur["updated_at"] = time.time()
                 self._write_usage(cur)
@@ -447,6 +522,12 @@ class EvidenceSpool:
 
         reserve = int(sum(len(v) for v in jpegs.values()) + _MANIFEST_OVERHEAD)
         usage = self._ensure_usage()
+        if usage is None:
+            # Índice incremental aún construyéndose: rechazo conservador sin
+            # bloquear ni crear un contador falso. (Evita crecimiento y evita
+            # recorrer el histórico en el hilo de captura.)
+            self._register_rejection("indice_pendiente", None)
+            return None
         total = sum(int(usage["bytes"].get(s, 0) or 0) for s in STATES)
         if total + reserve > self.max_bytes:
             self._register_rejection("quota_llena", usage)
@@ -701,9 +782,13 @@ class EvidenceSpool:
             return []
 
     def stats(self) -> SpoolStats:
-        # V4.1/R01: O(1) sobre el contador incremental; sin recorrer el árbol
-        # salvo que el contador aún no exista (primera vez / reconciliación).
+        # V4.1/R01: O(1) sobre el contador incremental; sin recorrer el árbol.
+        # Si el contador aún se está construyendo en segundo plano se responde
+        # conservador (reconciled=False, saturación) sin bloquear el estado.
         usage = self._ensure_usage()
+        if usage is None:
+            return SpoolStats(0, 0, 0, 0, 0, 0.0, True, 100.0, 0.0, self.rejected,
+                              reconciled=False)
         return self._stats_from_usage(usage)
 
     def cleanup_applied(self, max_age_s: float, now: float | None = None) -> int:

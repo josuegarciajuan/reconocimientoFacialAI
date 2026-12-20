@@ -122,11 +122,33 @@ def test_stats_no_recorre_arbol_si_hay_contador(tmp_path):
 def test_contador_corrupto_se_reconstruye(tmp_path):
     spool = EvidenceSpool(tmp_path)
     spool.write_packet(_packet("p"), {"c": _jpeg(100)})
-    # Corrompe el fichero de uso: stats debe reconstruirlo desde el árbol.
+    # Corrompe el fichero de uso: stats debe reconstruirlo desde el árbol
+    # (spool pequeño -> recorrido acotado síncrono).
     with open(spool._usage_path, "w", encoding="utf-8") as fh:
         fh.write("{corrupto")
     st = spool.stats()
-    assert st.pending == 1
+    assert st.pending == 1 and st.reconciled is True
+
+
+def test_historico_grande_responde_conservador(tmp_path, monkeypatch):
+    """Histórico > límite: no bloquea; responde conservador y construye fondo."""
+    spool = EvidenceSpool(tmp_path)
+    for i in range(4):
+        p = _packet(f"p{i}", f"evt-{i}")
+        spool.write_packet(p, {"c": _jpeg(100)})
+    import os
+    os.remove(spool._usage_path)  # simula primer arranque sobre histórico
+    spool.usage_scan_limit = 2
+    # Desactiva el constructor en segundo plano para observarlo determinista.
+    spool._build_usage_bg = lambda: None
+    st = spool.stats()
+    assert st.reconciled is False
+    assert st.over_quota is True
+    # Sin índice, la escritura se rechaza rápido (no crece ni recorre árbol).
+    assert spool.write_packet(_packet("nueva"), {"c": _jpeg(100)}) is None
+    # La reconstrucción explícita (o la del hilo de fondo) deja el índice.
+    st2 = spool.reconcile()
+    assert st2.reconciled is True and st2.pending == 4
 
 
 def test_duplicado_idempotente(tmp_path):

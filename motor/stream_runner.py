@@ -2163,6 +2163,7 @@ class StreamRunner:
                 "oldest_pending_s": spool_stats.oldest_pending_s,
                 "rejected": spool_stats.rejected,
                 "updated_at": spool_stats.updated_at,
+                "reconciled": spool_stats.reconciled,
             },
             # V3/F1: perfilado por etapa (wall+CPU, media/P50/P95/máx/n) y
             # evidencia de límites efectivos de hilos del proceso.
