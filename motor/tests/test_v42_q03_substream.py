@@ -297,6 +297,37 @@ def test_motion_dontcare_escala_con_resolucion_substream():
     assert 20 <= motion.cfg.dontCare <= 25
 
 
+def test_buffer_concurrente_sin_keyerror():
+    import threading as _th
+    buf = StreamRingBuffer(max_seconds=1.0, max_bytes=5000)
+    errors = []
+
+    def escritor(base):
+        try:
+            for i in range(2000):
+                idx = base + i
+                buf.push(idx, 1000.0 + i * 0.001, b"x" * 50)
+                buf.pin(idx)
+                buf.unpin(idx)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    hilos = [_th.Thread(target=escritor, args=(k * 100000,)) for k in range(4)]
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join()
+    assert errors == []
+    assert buf.stats()["frames"] >= 0
+
+
+def test_hq_fps_respeta_entorno_systemd(monkeypatch, tmp_path):
+    from motor.core.config import Config
+    monkeypatch.setenv("RF_HQ_FPS", "1")
+    cfg = Config.from_env(str(tmp_path))
+    assert cfg.hq_fps == 1.0
+
+
 def test_estabilizacion_tras_error_o_reconexion():
     clock = Clock()
     w, motion = _worker(clock)

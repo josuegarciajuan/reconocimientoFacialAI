@@ -1288,13 +1288,15 @@ class Config:
             ruta, "RF_F4_RETRO_POST_WAIT_S", cfg.retro_post_wait_s)
         cfg.retro_post_wait_max_s = get_float(
             ruta, "RF_F4_RETRO_POST_WAIT_MAX_S", cfg.retro_post_wait_max_s)
-        cfg.hq_window_s = get_float(
+        # V4.2/Q03: Environment= de systemd (os.environ) manda sobre .env para
+        # los parámetros HQ que son el interruptor de coste global.
+        cfg.hq_window_s = _env_pref_float(
             ruta, "RF_HQ_WINDOW_S", cfg.hq_window_s)
-        cfg.hq_fps = get_float(
+        cfg.hq_fps = _env_pref_float(
             ruta, "RF_HQ_FPS", cfg.hq_fps)
-        cfg.hq_cooldown_s = get_float(
+        cfg.hq_cooldown_s = _env_pref_float(
             ruta, "RF_HQ_COOLDOWN_S", cfg.hq_cooldown_s)
-        cfg.hq_keepalive_s = get_float(
+        cfg.hq_keepalive_s = _env_pref_float(
             ruta, "RF_HQ_KEEPALIVE_S", cfg.hq_keepalive_s)
         cfg.hq_open_timeout_ms = get_int(
             ruta, "RF_HQ_OPEN_TIMEOUT_MS", cfg.hq_open_timeout_ms)
