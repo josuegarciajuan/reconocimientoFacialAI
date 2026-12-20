@@ -106,27 +106,24 @@ fi
 
 SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-stream"
 
-# ¿Motor deliberadamente en standby? (capturador disabled + inactive).
-# Mismo criterio que deploy_prod.sh: un despliegue no debe reactivar el motor
-# que se apagó a mano. En ojos el standby replica el estado de laboral:
-# motor apagado y rf-live activo.
-STANDBY=0
+# Motor deliberadamente en standby (capturador disabled + inactive): el
+# despliegue no reactiva lo apagado a mano. En ojos el standby replica el
+# estado de laboral: motor apagado y rf-live activo.
 if ! systemctl is-enabled --quiet rf-capturador 2>/dev/null && ! systemctl is-active --quiet rf-capturador 2>/dev/null; then
-    STANDBY=1
     echo "[ojos] rf-capturador disabled+inactive -> motor en standby"
 fi
-if [ "$STANDBY" = 1 ]; then
-    # Respetar unidades apagadas a mano: `systemctl restart` las arrancaría.
-    ACTIVOS=""
-    for s in $SERVICES; do
-        if systemctl is-enabled --quiet "$s" 2>/dev/null || systemctl is-active --quiet "$s" 2>/dev/null; then
-            ACTIVOS="$ACTIVOS $s"
-        else
-            echo "[ojos] $s disabled+inactive: se mantiene apagado"
-        fi
-    done
-    SERVICES="$ACTIVOS"
-fi
+# Respetar SIEMPRE las unidades disabled+inactive (mismo criterio que
+# deploy_prod.sh): un `systemctl restart` las arrancaría. En ojos rf-stream
+# queda así porque solo admite cámaras RTSP y las de ojos son MJPEG.
+ACTIVOS=""
+for s in $SERVICES; do
+    if systemctl is-enabled --quiet "$s" 2>/dev/null || systemctl is-active --quiet "$s" 2>/dev/null; then
+        ACTIVOS="$ACTIVOS $s"
+    else
+        echo "[ojos] $s disabled+inactive: se mantiene apagado"
+    fi
+done
+SERVICES="$ACTIVOS"
 
 if [ -z "${SERVICES// /}" ]; then
     echo "[ojos] standby: no hay servicios activos que reiniciar."

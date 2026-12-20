@@ -116,4 +116,23 @@ Reactivar (equivale a encender desde el panel): `bash deploy/rf_power.sh on` y
 `deploy_ojos.sh` detecta `rf-capturador` disabled+inactive (STANDBY=1) y en ese
 caso **no** reinicia las unidades apagadas; solo las que siguen
 `enabled`/`active` (normalmente `rf-live`). Así un despliegue no deshace el
-apagado deliberado.
+apagado deliberado. Además, en cualquier estado (`STANDBY` o no) respeta toda
+unidad `disabled`+`inactive` (mismo criterio que `deploy_prod.sh`).
+
+## Puesta en marcha (2026-12-20)
+
+- **Cámaras**: activas solo las que emiten por el bridge (`encendida=1`):
+  `esp32-oficina` (1), `cam-oficina` (2) y `cam-portatil` (4). `onx-josue` (3)
+  y `esp32-josue` (5) quedan con `encendida=0` mientras estén apagadas.
+- **Motor**: pipeline clásico de clips (`rf-capturador` → `rf-detector` →
+  `rf-clasificador` → `rf-clasificador-serve`) con `rf-photo`, `rf-live`,
+  `rf-conciliador`, `rf-vinculador`, `rf-alarmador` y `rf-panel-control`.
+  `ojos.mode=superserver`: `detector.php` lanza `pool_bridge.py` (vídeo →
+  `video_faces` en la flota) y `clasificador_bridge.py` (crops → `classify`), y
+  `photo_worker` delega la foto HQ. En `liveyourdre2` solo queda la captura.
+- **`rf-stream` no se usa en ojos**: el runner de stream solo admite URLs
+  `rtsp://` y las cámaras de ojos son MJPEG del bridge `:8111`; además su
+  inferencia es local. La unit queda instalada pero `disabled`+`inactive`.
+- **`.env` alineado con `mail`** (claves de algoritmo y recursos; copia previa en
+  `/root/onx-secrets/ojos/env.bak-*`). Se conservan solo las claves propias de
+  instancia (BD, base path, proyecto SuperServer, marca, auth).
