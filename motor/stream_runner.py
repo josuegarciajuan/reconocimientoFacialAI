@@ -1516,8 +1516,10 @@ class StreamRunner:
                 self._hq_first_bypassed = int(
                     getattr(self, "_hq_first_bypassed", 0)) + 1
                 bypass = True
-            if is_main(rt.spec.url):
-                # La cámara ya captura en main: no hay HQ extra.
+            # URL realmente usada por el worker (puede haber caído a main por
+            # fallback de fuente); si ya es main no se abre otra sesión HQ.
+            url_efectiva = str(getattr(rt.worker, "url", "") or rt.spec.url)
+            if is_main(url_efectiva):
                 return
             if str(camera_id) in getattr(self, "_retro_taps", {}):
                 # V4/S09: el tap retrospectivo ya mantiene el main comprimido;
@@ -1525,7 +1527,7 @@ class StreamRunner:
                 self._hq_retro_skipped = int(
                     getattr(self, "_hq_retro_skipped", 0)) + 1
                 return
-            url = main_url(rt.spec.url)
+            url = main_url(url_efectiva)
             self._hq_manager().request(
                 camera_id, rt.spec.local_id, url, roi=roi,
                 bypass_governor=bypass)
