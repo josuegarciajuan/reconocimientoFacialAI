@@ -10,5 +10,9 @@ requires-python = ">=3.10"
 dependencies = ["josvision==0.1.0"]
 classifiers = ["Private :: Do Not Upload"]
 
+[project.optional-dependencies]
+# Extra OPCIONAL del proveedor de pose (LAB01). Instalar SOLO en un venv propio de JosVision.
+pose = ["onnxruntime>=1.16", "numpy>=1.26", "opencv-python-headless>=4.9"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
