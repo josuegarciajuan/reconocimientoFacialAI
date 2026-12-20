@@ -2472,8 +2472,15 @@ def main(argv: list[str] | None = None) -> int:
     def _status_loop():
         while not stop.is_set():
             try:
+                prof = getattr(runner, "stage_profiler", None)
+                prof_on = bool(prof is not None and getattr(prof, "enabled", False))
+                t_wall = time.perf_counter() if prof_on else 0.0
+                t_cpu = cpu_now() if prof_on else 0.0
                 st = runner.status()
                 write_status(args.status_file, st)
+                if prof_on:
+                    prof.add("status_write", time.perf_counter() - t_wall,
+                             cpu_now() - t_cpu)
                 last["st"] = st
                 # Solo se detiene ante un fallo REAL (`restart_required`). La
                 # saturación recuperable queda como `degraded`: el backpressure

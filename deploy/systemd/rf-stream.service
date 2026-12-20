@@ -35,7 +35,7 @@ Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
 Environment=NUMEXPR_NUM_THREADS=1
 # Perfilado por etapas (wall+CPU): apagado por defecto (0); activar con 1.
-Environment=RF_STAGE_PROFILE=0
+Environment=RF_STAGE_PROFILE=1
 # V3/F2+F14A (activación): gestor dinámico de recursos y protección de
 # almacenamiento/memoria. El .env de producción (EnvironmentFile) va después.
 Environment=RF_RESOURCE_GOVERNOR=1
