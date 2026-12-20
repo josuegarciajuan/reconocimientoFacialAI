@@ -48,13 +48,13 @@ Nivel actual: **S** = demostración sintética verificada; **P** = parcial; **�
 |---|---|---|---|---|---|---|---|
 | JV-01 | Portabilidad | LAB00.1, LAB00.7, LAB06.5, VAL01.1 | `packages/josvision/pyproject.toml` | verificador: `build`, `install`, `import` | VAL01.1 en otra sesión limpia | origen de importación bajo el venv; repo fuera de `sys.path`; `motor` no importado | **S** |
 | JV-02 | Reutilización | LAB00.5/.6, LAB06, VAL01.1/.3 | `session.py`, `examples/target_zone_consumer.py` | `test_target_and_counts`, paso `ext` | VAL01.1 (mecánica inédita por otro desarrollador) | archivos del paquete cambiados = 0; salidas pala/quietud idénticas | **S** |
-| JV-03 | Procesamiento compartido | LAB00.4/.5, LAB02.2, LAB06.5 | `session.py`, `arms.py` | recuentos 1/2/3; reproducción con 0 llamadas | LAB02.2 con inferencia real | llamadas generador/etapa por muestra | **S** (sin inferencia real) |
-| JV-04 | Sustitución | LAB00.3/.6, LAB01, LAB06.3, VAL01.2 | `sources.py`, `synthetic.py` | fuente sintética → grabación (T10) | proveedor 1 → proveedor 2 | discrepancias = 0; error por articulación | **P** (solo sintética↔grabación) |
-| JV-05 | Continuidad y prudencia | LAB00.2/.4, LAB01.3, LAB03, LAB04 | `arms.py`, `session.py` | T04–T06, T12, hombro oculto | LAB01.4 ciego, LAB04.4 rondas | episodios inventados = 0; sin evaluar visible | **S** |
+| JV-03 | Procesamiento compartido | LAB00.4/.5, LAB01.2, LAB02.2, LAB06.5 | `session.py`, `arms.py`, `providers/video_pose.py` | recuentos 1/2/3; reproducción con 0 llamadas; **una inferencia por fotograma seleccionado (contador, sintético)** | LAB02.2 con inferencia real | llamadas generador/etapa por muestra | **S** (sin inferencia real) |
+| JV-04 | Sustitución | LAB00.3/.6, LAB01, LAB06.3, VAL01.2 | `sources.py`, `synthetic.py`, `providers/pose_onnx.py` | fuente sintética → grabación (T10); **mapeo 17 puntos, rechazo de escena y adaptador vídeo con backend falso** | proveedor 1 → proveedor 2 sobre vídeo real | discrepancias = 0; error por articulación | **P** (sin vídeo real; puertas 1–3) |
+| JV-05 | Continuidad y prudencia | LAB00.2/.4, LAB01.3/.4, LAB03, LAB04 | `arms.py`, `session.py`, `lab01/evaluate.py` | T04–T06, T12, hombro oculto; **evaluador ciego con oráculo sintético (empate, no calculable)** | LAB01.4 ciego con toma B, LAB04.4 rondas | episodios inventados = 0; sin evaluar visible | **S** (sintético) |
 | JV-06 | Respuesta interactiva | LAB02, LAB04.3, LAB06.4 | `wall_timing.py` (solo lógica) | tabla de tiempo | LAB02.4 medición física | p50/p95/máx (ms) | **— (SIN_MEDIR)** |
-| JV-07 | Evidencia y repetibilidad | LAB00.2/.6/.7, LAB01.3/.4, EXT01 | `store.py`, `compare.py` | T10, T14, huellas | reproducción de un episodio real | discrepancias = 0; refs 100 % | **S** |
-| JV-08 | Independencia del dominio | LAB00.4/.5, LAB06, MOV03.2 | todo el paquete | paso `static`; consumidores con política propia | adaptadores reales | símbolos de dominio en el paquete = 0 | **S** |
-| JV-09 | Entorno y contexto | LAB00.2, LAB04.2, LAB08, MOV01 | `types.py` | aspecto, unidades, invariancia | suelo y multicámara | error espacial; error de reproyección | **P** (solo imagen normalizada) |
+| JV-07 | Evidencia y repetibilidad | LAB00.2/.6/.7, LAB01.3/.4/.5, EXT01 | `store.py`, `compare.py`, `lab01/evaluate.py` | T10, T14, huellas; **evaluador determinista y reproducción sin proveedor en venv limpio** | reproducción de un episodio real A/B | discrepancias = 0; refs 100 % | **S** (vídeo real pendiente) |
+| JV-08 | Independencia del dominio | LAB00.4/.5, LAB06, MOV03.2 | todo el paquete | paso `static`; consumidores con política propia; proveedor fuera del paquete (ADR-0010) | adaptadores reales | símbolos de dominio en el paquete = 0 | **S** |
+| JV-09 | Entorno y contexto | LAB00.2, LAB01.2, LAB04.2, LAB08, MOV01 | `types.py`, `providers/geometry.py` | aspecto, unidades, invariancia; **geometría recorte/escala/relleno invertible (< 1 px)** | suelo y multicámara | error espacial; error de reproyección | **P** (solo imagen normalizada) |
 | JV-10 | Aislamiento y mantenimiento | LAB00.1/.4, LAB02.2, LAB06 | `session.py` | consumidor defectuoso; capacidades; `regress` | LAB06.5 | consumidores sanos afectados = 0; archivos operativos tocados = 0 | **S** |
 
 La versión estructurada (con rutas y estado de cada prueba) está en `estado.json → requisitos`.
@@ -76,6 +76,13 @@ Reglas: separar calibración, desarrollo y prueba reservada; congelar versiones 
 |---|---|
 | Abrir `report.html` en un navegador y comparar con T01 (1 150 / 15 000 / 31 200 ms) | **no realizado** (no hay navegador en el servidor; hay comprobación automática del contenido y humo de JS en `node` con DOM simulado) |
 | Revisión del operador de esta documentación | **no realizada** |
-| Grabación de voluntario (LAB01) | **no iniciada** |
+| Grabación de voluntario (LAB01) | **no iniciada** (bloqueada por puertas 1–3: licencia de pesos, `<DIR_PRIVADO>`/consentimiento y umbral de cobertura) |
+| Pruebas offline LAB01 (geometría, proveedor con backend falso, vídeo sintético, evaluador, reproducción sin proveedor) | **PASS** (`labs/josvision/tests/test_lab01_*.py`, 88 tests de laboratorio) |
+
+**Límites conocidos añadidos en LAB01 (parcial):** el proveedor ONNX no se ha ejecutado
+con pesos reales (licencia/sha256 pendientes); el decodificador SimCC/keypoints está
+preparado pero no contrastado con la salida real; el criterio `body_cut` se apoya en
+puntos visibles (no hay detector de personas salvo que el backend aporte cajas); la
+copia de revisión requiere OpenCV y se escribe solo fuera de Git.
 
 **Fallos / límites conocidos de LAB00:** el generador sintético usa un cuerpo rígido sin ruido (salvo escenarios con jitter); el analizador no maneja varias pistas simultáneas en un mismo informe; la ventana de memoria se acota por muestras y tiempo pero el escritor de consumidores del laboratorio sí acumula series (aceptable en sintético, no en directo); el reloj de la sesión solo avanza por muestras y `advance_clock`.

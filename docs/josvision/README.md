@@ -33,7 +33,8 @@ Detalle y valores esperados (T01: 1 150 / 15 000 / 31 200 ms) en [operacion.md](
 | [guia-autores.md](guia-autores.md) | Cómo conectar un consumidor nuevo (ejecutable) |
 | [reanudar.md](reanudar.md) | Cómo retomar («continúa con LAB01.1») |
 | [estado.json](estado.json) | **Registro canónico** (única fuente de estados) |
-| ADR | [0005](../adr/0005-josvision-aislamiento-paquete-y-laboratorio.md) · [0006](../adr/0006-josvision-contratos-y-tiempos.md) · [0007](../adr/0007-josvision-politica-de-persistencia.md) · [0008](../adr/0008-josvision-transporte.md) · [0009](../adr/0009-josvision-perfiles-de-capacidad.md) |
+| [modelos/rtmpose.md](modelos/rtmpose.md) | Ficha del proveedor de pose (licencia/sha256 pendientes de la puerta 1) |
+| ADR | [0005](../adr/0005-josvision-aislamiento-paquete-y-laboratorio.md) · [0006](../adr/0006-josvision-contratos-y-tiempos.md) · [0007](../adr/0007-josvision-politica-de-persistencia.md) · [0008](../adr/0008-josvision-transporte.md) · [0009](../adr/0009-josvision-perfiles-de-capacidad.md) · [0010](../adr/0010-josvision-proveedor-pose-fuera-del-nucleo.md) |
 
 ## Fases
 
@@ -62,10 +63,11 @@ LAB00 = VERIFICADA_CON_DATOS_SINTETICOS
 VISION_SOBRE_VIDEO_REAL = SIN_VALIDAR
 LATENCIA_FISICA = SIN_MEDIR
 INTEGRACION_EN_APLICACIONES_REALES = NO_REALIZADA
-SIGUIENTE_SUBFASE_RECOMENDADA = LAB01.1
+SIGUIENTE_SUBFASE_RECOMENDADA = LAB01.1 (reanudar tras puertas 1-3)
 SIGUIENTE_SUBFASE_INICIADA = NO
-ALCANCE_EJECUTABLE_RESTANTE = NINGUNO
+ALCANCE_EJECUTABLE_RESTANTE = LAB01 offline implementado; lab real bloqueado por puertas 1-3
 ```
 Revisión del operador: **no realizada**. Integración y publicación: **pendientes** (rama aislada).
 
-**Siguiente paso:** LAB01.1 · [Proveedor y toma de referencia](fases/LAB01.md#lab011).
+**Siguiente paso:** LAB01.1 · [Proveedor y toma de referencia](fases/LAB01.md#lab011) — código
+offline, geometría, evaluador y pruebas sintéticas ya implementados; faltan las puertas 1–3.

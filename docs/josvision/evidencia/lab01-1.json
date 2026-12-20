@@ -1,0 +1,38 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB01.1",
+  "estado": "bloqueado",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "527969d0a76951816fed7fda66e5a2834672f6ce",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/providers/pose_onnx.py",
+    "labs/josvision/src/josvision_lab/providers/geometry.py",
+    "labs/josvision/src/josvision_lab/providers/video_pose.py",
+    "labs/josvision/src/josvision_lab/provider_smoke.py",
+    "labs/josvision/profiles/lab01.json",
+    "docs/josvision/modelos/rtmpose.md",
+    "docs/adr/0010-josvision-proveedor-pose-fuera-del-nucleo.md"
+  ],
+  "pruebas_sinteticas": {
+    "archivo": "labs/josvision/tests/test_lab01_pose_provider.py",
+    "resultado": "PASS",
+    "cubre": [
+      "mapeo de los 17 nombres COCO a JOINTS",
+      "lados anatomicos: left_shoulder a la derecha de la imagen en persona de frente",
+      "una llamada a infer por fotograma (contador)",
+      "rechazo degraded: multiple_persons, body_cut, low_quality; no_subject sin coordenadas",
+      "modelo ausente => ModelUnavailableError; JOSVISION_FORBID_PROVIDER => ProviderForbiddenError",
+      "importar el modulo no importa onnxruntime"
+    ]
+  },
+  "puertas_de_parada": {
+    "1_licencia_y_descarga_pesos": "PENDIENTE (no se ha descargado nada; sha256 y licencia sin verificar)",
+    "3_umbral_cobertura_puntos": "PENDIENTE (lo fija el operador antes de ver la toma A)"
+  },
+  "pendiente": [
+    "Aprobacion de licencia de pesos RTMPose y descarga unica permitida",
+    "Anotar sha256, URL y licencia real en docs/josvision/modelos/rtmpose.md y aqui",
+    "Humo sobre 10 fotogramas de la toma A: cobertura q>=0.5, ms p50/p95, revision visual"
+  ],
+  "no_declarado": "No se declara precision de modelo con datos sinteticos; solo se prueba el software del adaptador."
+}

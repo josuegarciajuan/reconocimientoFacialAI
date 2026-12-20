@@ -1,0 +1,38 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB01.5",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "527969d0a76951816fed7fda66e5a2834672f6ce",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/lab01/commands.py (no-provider)",
+    "labs/josvision/tests/test_lab01_no_provider.py"
+  ],
+  "prueba_en_venv_limpio": {
+    "descripcion": "venv propio SIN onnxruntime (solo josvision + josvision-lab sin extra [pose])",
+    "pip_list": ["josvision==0.1.0", "josvision-lab==0.1.0"],
+    "onnxruntime_installed": false,
+    "onnxruntime_imported": false,
+    "ejecucion_base": "sintetica T02-both (32 s, 641 muestras)",
+    "provider_calls": 0,
+    "provider_invocation_blocked": true,
+    "discrepancies": 0,
+    "wall_s": 0.8459,
+    "cpu_user_s": 0.8817,
+    "cpu_sys_s": 0.0433,
+    "max_rss_kb": 19064,
+    "video_minutes": 0.5333,
+    "cpu_user_s_per_minute": 1.6532,
+    "max_rss_kb_per_minute": 35745.0
+  },
+  "pruebas_sinteticas": {
+    "archivo": "labs/josvision/tests/test_lab01_no_provider.py",
+    "resultado": "PASS",
+    "cubre": [
+      "importar proveedor no importa onnxruntime",
+      "JOSVISION_FORBID_PROVIDER bloquea instanciar el proveedor",
+      "replay en proceso nuevo con proveedor prohibido == original (compare vacio)"
+    ]
+  },
+  "nota": "La mecanica sin proveedor esta verificada sobre ejecucion sintetica; falta repetirla sobre las ejecuciones reales A y B cuando se superen las puertas 1-3. Las cifras de CPU/memoria son de datos sinteticos y no miden video real."
+}

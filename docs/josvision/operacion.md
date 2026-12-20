@@ -45,6 +45,45 @@ Una discrepancia imprime la ruta del campo (`consumers/paddle.json.trajectory[10
 
 Tercer consumidor (diana) fuera del proyecto: `python -I target_zone_consumer.py --run-dir <ejecución T11>` (activaciones esperadas: 1 100 000 y 2 200 000 µs).
 
+## 3-bis. LAB01 (vídeo real y postura) — cuando se superen las puertas 1–3
+
+Venv propio de JosVision **sin** el Python del sistema ni `motor/venv` (regla R6):
+
+```bash
+python3 -m venv /tmp/opencode/jv-pose-venv
+/tmp/opencode/jv-pose-venv/bin/python -m pip install --no-index --no-deps \
+    --find-links <ruedas> josvision 'josvision-lab[pose]'   # instala onnxruntime CPU
+```
+
+Comandos (`<DIR_PRIVADO>` = ruta privada fuera de Git y de rutas web):
+
+```bash
+# 1) humo con un fotograma (10 fotogramas en la práctica)
+python -m josvision_lab.provider_smoke --image <fotograma> --model <pesos.onnx> \
+    --profile labs/josvision/profiles/lab01.json --out-json <DIR_PRIVADO>/humo.json
+
+# 2) extracción A: observaciones + informe + video de revisión (fuera de Git)
+python -m josvision_lab video-extract --video <DIR_PRIVADO>/josvision/lab01/A/A.mp4 \
+    --model <pesos.onnx> --profile labs/josvision/profiles/lab01.json \
+    --out <DIR_PRIVADO>/josvision/lab01/A/runs --run-id A-v1 \
+    --review-video <DIR_PRIVADO>/josvision/lab01/A/revision-A.mp4
+
+# 3) evaluación ciega B contra <toma>.intervalos.json
+python -m josvision_lab evaluate --run-dir <DIR_PRIVADO>/josvision/lab01/B/runs/B-v1 \
+    --reference <DIR_PRIVADO>/josvision/lab01/B/B.intervalos.json \
+    --profile labs/josvision/profiles/lab01.json --out <DIR_PRIVADO>/josvision/lab01/B/eval-b.json
+
+# 4) reproducción SIN proveedor en venv sin [pose] + recursos
+JOSVISION_FORBID_PROVIDER=1 python -I -m josvision_lab no-provider \
+    --run-dir <DIR_PRIVADO>/josvision/lab01/A/runs/A-v1 --out /tmp/opencode/replay \
+    --run-id A-replay --out-json <DIR_PRIVADO>/josvision/lab01/A/no-provider.json
+```
+
+Formato de `<toma>.intervalos.json`: `{"intervalos": [{"side": "left|right|both",
+"start_ms": 1000, "end_ms": 3000}], "duration_ms": ..., "control_window_ms": [a, b],
+"sustained_window_ms": [a, b], "gaps_ms": [[a, b]]}`. Los intervalos detectados salen de
+`events.jsonl` (`arm.raised`, `arms.raised_both`) y se emparejan 1:1 por lado con IoU ≥ 0,50.
+
 ## 4. Tests
 
 ```bash
@@ -79,7 +118,7 @@ Borrar **solo** el directorio de resultados que creaste (`/tmp/opencode/josvisio
 
 ## 8. Reversión
 
-Todo es aditivo y vive en `packages/josvision/`, `labs/josvision/`, `docs/josvision/`, `docs/adr/0005–0009`, `docs/specs/51-*` y dos líneas de enlace en `README.md` y `docs/specs/01-requisitos.md`.
+Todo es aditivo y vive en `packages/josvision/`, `labs/josvision/`, `docs/josvision/`, `docs/adr/0005–0010`, `docs/specs/51-*` y dos líneas de enlace en `README.md` y `docs/specs/01-requisitos.md`. En LAB01 el núcleo `packages/josvision` **no** se modificó; el proveedor de pose vive en `labs/josvision` (ADR-0010).
 Volver al estado anterior = no integrar la rama (o revertir sus commits con `git revert`); nada del sistema facial depende de ello.
 
 ## 9. Integración y publicación

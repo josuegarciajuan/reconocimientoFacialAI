@@ -1,0 +1,40 @@
+{
+  "schema": "josvision.evidence/1",
+  "subfase": "LAB01.4",
+  "estado": "implementado_sin_verificar",
+  "nivel_evidencia": "demostracion_sintetica",
+  "base_verificada": "527969d0a76951816fed7fda66e5a2834672f6ce",
+  "implementado": [
+    "labs/josvision/src/josvision_lab/lab01/evaluate.py",
+    "labs/josvision/src/josvision_lab/lab01/commands.py (evaluate)",
+    "labs/josvision/tests/test_lab01_evaluate.py"
+  ],
+  "evaluador": {
+    "emparejamiento": "1:1 por lado (left, right, both), asignacion de maximo IoU con desempate por inicio mas temprano",
+    "umbral_iou": 0.5,
+    "denominador_cero": "no calculable",
+    "criterio_piloto": {
+      "aciertos_por_tipo": ">= 9/10 (ratio 0.9 por tipo)",
+      "duplicados_postura_sostenida": 0,
+      "episodios_minuto_control": 0,
+      "penalizaciones_por_datos_ausentes": 0
+    }
+  },
+  "pruebas_sinteticas": {
+    "resultado": "PASS",
+    "incluye": [
+      "empate exacto resuelto de forma determinista por inicio mas temprano",
+      "FP, omisiones y error de limites conocidos",
+      "denominador cero => no calculable",
+      "bilateral no duplicado a partir de eventos",
+      "un sistema que siempre se abstiene no aprueba"
+    ]
+  },
+  "pendiente": [
+    "Toma B reservada: 10 izq, 10 der, 10 bilaterales, 30 s sostenida, 1 min bajo el hombro, oclusiones/salidas",
+    "Anotacion manual de intervalos por dos anotadores antes de consultar resultados",
+    "Ejecucion con parametros congelados y tabla de metricas sobre B",
+    "Umbral de cobertura fijado antes de A (puerta 3) y aprobacion de pesos (puerta 1)"
+  ],
+  "no_extrapolable": "Un voluntario, una camara: no extrapolable a otras camaras ni a produccion."
+}
