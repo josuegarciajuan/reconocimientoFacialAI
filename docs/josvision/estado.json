@@ -5,13 +5,13 @@
     "fases": 15,
     "subfases": 56
   },
-  "lab00_cerrado": false,
+  "lab00_cerrado": true,
   "revision_base": "7d4563f39c021e0ceff45101e2eeb839f41a9d3f",
   "revision_historica_del_encargo": "f6f17eaaf2517356dfa6e1ebda23efca5424eebc",
   "rama": "work/20261220T193416Z-josvision-motor-de-percepcion-y-plan-de",
   "revision_comprobada": {
-    "commit": null,
-    "nota": "Se completa con la revisión del código probado; ver evidencia/lab00-resumen.json (tested_revision)."
+    "commit": "ea12c2bdb6c9f598fa188079bb9ce0ca7e42d811",
+    "nota": "Revisión del código/documentos probada por verify_lab00.py (12/12 pasos). Los commits posteriores solo añaden este resumen y el estado."
   },
   "estados_posibles": [
     "planificado",
@@ -32,7 +32,7 @@
   },
   "valores_de_cierre": {
     "DOCUMENTACION_DEL_PLAN": "COMPLETA",
-    "LAB00": "PENDIENTE",
+    "LAB00": "VERIFICADA_CON_DATOS_SINTETICOS",
     "VISION_SOBRE_VIDEO_REAL": "SIN_VALIDAR",
     "LATENCIA_FISICA": "SIN_MEDIR",
     "INTEGRACION_EN_APLICACIONES_REALES": "NO_REALIZADA",
@@ -220,14 +220,16 @@
       "id": "LAB00.0",
       "fase": "LAB00",
       "titulo": "Línea base y plan vivo",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [],
       "requisitos": [
         "JV-07",
         "JV-10"
       ],
       "ficha": "fases/LAB00.md#lab000",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -235,7 +237,7 @@
       "id": "LAB00.1",
       "fase": "LAB00",
       "titulo": "Paquete autónomo",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [
         "LAB00.0"
       ],
@@ -244,7 +246,9 @@
         "JV-10"
       ],
       "ficha": "fases/LAB00.md#lab001",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -252,7 +256,7 @@
       "id": "LAB00.2",
       "fase": "LAB00",
       "titulo": "Tipos, reloj y serialización",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [
         "LAB00.1"
       ],
@@ -262,7 +266,9 @@
         "JV-09"
       ],
       "ficha": "fases/LAB00.md#lab002",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -270,7 +276,7 @@
       "id": "LAB00.3",
       "fase": "LAB00",
       "titulo": "Fuente y escenarios sintéticos",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [
         "LAB00.2"
       ],
@@ -279,7 +285,9 @@
         "JV-07"
       ],
       "ficha": "fases/LAB00.md#lab003",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -287,7 +295,7 @@
       "id": "LAB00.4",
       "fase": "LAB00",
       "titulo": "Procesamiento compartido y acontecimientos",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [
         "LAB00.3"
       ],
@@ -297,7 +305,9 @@
         "JV-08"
       ],
       "ficha": "fases/LAB00.md#lab004",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -305,7 +315,7 @@
       "id": "LAB00.5",
       "fase": "LAB00",
       "titulo": "Dos consumidores diferentes y visibles",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [
         "LAB00.4"
       ],
@@ -315,7 +325,9 @@
         "JV-08"
       ],
       "ficha": "fases/LAB00.md#lab005",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -323,7 +335,7 @@
       "id": "LAB00.6",
       "fase": "LAB00",
       "titulo": "Reproducción y prueba de extensión",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [
         "LAB00.5"
       ],
@@ -333,7 +345,9 @@
         "JV-07"
       ],
       "ficha": "fases/LAB00.md#lab006",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -341,7 +355,7 @@
       "id": "LAB00.7",
       "fase": "LAB00",
       "titulo": "Verificación, manual y cierre local",
-      "estado": "implementado_sin_verificar",
+      "estado": "verificado",
       "depende_de": [
         "LAB00.6"
       ],
@@ -354,7 +368,9 @@
         "JV-10"
       ],
       "ficha": "fases/LAB00.md#lab007",
-      "evidencia": [],
+      "evidencia": [
+        "docs/josvision/evidencia/lab00-resumen.json"
+      ],
       "origen": null,
       "verificacion": "sintetica"
     },
@@ -1174,7 +1190,7 @@
         "packages/josvision/src/josvision/"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1209,7 +1225,7 @@
         "labs/josvision/examples/target_zone_consumer.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1245,7 +1261,7 @@
         "packages/josvision/src/josvision/arms.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1281,7 +1297,7 @@
         "labs/josvision/src/josvision_lab/synthetic.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1313,7 +1329,7 @@
         "packages/josvision/src/josvision/session.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1348,7 +1364,7 @@
         "labs/josvision/src/josvision_lab/wall_timing.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1385,7 +1401,7 @@
         "labs/josvision/src/josvision_lab/compare.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1418,7 +1434,7 @@
         "packages/josvision/src/josvision/"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1458,7 +1474,7 @@
         "packages/josvision/src/josvision/types.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"
@@ -1493,7 +1509,7 @@
         "packages/josvision/src/josvision/session.py"
       ],
       "niveles_evidencia": {
-        "demostracion_sintetica": "implementado_sin_verificar",
+        "demostracion_sintetica": "verificado",
         "video_anotado": "sin_validar",
         "laboratorio_fisico": "sin_medir",
         "operacion": "sin_validar"

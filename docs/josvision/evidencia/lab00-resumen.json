@@ -1,1 +1,204 @@
-{"status":"pendiente","nota":"se sustituye por el resumen de verify_lab00.py --summary"}
+{
+  "failed_steps": [],
+  "lab": "LAB00",
+  "python_system": "Python 3.10.12",
+  "result": "PASS",
+  "steps": {
+    "build": {
+      "ok": true,
+      "wheels": {
+        "josvision-0.1.0-py3-none-any.whl": "777de5565a11b3fa1cebc28eb0f6edecdfb620c0ec50f88d4e17fd289b97486d",
+        "josvision_lab-0.1.0-py3-none-any.whl": "894ad3b37d83f9c422c034d6936b73ce9260f791e1ef08aaa8f6ada31290779f"
+      }
+    },
+    "counts": {
+      "ok": true,
+      "rows": [
+        {
+          "consumers": 1,
+          "delivered": {
+            "paddle": 641
+          },
+          "generator_calls": 641,
+          "samples_admitted": 641,
+          "shared_stage_calls": 0
+        },
+        {
+          "consumers": 2,
+          "delivered": {
+            "paddle": 641,
+            "stillness": 641
+          },
+          "generator_calls": 641,
+          "samples_admitted": 641,
+          "shared_stage_calls": 641
+        },
+        {
+          "consumers": 3,
+          "delivered": {
+            "paddle": 641,
+            "stillness": 641,
+            "target": 641
+          },
+          "generator_calls": 641,
+          "samples_admitted": 641,
+          "shared_stage_calls": 641
+        }
+      ]
+    },
+    "demo": {
+      "T01_episode": {
+        "closed_at_us": 31200000,
+        "confirmed_at_us": 1150000,
+        "end_us": 31000000,
+        "start_us": 1000000
+      },
+      "T01_report": "<out>/runs/demo-T01/report.html",
+      "demo-T01": {
+        "admitted": 641,
+        "events": 2,
+        "report": "/tmp/opencode/final1/runs/demo-T01/report.html",
+        "run_dir": "/tmp/opencode/final1/runs/demo-T01"
+      },
+      "demo-T02-both": {
+        "admitted": 241,
+        "events": 6,
+        "report": "/tmp/opencode/final1/runs/demo-T02-both/report.html",
+        "run_dir": "/tmp/opencode/final1/runs/demo-T02-both"
+      },
+      "demo-T11": {
+        "admitted": 47,
+        "events": 0,
+        "report": "/tmp/opencode/final1/runs/demo-T11/report.html",
+        "run_dir": "/tmp/opencode/final1/runs/demo-T11"
+      },
+      "expected": {
+        "closed_at_us": 31200000,
+        "confirmed_at_us": 1150000,
+        "end_us": 31000000,
+        "start_us": 1000000
+      },
+      "ok": true
+    },
+    "ext": {
+      "activations_us": [
+        1100000,
+        2200000
+      ],
+      "imported_from": "<out>/venv/lib/python3.10/site-packages/josvision/__init__.py",
+      "ok": true,
+      "package_changes": 0,
+      "package_files": 10,
+      "package_fingerprint_after": "8f19c8679e47bec20cc3660c51c1009381a7561dd25afbdd4945ae120065feec",
+      "package_fingerprint_before": "8f19c8679e47bec20cc3660c51c1009381a7561dd25afbdd4945ae120065feec",
+      "wheel_sha256_after": {
+        "josvision-0.1.0-py3-none-any.whl": "777de5565a11b3fa1cebc28eb0f6edecdfb620c0ec50f88d4e17fd289b97486d",
+        "josvision_lab-0.1.0-py3-none-any.whl": "894ad3b37d83f9c422c034d6936b73ce9260f791e1ef08aaa8f6ada31290779f"
+      },
+      "wheel_sha256_before": {
+        "josvision-0.1.0-py3-none-any.whl": "777de5565a11b3fa1cebc28eb0f6edecdfb620c0ec50f88d4e17fd289b97486d",
+        "josvision_lab-0.1.0-py3-none-any.whl": "894ad3b37d83f9c422c034d6936b73ce9260f791e1ef08aaa8f6ada31290779f"
+      }
+    },
+    "import": {
+      "cwd": "<out>/host",
+      "imported_from": "<out>/venv/lib/python3.10/site-packages/josvision/__init__.py",
+      "mode": "python -I",
+      "motor_imported": [
+        "0"
+      ],
+      "ok": true,
+      "repo_in_sys_path": [
+        "0"
+      ],
+      "threads": [
+        "1"
+      ]
+    },
+    "install": {
+      "installed": [
+        "josvision",
+        "josvision-lab",
+        "pip",
+        "setuptools"
+      ],
+      "ok": true
+    },
+    "plan": {
+      "errors": [],
+      "fichas": 56,
+      "ok": true,
+      "phases": 15,
+      "requirements": 10,
+      "subphases": 56
+    },
+    "regress": {
+      "files_changed": 72,
+      "merge_base": "7d4563f39c02",
+      "motor_tests": "68 passed in 2.98s",
+      "ok": true,
+      "outside_allowed_scope": []
+    },
+    "replay": {
+      "compare_equivalent": true,
+      "ok": true,
+      "provider_calls_during_replay": 0,
+      "provider_guard_trips_if_invoked": true,
+      "replay_exit": 0,
+      "tampered_copy_detected": true,
+      "tampered_differences": [
+        "consumers/paddle.json.trajectory[10][1]: 0.7 != 0.999"
+      ]
+    },
+    "report": {
+      "bytes": 219246,
+      "content_check": {
+        "events": 2,
+        "n": 641,
+        "same": true
+      },
+      "human_visual_review": "NO_REALIZADA",
+      "js_smoke": {
+        "canvas_draw_calls": 48,
+        "events": 2,
+        "ok": true,
+        "samples": 641,
+        "scope": "dom-simulado-node; no es navegador real ni validación visual"
+      },
+      "ok": true,
+      "real_browser": "NO_EJECUTADO (no hay navegador en el entorno)",
+      "remote_resources": 0
+    },
+    "static": {
+      "banned_tokens": [
+        "sys\\.path",
+        "os\\.environ",
+        "getenv",
+        "import socket",
+        "import requests",
+        "import motor",
+        "from motor",
+        "threading",
+        "subprocess",
+        "urllib",
+        "\\.env\\b"
+      ],
+      "hits": [],
+      "ok": true
+    },
+    "tests": {
+      "against": "ruedas instaladas en el venv",
+      "lab": {
+        "exit": 0,
+        "summary": "59 passed in 44.27s"
+      },
+      "ok": true,
+      "package": {
+        "exit": 0,
+        "summary": "49 passed in 5.03s"
+      }
+    }
+  },
+  "tested_revision": "ea12c2bdb6c9f598fa188079bb9ce0ca7e42d811",
+  "worktree_dirty_in_scope": false
+}
