@@ -337,6 +337,18 @@ class _ShmPair:
         try:
             vista = np.ndarray(self.shape, dtype=np.uint8,
                                buffer=self.slots[int(slot)].buf[:self.nbytes])
+            # V4.2/Q02: mide la transferencia/copia hijo→runner (shm→RAM).
+            prof = self.stage_profiler
+            if prof is not None and getattr(prof, "enabled", False):
+                from motor.core.profiling import cpu_now
+
+                t_wall = time.perf_counter()
+                t_cpu = cpu_now()
+                try:
+                    return vista.copy()
+                finally:
+                    prof.add("shm_transfer", time.perf_counter() - t_wall,
+                             cpu_now() - t_cpu)
             return vista.copy()
         finally:
             flags[2 + int(slot)] = 0
