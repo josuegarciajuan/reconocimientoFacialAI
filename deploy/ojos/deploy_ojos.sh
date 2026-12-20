@@ -4,11 +4,14 @@
 #
 # No usa SSH: el código de `ojos` vive en el mismo checkout que se despliega.
 # Hace pull fast-forward, gate de sintaxis, migraciones SQL nuevas, recarga de
-# PHP-FPM/Apache y reinicio de los servicios del motor personal. Si el motor
-# está en standby (rf-capturador disabled+inactive) NO reactiva las unidades
-# apagadas a mano: solo reinicia las que siguen enabled/active (p. ej. rf-live).
+# PHP-FPM/Apache (solo si el diff toca web) y reinicio de los servicios del
+# motor personal AFECTADOS por el diff. Si el motor está en standby
+# (rf-capturador disabled+inactive) NO reactiva las unidades apagadas a mano:
+# solo reinicia las que siguen enabled/active (p. ej. rf-live).
 #
-# Uso (root): bash deploy/ojos/deploy_ojos.sh [--no-pull] [--no-restart]
+# Uso (root): bash deploy/ojos/deploy_ojos.sh [--no-pull] [--no-restart] [--dry-run]
+#   --dry-run: informa de los cambios y servicios que se reiniciarían; NO hace
+#              pull, ni migraciones, ni recargas, ni reinicios (no requiere root).
 # =============================================================================
 set -euo pipefail
 
@@ -16,14 +19,67 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENV_FILE="$DIR/.env"
 SECRETS_DIR="/root/onx-secrets/ojos"
 APPLIED="$SECRETS_DIR/applied_sql.txt"
-NO_PULL=0; NO_RESTART=0
+NO_PULL=0; NO_RESTART=0; DRY_RUN=0
 for arg in "$@"; do
     case "$arg" in
         --no-pull) NO_PULL=1 ;;
         --no-restart) NO_RESTART=1 ;;
+        --dry-run) DRY_RUN=1 ;;
         *) echo "flag desconocida: $arg" >&2; exit 2 ;;
     esac
 done
+
+# Servicios afectados por un diff (misma semántica que deploy_prod.sh).
+affected_services() {
+    local changed="$1" svc="" core
+    _want() { if printf '%s\n' "$changed" | grep -qE "$1" 2>/dev/null; then svc="$svc $2"; fi; }
+    _want '^(capturador\.php|motor/guarda_movimientosV3\.py)$' 'rf-capturador'
+    _want '^(detector\.php|motor/procesa_video\.py|motor/archiva_video\.py|motor/cruces\.py|motor/clasificador\.py)$' 'rf-detector'
+    _want '^(motor/clasificador\.py|motor/clasificador_bridge\.py|motor/clasificador_pool\.py|motor/clasificador_queue\.py)$' 'rf-clasificador-serve'
+    _want '^clasificadorV2\.php$' 'rf-clasificador'
+    _want '^(conciliador\.php|libs/conciliador\.php)$' 'rf-conciliador'
+    _want '^(vinculador\.php|libs/vinculos\.php)$' 'rf-vinculador'
+    _want '^(alarmador\.php|libs/alarmas\.php)$' 'rf-alarmador'
+    _want '^(procesos_panel_control\.php|motor/pose\.py)$' 'rf-panel-control'
+    _want '^live/' 'rf-live'
+    _want '^motor/photo_worker\.py$' 'rf-photo'
+    _want '^motor/(pipeline_service|pipeline_dispatcher|pipeline_collector|pipeline_reconcile)\.py$' 'rf-pipeline'
+    _want '^motor/(stream_runner|stream_inference_worker|stream_camera_worker|stream_service|local_publication_sink|evidence_clip_writer|consolidar_nacidos)\.py$' 'rf-stream'
+    _want '^motor/(stream_capture_isolated|stream_capture_metrics)\.py$' 'rf-stream'
+    _want '^motor/core/(stream_capture|stream_health)\.py$' 'rf-stream'
+    _want '^motor/cruces\.py$' 'rf-stream'
+    core="$(printf '%s\n' "$changed" | grep -E '^motor/core/' | grep -vE '^motor/core/(stream_capture|stream_health|stream_capture_metrics)\.py$' || true)"
+    if [ -n "$core" ] || printf '%s\n' "$changed" | grep -qE '^(libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
+        svc="$svc rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-stream"
+    fi
+    for s in $svc; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//'
+}
+
+if [ "$DRY_RUN" = 1 ]; then
+    echo "[ojos] dry-run: NO se hace pull, ni migraciones, ni recarga de PHP/Apache, ni reinicios."
+    BASE_REF=""
+    for ref in refs/remotes/origin/main origin/main main; do
+        if git -C "$DIR" rev-parse -q --verify "$ref" >/dev/null 2>&1; then BASE_REF="$ref"; break; fi
+    done
+    CHANGED_DRY=""
+    if [ -n "$BASE_REF" ]; then
+        CHANGED_DRY="$(git -C "$DIR" diff --name-only "$BASE_REF" -- 2>/dev/null || true)"
+    fi
+    echo "[ojos] base de comparación: ${BASE_REF:-ninguna}"
+    echo "[ojos] ficheros cambiados: $(printf '%s\n' "$CHANGED_DRY" | grep -c . || true)"
+    SVC_DRY="$(affected_services "$CHANGED_DRY")"
+    if [ -z "${SVC_DRY// /}" ]; then
+        echo "[ojos] servicios afectados: ninguno (no se reiniciaría ningún servicio)"
+        if printf '%s\n' "$CHANGED_DRY" | grep -qE '(^admin/|\.php$|^deploy/apache/)'; then
+            echo "[ojos] se recargarían PHP-FPM/Apache (cambios web)"
+        else
+            echo "[ojos] PHP-FPM/Apache: sin recarga (sin cambios web)"
+        fi
+    else
+        echo "[ojos] servicios que se reiniciarían:$SVC_DRY"
+    fi
+    exit 0
+fi
 
 [ "$(id -u)" -eq 0 ] || { echo "ERROR: ejecuta como root" >&2; exit 2; }
 mkdir -p "$SECRETS_DIR"; chmod 700 "$SECRETS_DIR"
@@ -91,20 +147,28 @@ if [ -d "$DIR/sql" ]; then
     done < <(find "$DIR/sql" -maxdepth 1 -name '*.sql' | sort)
 fi
 
-# Recargar PHP-FPM/Apache (configs de la instancia).
-SOCK="$(ls -1 /run/php/php[0-9]*-fpm.sock 2>/dev/null | sort -V | tail -1 || true)"
-if [ -n "$SOCK" ]; then
-    PHPVER="$(basename "$SOCK" | sed -E 's/^php([0-9.]+)-fpm\.sock$/\1/')"
-    systemctl reload "php$PHPVER-fpm" 2>/dev/null || true
+# Recargar PHP-FPM/Apache SOLO si el diff toca web (admin/, *.php o vhost).
+if printf '%s\n' "$CHANGED" | grep -qE '(^admin/|\.php$|^deploy/apache/)'; then
+    SOCK="$(ls -1 /run/php/php[0-9]*-fpm.sock 2>/dev/null | sort -V | tail -1 || true)"
+    if [ -n "$SOCK" ]; then
+        PHPVER="$(basename "$SOCK" | sed -E 's/^php([0-9.]+)-fpm\.sock$/\1/')"
+        systemctl reload "php$PHPVER-fpm" 2>/dev/null || true
+    fi
+    apache2ctl configtest >/dev/null 2>&1 && systemctl reload apache2 2>/dev/null || true
+else
+    echo "[ojos] PHP-FPM/Apache: sin recarga (sin cambios web)"
 fi
-apache2ctl configtest >/dev/null 2>&1 && systemctl reload apache2 2>/dev/null || true
 
 if [ "$NO_RESTART" = 1 ]; then
     echo "[ojos] --no-restart: código aplicado."
     exit 0
 fi
 
-SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-stream"
+SVC="$(affected_services "$CHANGED")"
+if [ -z "${SVC// /}" ]; then
+    echo "[ojos] cambios sin impacto en daemons activos (solo web/docs/labs). Pull aplicado."
+    exit 0
+fi
 
 # Motor deliberadamente en standby (capturador disabled + inactive): el
 # despliegue no reactiva lo apagado a mano. En ojos el standby replica el
@@ -116,7 +180,7 @@ fi
 # deploy_prod.sh): un `systemctl restart` las arrancaría. En ojos rf-stream
 # queda así porque solo admite cámaras RTSP y las de ojos son MJPEG.
 ACTIVOS=""
-for s in $SERVICES; do
+for s in $SVC; do
     if systemctl is-enabled --quiet "$s" 2>/dev/null || systemctl is-active --quiet "$s" 2>/dev/null; then
         ACTIVOS="$ACTIVOS $s"
     else
@@ -130,7 +194,7 @@ if [ -z "${SERVICES// /}" ]; then
     exit 0
 fi
 
-echo "[ojos] reiniciando servicios personales"
+echo "[ojos] reiniciando servicios personales:$SERVICES"
 systemctl restart $SERVICES
 sleep 4
 FAILSV=0
