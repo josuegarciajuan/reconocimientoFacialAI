@@ -236,6 +236,48 @@ def test_fallback_por_fuente_si_substream_no_entrega():
     assert w.frames >= 1
 
 
+class _CapAncha:
+    """Substream que devuelve resolución de main (no reduce): 1920 px."""
+    reconnects = 0
+    dropped = 0
+    last_error = ""
+    last_frame_ts = 0.0
+
+    def stats(self):
+        return {"frames_read": 5, "open_failures": 0, "state": "streaming",
+                "width": 1920, "height": 1080, "decode_errors": 0,
+                "reconnects": 0}
+
+    def read_latest(self, timeout=0.0):
+        return (False, None, 0.0, 0)
+
+    def stop(self):
+        pass
+
+
+def test_fallback_si_substream_no_reduce_resolucion():
+    calls = []
+    buf = StreamRingBuffer(max_seconds=60, max_bytes=10_000_000)
+    sel = CandidateSelector(SelectorConfig(bucket_ms=500))
+    motion = _Motion()
+
+    def factory(url, om, rm):
+        calls.append(url)
+        return _CapAncha() if len(calls) == 1 else _CapBuena()
+
+    w = CameraWorker(
+        local_id=1, camera_id="14", url="rtsp://u:p@h/cam?channel=1&subtype=1",
+        buffer=buf, selector=sel, on_candidate=lambda c: None,
+        on_event_closed=lambda e: None, motion_detector=motion,
+        encoder=lambda f: b"j", resize=lambda f: f, quality_fn=lambda f: 0.0,
+        capture_factory=factory,
+        fallback_url="rtsp://u:p@h/cam?channel=1&subtype=0")
+    w.run(max_frames=1, stop=lambda: False)
+    assert len(calls) == 2
+    assert calls[1].endswith("subtype=0")
+    assert "sin_reduccion" in w.stream_motion_note
+
+
 def test_estabilizacion_tras_error_o_reconexion():
     clock = Clock()
     w, motion = _worker(clock)

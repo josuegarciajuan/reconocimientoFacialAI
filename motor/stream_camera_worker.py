@@ -120,12 +120,18 @@ class CameraWorker:
         # (único stream) y se registra el motivo. Sin listas de cámaras.
         self.fallback_url = str(fallback_url or "")
         self.fallback_active = False
+        self._fallback_checked = not bool(self.fallback_url)
         self.stream_motion_note = ""
         try:
             self.substream_fallback_s = max(
                 1.0, float(os.environ.get("RF_SUBSTREAM_FALLBACK_S") or 15.0))
         except (TypeError, ValueError):
             self.substream_fallback_s = 15.0
+        try:
+            self.substream_max_width = max(
+                320.0, float(os.environ.get("RF_SUBSTREAM_MAX_WIDTH") or 1280.0))
+        except (TypeError, ValueError):
+            self.substream_max_width = 1280.0
         self.buffer = buffer
         self.selector = selector
         self.on_candidate = on_candidate
@@ -776,20 +782,33 @@ class CameraWorker:
                 if stop is not None and stop():
                     stopped = True
                     break
-                # Fallback por fuente si el substream no entrega (Q03).
+                # Fallback por fuente si el substream no entrega o no reduce
+                # resolución (Q03; regla genérica, sin listas de cámaras).
                 if (self.fallback_url and not self.fallback_active
-                        and (self.clock() - inicio_captura) >= self.substream_fallback_s):
+                        and not getattr(self, "_fallback_checked", False)):
                     try:
                         st_cap = capture.stats() if hasattr(capture, "stats") else {}
                     except Exception:  # noqa: BLE001
                         st_cap = {}
                     frames_cap = int((st_cap or {}).get("frames_read") or 0)
                     open_fail = int((st_cap or {}).get("open_failures") or 0)
-                    if frames_cap <= 0:
+                    width_cap = int((st_cap or {}).get("width") or 0)
+                    motivo = ""
+                    elapsed_cap = self.clock() - inicio_captura
+                    if frames_cap <= 0 and elapsed_cap >= self.substream_fallback_s:
+                        motivo = ("substream_no_utilizable_fallback_main"
+                                  + (f" (open_failures={open_fail})"
+                                     if open_fail else ""))
+                    elif frames_cap > 0 and width_cap >= int(
+                            getattr(self, "substream_max_width", 1280)):
+                        motivo = (f"substream_sin_reduccion_fallback_main"
+                                  f" (width={width_cap})")
+                    elif frames_cap > 0:
+                        self._fallback_checked = True
+                    if motivo:
                         self.fallback_active = True
-                        self.stream_motion_note = (
-                            "substream_no_utilizable_fallback_main"
-                            + (f" (open_failures={open_fail})" if open_fail else ""))
+                        self._fallback_checked = True
+                        self.stream_motion_note = motivo
                         try:
                             capture.stop()
                         except Exception:  # noqa: BLE001
