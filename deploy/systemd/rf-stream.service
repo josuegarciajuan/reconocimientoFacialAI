@@ -128,8 +128,11 @@ Nice=10
 # V3/F1 (estrategia 2, CPUs compartidas con pesos): sin afinidad fija para que
 # oficina pueda usar núcleos libres de viavalentia y viceversa; los pesos
 # (cpu.shares) reparten solo bajo contención. Antes: CPUAffinity=2-6.
+# V4.2/Q05: reparto global proporcional a la carga medida (L1 ~59 % del CPU
+# del proyecto frente a L3 ~41 %; mismo criterio en ambos locales).
+# CPUWeight (cgroup v2) reparte solo bajo contención; sin afinidad rígida.
 CPUAccounting=true
-CPUShares=1536
+CPUWeight=600
 # Dos modelos (640 y 1280) residentes: ~3 GB. 2G forzaba swap y ralentizaba
 # la carga en frío hasta minutos. Con captura aislada se añade el doble búfer
 # en memoria compartida de cada cámara (~0,2-0,3 GB para 11 cámaras).
