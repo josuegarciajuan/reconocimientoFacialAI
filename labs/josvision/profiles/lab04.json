@@ -1,0 +1,31 @@
+{
+  "schema": "josvision.profile/1",
+  "name": "lab04",
+  "version": "lab04-v1",
+  "description": "Perfil de LAB04 (carriles, suelo, sincronía audible y rondas 1,2,3,pared). Propuesto.",
+  "frozen": false,
+  "tracking": {
+    "aspect": 1.0,
+    "max_jump": 0.18,
+    "ambiguity_margin": 0.04,
+    "max_missing_us": 500000,
+    "lane_center": 0.5
+  },
+  "floor": {
+    "ref_threshold_px": 8.0,
+    "world_unit": "cm",
+    "note": "Umbral de cámara movida a fijar con el montaje real; la calibración es un artefacto fechado."
+  },
+  "sync": {
+    "tolerance_err_us": 150000,
+    "reaction_us": 150000,
+    "ttl_us": 300000,
+    "note": "Retraso audio->vídeo medido con destello+pitido; t_err_us se fija con la toma real."
+  },
+  "rounds": {
+    "stop_threshold_rel_s": 0.5,
+    "reaction_us": 150000,
+    "window_us": 600000,
+    "min_evaluable": 0.5
+  }
+}
