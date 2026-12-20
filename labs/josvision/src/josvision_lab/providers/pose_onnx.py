@@ -99,7 +99,15 @@ class OnnxRuntimeBackend:
         if not os.path.isfile(model_path):
             raise ModelUnavailableError(f"no existe el archivo de pesos: {model_path}")
         try:
-            self._sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+            # Límite de hilos del laboratorio: nunca más de 2 hilos intra-op (no competir con el motor).
+            opts = ort.SessionOptions()
+            try:
+                threads = int(config.get("intra_op_num_threads", 2))
+            except Exception:  # noqa: BLE001
+                threads = 2
+            opts.intra_op_num_threads = max(1, min(2, threads))
+            self._sess = ort.InferenceSession(model_path, sess_options=opts,
+                                              providers=["CPUExecutionProvider"])
         except Exception as exc:  # noqa: BLE001
             raise ModelUnavailableError(f"no se pudo cargar el modelo ONNX: {exc}") from exc
         self._np = np

@@ -48,6 +48,34 @@ def main(argv=None) -> int:
     np_.add_argument("--report", action="store_true")
     l02 = sub.add_parser("lab02-synthetic", help="LAB02: demostraciones sintéticas sin cámara ni datos reales")
     l02.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
+    lr = sub.add_parser("live-run", help="M1: demo en vivo (cámara+pose+HUD+registro); --synthetic sin puerta 1")
+    lr.add_argument("--out", required=True, help="directorio raíz de resultados (se crea)")
+    lr.add_argument("--run-id", required=True)
+    lr.add_argument("--synthetic", action="store_true", help="cámara y postura sintéticas (sin cámara/pesos)")
+    lr.add_argument("--camera", default="0", help="índice USB o URL RTSP de la cámara OpenCV")
+    lr.add_argument("--model", help="ruta a los pesos RTMPose ONNX (puerta 1)")
+    lr.add_argument("--profile", default="labs/josvision/profiles/lab01.json")
+    lr.add_argument("--hud", choices=["html", "window", "none"], default="html")
+    lr.add_argument("--hud-port", type=int, default=8765)
+    lr.add_argument("--hud-out", help="ruta del HTML de HUD (modo sintético/sin servidor)")
+    lr.add_argument("--no-serve-html", action="store_true", help="no abre el servidor local del HUD")
+    lr.add_argument("--duration-s", type=float)
+    lr.add_argument("--max-frames", type=int)
+    lr.add_argument("--delay-us", type=int, default=0, help="retraso calibrado de captura (µs)")
+    lr.add_argument("--delay-err-us", type=int, default=0, help="error declarado del retraso (µs)")
+    lr.add_argument("--session-id", default="lab02-live")
+    lr.add_argument("--source-id", default="live-cam-0")
+    lr.add_argument("--track-id", default="t0")
+    lr.add_argument("--ttl-us", type=int, default=300_000)
+    lr.add_argument("--fps", type=float, default=30.0)
+    lr.add_argument("--intra-op-threads", type=int, default=2, help="hilos ONNX intra-op (1..2)")
+    lr.add_argument("--no-report", action="store_true")
+    lr.add_argument("--hud-every-n", type=int, default=1)
+    lr.add_argument("--quiet", action="store_true")
+    lr.add_argument("--pong", action="store_true", help="M2: pala filtrada (Human Pong) en el HUD")
+    lr.add_argument("--pong-side", choices=["left", "right"], default="right")
+    lr.add_argument("--filter", choices=["direct", "ema", "one_euro"], default="ema")
+    lr.add_argument("--mailbox", action="append", help="M2: nombre:capacidad[:politica] (repetible)")
     a = p.parse_args(argv)
     if a.cmd == "run":
         from .runner import run_scenario
@@ -81,6 +109,9 @@ def main(argv=None) -> int:
     if a.cmd == "lab02-synthetic":
         from .lab02.commands import cmd_lab02_synthetic
         return cmd_lab02_synthetic(a)
+    if a.cmd == "live-run":
+        from .live.run import cmd_live_run
+        return cmd_live_run(a)
     return 2
 
 
