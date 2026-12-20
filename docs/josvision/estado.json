@@ -10,8 +10,8 @@
   "revision_historica_del_encargo": "f6f17eaaf2517356dfa6e1ebda23efca5424eebc",
   "rama": "work/20261220T193416Z-josvision-motor-de-percepcion-y-plan-de",
   "revision_comprobada": {
-    "commit": "ea12c2bdb6c9f598fa188079bb9ce0ca7e42d811",
-    "nota": "Revisión del código/documentos probada por verify_lab00.py (12/12 pasos). Los commits posteriores solo añaden este resumen y el estado."
+    "commit": "1de6159d785dada82f62ee260fbd6873a2dd52d8",
+    "nota": "Revision del codigo/documentos probada por verify_lab00.py (12/12 pasos PASS), incluidos los tests LAB02 sinteticos (24 nuevos)."
   },
   "estados_posibles": [
     "planificado",
