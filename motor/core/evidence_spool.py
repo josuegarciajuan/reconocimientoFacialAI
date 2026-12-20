@@ -73,6 +73,7 @@ class SpoolStats:
     updated_at: float = 0.0
     rejected: int = 0
     reconciled: bool = True
+    expired_retention: int = 0
 
 
 def _safe(name: str) -> str:
@@ -101,6 +102,7 @@ def _empty_usage() -> dict:
         "bytes": {s: 0 for s in STATES},
         "oldest_pending_mtime": 0.0,
         "rejected": 0,
+        "expired_retention": 0,
         "updated_at": 0.0,
     }
 
@@ -124,6 +126,10 @@ def _norm_usage(raw: object) -> dict:
         pass
     try:
         u["rejected"] = max(0, int(raw.get("rejected", 0) or 0))
+    except (TypeError, ValueError):
+        pass
+    try:
+        u["expired_retention"] = max(0, int(raw.get("expired_retention", 0) or 0))
     except (TypeError, ValueError):
         pass
     try:
@@ -162,6 +168,10 @@ class NullSpool:
         return 0
 
     def cleanup_applied(self, max_age_s: float, now: float | None = None) -> int:  # noqa: ARG002
+        return 0
+
+    def cleanup_pending_expired(self, max_age_s: float | None = None,  # noqa: ARG002
+                                now: float | None = None) -> int:
         return 0
 
 
@@ -207,6 +217,17 @@ class EvidenceSpool:
         # contador; por encima se construye en segundo plano.
         self.usage_scan_limit = max(
             1, int(_env_float("RF_SPOOL_SCAN_LIMIT", 200)))
+        # V4.2/Q01.6: retención automática del spool. Los paquetes pending más
+        # antiguos que RF_SPOOL_RETENTION_H horas se eliminan en la limpieza
+        # periódica del runner (nunca en el apagado). Un solo proceso limpia
+        # (flock no bloqueante) y el coste por ejecución está acotado.
+        self.retention_hours = max(
+            0.0, _env_float("RF_SPOOL_RETENTION_H", 24.0))
+        self.retention_max_per_run = max(
+            1, int(_env_float("RF_SPOOL_RETENTION_MAX_PER_RUN", 500)))
+        self.retention_max_s = max(
+            0.0, _env_float("RF_SPOOL_RETENTION_MAX_S", 15.0))
+        self._retention_lock_path = self._meta_path("retention.lock")
 
     # -- metadata externa (fuera del árbol del spool) -------------------
 
@@ -476,6 +497,7 @@ class EvidenceSpool:
             updated_at=float(usage.get("updated_at", 0.0) or 0.0),
             rejected=int(usage.get("rejected", 0) or 0),
             reconciled=True,
+            expired_retention=int(usage.get("expired_retention", 0) or 0),
         )
 
     # -- escritura ------------------------------------------------------
@@ -807,4 +829,131 @@ class EvidenceSpool:
                 continue
         if removed:
             self._adjust_usage({"applied": -removed}, {"applied": -freed})
+        return removed
+
+    def _packet_created_at(self, path: Path) -> float:
+        """created_at del manifiesto; si no se puede leer, mtime del paquete."""
+        try:
+            raw = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+            created = float(raw.get("created_at") or 0.0)
+            if created > 0:
+                return created
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+        try:
+            return float(path.stat().st_mtime)
+        except OSError:
+            return 0.0
+
+    def cleanup_pending_expired(self, max_age_s: float | None = None,
+                                now: float | None = None) -> int:
+        """Elimina paquetes ``pending`` más antiguos que la retención (Q01.6).
+
+        - Solo un proceso limpia a la vez (flock no bloqueante en
+          ``retention.lock``); el resto devuelve 0 sin esperar.
+        - Coste acotado: ``RF_SPOOL_RETENTION_MAX_PER_RUN`` paquetes y
+          ``RF_SPOOL_RETENTION_MAX_S`` segundos por ejecución.
+        - Cada lote actualiza ``.usage.json`` bajo el lock de cuota (atómico
+          entre procesos), incrementando ``expired_retention``.
+        - Los paquetes con edad <= retención no se tocan; nunca borra
+          ``claimed``/``applied``/``dead_letter``.
+        """
+        if max_age_s is None:
+            max_age_s = self.retention_hours * 3600.0
+        max_age_s = float(max_age_s)
+        if max_age_s <= 0:
+            return 0
+        now = time.time() if now is None else float(now)
+        cutoff = now - max_age_s
+        limit = max(1, int(self.retention_max_per_run))
+        budget_s = max(0.0, float(self.retention_max_s))
+        if self._read_usage() is None:
+            return 0  # índice pendiente: no borrar sin contador coherente
+        directorio = os.path.dirname(self._retention_lock_path) or "."
+        try:
+            os.makedirs(directorio, exist_ok=True)
+            lf = open(self._retention_lock_path, "a+", encoding="utf-8")
+        except OSError:
+            return 0
+        removed = 0
+        freed = 0
+        try:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                return 0  # otro proceso ya está limpiando
+            t0 = time.monotonic()
+            batch: list[tuple[Path, int]] = []
+            batch_bytes = 0
+
+            def flush_batch() -> bool:
+                nonlocal removed, freed, batch, batch_bytes
+                if not batch:
+                    return True
+                try:
+                    with self._quota_lock():
+                        cur = self._read_usage()
+                        n = 0
+                        b = 0
+                        for p, sz in batch:
+                            try:
+                                shutil.rmtree(p)
+                                n += 1
+                                b += sz
+                            except OSError:
+                                continue
+                        if cur is not None and n:
+                            cur["counts"]["pending"] = max(
+                                0, int(cur["counts"].get("pending", 0)) - n)
+                            cur["bytes"]["pending"] = max(
+                                0, int(cur["bytes"].get("pending", 0)) - b)
+                            cur["expired_retention"] = int(
+                                cur.get("expired_retention", 0) or 0) + n
+                            if int(cur["counts"].get("pending", 0)) == 0:
+                                cur["oldest_pending_mtime"] = 0.0
+                            elif float(cur.get("oldest_pending_mtime", 0.0) or 0.0) < cutoff:
+                                # Lo que queda es más reciente que el corte.
+                                cur["oldest_pending_mtime"] = cutoff
+                            cur["updated_at"] = time.time()
+                            self._write_usage(cur)
+                            self._usage_cache = cur
+                            self._usage_cache_mono = time.monotonic()
+                        removed += n
+                        freed += b
+                except SpoolError:
+                    return False
+                batch = []
+                batch_bytes = 0
+                return True
+
+            for d in self._packet_dirs("pending"):
+                if len(batch) >= 50:
+                    if not flush_batch():
+                        break
+                    if removed >= limit:
+                        break
+                if removed + len(batch) >= limit:
+                    break
+                if budget_s and (time.monotonic() - t0) >= budget_s:
+                    break
+                created = self._packet_created_at(d)
+                if created <= 0 or created >= cutoff:
+                    continue
+                try:
+                    size = int(self._packet_size_mtime(str(d))[0])
+                except OSError:
+                    size = 0
+                batch.append((d, size))
+                batch_bytes += size
+            if batch:
+                flush_batch()
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lf.close()
+            except OSError:
+                pass
         return removed
