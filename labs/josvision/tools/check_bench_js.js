@@ -70,4 +70,28 @@ ok('reliableCount 17/17 en escena válida', rc.reliable === 17 && rc.total === 1
 const rcBad = B.reliableCount(blurry);
 ok('reliableCount 0/17 en baja confianza', rcBad.reliable === 0);
 
+// --- catálogo de cámaras RF/Ojos -------------------------------------------
+ok('clave de cámara incluye instancia', B.cameraKey('rf', '7') === 'rf:7' && B.cameraKey('ojos', '7') === 'ojos:7');
+ok('etiqueta con nombre e id', B.cameraLabel({ id: '12', name: 'Pasillo' }) === 'Pasillo — cámara 12');
+const mixed = B.normalizeCameras('rf', {
+  instance: 'laboral',
+  cameras: [
+    { id: '3', name: 'Entrada', live_url: '/rf/live?id=3&token=abc' },
+    { id: '3', name: 'Duplicada', live_url: '/rf/live?id=3' },
+    { id: '4', name: 'Sin URL buena', live_url: 'rtsp://usuario:clave@cam/x' },
+    { id: '', name: 'Sin id', live_url: '/rf/live?id=' },
+    { id: '5', name: '', live_url: '/ojos/live?id=5' }
+  ]
+});
+ok('normaliza solo cámaras válidas', mixed.length === 2);
+ok('descarta URL absoluta/RTSP y duplicados', mixed.every(c => c.live_url.indexOf('rtsp:') < 0 && c.id !== '4'));
+ok('nombre por defecto si falta', mixed[1].id === '5' && mixed[1].name === 'Cámara 5');
+ok('clave de cámara normalizada', mixed[0].key === 'rf:3' && mixed[0].instance === 'laboral');
+const ojosSameId = B.normalizeCameras('ojos', {
+  instance: 'ojos',
+  cameras: [{ id: '3', name: 'Oficina', live_url: '/ojos/live?id=3&token=t' }]
+});
+ok('el mismo id en Ojos tiene clave distinta', ojosSameId[0].key === 'ojos:3' && ojosSameId[0].key !== mixed[0].key);
+ok('respuesta sin lista -> vacío', B.normalizeCameras('rf', null).length === 0 && B.normalizeCameras('rf', {}).length === 0);
+
 console.log(JSON.stringify({ ok: true, checks: checks.length, file }));

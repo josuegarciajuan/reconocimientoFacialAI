@@ -216,6 +216,7 @@ class _Handler(BaseHTTPRequestHandler):
                     evidence=body.get("evidence") if isinstance(body.get("evidence"), list) else [],
                     notes=str(body.get("notes") or ""),
                     mode=str(body.get("mode") or "browser"),
+                    camera=body.get("camera") if isinstance(body.get("camera"), dict) else None,
                 )
                 self._json(200, {"ok": True, "attempt": attempt})
             elif path.startswith(PREFIX + "/api/cards/") and path.endswith("/decision"):

@@ -67,15 +67,29 @@ algoritmo. Cada tarjeta enseña qué debe verse, qué hacer, casos negativos y e
 `obsoleta`.
 
 **Banco de pose en el navegador (G1).** Las tarjetas `source="camera"` ejecutan MediaPipe Pose
-en el navegador con la copia local `labs/josvision/src/josvision_lab/labui-assets/` (sin CDN): **Iniciar cámara**
-y **Esqueleto sintético** (bucle de 7 s sin cámara: de pie, brazo derecho, brazo izquierdo, sin
-persona, dos personas, cuerpo cortado, baja confianza). El vídeo **no** se sube al servidor.
+en el navegador con la copia local `labs/josvision/src/josvision_lab/labui-assets/` (sin CDN).
+En lugar de la webcam del ordenador, el desplegable lista las **cámaras encendidas del
+proyecto**, agrupadas en **RF · Laboral** y **Ojos · Personal** (nombre e id). Elige una,
+pulsa **Iniciar prueba** y el stream MJPEG de `rf-live` se procesa en el navegador; **Detener**
+corta el stream. También sigue disponible **Esqueleto sintético** (bucle de 7 s sin cámara: de
+pie, brazo derecho, brazo izquierdo, sin persona, dos personas, cuerpo cortado, baja
+confianza). La selección se recuerda en la pestaña (`sessionStorage`) y cada intento guarda la
+instancia, id y nombre de la cámara usada. Los fotogramas **no** se suben ni se guardan.
 En pantalla: `ESTADO: OK` o `SUSPENDIDO (<motivo>)` (`no_subject`, `multiple_persons`,
 `low_quality`, `body_cut`), FPS y edad del dato; PER-01 «Personas detectadas», PER-02 «Puntos
 fiables X/17» (los dudosos, q < 0,5, se dibujan gris hueco) y PER-03 rótulos `IZQ`/`DER`
-anatómicos sobre la imagen en espejo. Ver [ADR-0013](../adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md)
-y [modelos/mediapipe-pose.md](modelos/mediapipe-pose.md). Es evidencia de interfaz y postura
+anatómicos sobre la imagen de la cámara (sin espejo). Ver
+[ADR-0013](../adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md),
+[ADR-0014](../adr/0014-josvision-camaras-del-proyecto-en-el-banco-visual.md) y
+[modelos/mediapipe-pose.md](modelos/mediapipe-pose.md). Es evidencia de interfaz y postura
 observable, **no** de precisión de RTMPose (puerta 1 sigue pendiente).
+
+El catálogo de cámaras de cada instancia sale de `admin/api_camaras_lab.php` (autenticado):
+solo devuelve cámaras reales y encendidas con URL MJPEG relativa firmada; nunca RTSP ni
+credenciales. RF conserva su login propio: si la pestaña no tiene sesión en el panel RF, ese
+grupo aparece como no disponible hasta iniciar sesión en `/rf`. Este uso de cámaras de RF u
+Ojos es **solo para el banco visual** (una cámara por prueba, inferencia local, sin grabación)
+y no sustituye la validación física de LAB02 con cámara de laboratorio.
 
 En `liveyourdre2` la UI corre como unit systemd `rf-labui` (`deploy/labui/`, solo
 `127.0.0.1:8790`, estado persistente en `/var/lib/josvision-labui`); `deploy_ojos.sh` la

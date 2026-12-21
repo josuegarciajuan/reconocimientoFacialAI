@@ -149,9 +149,13 @@ nice -n 19 python3 -m josvision_lab labui --port 8790 --out-root /var/lib/josvis
 
 Desde G1 el banco de las tarjetas de cámara ejecuta **MediaPipe Pose en el navegador** (copia
 local en `labs/josvision/src/josvision_lab/labui-assets/`, servida en `/rf/lab/assets/pose/`; el vídeo no sale
-del navegador) y ofrece un **esqueleto sintético** sin cámara. La unit `rf-labui` se reinstala
+del navegador) y ofrece un **esqueleto sintético** sin cámara. El desplegable **Iniciar prueba**
+lista las cámaras encendidas de **RF · Laboral** y **Ojos · Personal** (consulta autenticada a
+`/<instancia>/admin/api_camaras_lab.php`, URL MJPEG firmada de `rf-live`; nunca RTSP), recuerda
+la selección en la pestaña y adjunta instancia/id/nombre al intento. No se usa `getUserMedia`.
+Si el grupo RF no carga, inicia sesión en `/rf` y recarga. La unit `rf-labui` se reinstala
 con `bash deploy/labui/install.sh` (la llama `deploy_ojos.sh` cuando cambia el laboratorio).
-Ver ADR-0013 y `modelos/mediapipe-pose.md`.
+Ver ADR-0013, ADR-0014 y `modelos/mediapipe-pose.md`.
 
 La página es un **catálogo de 42 capacidades observables** con un **banco de prueba visual**
 (A+C). Los gates G1–G16 siguen el orden del plan; las tarjetas se activan por lotes cuando

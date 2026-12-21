@@ -3,6 +3,12 @@
 **Estado:** parcial (**implementado_sin_verificar** en sus cuatro subfases: software de
 laboratorio probado con datos sintéticos; verificación física pendiente). **Procedimiento compartido.** Equipo: una cámara de laboratorio local (USB o RTSP en red de laboratorio), **no** las cámaras de producción ni las de las instancias; ordenador de pruebas declarado (CPU, RAM, SO). Red: ninguna salida a Internet. Datos: solo el voluntario; nada de imágenes se guarda salvo permiso explícito. Presupuesto de latencia **preliminar**: movimiento físico → cambio visible ≤ 100 ms en p95, sin retraso creciente (se confirma o se rectifica en LAB02.4). Comandos: **propuestos**.
 
+**Excepción del banco visual (`/rf/lab`).** Las tarjetas de pose pueden seleccionar una cámara
+encendida de RF u Ojos para comprobar la interfaz y la postura observable (ADR-0014): una sola
+cámara por prueba, stream MJPEG de `rf-live`, inferencia local en el navegador y sin grabar
+fotogramas. Esto **no** cambia el procedimiento físico de LAB02 ni cuenta como verificación de
+latencia, precisión o cobertura con la cámara de laboratorio.
+
 ## Estado de ejecución (2026-12-20, sesión manual)
 
 **LAB02.1–LAB02.4: software implementado y probado con datos sintéticos; nada físico
