@@ -12,7 +12,7 @@
   "revision_comprobada": {
     "commit": "66fa23e",
     "nota": "verify_lab00.py PASS 12/12 con M1-M5, LABUI (/rf/lab) y pruebas sinteticas; commit solo de docs posterior.",
-    "g1_pose_navegador": "test_labui.py + test_labui_pose.py + check_bench_js.js PASS; verify_lab00.py PASS en la rama work/20261221T121506Z-g1-pose-navegador"
+    "g1_pose_navegador": "a2efa74: test_labui.py + test_labui_pose.py + check_bench_js.js PASS; verify_lab00.py PASS 12/12 en la rama work/20261221T121506Z-g1-pose-navegador; evidencia docs/josvision/evidencia/labui-pose.json"
   },
   "estados_posibles": [
     "planificado",
