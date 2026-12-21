@@ -70,13 +70,23 @@ class TemplateBank:
         min_side = float(getattr(self.cfg, "template_bank_min_side", 40.0))
         min_norm = float(getattr(self.cfg, "template_bank_min_norm", 0.0))
         min_sharp = float(getattr(self.cfg, "template_bank_min_sharpness", 0.0))
+        max_age_d = float(getattr(self.cfg, "template_bank_max_age_d", 0.0) or 0.0)
+        try:
+            import time as _time
+            now_bank = _time.time()
+        except Exception:  # noqa: BLE001
+            now_bank = 0.0
         out: list[np.ndarray] = []
         # Recorre de más reciente a más antiguo para que el tope coja lo bueno.
         for r in reversed(rows):
             try:
                 if str(r.get("kind") or "") == "object":
                     continue
-                if float(r.get("side") or 0.0) < min_side:
+                if max_age_d > 0 and now_bank > 0:
+                    ts_r = float(r.get("ts") or 0.0)
+                    if ts_r > 0 and (now_bank - ts_r) > max_age_d * 86400.0:
+                        continue
+                if min_side > 0 and float(r.get("side") or 0.0) < min_side:
                     continue
                 if min_norm > 0 and float(r.get("emb_norm") or 0.0) < min_norm:
                     continue

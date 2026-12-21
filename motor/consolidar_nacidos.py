@@ -324,7 +324,114 @@ def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
     # llega al mínimo, no se fusiona.
     if sa is None and sb is None:
         return True
+    if bool(getattr(cfg, "merge_side_moving", False)) and sa is not None:
+        # V4.3 corrección (2): evaluar el lado de la cara que se mueve
+        # (`a`=src/origen del pase que motiva la fusión), no el máximo del par.
+        return float(sa) >= min_side
     return max(sa or 0.0, sb or 0.0) >= min_side
+
+
+def _strong_vecs_from_rows(rows: list[dict], cfg: Config) -> list[np.ndarray]:
+    """Embeddings normalizados de filas de evidencia con cara fuerte."""
+    import base64
+
+    min_side = float(getattr(cfg, "identity_gallery_min_side", 56.0))
+    out: list[np.ndarray] = []
+    for r in rows or []:
+        try:
+            side = float(r.get("side") or 0.0)
+            pose = r.get("pose")
+            if side and side < min_side:
+                continue
+            if pose not in (None, "f", "frontal"):
+                continue
+            raw = base64.b64decode(str(r.get("emb") or ""))
+            if not raw:
+                continue
+            v = np.frombuffer(raw, dtype=np.float32)
+            n = float(np.linalg.norm(v))
+            if n > 1e-9 and v.size:
+                out.append(v / n)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def _strong_neighbor_evidence(store: FaceStore, ruta: str, local_id: str,
+                              src: str, dst: str, cfg: Config) -> bool:
+    """¿Hay evidencia de vecino fuerte entre src y dst (para destinos impuros)?"""
+    try:
+        src_rows = _evidence_rows(ruta, local_id, src)
+        dst_rows = _evidence_rows(ruta, local_id, dst)
+        src_v = _strong_vecs_from_rows(src_rows, cfg)
+        dst_v = _strong_vecs_from_rows(dst_rows, cfg)
+        # Galería del destino (todas sus plantillas) como vecinos.
+        encs = store.person_encodings(dst) if store is not None else None
+        if encs is not None and len(encs):
+            for v in np.asarray(encs, dtype=np.float32):
+                n = float(np.linalg.norm(v))
+                if n > 1e-9:
+                    dst_v.append(v / n)
+        if not src_v or not dst_v:
+            return False
+        thr = float(getattr(cfg, "merge_impure_neighbor_cos", 0.55))
+        best = 0.0
+        for a in src_v:
+            for b in dst_v:
+                best = max(best, float(np.dot(a, b)))
+        return best >= thr
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _singleton_same_camera_pairs(store: FaceStore, cfg: Config,
+                                 ruta: str, local_id: str,
+                                 known_codes: set[str],
+                                 never_blocked: set,
+                                 rows: list[dict] | None = None) -> list[list[str]]:
+    """Pares de singletons puros de la misma cámara con evidencia de vecino."""
+    try:
+        from motor.core.gallery_health import purity_suspect
+    except Exception:  # noqa: BLE001
+        purity_suspect = None
+    min_cos = float(getattr(cfg, "merge_singleton_cos", 0.60))
+    cand = []
+    for cod in sorted(known_codes):
+        try:
+            if store is not None and store.person(cod) is not None:
+                if store.count(cod) > 1:
+                    continue
+            ev = _evidence_rows(ruta, local_id, cod)
+            if len(ev) > 1:
+                continue
+            cam = str((ev[0].get("camera_id") if ev else "") or "")
+            if not cam:
+                continue
+            if purity_suspect is not None:
+                try:
+                    if store is not None and purity_suspect(
+                            store, cod, float(getattr(cfg, "purity_p5", 0.20))):
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+            vec = _face_centroid(store, cfg, ruta, local_id, cod)
+            if vec is None:
+                continue
+            cand.append((cod, cam, vec))
+        except Exception:  # noqa: BLE001
+            continue
+    out = []
+    for i, (a, ca, va) in enumerate(cand):
+        for b, cb, vb in cand[i + 1:]:
+            if ca != cb:
+                continue
+            pair = frozenset((a, b))
+            if pair in never_blocked:
+                continue
+            cos = float(np.dot(va, vb))
+            if cos >= min_cos:
+                out.append([a, b])
+    return out
 
 
 def _decode_evidence_rows(rows: list[dict]) -> list[np.ndarray]:
@@ -1069,6 +1176,36 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
         log(f"[consolidar] skip {src}->{dst}: destino inexistente "
             f"(no se crea una identidad vacía)")
         return False
+    if cfg is not None and bool(getattr(cfg, "merge_impure_dst_guard", False)):
+        # V4.3 corrección (3): destino con galería impura solo fusiona con
+        # evidencia de vecino fuerte; si no, la fusión se RETIENE y registra.
+        impuro = False
+        try:
+            from motor.core.gallery_health import purity_suspect, coherence
+            if purity_suspect(store, dst, float(getattr(cfg, "purity_p5", 0.20))):
+                impuro = True
+            else:
+                min_coh = float(getattr(cfg, "identity_gallery_min_coherence", 0.0))
+                if min_coh > 0 and store.count(dst) >= 4:
+                    if coherence(store, dst) < min_coh:
+                        impuro = True
+        except Exception:  # noqa: BLE001
+            impuro = False
+        if impuro and not _strong_neighbor_evidence(
+                store, ruta, local_id, src, dst, cfg):
+            log(f"[consolidar] RETENIDA fusión {src}->{dst}: destino impuro "
+                f"sin vecino fuerte")
+            try:
+                ruta_log = os.path.join(ruta, "motor", "logs",
+                                        "merges_retenidas.jsonl")
+                os.makedirs(os.path.dirname(ruta_log), exist_ok=True)
+                with open(ruta_log, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "ts": time.time(), "op": op, "src": src, "dst": dst,
+                        "motivo": "destino_impuro_sin_vecino_fuerte"}) + "\n")
+            except Exception:  # noqa: BLE001
+                pass
+            return False
     if store.person(dst) is None and estados:
         estado_dst = estados.get(dst)
         if not estado_dst or estado_dst == "fusionada":
@@ -1259,7 +1396,8 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     # diferida), nunca en el camino caliente.
     if str(getattr(cfg, "combined_mode", "deferred") or "deferred").lower() == "off":
         do_combined = False
-    if not (do_groups or do_cont or do_runner or do_combined):
+    do_singleton = bool(getattr(cfg, "merge_singleton_same_cam", False))
+    if not (do_groups or do_cont or do_runner or do_combined or do_singleton):
         return 0
 
     estados = _person_estados(ruta)
@@ -1381,6 +1519,15 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
         except Exception as exc:  # noqa: BLE001
             log(f"[consolidar] evidencia combinada no evaluada: {exc}")
 
+    if bool(getattr(cfg, "merge_singleton_same_cam", False)):
+        try:
+            for group in _singleton_same_camera_pairs(
+                    store, cfg, ruta, local_id, known_codes, never_blocked,
+                    rows):
+                jobs.append((list(group), "merge_singleton"))
+        except Exception as exc:  # noqa: BLE001
+            log(f"[consolidar] singletons no evaluados: {exc}")
+
     # Spec 41: la continuidad levanta bloqueos BLANDOS, nunca el duro de
     # "dos caras en el mismo fotograma".
     blocked = (blocked - hard_blocked) - cont_pairs
@@ -1389,7 +1536,8 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     # Prioridad: continuidad/runner-up por delante del grupo genérico; la
     # evidencia combinada (más débil) va después de las fuentes biométricas.
     priority = {"merge_continuity": 0, "merge_runnerup": 1,
-                "merge_combined": 2, "merge_group": 3}
+                "merge_combined": 2, "merge_group": 3,
+                "merge_singleton": 4}
     jobs.sort(key=lambda j: priority.get(j[1], 9))
     absorbed: set[str] = set()
     seen: set[frozenset] = set()

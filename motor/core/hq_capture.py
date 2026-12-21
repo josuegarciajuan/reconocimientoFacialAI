@@ -267,6 +267,7 @@ class _Session:
     stop: threading.Event
     thread: threading.Thread | None = None
     bypass_governor: bool = False
+    context: dict | None = None
 
 
 class HQCaptureManager:
@@ -319,7 +320,8 @@ class HQCaptureManager:
             return str(camera_id) in self._sessions
 
     def request(self, camera_id: str, local_id: int, url: str,
-                roi=None, *, bypass_governor: bool = False) -> str:
+                roi=None, *, bypass_governor: bool = False,
+                context: dict | None = None) -> str:
         """Pide (o refresca) una sesión HQ para una cámara.
 
         ``bypass_governor`` (V4.2/Q03): la HQ del primer candidato de evento ya
@@ -357,6 +359,8 @@ class HQCaptureManager:
             sess = self._sessions.get(cam)
             if sess is not None:
                 sess.roi = tuple(roi) if roi is not None else sess.roi
+                if isinstance(context, dict):
+                    sess.context = dict(context)
                 sess.deadline = max(sess.deadline, now + window + keep)
                 self.stats["refreshed"] += 1
                 return "active"
@@ -374,7 +378,8 @@ class HQCaptureManager:
                 roi=tuple(roi) if roi is not None else None,
                 deadline=now + window + keep,
                 stop=threading.Event(),
-                bypass_governor=bool(bypass_governor))
+                bypass_governor=bool(bypass_governor),
+                context=(dict(context) if isinstance(context, dict) else None))
             self._sessions[cam] = sess
         try:
             t = threading.Thread(
@@ -497,8 +502,12 @@ class HQCaptureManager:
                 if crop is not None:
                     self.stats["crops"] += 1
                 try:
-                    self.on_frame(cam, sess.local_id, float(ts or now),
-                                  jpeg, sess.roi)
+                    if sess.context is not None:
+                        self.on_frame(cam, sess.local_id, float(ts or now),
+                                      jpeg, sess.roi, sess.context)
+                    else:
+                        self.on_frame(cam, sess.local_id, float(ts or now),
+                                      jpeg, sess.roi)
                 except Exception as exc:  # noqa: BLE001 — nunca romper la sesión
                     self._note_error(exc, sess.url)
                     self.stats["callback_errors"] += 1

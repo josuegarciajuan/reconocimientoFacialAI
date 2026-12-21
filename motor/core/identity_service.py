@@ -1078,6 +1078,13 @@ class AutonomousIdentityService:
                 representative=obs)
 
         result = self._score(obs)
+        if (bool(getattr(self.cfg, "purity_quarantine_veto", False))
+                and self._purity_top_vetoed()):
+            self._defer("purity_quarantine_veto")
+            return IdentityDecision(
+                DEFER, "purity_quarantine_veto", session_key=key,
+                person=None, score=float(result.best_score),
+                second=float(result.second_score), representative=obs)
         proba_calib = self._shadow_pose_calib(obs, result, camera_id)
         if (str(getattr(self.cfg, "pose_calib", "off")).lower() == "active"
                 and proba_calib is not None
@@ -1689,8 +1696,14 @@ class AutonomousIdentityService:
         top = max(scores.values())
         band = [c for c, s in scores.items() if s >= top - 0.20]
         out = dict(scores)
+        veto_flag = bool(getattr(self.cfg, "purity_quarantine_veto", False))
         try:
             from motor.core.gallery_health import coherence, purity_suspect
+            tls_p = getattr(self, "_tls_purity", None)
+            if tls_p is None:
+                tls_p = threading.local()
+                self._tls_purity = tls_p
+            tls_p.top_vetoed = False
             for c in band:
                 encs = self.store.person_encodings(c)
                 # `person_encodings` devuelve un ndarray: `encs or []` lanzaba
@@ -1704,7 +1717,15 @@ class AutonomousIdentityService:
                 if purity_on and n_enc >= 2:
                     if purity_suspect(self.store, c, float(getattr(
                             self.cfg, "purity_p5", 0.20))):
-                        out.pop(c, None)
+                        if veto_flag:
+                            # V4.3 corrección (1): la ficha en cuarentena NO
+                            # desaparece del ranking ni cede el match al 2º;
+                            # se marca como vetada para que la decisión se
+                            # detenga (DEFER) sin asignar a otra persona.
+                            if scores.get(c, 0.0) >= top:
+                                tls_p.top_vetoed = True
+                        else:
+                            out.pop(c, None)
         except Exception:  # noqa: BLE001 — la salud nunca rompe la decisión
             self.gallery_quarantine_errors += 1
             return scores
@@ -1878,6 +1899,10 @@ class AutonomousIdentityService:
                 return result
         except Exception:  # noqa: BLE001 — el precálculo nunca rompe el flujo
             return None
+
+    def _purity_top_vetoed(self) -> bool:
+        tls = getattr(self, "_tls_purity", None)
+        return bool(getattr(tls, "top_vetoed", False)) if tls is not None else False
 
     def _score(self, obs: Observation):
         """Puntúa la observación contra la galería según `identity_score_mode`.
