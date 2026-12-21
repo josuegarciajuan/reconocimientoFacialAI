@@ -5777,13 +5777,25 @@ class InferenceWorker:
             # desconocida (r is None) en correspondencia valida. Solo se
             # acepta si la region mapeada se demuestra (r is True).
             r = self._hq_face_region_hit(faces[0], hq_ctx, img)
-            return 0 if r is True else None
+            if r is True:
+                self.hq_select_ok = int(
+                    getattr(self, "hq_select_ok", 0)) + 1
+                return 0
+            if r is False:
+                self.hq_select_miss = int(
+                    getattr(self, "hq_select_miss", 0)) + 1
+            else:
+                self.hq_select_unknown = int(
+                    getattr(self, "hq_select_unknown", 0)) + 1
+            return None
         hits = []
         for i, f in enumerate(faces):
             if self._hq_face_region_hit(f, hq_ctx, img) is True:
                 hits.append(i)
         if len(hits) == 1:
+            self.hq_select_ok = int(getattr(self, "hq_select_ok", 0)) + 1
             return hits[0]
+        self.hq_select_multi = int(getattr(self, "hq_select_multi", 0)) + 1
         return None
 
     def _hq_get_lock(self):
@@ -6409,6 +6421,8 @@ class InferenceWorker:
                     # confirma (ni se muta identidad).
                     self.hq_assist_rejected = int(
                         getattr(self, "hq_assist_rejected", 0)) + 1
+                    self.hq_assist_not_allowed = int(
+                        getattr(self, "hq_assist_not_allowed", 0)) + 1
                     return
                 idem = (f"{getattr(candidate, 'event_id', '')}:{frame_idx}:"
                         f"{session_key}")
@@ -8292,6 +8306,13 @@ class InferenceWorker:
                     self, "_hq_identity_terminal", {}) or {}),
                 "identity_wait_active": len(getattr(
                     self, "_hq_identity_pending", {}) or {}),
+                # V4.8 C01: diagnostico de la asociacion HQ (sin datos biométricos)
+                "select_ok": int(getattr(self, "hq_select_ok", 0)),
+                "select_miss": int(getattr(self, "hq_select_miss", 0)),
+                "select_unknown": int(getattr(self, "hq_select_unknown", 0)),
+                "select_multi": int(getattr(self, "hq_select_multi", 0)),
+                "not_allowed": int(getattr(self, "hq_assist_not_allowed", 0)),
+                "trickle": int(getattr(self, "rescue_governor_trickle", 0)),
             },
             # V4.6 F09/F10: lectura de evidencia final (ok/fail observables).
             "evidence_readback": {

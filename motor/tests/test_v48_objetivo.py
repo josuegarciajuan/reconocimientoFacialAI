@@ -824,3 +824,45 @@ def test_C01_hq_face_region_hit_con_recorte_roi_demostrable(tmp_path):
     # Sin crop_roi y con aspecto distinto no se puede demostrar (None).
     ctx2 = {"bbox": (64, 48, 320, 240), "ref_size": [640, 480]}
     assert w._hq_face_region_hit(face, ctx2, crop) is None
+
+
+def test_C01_peticiones_sucesivas_no_dejan_contexto_ambiguo():
+    """Con trafico continuo, contextos de pases distintos no deben acumularse
+    en la sesion caliente (active_context=None permanente => 0 HQ reales)."""
+    from motor.core.hq_capture import HQCaptureManager
+    cfg = Config()
+    cfg.hq_capture_enabled = True
+    cfg.hq_keepalive_s = 20.0
+    cfg.hq_window_s = 3.0
+    cfg.hq_open_timeout_ms = 8000
+    cfg.hq_assist_max_age_s = 10.0
+    cfg.hq_cooldown_s = 0.0
+    cfg.hq_fps = 50.0
+    t = {"now": 1000.0}
+
+    class _Cap:
+        def start(self):
+            pass
+
+        def read_latest(self, timeout):
+            time.sleep(0.01)
+            return False, None, 0.0, 0
+
+        def stop(self):
+            pass
+
+    mgr = HQCaptureManager(on_frame=lambda *a, **k: None, cfg=cfg,
+                           opener=lambda url: _Cap(),
+                           clock=lambda: t["now"])
+    c1 = {"event_id": "e1", "session_key": "1:15:1", "ts": 999.0}
+    c2 = {"event_id": "e2", "session_key": "1:15:2", "ts": 999.5}
+    assert mgr.request("15", 1, "rtsp://x/main",
+                       roi=(0.1, 0.1, 0.4, 0.4), context=c1) == "started"
+    assert mgr.request("15", 1, "rtsp://x/main",
+                       roi=(0.2, 0.2, 0.5, 0.5), context=c2) == "active"
+    sess = mgr._sessions.get("15")
+    assert sess is not None
+    act = sess.active_context(t["now"] + 1.0)
+    assert act is not None and act.get("event_id") == "e2"
+    assert int(mgr.snapshot()["stats"].get("context_replaced", 0)) == 1
+    mgr.stop()
