@@ -81,7 +81,6 @@ fi
 REMOTE_SCRIPT="$(cat <<'REMOTE'
 set -euo pipefail
 cd "__PROD_PATH__"
-. deploy/rf_deploy_marker.sh
 ROLE="laboral"
 ALL=__ALL__; NO_RESTART=__NO_RESTART__
 ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream rf-stream-viavalentia"
@@ -106,6 +105,8 @@ git pull --ff-only origin main
 NEW=$(git rev-parse HEAD)
 echo "[deploy] HEAD despues: ${NEW:0:7}"
 # V4.6 F02/A01: marcador fuera de git del ultimo despliegue aplicado.
+# (Se carga DESPUES del pull: el helper puede venir en el propio commit.)
+. ./deploy/rf_deploy_marker.sh
 MARKER_SHA="$(rf_marker_get "$ROLE" sha || true)"
 MARKER_VALID=0
 if [ -n "$MARKER_SHA" ] && git cat-file -e "${MARKER_SHA}^{commit}" 2>/dev/null; then

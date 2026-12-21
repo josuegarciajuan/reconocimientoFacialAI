@@ -95,7 +95,6 @@ chmod 775 "$DIR/admin/fotos_camara"
 # V4.6 F02/A01: marcador FUERA DE GIT del ultimo despliegue aplicado a ojos.
 # El workflow ya actualiza `main` antes de llamar al deploy: sin este marcador
 # OLD == NEW y no se reiniciaba nada (ojos seguia con codigo anterior).
-. "$DIR/deploy/rf_deploy_marker.sh"
 ROLE="ojos"
 
 OLD="$(git -C "$DIR" rev-parse HEAD)"
@@ -104,6 +103,8 @@ if [ "$NO_PULL" = 0 ]; then
     git -C "$DIR" pull --ff-only origin main
 fi
 NEW="$(git -C "$DIR" rev-parse HEAD)"
+# Se carga DESPUES del pull: el helper puede venir en el propio commit.
+. "$DIR/deploy/rf_deploy_marker.sh"
 MARKER_SHA="$(rf_marker_get "$ROLE" sha || true)"
 MARKER_VALID=0
 if [ -n "$MARKER_SHA" ] && git -C "$DIR" cat-file -e "${MARKER_SHA}^{commit}" 2>/dev/null; then
