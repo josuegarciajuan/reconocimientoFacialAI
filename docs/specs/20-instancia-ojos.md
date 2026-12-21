@@ -130,9 +130,11 @@ unidad `disabled`+`inactive` (mismo criterio que `deploy_prod.sh`).
   `ojos.mode=superserver`: `detector.php` lanza `pool_bridge.py` (vídeo →
   `video_faces` en la flota) y `clasificador_bridge.py` (crops → `classify`), y
   `photo_worker` delega la foto HQ. En `liveyourdre2` solo queda la captura.
-- **`rf-stream` no se usa en ojos**: el runner de stream solo admite URLs
-  `rtsp://` y las cámaras de ojos son MJPEG del bridge `:8111`; además su
-  inferencia es local. La unit queda instalada pero `disabled`+`inactive`.
+- **`rf-stream` en ojos**: el runner ya admite también fuentes HTTP/HTTPS MJPEG
+  (bridge `:8111`) además de `rtsp://` (spec 53). La migración de ojos al modo
+  `authority` se hace de forma controlada (shadow → authority, apagando los
+  productores legacy); hasta completarla, la unit puede seguir `disabled`+`inactive`.
+  Para el episodio de vídeos desactivados, ver `docs/specs/53-videos-desactivados-y-paridad.md`.
 - **`.env` alineado con `mail`** (claves de algoritmo y recursos; copia previa en
   `/root/onx-secrets/ojos/env.bak-*`). Se conservan solo las claves propias de
   instancia (BD, base path, proyecto SuperServer, marca, auth).

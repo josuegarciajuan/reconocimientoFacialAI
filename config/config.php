@@ -228,6 +228,21 @@ define("CONFIG_VIDEO_SEG_DESPUES", env_or("RF_VIDEO_SEG_DESPUES", "4"));       /
 define("CONFIG_VIDEO_MARGEN_ESTANCIA", "30"); // segundos máx. entre vídeo y estancia para enlazarlos en la UI
 
 /*
+ * Interruptor global de vídeos de movimiento / clips de evidencia.
+ * 0 (por defecto): NO se graban vídeos de cada captura en ninguna instancia y
+ * el panel oculta toda la UI de vídeos (ficha, listados, player, video.php).
+ * 1: reactivar cuando haya almacenamiento suficiente. Debe coincidir con
+ * RF_VIDEOS_ENABLED del .env de cada instancia (el motor stream lo lee también).
+ */
+define("CONFIG_VIDEOS_HABILITADOS", env_or("RF_VIDEOS_ENABLED", "0") === "1");
+if (!function_exists("videos_habilitados")) {
+    function videos_habilitados(): bool
+    {
+        return defined("CONFIG_VIDEOS_HABILITADOS") && CONFIG_VIDEOS_HABILITADOS === true;
+    }
+}
+
+/*
  * conciliador.php (fichajes con horario) -> libs/conciliador.php
  */
 define("CONFIG_CONCILIADOR_LOOP", env_or("RF_CONCILIADOR_LOOP", "60"));                // segundos entre pasadas del conciliador

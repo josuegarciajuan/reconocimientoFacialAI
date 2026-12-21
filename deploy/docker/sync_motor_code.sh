@@ -15,6 +15,7 @@
 # Uso:
 #   bash deploy/docker/sync_motor_code.sh <ip1> [ip2 ...]
 #   bash deploy/docker/sync_motor_code.sh 100.77.212.12 100.117.92.74
+#   RF_WORKER_NODES="100.77.212.12 100.117.92.74" bash deploy/ojos/deploy_all.sh
 #
 # Ejecutar desde un host con acceso SSH (BatchMode) a los nodos. Idempotente.
 # =============================================================================
@@ -37,7 +38,11 @@ echo "[sync] $N ficheros .py de $PROYECTO/motor"
 FAIL=0
 for IP in "$@"; do
   echo "==> $IP"
-  if ( cd "$PROYECTO" && tar cf - -T "$LIST" ) | ssh "${SSH_OPTS[@]}" "root@$IP" \
+  case "$IP" in
+    *@*) TARGET="$IP" ;;
+    *)   TARGET="root@$IP" ;;
+  esac
+  if ( cd "$PROYECTO" && tar cf - -T "$LIST" ) | ssh "${SSH_OPTS[@]}" "$TARGET" \
        "mkdir -p '$RF_ROOT' && tar xf - -C '$RF_ROOT'"; then
     echo "  OK"
   else

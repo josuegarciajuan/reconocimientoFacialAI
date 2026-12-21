@@ -23,6 +23,11 @@ if (!isset($_SESSION["user"])) {
 require_once("config/rutas.php");
 require_once("libs/db.php");
 
+if (function_exists("videos_habilitados") && !videos_habilitados()) {
+    http_response_code(404);
+    exit("vídeos desactivados");
+}
+
 $id = (int)($_GET["id"] ?? 0);
 if ($id <= 0) {
     http_response_code(400);

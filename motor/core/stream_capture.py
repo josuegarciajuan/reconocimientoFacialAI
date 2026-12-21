@@ -210,7 +210,12 @@ class LatestFrameCapture:
         """
         if not self._owns_env:
             return
-        valor = f"rtsp_transport;{self.rtsp_transport}|timeout;{self.timeout_us}"
+        if str(self.url or "").lower().startswith("rtsp://"):
+            valor = f"rtsp_transport;{self.rtsp_transport}|timeout;{self.timeout_us}"
+        else:
+            # HTTP/HTTPS MJPEG (bridge camaraip): rtsp_transport no es una
+            # opción válida del protocolo http y puede hacer fallar la apertura.
+            valor = f"timeout;{self.timeout_us}"
         if os.environ.get(_ENV_KEY) != valor:
             os.environ[_ENV_KEY] = valor
 

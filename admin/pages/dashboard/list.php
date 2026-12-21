@@ -46,9 +46,15 @@ $pct_legion = $total_trabajadores > 0 ? round($fichados_hoy / $total_trabajadore
 $total_camaras = (int)(DB::selectOne("SELECT COUNT(*) AS n FROM camaras WHERE local_id = ?", [$local_id])["n"] ?? 0);
 $ciegas = (int)(DB::selectOne("SELECT COUNT(*) AS n FROM camaras WHERE local_id = ? AND encendida = 0", [$local_id])["n"] ?? 0);
 
-$videos_hoy = (int)(DB::selectOne("SELECT COUNT(*) AS n FROM videos WHERE local_id = ? AND DATE(fecha_ini) = CURDATE()", [$local_id])["n"] ?? 0);
-$peso_bytes = (int)(DB::selectOne("SELECT COALESCE(SUM(peso),0) AS p FROM videos WHERE local_id = ?", [$local_id])["p"] ?? 0);
-$gb_tesoro = $peso_bytes > 0 ? round($peso_bytes / 1073741824, 2) : 0;
+$videos_habilitados = function_exists("videos_habilitados") && videos_habilitados();
+$videos_hoy = 0;
+$peso_bytes = 0;
+$gb_tesoro = 0;
+if ($videos_habilitados) {
+    $videos_hoy = (int)(DB::selectOne("SELECT COUNT(*) AS n FROM videos WHERE local_id = ? AND DATE(fecha_ini) = CURDATE()", [$local_id])["n"] ?? 0);
+    $peso_bytes = (int)(DB::selectOne("SELECT COALESCE(SUM(peso),0) AS p FROM videos WHERE local_id = ?", [$local_id])["p"] ?? 0);
+    $gb_tesoro = $peso_bytes > 0 ? round($peso_bytes / 1073741824, 2) : 0;
+}
 
 $prov_pasados = (int)(DB::selectOne("SELECT COUNT(*) AS n FROM fichajes WHERE local_id = ? AND estado = 'provisional' AND fecha < CURDATE()", [$local_id])["n"] ?? 0);
 $anomalias = 0;
@@ -344,11 +350,13 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
                         <span class="hero-kpi__num tnum"><?= $anomalias; ?></span>
                         <span class="hero-kpi__lbl"><?= rf_term_html("dash-anomalias"); ?></span>
                     </div>
+                    <?php if ($videos_habilitados): ?>
                     <div class="hero-kpi" data-lore="pergaminos-ojo">
                         <span class="hero-kpi__emoji" aria-hidden="true">🎞️</span>
                         <span class="hero-kpi__num tnum"><?= $videos_hoy; ?></span>
                         <span class="hero-kpi__lbl"><?= rf_term_html("dash-videos-hoy"); ?></span>
                     </div>
+                    <?php endif; ?>
                 </div>
 
                 <?php if ($anomalias > 0): ?>
@@ -442,7 +450,8 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
                 </div>
             </div>
         </div>
-        <!-- Pergaminos del Ojo -->
+        <!-- Pergaminos del Ojo (oculto si los vídeos están desactivados) -->
+        <?php if ($videos_habilitados): ?>
         <div class="col-span-12 sm:col-span-6 xl:col-span-3 intro-y">
             <div class="report-box zoom-in">
                 <div class="box p-5 kpi-card kpi-card--humo">
@@ -455,6 +464,7 @@ $usuario = $_SESSION["user"] ?? "Vigilante";
                 </div>
             </div>
         </div>
+        <?php endif; ?>
         <!-- Vigía Incansable -->
         <div class="col-span-12 sm:col-span-6 xl:col-span-3 intro-y">
             <div class="report-box zoom-in">

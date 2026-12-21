@@ -51,6 +51,7 @@ $nombre_pers = ($persona["nombre"] !== "") ? $persona["nombre"] : $persona["cod_
 $imagen_perfil = foto_persona_url($persona_id);
 $imagen_perfil_src = $imagen_perfil !== "" ? $imagen_perfil : rf_avatar_fallback_rel();
 $avatar_url = avatar_url($persona_id);
+$videos_habilitados = function_exists("videos_habilitados") && videos_habilitados();
 
 // cámaras del local + nº de estancias por cámara (una sola consulta agregada,
 // sin N+1 por cámara)
@@ -139,16 +140,20 @@ foreach ($fotos_persona_ordenadas as $f) {
     ];
 }
 
-// vídeos de movimiento vinculados a la persona (vía estancias.video_id)
-$videos_persona = DB::select(
-    "SELECT DISTINCT v.id, v.camara_id, v.fecha_ini, v.poster, v.nombre, c.descripcion AS camara_nombre
-     FROM videos v
-     JOIN estancias e ON e.video_id = v.id
-     JOIN camaras c ON c.id = v.camara_id
-     WHERE e.persona_id = ? AND c.local_id = ?
-     ORDER BY v.fecha_ini DESC",
-    [$persona_id, $local_id]
-);
+// vídeos de movimiento vinculados a la persona (vía estancias.video_id).
+// Interruptor global: con RF_VIDEOS_ENABLED=0 no se consultan ni se muestran.
+$videos_persona = [];
+if ($videos_habilitados) {
+    $videos_persona = DB::select(
+        "SELECT DISTINCT v.id, v.camara_id, v.fecha_ini, v.poster, v.nombre, c.descripcion AS camara_nombre
+         FROM videos v
+         JOIN estancias e ON e.video_id = v.id
+         JOIN camaras c ON c.id = v.camara_id
+         WHERE e.persona_id = ? AND c.local_id = ?
+         ORDER BY v.fecha_ini DESC",
+        [$persona_id, $local_id]
+    );
+}
 
 // cruces de línea atribuidos a la persona (persona efectiva: manual manda; si
 // no, la identidad actual del avistamiento asociado y, si no, la caché).
@@ -226,7 +231,9 @@ if ($estancias) {
         <div class="rf-persona-hero__metrics">
             <div class="rf-persona-hero__metric"><b><?= $num_presencias; ?></b><span>Presencias</span></div>
             <div class="rf-persona-hero__metric"><b><?= $num_camaras_vistas; ?></b><span>Cámaras</span></div>
+            <?php if ($videos_habilitados): ?>
             <div class="rf-persona-hero__metric"><b><?= $num_videos; ?></b><span>Vídeos</span></div>
+            <?php endif; ?>
             <div class="rf-persona-hero__metric"><b><?= $num_cruces; ?></b><span>Cruces</span></div>
         </div>
     </div>
@@ -234,7 +241,9 @@ if ($estancias) {
     <div class="nav-tabs flex flex-col sm:flex-row justify-center lg:justify-start">
         <a href="?page=accesos&persona_id=<?= $persona_id; ?>" class="py-4 sm:mr-8 flex items-center active">Ver <?= rf_term_html("nav-accesos"); ?></a>
         <a href="?page=rutas&persona_id=<?= $persona_id; ?>" class="py-4 sm:mr-8 flex items-center">Ver <?= rf_term_html("caminos"); ?></a>
+        <?php if ($videos_habilitados): ?>
         <a href="#videos" class="py-4 sm:mr-8 flex items-center">Ver Vídeos (<?= count($videos_persona); ?>)</a>
+        <?php endif; ?>
         <a href="?page=lineas&persona_id=<?= $persona_id; ?>" class="py-4 sm:mr-8 flex items-center">Ver Cruces (<?= $num_cruces; ?>)</a>
     </div>
 </div>
@@ -328,6 +337,7 @@ if ($estancias) {
         </div>
     </div>
 
+    <?php if ($videos_habilitados): ?>
     <div class="grid grid-cols-12 gap-6 mt-5" id="videos">
         <div class="intro-y box col-span-12">
             <div class="flex items-center px-5 py-3 border-b border-gray-200 dark:border-dark-5">
@@ -361,6 +371,7 @@ if ($estancias) {
             </div>
         </div>
     </div>
+    <?php endif; ?>
 
     <div class="grid grid-cols-12 gap-6 mt-5">
         <div class="intro-y box col-span-12">

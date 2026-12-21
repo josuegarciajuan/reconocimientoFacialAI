@@ -20,7 +20,7 @@ from motor.core.candidate_selector import CandidateSelector
 from motor.core.pipeline_contracts import FrameCandidate
 from motor.core.stream_buffer import StreamRingBuffer
 
-_RTSP_URL_RE = re.compile(r"rtsp://\S+", re.IGNORECASE)
+_RTSP_URL_RE = re.compile(r"(?:rtsp|https?)://\S+", re.IGNORECASE)
 
 
 def sanitize_error(exc: BaseException, url: str | None = None) -> str:

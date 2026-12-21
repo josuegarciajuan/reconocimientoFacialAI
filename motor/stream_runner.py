@@ -70,6 +70,13 @@ from motor.stream_service import StreamSupervisor
 
 PROYECTO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODES = ("shadow", "authority")
+# Fuentes que el runner puede capturar: RTSP (laboral) y HTTP/HTTPS MJPEG
+# (bridge camaraip de ojos). El backend FFMPEG de OpenCV abre ambos esquemas.
+SUPPORTED_STREAM_SCHEMES = ("rtsp://", "http://", "https://")
+
+
+def is_supported_stream_url(url: str | None) -> bool:
+    return str(url or "").strip().lower().startswith(SUPPORTED_STREAM_SCHEMES)
 
 
 def _env_flag_float(nombre: str, defecto: float) -> float:
@@ -115,6 +122,28 @@ def _env_flag_int(nombre: str, defecto: int) -> int:
             return int(defecto)
         except (TypeError, ValueError):
             return 0
+
+
+def _env_flag_bool(nombre: str, defecto: bool = False) -> bool:
+    """Flag booleano con precedencia entorno del proceso > .env > default."""
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+    try:
+        from motor.core.env import get_bool
+
+        return bool(get_bool(None, nombre, defecto))
+    except Exception:  # noqa: BLE001
+        return bool(defecto)
+
+
+def videos_habilitados() -> bool:
+    """Interruptor global RF_VIDEOS_ENABLED (0 = no grabar clips de vídeo).
+
+    Apagado por defecto: el almacenamiento de clips por captura llena el disco
+    rápido. Con 0 no se instancia ClipWriter ni se escribe ningún .mp4/.json.
+    """
+    return _env_flag_bool("RF_VIDEOS_ENABLED", False)
 
 
 def _wrap_perfil(prof, stage: str, fn):
@@ -283,7 +312,7 @@ def load_specs_from_casa(filtro: set[str] | None = None,
     specs = []
     for d in data:
         spec = CameraSpec.from_dict(d)
-        if not spec.url.lower().startswith("rtsp://"):
+        if not is_supported_stream_url(spec.url):
             continue
         if filtro and spec.camera_id not in filtro:
             continue
@@ -674,13 +703,17 @@ class StreamRunner:
         if mode == "authority":
             root = spool_root or os.path.join(PROYECTO, "motor", "stream_spool")
             self.spool = EvidenceSpool(root)
-            croot = clip_root or os.path.join(PROYECTO, "motor", "stream_clips")
-            # `clip_frames_dump`: guarda N fotogramas de cada clip como JPEG
-            # para que el oráculo offline (`motor/audit/oraculo_pases.py`) pueda
-            # re-analizar la evidencia y medir recall real de pases. 0 = off.
-            self.clip_writer = ClipWriter(
-                croot, retention_days=clip_retention_days,
-                frames_dump=clip_frames_dump)
+            if videos_habilitados():
+                croot = clip_root or os.path.join(PROYECTO, "motor", "stream_clips")
+                # `clip_frames_dump`: guarda N fotogramas de cada clip como JPEG
+                # para que el oráculo offline (`motor/audit/oraculo_pases.py`) pueda
+                # re-analizar la evidencia y medir recall real de pases. 0 = off.
+                self.clip_writer = ClipWriter(
+                    croot, retention_days=clip_retention_days,
+                    frames_dump=clip_frames_dump)
+            else:
+                # RF_VIDEOS_ENABLED=0: no se graban clips de vídeo por captura.
+                self.clip_writer = None
         else:
             self.spool = NullSpool()
             self.clip_writer = None

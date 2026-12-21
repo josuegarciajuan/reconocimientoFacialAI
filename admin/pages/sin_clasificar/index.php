@@ -17,6 +17,11 @@
 require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
 
+if (function_exists("videos_habilitados") && !videos_habilitados()) {
+    echo '<div class="intro-y box p-8 mt-5 text-center text-slate-500">Los vídeos de movimiento están desactivados.</div>';
+    return;
+}
+
 $local_id = (int)($_SESSION["local_id"] ?? 0);
 $limite = 60;
 

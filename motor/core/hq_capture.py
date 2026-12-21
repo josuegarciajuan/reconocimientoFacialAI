@@ -506,7 +506,7 @@ class HQCaptureManager:
         msg = f"{type(exc).__name__}: {exc}"
         if url:
             msg = msg.replace(url, "<url>")
-        msg = re.sub(r"rtsp://\S+", "<url>", msg, flags=re.IGNORECASE)
+        msg = re.sub(r"(?:rtsp|https?)://\S+", "<url>", msg, flags=re.IGNORECASE)
         self._last_close_reason = " ".join(msg.split())[:200]
         if self.logger is not None:
             try:

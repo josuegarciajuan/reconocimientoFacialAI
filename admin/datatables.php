@@ -14,6 +14,8 @@ require_once __DIR__ . '/../libs/avistamientos.php';
 require_once __DIR__ . '/../libs/face_thumb.php';
 require_once __DIR__ . '/includes/terminos.php';
 
+$videos_habilitados = function_exists('videos_habilitados') && videos_habilitados();
+
 header('Content-Type: application/json; charset=UTF-8');
 $table = (string)($_GET['table'] ?? '');
 $request = datatables_request($_GET);
@@ -62,7 +64,7 @@ if ($table === 'visitantes') {
         $id=(int)$r['persona_id']; $name=$r['nombre']!==''?$r['nombre']:$r['cod_interno'];
         $label_p = persona_label($name, $r['cod_interno']);
         $thumb_url = foto_persona_url($id);
-        $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a> · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a> · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>';
+        $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a>'.($videos_habilitados?' · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a>':'').' · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>';
         $acciones.=' · <a href="javascript:;" class="rf-im-unir" data-id="'.$id.'" data-label="'.$esc($label_p).'" data-cod="'.$esc($r['cod_interno']).'" data-thumb="'.$esc($thumb_url).'" title="Unir esta persona con otra (fusionar identidades)">Unir</a>';
         $celda_foto='<span class="rf-im-celda-foto"><input type="checkbox" class="rf-im-sel" data-id="'.$id.'" data-label="'.$esc($label_p).'" data-cod="'.$esc($r['cod_interno']).'" data-thumb="'.$esc($thumb_url).'" aria-label="Seleccionar para unir"></span> ';
         $celda_foto.=$thumb_url!==''?'<span class="inline-block">'.rf_face_thumb(foto_persona_primera_id($id),'','Foto de '.$name,'rf-face-thumb--xs').'</span>':'<span class="text-xs text-gray-500">—</span>';
@@ -133,7 +135,7 @@ if ($table === 'accesos') {
     $ids=[]; foreach($items as $it){ if(isset($it['estancia'])){ $ids[]=(int)$it['estancia']['id']; } }
     $fotos=[];$calidad=[];if($ids){$in=implode(',',array_fill(0,count($ids),'?'));foreach(DB::select('SELECT estancia_id,GROUP_CONCAT(id ORDER BY id) ids,MAX(quality_label) calidad FROM fotos WHERE estancia_id IN ('.$in.') GROUP BY estancia_id',$ids) as $f){$fotos[(int)$f['estancia_id']]=array_map('intval',array_filter(explode(',',(string)$f['ids'])));$calidad[(int)$f['estancia_id']]=(string)($f['calidad']??'');}}
     $data=[];
-    $render_sin = static function ($s) use ($camaras_por_id, $esc, $local) {
+    $render_sin = static function ($s) use ($camaras_por_id, $esc, $local, $videos_habilitados) {
         $sid = (int)($s['id'] ?? 0);
         $fid = (int)($s['foto_id'] ?? 0);
         $furl = $fid > 0 ? foto_url($fid) : '';
@@ -159,7 +161,7 @@ if ($table === 'accesos') {
             '<span class="rf-badge rf-badge--muted">Sin identificar</span>'.$sub,
             camara_link($cam_id, $cam_lbl),
             $foto,
-            '<span class="text-xs text-gray-500">—</span>',
+            ...($videos_habilitados ? ['<span class="text-xs text-gray-500">—</span>'] : []),
             '<span class="text-xs text-gray-500">—</span>',
             $acc
         ];
@@ -167,7 +169,7 @@ if ($table === 'accesos') {
     foreach($items as $it){
         if (isset($it['sin_rostro'])) { $data[] = $render_sin($it['sin_rostro']); continue; }
         $r = $it['estancia'] ?? $it;
-        $id=(int)$r['persona_id'];$n=$r['nombre']?:$r['cod_interno'];$fh='';$n_pub=0;foreach(($fotos[(int)$r['id']]??[]) as $fid){if($n_pub>=2){break;}$thumb=rf_face_thumb((int)$fid,'','Foto de '.$n,'rf-face-thumb--xs');if($thumb===''){continue;}$fh.='<span class="inline-block mr-1 align-middle">'.$thumb.'</span>';$n_pub++;}if($fh===''){$fh='<span class="text-xs text-gray-500">—</span>';}$cal=(string)($calidad[(int)$r['id']]??'');if($cal!==''){$fh.='<div class="text-xs text-gray-500 dark:text-gray-600 mt-1">Calidad: <b>'.$esc($cal).'</b></div>';}$abierta=estancia_abierta($r['fecha_fin']);$ultima=$abierta?'<span class="rf-badge rf-badge--open">Abierta</span>':$esc($r['fecha_fin']);$dur=$abierta?'<span class="text-xs text-gray-500">en curso</span>':$esc(formato_duracion(max(1,strtotime((string)$r['fecha_fin'])-strtotime((string)$r['fecha_ini']))));$cod=((string)($r['cod_interno']??'')!=='')?'<span class="block text-xs text-gray-500 dark:text-gray-600">'.$esc($r['cod_interno']).'</span>':'';$video=$r['video_id']?'<a href="../video.php?id='.(int)$r['video_id'].'" target="_blank">▶ Ver</a>':'<span class="text-xs text-gray-500">—</span>';$acciones='<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a class="hover:underline" href="?page=lineas&persona_id='.$id.'">Cruces</a>';$data[]=[ $esc($r['fecha_ini']),$ultima,'<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc($n).'</a>'.$cod,camara_link((int)$r['camara_id'],$r['camara']),$fh,$video,$dur,$acciones];}
+        $id=(int)$r['persona_id'];$n=$r['nombre']?:$r['cod_interno'];$fh='';$n_pub=0;foreach(($fotos[(int)$r['id']]??[]) as $fid){if($n_pub>=2){break;}$thumb=rf_face_thumb((int)$fid,'','Foto de '.$n,'rf-face-thumb--xs');if($thumb===''){continue;}$fh.='<span class="inline-block mr-1 align-middle">'.$thumb.'</span>';$n_pub++;}if($fh===''){$fh='<span class="text-xs text-gray-500">—</span>';}$cal=(string)($calidad[(int)$r['id']]??'');if($cal!==''){$fh.='<div class="text-xs text-gray-500 dark:text-gray-600 mt-1">Calidad: <b>'.$esc($cal).'</b></div>';}$abierta=estancia_abierta($r['fecha_fin']);$ultima=$abierta?'<span class="rf-badge rf-badge--open">Abierta</span>':$esc($r['fecha_fin']);$dur=$abierta?'<span class="text-xs text-gray-500">en curso</span>':$esc(formato_duracion(max(1,strtotime((string)$r['fecha_fin'])-strtotime((string)$r['fecha_ini']))));$cod=((string)($r['cod_interno']??'')!=='')?'<span class="block text-xs text-gray-500 dark:text-gray-600">'.$esc($r['cod_interno']).'</span>':'';$video=$r['video_id']?'<a href="../video.php?id='.(int)$r['video_id'].'" target="_blank">▶ Ver</a>':'<span class="text-xs text-gray-500">—</span>';$acciones='<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a class="hover:underline" href="?page=lineas&persona_id='.$id.'">Cruces</a>';$data[]=[ $esc($r['fecha_ini']),$ultima,'<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc($n).'</a>'.$cod,camara_link((int)$r['camara_id'],$r['camara']),$fh,...($videos_habilitados?[$video]:[]),$dur,$acciones];}
     dt_json($request,$total,$filtered,$data);
 }
 
@@ -254,7 +256,7 @@ if ($table === 'lineas') {
             $esc($r['linea_nombre']),
             ((int)$r['direccion'] === 1 ? '← ' : '→ ') . ((int)$r['direccion'] === 1 ? 'Derecha a Izquierda' : 'Izquierda a Derecha'),
             $celda,
-            $r['video_id'] ? '<a class="text-theme-1 font-medium hover:underline" href="../video.php?id=' . (int)$r['video_id'] . '" target="_blank">▶ Ver</a>' : '—',
+            ...($videos_habilitados ? [$r['video_id'] ? '<a class="text-theme-1 font-medium hover:underline" href="../video.php?id=' . (int)$r['video_id'] . '" target="_blank">▶ Ver</a>' : '—'] : []),
             $foto,
             '<select class="input border text-xs" title="Corregir la persona de este cruce" onchange="rfCruceManual(' . (int)$r['id'] . ',this.value,this)">'
                 . $opts_personas . '</select>'
@@ -275,7 +277,7 @@ if ($table === 'alarmas' || $table === 'alarmas_telefonos' || $table === 'config
     if ($table === 'config_locales') {
         $total=(int)(DB::selectOne('SELECT COUNT(*) n FROM locales')['n']??0);$rows=DB::select('SELECT l.*, (SELECT COUNT(*) FROM camaras c WHERE c.local_id=l.id) camaras,(SELECT COUNT(*) FROM personas p WHERE p.local_id=l.id) personas FROM locales l ORDER BY l.id '.$request['direction'].' LIMIT '.$limit.' OFFSET '.$offset);$data=[];foreach($rows as $r){$data[]=['<span class="rf-local-logo"><img alt="Logo de '.$esc($r['nombre']).'" loading="lazy" src="'.$esc($r['url_logo']).'" onerror="this.style.display=\'none\';this.parentNode.classList.add(\'rf-local-logo--empty\')"></span>',$esc($r['nombre']),(int)$r['aforo_max'],(int)$r['aforo_actual'],(int)$r['camaras'],(int)$r['personas'],'<span class="rf-row-actions"><a class="text-theme-1 font-medium hover:underline" href="?page=config&tab=locales&sub=editar&id='.(int)$r['id'].'">Editar</a><span aria-hidden="true">·</span><a class="text-theme-1 font-medium hover:underline" href="javascript:;" onclick="puertasAbrir('.(int)$r['id'].')">Editar puertas</a></span>'];}dt_json($request,$total,$total,$data);
     }
-    $total=(int)(DB::selectOne('SELECT COUNT(*) n FROM alarmas WHERE local_id=?',[$local])['n']??0);$rows=DB::select('SELECT a.fecha,a.severidad,a.video_id,a.notificacion_vista,c.id camara_id,c.descripcion camara FROM alarmas a LEFT JOIN camaras c ON c.id=a.camara_id WHERE a.local_id=? ORDER BY a.fecha '.$request['direction'].' LIMIT '.$limit.' OFFSET '.$offset,[$local]);$data=[];foreach($rows as $r){$data[]=[$esc($r['fecha']),$r['camara_id']?camara_link((int)$r['camara_id'],$r['camara']):'Local (cualquier cámara)',$esc(strtoupper($r['severidad'])),$r['video_id']?'▶ Ver':'—',((int)$r['notificacion_vista']===0?'NUEVA':'Vista')];}dt_json($request,$total,$total,$data);
+    $total=(int)(DB::selectOne('SELECT COUNT(*) n FROM alarmas WHERE local_id=?',[$local])['n']??0);$rows=DB::select('SELECT a.fecha,a.severidad,a.video_id,a.notificacion_vista,c.id camara_id,c.descripcion camara FROM alarmas a LEFT JOIN camaras c ON c.id=a.camara_id WHERE a.local_id=? ORDER BY a.fecha '.$request['direction'].' LIMIT '.$limit.' OFFSET '.$offset,[$local]);$data=[];foreach($rows as $r){$data[]=[$esc($r['fecha']),$r['camara_id']?camara_link((int)$r['camara_id'],$r['camara']):'Local (cualquier cámara)',$esc(strtoupper($r['severidad'])),...($videos_habilitados?[$r['video_id']?'▶ Ver':'—']:[]),((int)$r['notificacion_vista']===0?'NUEVA':'Vista')];}dt_json($request,$total,$total,$data);
 }
 
 if ($table === 'rutas') {

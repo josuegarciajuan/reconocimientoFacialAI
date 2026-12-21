@@ -75,7 +75,9 @@ function alarma_severidad_badge(string $sev): string
                     <th class="border-b-2 text-center">FECHA</th>
                     <th class="border-b-2 text-center">CÁMARA</th>
                     <th class="border-b-2 text-center">SEVERIDAD</th>
+                    <?php if (function_exists("videos_habilitados") && videos_habilitados()): ?>
                     <th class="border-b-2 text-center">VÍDEO</th>
+                    <?php endif; ?>
                     <th class="border-b-2 text-center">ESTADO</th>
                 </tr>
             </thead>
@@ -104,7 +106,9 @@ function alarma_severidad_badge(string $sev): string
                     <td class="text-center border-b whitespace-no-wrap"><?= htmlspecialchars($a["fecha"] ?? ""); ?></td>
                     <td class="text-center border-b"><?= $cam_html; ?></td>
                     <td class="text-center border-b"><?= alarma_severidad_badge((string)($a["severidad"] ?? "aviso")); ?></td>
+                    <?php if (function_exists("videos_habilitados") && videos_habilitados()): ?>
                     <td class="text-center border-b"><?= $video_html; ?></td>
+                    <?php endif; ?>
                     <td class="text-center border-b"><?= $estado; ?></td>
                 </tr>
             <?php
