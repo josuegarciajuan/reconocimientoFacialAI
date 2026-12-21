@@ -1,8 +1,8 @@
 {
   "command": "python3 labs/josvision/verify_realtime_corrections.py --deployment",
-  "date": "2026-12-21T23:15:39Z",
+  "date": "2026-12-21T23:24:23Z",
   "evidence_level": "DEPLOYED_SERVICE",
-  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "fingerprint": "0451b62c8d3a774b76deb24ea7b5b78de6f48758d92ce8a703f7b966d630bdd9",
   "limitations": "Comprobacion en vivo de los servicios desplegados; la aprobacion humana de LAT-01 no se toca.",
   "metrics": {
     "labui": {
@@ -29,41 +29,70 @@
       },
       "loaded_check": {
         "changed_files": [],
-        "disk_fingerprint": "500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec",
-        "disk_revision": "ac08340dd941c6bb78278b74c971a78016e19292",
+        "disk_fingerprint": "d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427",
+        "disk_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
         "fingerprint_mismatch": false,
-        "loaded_fingerprint": "500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec",
-        "loaded_revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
+        "loaded_fingerprint": "d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427",
+        "loaded_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
         "ok": true,
-        "revision_mismatch": true,
+        "revision_mismatch": false,
         "stale": false
       },
-      "loaded_revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
-      "model": null,
-      "provider_real_available": null,
-      "ready": null,
-      "realtime_enabled": false,
+      "loaded_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+      "model": {
+        "configured": true,
+        "hash_ok": true,
+        "present": true,
+        "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a"
+      },
+      "provider_real_available": true,
+      "ready": true,
+      "realtime_enabled": true,
       "runtime_available": true
     },
     "loaded_revision_check": {
-      "passed": false,
-      "tail": "7b260ab6169df977d9c673\", \"disk_revision\": \"\", \"changed_files\": [\"labs/josvision/src/josvision_lab/labui/server.py\", \"labs/josvision/src/josvision_lab/labui/store.py\", \"labs/josvision/src/josvision_lab/labui/ui.py\", \"labs/josvision/src/josvision_lab/realtime.py\"], \"revision_mismatch\": false, \"fingerprint_mismatch\": true, \"loaded_fingerprint\": \"500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec\", \"disk_fingerprint\": \"d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427\"}}"
+      "passed": true,
+      "tail": "y\": \"e122ba30f3d5b178574d672e7321fde24e6ecb111bbfb549b66da2961d2eba48\"}, \"pid\": 3977375, \"started_at\": 1797895350.551}, \"check\": {\"ok\": true, \"stale\": false, \"loaded_revision\": \"b12060482b6d7837744b9e7c5fcbe03b8f3f279b\", \"disk_revision\": \"\", \"changed_files\": [], \"revision_mismatch\": false, \"fingerprint_mismatch\": false, \"loaded_fingerprint\": \"d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427\", \"disk_fingerprint\": \"d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427\"}}"
+    },
+    "runtime_loaded_marker": {
+      "fingerprint": "290e200c356fc794ee47648d4fe58a0baa3c0a40f7cd3a4899b03381477bbab6",
+      "matches_disk": true,
+      "path": "/var/lib/josvision-runtime/loaded-revision.json",
+      "pid": 3977848,
+      "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+      "started_at_iso": "2026-12-21T23:22:39Z"
     },
     "runtime_readyz": {
-      "error": "URLError: <urlopen error [Errno 111] Connection refused>"
+      "cameras_configured": true,
+      "fingerprint": "290e200c356fc794ee47648d4fe58a0baa3c0a40f7cd3a4899b03381477bbab6",
+      "model_configured": true,
+      "model_hash_ok": true,
+      "model_loaded": true,
+      "model_present": true,
+      "model_sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+      "provider_real_available": true,
+      "ready": true,
+      "reasons": [],
+      "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+      "service_active": true
     },
     "runtime_status": {
-      "error": "URLError: <urlopen error [Errno 111] Connection refused>"
+      "fingerprint": "290e200c356fc794ee47648d4fe58a0baa3c0a40f7cd3a4899b03381477bbab6",
+      "model_loaded": true,
+      "provider_real_available": true,
+      "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+      "service_active": true,
+      "sessions": 0
     },
     "services": {
-      "rf-josvision-runtime": "inactive",
+      "rf-josvision-runtime": "active",
       "rf-labui": "active",
       "rf-live": "active"
     }
   },
   "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
   "python": "3.10.12",
-  "result": "BLOCKED",
-  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "result": "PASS",
+  "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
   "schema": "josvision.rt-corrections-evidence/1"
 }

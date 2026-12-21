@@ -480,7 +480,8 @@ def mode_validate_evidence(evidence_dir=EVIDENCE_DIR):
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{name}: JSON invalido: {exc}")
             continue
-        if name in ("correcciones-summary.json", "hashes.json", "realtime-summary.json"):
+        if name in ("correcciones-summary.json", "hashes.json", "realtime-summary.json",
+                    "manifest.json"):
             continue
         if not isinstance(doc, dict):
             errors.append(f"{name}: no es un objeto")

@@ -66,3 +66,24 @@ Ejecutado desde el arbol principal el 2026-12-22 con
 Correccion menor posterior: el gestor del runtime anuncia como `revision` la capturada al
 arrancar (`revision_marker`) y no una lectura por peticion; se verifica de nuevo tras el
 siguiente despliegue junto con la renovacion tecnica de GL a la revision final.
+
+
+## Renovacion tecnica de GL ejecutada (revision b12060482b6d)
+
+Ejecutado con `tools/renew_gate.py` sobre `/var/lib/josvision-labui/lab-state.json`:
+
+| Campo | Valor |
+|---|---|
+| Gate | GL |
+| Revision anterior | `af8a33943b7b019ae1bd015b04f2e43d6d06390d` |
+| Revision nueva | `b12060482b6d7837744b9e7c5fcbe03b8f3f279b` (desplegada: labui loaded + runtime marker) |
+| Fingerprint | `0451b62c8d3a774b...` (manifest reproducible) |
+| Historial | `history_count=1` (preparacion anterior conservada) |
+| Checks registrados | runtime 95, nucleo 49, laboratorio 223, negativas COR-01, E2E JVR1 real, deployment PASS |
+| Estado G1 | `accepted` (3 aprobaciones humanas conservadas) |
+| Estado GL | `ready` (LAT-01 `lista_para_probar`) |
+| Estado G2 | `pending` (bloqueado) |
+| LAT-01 | **NO aprobada** (decision humana pendiente; latencia fisica SIN MEDIR) |
+| PER-04 / PER-05 | `bloqueada` |
+
+No se edito `lab-state.json` a mano; la operacion es la de dominio (`LabStore.renew_gate_ready`).

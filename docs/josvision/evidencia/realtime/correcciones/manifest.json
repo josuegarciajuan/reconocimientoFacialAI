@@ -1,0 +1,44 @@
+{
+  "fingerprint": "0451b62c8d3a774b76deb24ea7b5b78de6f48758d92ce8a703f7b966d630bdd9",
+  "git_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+  "labui": {
+    "fingerprint": "d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427",
+    "revision": ""
+  },
+  "model": {
+    "expected_sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+    "hash_ok": true,
+    "name": "pose_landmarker_lite",
+    "path": "labs/josvision/src/josvision_lab/labui-assets/pose_landmarker_lite.task",
+    "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+    "version": "pose_landmarker_lite/float16/1"
+  },
+  "profile": {
+    "certifies_realtime": true,
+    "description": "Percepcion visual general en tiempo real.",
+    "id": "GENERAL_REALTIME",
+    "input_fps_min": 20.0,
+    "input_fps_target": 30.0,
+    "max_age_ms": 300.0,
+    "max_gap_ms": 250.0,
+    "max_p95_ms": 100.0,
+    "max_p99_ms": 150.0,
+    "min_quality": 0.5,
+    "optional_capabilities": [
+      "arms"
+    ],
+    "perception_fps_min": 20.0,
+    "perception_fps_target": 30.0,
+    "priority": 50,
+    "required_capabilities": [
+      "body.pose2d"
+    ],
+    "version": "general-realtime/1"
+  },
+  "repo_root": "/root/.opencode-worktrees/reconocimientoFacial/20261221T232411Z-josvision-cor-gl-final-y-evidencia-despl",
+  "runtime": {
+    "fingerprint": "290e200c356fc794ee47648d4fe58a0baa3c0a40f7cd3a4899b03381477bbab6",
+    "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b"
+  },
+  "schema": "josvision.technical-manifest/1"
+}
