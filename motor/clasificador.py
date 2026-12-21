@@ -2044,12 +2044,6 @@ def main() -> int:
     # sesiones ONNX (cuyo intra-op se limita en motor/core/model.py).
     from motor.core.threads import limit_threads
     limit_threads()
-    # V4.7 B06: publicar los flags efectivos del proceso real (ojos).
-    try:
-        from motor.core.runtime_flags import write_runtime_flags
-        write_runtime_flags(args.ruta, role="clasificador")
-    except Exception:  # noqa: BLE001
-        pass
 
     # camara_id admite una lista separada por comas (pool): un único proceso
     # atiende varias cámaras en round-robin para reducir el nº de procesos y la
@@ -2066,6 +2060,15 @@ def main() -> int:
         cfg.margin = args.margin
     if args.min_sharpness is not None:
         cfg.min_sharpness = args.min_sharpness
+    # V4.8 C02: publicar los flags EFECTIVOS del proceso real (ojos) DESPUES de
+    # construir cfg con Config.from_env y aplicadas las opciones de linea de
+    # comandos. Antes se escribia antes de Config.from_env -> valores por
+    # defecto distintos de los que el proceso consume de verdad.
+    try:
+        from motor.core.runtime_flags import write_runtime_flags
+        write_runtime_flags(args.ruta, role="clasificador", config=cfg)
+    except Exception:  # noqa: BLE001
+        pass
     # A4: persistir el log del clasificador (el daemon lanza con stdout a /dev/null)
     global _LOG_FILE
     try:
