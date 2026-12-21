@@ -566,6 +566,11 @@ class HQCaptureManager:
                     else:
                         if len(sess.contexts) > 1:
                             self.stats["context_ambiguous"] += 1
+                        else:
+                            # V4.6 A13: habia contexto de pase pero caduco (o
+                            # no es vigente): fotograma entregado sin contexto.
+                            # Se contabiliza para distinguir esta causa.
+                            self.stats["context_expired"] += 1
                         self.on_frame(cam, sess.local_id, float(ts or now),
                                       jpeg, sess.roi)
                 except Exception as exc:  # noqa: BLE001 — nunca romper la sesión

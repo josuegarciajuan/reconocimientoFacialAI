@@ -50,7 +50,7 @@ affected_services() {
     _want '^motor/cruces\.py$' 'rf-stream'
     core="$(printf '%s\n' "$changed" | grep -E '^motor/core/' | grep -vE '^motor/core/(stream_capture|stream_health|stream_capture_metrics)\.py$' || true)"
     if [ -n "$core" ] || printf '%s\n' "$changed" | grep -qE '^(libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
-        svc="$svc rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-stream"
+        svc="$svc rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream rf-stream-viavalentia"
     fi
     for s in $svc; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//'
 }
