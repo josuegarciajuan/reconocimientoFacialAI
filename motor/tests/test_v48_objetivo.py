@@ -805,3 +805,22 @@ def test_C01_sesion_hq_se_cierra_al_caducar_contexto_sin_context_expired(
     assert int(snap["stats"].get("context_expired", 0)) == 0
     assert all(c is not None for _cam, c in entregas), (
         "se entregaron fotogramas sin contexto tras caducar")
+
+
+def test_C01_hq_face_region_hit_con_recorte_roi_demostrable(tmp_path):
+    """El gestor HQ entrega un RECORTE del ROI (crop_roi), no el frame
+    completo; la correspondencia debe demostrarse mapeando el centro de la
+    cara por el ROI (antes same_framing_transform daba None y se rechazaba
+    TODA confirmacion HQ en produccion)."""
+    from motor.stream_inference_worker import InferenceWorker
+    w = InferenceWorker.__new__(InferenceWorker)
+    w.cfg = Config()
+    ctx = {"bbox": (64, 48, 320, 240), "ref_size": [640, 480],
+           "roi_norm": [0.1, 0.1, 0.5, 0.5],
+           "crop_roi": [0.1, 0.1, 0.5, 0.5]}
+    crop = np.zeros((432, 768, 3), dtype=np.uint8)  # ROI de un main 1920x1080
+    face = SimpleNamespace(bbox=(384, 216, 500, 330))  # centrada en el crop
+    assert w._hq_face_region_hit(face, ctx, crop) is True
+    # Sin crop_roi y con aspecto distinto no se puede demostrar (None).
+    ctx2 = {"bbox": (64, 48, 320, 240), "ref_size": [640, 480]}
+    assert w._hq_face_region_hit(face, ctx2, crop) is None

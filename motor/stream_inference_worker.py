@@ -5667,6 +5667,43 @@ class InferenceWorker:
                 return None
             dst_size = (int(shape[1]), int(shape[0]))
             src_size = (int(ref[0]), int(ref[1]))
+            # V4.8 C01: el gestor HQ entrega un RECORTE del ROI normalizado
+            # (`crop_roi`), no el fotograma principal completo. Comparar
+            # aspect ratios del recorte contra el frame de analisis hacia que
+            # `same_framing_transform` devolviera None y se rechazara TODA
+            # confirmacion HQ (hq_assist rejected=100 %). Con `crop_roi` la
+            # correspondencia es demostrable: el centro de la cara en el
+            # recorte, re-mapeado al frame completo por el ROI, debe caer en
+            # la bbox normalizada del pase.
+            crop_roi = (hq_ctx.get("crop_roi")
+                        if isinstance(hq_ctx, dict) else None)
+            try:
+                roi_vals = ([float(v) for v in crop_roi]
+                            if crop_roi is not None and len(crop_roi) == 4
+                            else None)
+            except (TypeError, ValueError):
+                roi_vals = None
+            if (roi_vals is not None
+                    and all(0.0 <= v <= 1.0 for v in roi_vals)
+                    and roi_vals[2] > roi_vals[0]
+                    and roi_vals[3] > roi_vals[1]):
+                bx1 = float(bbox_an[0]) / max(1.0, float(src_size[0]))
+                by1 = float(bbox_an[1]) / max(1.0, float(src_size[1]))
+                bx2 = float(bbox_an[2]) / max(1.0, float(src_size[0]))
+                by2 = float(bbox_an[3]) / max(1.0, float(src_size[1]))
+                exp = (min(bx1, bx2), min(by1, by2),
+                       max(bx1, bx2), max(by1, by2))
+                fb = getattr(face, "bbox", (0, 0, 0, 0))
+                fx = ((float(fb[0]) + float(fb[2])) / 2.0) / max(
+                    1.0, float(dst_size[0]))
+                fy = ((float(fb[1]) + float(fb[3])) / 2.0) / max(
+                    1.0, float(dst_size[1]))
+                gx = roi_vals[0] + fx * (roi_vals[2] - roi_vals[0])
+                gy = roi_vals[1] + fy * (roi_vals[3] - roi_vals[1])
+                mw = 0.25 * max(1e-6, exp[2] - exp[0])
+                mh = 0.25 * max(1e-6, exp[3] - exp[1])
+                return ((exp[0] - mw) <= gx <= (exp[2] + mw)
+                        and (exp[1] - mh) <= gy <= (exp[3] + mh))
             # V4.4 U02.03: transformacion DEMOSTRABLE. Si los encuadres no
             # comparten aspecto y no hay content_rect/letterbox conocido, la
             # correspondencia no es demostrable -> None.
