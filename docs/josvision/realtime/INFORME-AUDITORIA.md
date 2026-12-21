@@ -146,13 +146,13 @@ imágenes, credenciales ni datos personales.
 ```
 REPOSITORIO: /root/reconocimientoFacial
 COMMIT_BASE: 4fb46ac
-COMMIT_IMPLEMENTACION: (ver git log de la rama work/…; integrar por workflow_finish)
-COMMIT_MAIN: pendiente de workflow_finish
-ESTADO_WORKFLOW: rama work/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt
-ESTADO_DEPLOY_RF: pendiente de workflow_finish (deploy_all.sh)
-ESTADO_DEPLOY_OJOS: pendiente de workflow_finish (deploy_ojos.sh + verify_loaded_revision)
+COMMIT_IMPLEMENTACION: dc15a55 (runtime), 65ba855 (labui+rf-live), 482e7e3 (verificador+docs), 245af2c (deploy), 9e62cd0 (plan)
+COMMIT_MAIN: 6cc2bca6370a7122357b260ab6169df977d9c673
+ESTADO_WORKFLOW: integrado en main, push realizado, worktree/rama limpiados
+ESTADO_DEPLOY_RF: desplegado por workflow_finish (deploy_all.sh + smoke OK)
+ESTADO_DEPLOY_OJOS: desplegado por workflow_finish; rf-labui cargado 6cc2bca6370a == disco; rf-live y rf-labui active; rf-josvision-runtime inactive (opcional)
 REVISION_RUNTIME: la marca de /var/lib/josvision-runtime/loaded-revision.json (solo si se activa)
-REVISION_LABUI: env.loaded en /rf/lab/api/status (revisión del checkout al arrancar)
+REVISION_LABUI: 6cc2bca6370a7122357b260ab6169df977d9c673 (env.loaded == disk_revision; stale=false; 43 tarjetas servidas)
 REVISION_RF_LIVE: live/mjpeg-stream.js del checkout (reinicio por deploy)
 RUTA_INFORME_AUDITORIA: docs/josvision/realtime/INFORME-AUDITORIA.md
 RUTA_MATRIZ_PRUEBAS: docs/josvision/realtime/matriz-pruebas.md
@@ -171,7 +171,7 @@ LATENCIA_FISICA_P95: SIN MEDIR
 PRUEBAS_PASS: core 49 · runtime 95 · lab 178 · bench y verificación PASS (ver realtime-summary.json)
 PRUEBAS_FAIL: 0 en la última ejecución completa
 PRUEBAS_BLOCKED: latencia física, webcam física, servidor RTSP, USB, H.265, RTMPose (puerta 1)
-FASES_PENDIENTES: RT-01 (RTSP/USB/H.265), RT-02 (10 min), RT-06 (red real/10 min), RT-07 (modelo real/10 cámaras), RT-09 (física), RT-11 (15 min/1 h), RT-12 (workflow)
+FASES_PENDIENTES: RT-01 (RTSP/USB/H.265), RT-02 (10 min), RT-06 (red real/10 min), RT-07 (modelo real/10 cámaras), RT-09 (física), RT-11 (15 min/1 h)
 ESTADO_LAT_01: NO APROBADA (lista para probar; validación servidor activa)
 ESTADO_PER_04: BLOQUEADA (G2)
 ESTADO_PER_05: BLOQUEADA (G2)
