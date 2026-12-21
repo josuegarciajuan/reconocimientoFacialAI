@@ -389,13 +389,29 @@ def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
             and _has_evidence_ledger(ruta, local_id)):
         # V4.4 U04.03: evaluar el lado de la observación que MOTIVA la fusión
         # (la evidencia más reciente del origen `a`), no el máximo histórico
-        # del par. Si no se puede determinar, RETENER (no asumir calidad).
+        # del par.
         sm = _moving_evidence_side(ruta, local_id, a)
-        if sm is None:
+        if sm is not None:
+            return float(sm) >= min_side
+        # `a` tiene filas pero ninguna con ts usable: no se puede determinar la
+        # observación que motiva -> RETENER (no asumir calidad).
+        if _evidence_rows(ruta, local_id, a):
             _retener_fusion(ruta, "merge_quality", str(a), str(b),
                             "evidencia_no_determinable")
             return False
-        return float(sm) >= min_side
+        # 2026-12-21: `a` NO tiene ninguna fila (identidad antigua anterior al
+        # ledger, o pipeline que acaba de empezar a escribirlo). Antes se
+        # retenía SIEMPRE (`evidencia_no_determinable`): al activar el ledger
+        # en el pipeline clásico eso bloquearía la fusión de todos los
+        # duplicados ya existentes. Se cae al criterio histórico del par; solo
+        # se retiene si tampoco hay ningún tamaño conocido.
+        sa = _max_evidence_side(ruta, local_id, a)
+        sb = _max_evidence_side(ruta, local_id, b)
+        if sa is None and sb is None:
+            _retener_fusion(ruta, "merge_quality", str(a), str(b),
+                            "evidencia_no_determinable")
+            return False
+        return max(sa or 0.0, sb or 0.0) >= min_side
     sa = _max_evidence_side(ruta, local_id, a)
     sb = _max_evidence_side(ruta, local_id, b)
     # Sin datos de tamaño (instalaciones antiguas/tests) no se bloquea: se

@@ -737,6 +737,19 @@ class Config:
     # código. Ver motor/clasificador.py::debe_crear_identidad.
     autoenroll_new: bool = False   # RF_AUTOENROLL_NEW
 
+    # --- ocupante habitual de cámara (2026-12-21) ---
+    # Una persona sentada en su puesto (perfil, cabeza girada, poca luz) queda
+    # en uncertain/review y con RF_AUTOENROLL_NEW=1 creaba una persona nueva
+    # cada poco. Si el mejor candidato es una persona asignada en ESA cámara
+    # dentro de `habitual_window_s` y el score supera `habitual_min_cos` (sin
+    # ir por detrás del mejor candidato global más de `habitual_tolerance`),
+    # se asigna a esa persona (rama `habitual`) en vez de crear otra.
+    # Ver motor/core/habitual.py y clasificador.py::_habitual_override.
+    habitual_enabled: bool = True            # RF_HABITUAL_ENABLED
+    habitual_window_s: float = 120.0         # RF_HABITUAL_WINDOW_S
+    habitual_min_cos: float = 0.40           # RF_HABITUAL_MIN_COS
+    habitual_tolerance: float = 0.02         # RF_HABITUAL_TOLERANCE
+
     # --- objetos confirmados (spec 41, 2026-12-09) ---
     # Regiones de una cámara donde se sabe que hay un objeto (foto enmarcada,
     # cartel, pantalla). Una detección cuyo centro cae dentro NO crea identidad
@@ -1561,6 +1574,11 @@ class Config:
         # Freno anti-fragmentación: por defecto (False) los verdicts que no son
         # `match` confirmado NO crean identidad persistente; solo revisión.
         cfg.autoenroll_new = get_bool(ruta, "RF_AUTOENROLL_NEW", cfg.autoenroll_new)
+        # Ocupante habitual de cámara (2026-12-21).
+        cfg.habitual_enabled = get_bool(ruta, "RF_HABITUAL_ENABLED", cfg.habitual_enabled)
+        cfg.habitual_window_s = get_float(ruta, "RF_HABITUAL_WINDOW_S", cfg.habitual_window_s)
+        cfg.habitual_min_cos = get_float(ruta, "RF_HABITUAL_MIN_COS", cfg.habitual_min_cos)
+        cfg.habitual_tolerance = get_float(ruta, "RF_HABITUAL_TOLERANCE", cfg.habitual_tolerance)
         # Identidad autónoma: umbrales de existencia y confirmación.
         cfg.identity_min_sharpness = get_float(
             ruta, "RF_IDENTITY_MIN_SHARPNESS", cfg.identity_min_sharpness)
