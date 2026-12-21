@@ -56,7 +56,17 @@ define("CONFIG_PORCENTAJECARASCOJO",30); //de cada cuantas caras cojo 1
 /*
  * clasificadorV2.php
  */
-define("CONFIG_UMBRAL_ESTANCIA",10); //margen en segundos para considerar que 2 imagenes son de la misma estancia
+// Margen en segundos para considerar que dos fotos son de la MISMA estancia
+// (misma persona, misma cámara). 2026-12-21: 10 -> 120 configurable. Una
+// persona sentada en su puesto (ojos cámara 4) quedaba con una estancia nueva
+// cada vez que pasaba un minuto sin foto (619 estancias en 6 h para una sola
+// persona). Con la ventana amplia, una ausencia > ventana cierra la estancia.
+define("CONFIG_UMBRAL_ESTANCIA", (int) env_or("RF_UMBRAL_ESTANCIA", "120"));
+// Máximo de fotos conservadas por estancia (0 = sin límite). Al superarlo se
+// borran las PEOR valoradas de ESA estancia (nunca el avatar de una persona).
+// 2026-12-21: sin límite, una persona todo el día delante de la cámara sumaba
+// cientos de fotos de la misma estancia.
+define("CONFIG_MAX_FOTOS_ESTANCIA", (int) env_or("RF_MAX_FOTOS_ESTANCIA", "6"));
 
 
 /*

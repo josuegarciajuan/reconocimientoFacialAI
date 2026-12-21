@@ -453,6 +453,97 @@ def _preserve_evidence(ruta: str, local_id: str, camara_id: str,
 from motor.core.classification_engine import debe_crear_identidad  # noqa: E402,F401
 
 
+# ---------------------------------------------------------------------------
+# Ocupante habitual de cámara (2026-12-21)
+#
+# Una persona sentada en su puesto (perfil, cabeza girada, poca luz) queda en
+# uncertain/review; con `RF_AUTOENROLL_NEW=1` cada duda creaba una persona
+# nueva. Si el mejor candidato es una persona asignada hace poco en ESA cámara
+# y la similitud es suficiente, se asigna a esa persona (`match` por la rama
+# `habitual`) en vez de crear otra. Ver motor/core/habitual.py.
+# ---------------------------------------------------------------------------
+
+def _habitual_override(ruta: str, local_id: str, camara_id: str,
+                       face_scores: dict, result, cfg: Config,
+                       ts: float | None) -> tuple[str, float] | None:
+    """Devuelve (persona, score) del ocupante habitual o None (best-effort)."""
+    if not bool(getattr(cfg, "habitual_enabled", True)):
+        return None
+    try:
+        from motor.core.habitual import get_memory, habitual_choice  # noqa: E402
+        mem = get_memory(ruta, local_id,
+                         window_s=float(getattr(cfg, "habitual_window_s", 120.0)))
+        recent = mem.recent(camara_id, now=ts or time.time())
+        return habitual_choice(
+            recent, face_scores, float(getattr(result, "best_score", 0.0)),
+            min_cos=float(getattr(cfg, "habitual_min_cos", 0.40)),
+            tolerance=float(getattr(cfg, "habitual_tolerance", 0.02)))
+    except Exception as exc:  # noqa: BLE001 — nunca tumba la clasificación
+        log(f"[habitual] degradado: {exc}")
+        return None
+
+
+def _camera_memory_remember(ruta: str, local_id: str, camara_id: str,
+                            person: str, ts: float | None, cfg: Config) -> None:
+    """Anota la persona asignada en esta cámara (para el ocupante habitual)."""
+    if not person or not bool(getattr(cfg, "habitual_enabled", True)):
+        return
+    try:
+        from motor.core.habitual import get_memory  # noqa: E402
+        mem = get_memory(ruta, local_id,
+                         window_s=float(getattr(cfg, "habitual_window_s", 120.0)))
+        mem.remember(camara_id, person, ts=ts or time.time())
+    except Exception as exc:  # noqa: BLE001
+        log(f"[habitual] remember degradado: {exc}")
+
+
+# Ledger de evidencia por identidad (`motor/identity_evidence/<local>.json`).
+# Solo lo escribía el pipeline de stream; la consolidación (`consolidar_nacidos`)
+# lo usa para comprobar el tamaño de la cara que motiva una fusión. El pipeline
+# clásico ahora también lo alimenta (una entrada por sub-clúster publicado).
+_EVIDENCE_STORES: dict[tuple[str, str], object] = {}
+
+
+def _evidence_store(ruta: str, local_id: str, cap: int = 80):
+    key = (str(ruta), str(local_id))
+    st = _EVIDENCE_STORES.get(key)
+    if st is None:
+        from motor.core.identity_evidence import EvidenceStore  # noqa: E402
+        st = EvidenceStore(str(ruta), local_id=int(local_id),
+                           cap=int(cap or 80))
+        _EVIDENCE_STORES[key] = st
+    return st
+
+
+def _evidence_record(ruta: str, local_id: str, camara_id: str, person: str,
+                     kind: str, rep_face, embs, ts: float | None,
+                     score: float, second: float, pose: str | None,
+                     cfg: Config | None = None, event_id: str = "") -> None:
+    """Registra el pase en el ledger de evidencia (best-effort, nunca lanza)."""
+    if not person or not embs:
+        return
+    try:
+        bbox = [float(x) for x in rep_face.bbox[:4]]
+        side = max(bbox[2] - bbox[0], bbox[3] - bbox[1])
+        cap = int(getattr(cfg, "identity_evidence_cap", 80) or 80) if cfg is not None else 80
+        st = _evidence_store(ruta, local_id, cap=cap)
+        st.add(person, ts=float(ts or time.time()), camera_id=str(camara_id),
+               event_id=str(event_id or ""), bbox=bbox, side=max(0.0, side),
+               pose=pose, score=float(score or 0.0), second=float(second or 0.0),
+               embedding=embs[0], kind=("birth" if kind == "birth" else "pass"))
+    except Exception as exc:  # noqa: BLE001
+        log(f"[evidencia] add degradado: {exc}")
+
+
+def _evidence_flush() -> None:
+    """Vuelca los ledgers pendientes (llamado al final de cada pasada)."""
+    for st in list(_EVIDENCE_STORES.values()):
+        try:
+            st.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def cluster_faces(faces_emb, group_threshold: float) -> list[list[int]]:
     """Union-Find sobre los embeddings de la batería (misma persona = mismo clúster)."""
     n = len(faces_emb)
@@ -1122,6 +1213,29 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
         # Preserva la semántica de auditoría previa (la baja calidad nunca es exact).
         exact_match = False
 
+    # OCUPANTE HABITUAL (2026-12-21): un veredicto que NO es match pero cuyo
+    # mejor candidato es una persona asignada hace poco en ESTA cámara se
+    # asigna a esa persona en vez de crear otra identidad (persona sentada en
+    # su puesto: perfil/cabeza girada => uncertain repetido => decenas de
+    # fichas duplicadas con RF_AUTOENROLL_NEW=1). Conservador: solo si la
+    # similitud supera `habitual_min_cos` y no va por detrás del mejor
+    # candidato global más de `habitual_tolerance`.
+    habitual_person = None
+    habitual_score = 0.0
+    if (not low_q and not exact_match
+            and result.verdict in ("new", "uncertain", "review")):
+        _prev_verdict = result.verdict
+        _sel = _habitual_override(ruta, local_id, camara_id, face_scores,
+                                  result, cfg, rep_item.get("ts"))
+        if _sel is not None:
+            from dataclasses import replace as _dc_replace  # noqa: E402
+            habitual_person, habitual_score = _sel
+            result = _dc_replace(
+                result, verdict="match", person=habitual_person,
+                best_score=max(float(result.best_score), float(habitual_score)))
+            log(f"[habitual] {rep_stem} {_prev_verdict}->match {habitual_person} "
+                f"(cos={habitual_score:.3f})")
+
     # C2 (2026-09-02): "review" se trata como "uncertain": NUNCA asigna al top-1
     # existente (contaminaba su galería vía new_person=True). Crea persona nueva
     # del sub-clúster (coherente) + copia a revisión.
@@ -1250,14 +1364,18 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
     audit_meta = {
         "exact_match": bool(exact_match),
         "exact_conflict": False,
-        "branch": ("low_quality" if low_q else
-                   ("exact" if exact_match else ("cascade" if cfg.cascade_enabled else "scalar"))),
+        "branch": ("habitual" if habitual_person else
+                   ("low_quality" if low_q else
+                    ("exact" if exact_match else ("cascade" if cfg.cascade_enabled else "scalar")))),
         "low_quality": bool(low_q),
         "top_scores": top_scores(face_scores, n=5),
         "cfg": _cfg_snapshot(cfg),
         "stem": rep_stem,
         "pose": query_pose,
     }
+    if habitual_person:
+        audit_meta["habitual_person"] = habitual_person
+        audit_meta["habitual_score"] = round(float(habitual_score), 4)
 
     # Foto final: BUSTO (torso real + cara restaurada) para display. Internamente
     # el matching usa los crops tight; aquí se genera la imagen que se muestra.
@@ -1340,6 +1458,17 @@ def _process_subcluster_inner(sub, face_list, battery, ruta: str, local_id: str,
         # galería del candidato existente (antes lo hacía vía new_person=True).
         _store_add(store, person, members, battery, cfg, new_person=True,
                    foto_id=foto_id, low_quality=low_q)
+
+    # Ocupante habitual: recordar la persona asignada en esta cámara y dejar
+    # el pase en el ledger de evidencia (lo usa la consolidación para valorar
+    # el tamaño de la cara que motiva una fusión).
+    _camera_memory_remember(ruta, local_id, camara_id, person,
+                            rep_item.get("ts"), cfg)
+    _evidence_record(ruta, local_id, camara_id, person,
+                     ("pass" if result.verdict == "match" else "birth"),
+                     rep_face, embs, rep_item.get("ts"),
+                     result.best_score, result.second_score, query_pose,
+                     cfg=cfg, event_id=rep_stem)
 
     # F1/F3: galería de apariencia (cuerpo/media superior) por persona.
     # Fase 1: preferir el BUSTO (cabeza-hombros/pecho del frame completo) sobre
@@ -1878,6 +2007,8 @@ def process_once(ruta: str, local_id: str, camara_id: str, cfg: Config,
     for bat in baterias:
         process_battery(bat, ruta, local_id, camara_id, cfg, store, feedback, torso_map, busto_map, frame_map)
         n += 1
+    # Ledger de evidencia: volcar lo pendiente al final de la pasada.
+    _evidence_flush()
     return n
 
 

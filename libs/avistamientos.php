@@ -375,9 +375,22 @@ function avist_plan(array $s): array
  *
  * @param array<int, array<string, mixed>> $fotos
  */
-function avist_elegir_portada(array $fotos): ?int
+function avist_foto_clave_calidad(array $foto): array
 {
     $ranking = ["usable" => 3, "limited" => 2, "insufficient" => 1];
+    $sharp = avist_float_null($foto["original_sharpness"] ?? null);
+    $label = avist_str($foto["quality_label"] ?? "", 16);
+    return [
+        $sharp !== null ? 1 : 0,
+        $sharp ?? 0.0,
+        $ranking[$label] ?? 0,
+        (string)($foto["created"] ?? ""),
+        (int)($foto["id"] ?? 0),
+    ];
+}
+
+function avist_elegir_portada(array $fotos): ?int
+{
     $mejor = null;
     $mejorClave = null;
     foreach ($fotos as $foto) {
@@ -385,21 +398,88 @@ function avist_elegir_portada(array $fotos): ?int
         if ($id <= 0) {
             continue;
         }
-        $sharp = avist_float_null($foto["original_sharpness"] ?? null);
-        $label = avist_str($foto["quality_label"] ?? "", 16);
-        $clave = [
-            $sharp !== null ? 1 : 0,
-            $sharp ?? 0.0,
-            $ranking[$label] ?? 0,
-            (string)($foto["created"] ?? ""),
-            $id,
-        ];
+        $clave = avist_foto_clave_calidad($foto);
         if ($mejorClave === null || $clave > $mejorClave) {
             $mejorClave = $clave;
             $mejor = $id;
         }
     }
     return $mejor;
+}
+
+/** Ordena fotos de peor a mejor calidad (misma clave que la portada). */
+function avist_fotos_de_peor_a_mejor(array $fotos): array
+{
+    usort($fotos, static function ($a, $b) {
+        return avist_foto_clave_calidad($a) <=> avist_foto_clave_calidad($b);
+    });
+    return $fotos;
+}
+
+/**
+ * Tope de fotos por estancia (2026-12-21, `CONFIG_MAX_FOTOS_ESTANCIA`).
+ *
+ * Una persona sentada todo el día en su puesto sumaba cientos de fotos de la
+ * MISMA estancia. Al superar el tope se borran las peor valoradas de ESA
+ * estancia (sharpness/quality_label, igual que la portada). Nunca se borra la
+ * foto usada como avatar de una persona. `$max <= 0` desactiva el tope.
+ * Devuelve cuántas fotos se borraron.
+ */
+function avist_cuota_fotos(int $estancia_id, ?int $max = null): int
+{
+    if ($estancia_id <= 0) {
+        return 0;
+    }
+    if ($max === null) {
+        $max = defined("CONFIG_MAX_FOTOS_ESTANCIA") ? (int)CONFIG_MAX_FOTOS_ESTANCIA : 0;
+    }
+    if ($max <= 0) {
+        return 0;
+    }
+    $fotos = DB::select(
+        "SELECT id, original_sharpness, quality_label, created FROM fotos WHERE estancia_id = ?",
+        [$estancia_id]
+    );
+    $sobran = count($fotos) - $max;
+    if ($sobran <= 0) {
+        return 0;
+    }
+    $borradas = 0;
+    foreach (avist_fotos_de_peor_a_mejor($fotos) as $foto) {
+        if ($borradas >= $sobran) {
+            break;
+        }
+        $id = (int)($foto["id"] ?? 0);
+        if ($id <= 0) {
+            continue;
+        }
+        // Nunca se borra la foto usada como avatar de una persona.
+        $avatar = DB::selectOne("SELECT 1 FROM personas_avatar WHERE foto_id = ? LIMIT 1", [$id]);
+        if ($avatar) {
+            continue;
+        }
+        DB::execute("DELETE FROM fotos WHERE id = ?", [$id]);
+        if (function_exists("ruta_foto_publicada")) {
+            $ruta = ruta_foto_publicada($id);
+            if (is_file($ruta)) {
+                @unlink($ruta);
+            }
+        }
+        if (function_exists("foto_original_path")) {
+            $orig = foto_original_path($id);
+            if (is_file($orig)) {
+                @unlink($orig);
+            }
+            if (is_file($orig . ".json")) {
+                @unlink($orig . ".json");
+            }
+        }
+        $borradas++;
+    }
+    if ($borradas > 0) {
+        avist_recalcular_portada($estancia_id);
+    }
+    return $borradas;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -503,20 +583,27 @@ function avist_estancia_para(
         "Y-m-d H:i:s",
         strtotime("-" . (int)CONFIG_UMBRAL_ESTANCIA . " second", strtotime($fecha_ini))
     );
+    // 2026-12-21: solape con la ventana [fecha_ini - umbral, fecha_fin + umbral]
+    // en vez de exigir `fecha_fin <= fecha_ini` (ver clasificadorV2.php).
+    $fecha_tope = date(
+        "Y-m-d H:i:s",
+        strtotime("+" . (int)CONFIG_UMBRAL_ESTANCIA . " second", strtotime($fecha_fin))
+    );
     $est = DB::selectOne(
         "SELECT id FROM estancias
          WHERE persona_id = ? AND camara_id = ?
-           AND fecha_fin >= ? AND fecha_fin <= ?
-         ORDER BY id ASC LIMIT 1",
-        [$persona_id, $camara_id, $fecha_ultima, $fecha_ini]
+           AND fecha_ini <= ? AND fecha_fin >= ?
+         ORDER BY fecha_fin DESC, id DESC LIMIT 1",
+        [$persona_id, $camara_id, $fecha_tope, $fecha_ultima]
     );
     if ($est) {
         DB::execute(
             "UPDATE estancias
-             SET fecha_fin = GREATEST(fecha_fin, ?),
+             SET fecha_ini = LEAST(fecha_ini, ?),
+                 fecha_fin = GREATEST(fecha_fin, ?),
                  avistamiento_id = COALESCE(avistamiento_id, ?)
              WHERE id = ?",
-            [$fecha_fin, $avistamiento_id, $est["id"]]
+            [$fecha_ini, $fecha_fin, $avistamiento_id, $est["id"]]
         );
         return (int)$est["id"];
     }
@@ -742,6 +829,8 @@ function avist_ingestar(
         }
         if ($estancia_id > 0) {
             avist_recalcular_portada($estancia_id);
+            // 2026-12-21: tope de fotos por estancia (conserva las mejores).
+            avist_cuota_fotos($estancia_id);
         }
 
         // Evidencia espacial del pase (para asociar cruces al cuerpo correcto).

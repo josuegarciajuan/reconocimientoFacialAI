@@ -308,7 +308,16 @@ function procesa_foto($ruta, $elemento) {
     } else {
         $persona_id = $p["id"];
 
-        $fecha_ultima = date("Y-m-d H:i:s", strtotime("-" . CONFIG_UMBRAL_ESTANCIA . " second", strtotime($datos["entrada"]["fecha_completa_consegs"])));
+        $entrada = $datos["entrada"]["fecha_completa_consegs"];
+        $salida = $datos["salida"]["fecha_completa_consegs"];
+        // 2026-12-21: la estancia es CONTINUA por SOLAPE con la ventana
+        // [entrada - umbral, salida + umbral], no solo si `fecha_fin <= entrada`.
+        // Antes, con fotos que llegan desordenadas o se solapan (varios clips a
+        // la vez), la estancia ya había avanzado, la condición fallaba y se
+        // abría otra de la misma persona/cámara (326 estancias de 0 s y 619 de
+        // una persona en 6 h en ojos).
+        $ventana_ini = date("Y-m-d H:i:s", strtotime("-" . CONFIG_UMBRAL_ESTANCIA . " second", strtotime($entrada)));
+        $ventana_fin = date("Y-m-d H:i:s", strtotime("+" . CONFIG_UMBRAL_ESTANCIA . " second", strtotime($salida)));
 
         // 2026-12-04: el filtro por `persona_id` es IMPRESCINDIBLE. Sin él,
         // con dos personas delante de la misma cámara la foto de una se
@@ -318,14 +327,17 @@ function procesa_foto($ruta, $elemento) {
         $est = DB::selectOne(
             "SELECT id, fecha_fin FROM estancias
              WHERE persona_id = ? AND camara_id = ?
-               AND fecha_fin >= ? AND fecha_fin <= ?
-             ORDER BY id ASC LIMIT 1",
-            [$persona_id, $camara_id, $fecha_ultima, $datos["entrada"]["fecha_completa_consegs"]]
+               AND fecha_ini <= ? AND fecha_fin >= ?
+             ORDER BY fecha_fin DESC, id DESC LIMIT 1",
+            [$persona_id, $camara_id, $ventana_fin, $ventana_ini]
         );
         if ($est) {
             // Ampliar la estancia (ya filtrada por persona). F4: NO se borran
             // fotos; la portada se recalcula al insertar (ver avist_recalcular_portada).
-            DB::execute("UPDATE estancias SET fecha_fin = ? WHERE id = ?", [$datos["salida"]["fecha_completa_consegs"], $est["id"]]);
+            DB::execute(
+                "UPDATE estancias SET fecha_ini = LEAST(fecha_ini, ?), fecha_fin = GREATEST(fecha_fin, ?) WHERE id = ?",
+                [$entrada, $salida, $est["id"]]
+            );
             $estancia_id = $est["id"];
         } else {
             $estancia_id = DB::insert(
@@ -378,6 +390,8 @@ function procesa_foto($ruta, $elemento) {
     // `quality_label`, se recalcula la portada con la métrica real.
     if ((int)$estancia_id > 0) {
         avist_recalcular_portada((int)$estancia_id);
+        // 2026-12-21: tope de fotos por estancia (conserva las mejores).
+        avist_cuota_fotos((int)$estancia_id);
     }
 
     // P0/WS1: latencia end-to-end (fotograma -> foto publicada en BD). El instante
