@@ -2199,12 +2199,18 @@
       "RT-09": "PASS_UNIT_FISICA_PENDIENTE",
       "RT-10": "PASS_SERVIDOR_UI",
       "RT-11": "PASS_PARCIAL",
-      "RT-12": "PENDIENTE_WORKFLOW"
+      "RT-12": "DESPLEGADO_VERIFICADO"
     },
     "latencia_fisica": "SIN MEDIR",
     "lat01": "NO APROBADA",
     "per_04": "BLOQUEADA",
     "per_05": "BLOQUEADA",
-    "nota": "implementado_sin_verificar: no se marca 'verificado' ninguna fase fisica pendiente"
+    "nota": "implementado_sin_verificar: no se marca 'verificado' ninguna fase fisica pendiente",
+    "publicacion": {
+      "main": "6cc2bca6370a7122357b260ab6169df977d9c673",
+      "push": true,
+      "deploy": "deploy_all.sh + smoke_v44.sh (workflow_finish)",
+      "labui_loaded": "6cc2bca6370a7122357b260ab6169df977d9c673"
+    }
   }
 }

@@ -1,5 +1,20 @@
 {
-  "date": "2026-12-21T21:51:29Z",
+  "date": "2026-12-21T21:54:17Z",
+  "deployment": {
+    "catalog_cards": 43,
+    "current_gate": "GL",
+    "labui_loaded_revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
+    "lat01": "lista_para_probar",
+    "main_commit": "6cc2bca6370a7122357b260ab6169df977d9c673",
+    "per_04": "bloqueada",
+    "per_05": "bloqueada",
+    "services": {
+      "rf-josvision-runtime": "inactive",
+      "rf-labui": "active",
+      "rf-live": "active"
+    },
+    "stale": false
+  },
   "evidence_files": [
     "rt00-baseline.json",
     "rt01-sources.json",
@@ -41,7 +56,7 @@
     "RT-09": "PASS_UNIT_FISICA_PENDIENTE",
     "RT-10": "PASS_SERVIDOR_UI",
     "RT-11": "PASS_PARCIAL",
-    "RT-12": "PENDIENTE_WORKFLOW"
+    "RT-12": "PASS_DEPLOYED_VERIFICADO"
   },
   "tests": {
     "check_bench_js": {

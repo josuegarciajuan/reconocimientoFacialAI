@@ -1,20 +1,72 @@
 {
   "command": "deploy/ojos/deploy_ojos.sh + tools/verify_loaded_revision.py",
-  "date": "2026-12-21T21:51:29Z",
+  "date": "2026-12-21T21:54:17Z",
   "evidence_level": "DEPLOYED_SERVICE",
   "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
-  "limitations": "La publicacion la realiza workflow_finish; la verificacion de revision cargada queda integrada en el despliegue y probada por tests unitarios.",
+  "limitations": "Despliegue ejecutado por workflow_finish (deploy_all.sh + smoke_v44.sh). La latencia fisica y la webcam real siguen SIN MEDIR; el runtime opcional rf-josvision-runtime permanece inactivo (activacion controlada).",
   "metrics": {
-    "deploy_units": [
-      "rf-labui.service",
-      "rf-josvision-runtime.service (opcional)"
+    "approvals_preserved": [
+      "PER-01",
+      "PER-02",
+      "PER-03"
     ],
-    "loaded_revision_check": "tests/test_realtime_lat01.py::test_verify_loaded_revision_tool_exit_codes"
+    "catalog": {
+      "cards": 43,
+      "gates": 16
+    },
+    "current_gate": "GL",
+    "gates": {
+      "G1": "accepted",
+      "G2": "pending",
+      "GL": "ready"
+    },
+    "lat01": "lista_para_probar",
+    "loaded_revision_check": {
+      "check": {
+        "changed_files": [],
+        "disk_fingerprint": "500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec",
+        "disk_revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
+        "fingerprint_mismatch": false,
+        "loaded_fingerprint": "500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec",
+        "loaded_revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
+        "ok": true,
+        "revision_mismatch": false,
+        "stale": false
+      },
+      "code": 0,
+      "loaded": {
+        "files": {
+          "labs/josvision/src/josvision_lab/labui/bench.js": "20bb78e4246bf4fc63d9ab58e34135dd9bfb8a729dd0e67f573877751947687c",
+          "labs/josvision/src/josvision_lab/labui/catalog.py": "65d6ef5b09ca6e0baa90787d219f8fbb5daab527b69f8bfaf935452bfe2359ab",
+          "labs/josvision/src/josvision_lab/labui/server.py": "4e677cc397957348b49b73cfbc7b21fb9ab34de891280046ee4dd1c3870829a9",
+          "labs/josvision/src/josvision_lab/labui/store.py": "16c0fbad7583a6dfa923b9ba09509ef6bfacbefd9977ded4ca03a899d7793884",
+          "labs/josvision/src/josvision_lab/labui/ui.py": "c822e4e571a1858018f7ac8c883dc7005e957c298835dd6ec933718f311ae1e8",
+          "labs/josvision/src/josvision_lab/realtime.py": "756eb4d60d65f49977ade4fa818cafc39b872e4a86cce4e995861c622aa8b941",
+          "labs/josvision/src/josvision_lab/versioning.py": "e122ba30f3d5b178574d672e7321fde24e6ecb111bbfb549b66da2961d2eba48"
+        },
+        "fingerprint": "500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec",
+        "pid": 3672318,
+        "revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
+        "schema": "josvision.labui-loaded/1",
+        "started_at": 1797889966.423
+      },
+      "ok": true,
+      "reason": ""
+    },
+    "per_04": "bloqueada",
+    "per_05": "bloqueada",
+    "realtime_enabled": false,
+    "services": {
+      "rf-josvision-runtime": "inactive",
+      "rf-labui": "active",
+      "rf-live": "active"
+    },
+    "stale_process_detected": false
   },
   "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
   "python": "3.10.12",
-  "result": "NOT_RUN",
-  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "result": "PASS",
+  "revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
   "schema": "josvision.rt-evidence/1",
   "versions": {
     "PIL": "11.3.0",
