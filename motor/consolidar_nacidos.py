@@ -86,6 +86,26 @@ def _write_queue(ruta: str, local_id: str, entries: list[dict]) -> None:
                 fh.write(json.dumps(e) + "\n")
 
 
+def requeue_active(ruta: str, local_id: str) -> list[str]:
+    """Devuelve a la cola de consolidación TODA identidad activa.
+
+    La cola solo procesa pendientes: una ficha que salió de ella al
+    `confirmada` nunca se vuelve a comparar. Si varias copias del mismo
+    individuo llegaron a `confirmada` mientras la fusión estaba retenida,
+    quedan duplicadas para siempre. Este barrido explícito las re-encola para
+    que `run_once` las evalúe con la lógica normal (umbrales, grupos, guardas).
+    Excluye `fusionada` y no duplica entradas ya presentes.
+    """
+    estados = _person_estados(ruta)
+    out: list[str] = []
+    for cod, estado in (estados or {}).items():
+        if not cod or str(estado) == "fusionada":
+            continue
+        enqueue(ruta, local_id, cod)
+        out.append(cod)
+    return out
+
+
 def enqueue(ruta: str, local_id: str, cod: str, pose: str | None = None) -> None:
     """Marca una persona recién creada como pendiente de consolidación."""
     p = _queue_path(ruta, local_id)
@@ -2154,8 +2174,14 @@ def main() -> int:
     ap.add_argument("--ruta", default=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     ap.add_argument("--confirm-after-s", type=float, default=None,
                     help="confirma como nueva una provisional sin pareja tras N s")
+    ap.add_argument("--requeue-active", action="store_true",
+                    help="re-encola las identidades activas (incluidas las "
+                         "confirmadas) antes de ejecutar la consolidación")
     args = ap.parse_args()
     cfg = Config.from_env(args.ruta)
+    if args.requeue_active:
+        cods = requeue_active(args.ruta, args.local_id)
+        print(f"[consolidar] {len(cods)} identidad(es) activa(s) re-encolada(s)")
     store = FaceStore(os.path.join(args.ruta, "motor/bbdd_reconocimiento",
                                    args.local_id, "face_enc_v2"),
                       max_per_person=cfg.max_encodings_per_person)
