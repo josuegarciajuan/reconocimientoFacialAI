@@ -573,6 +573,13 @@ class AdaptiveMotionConfig:
     ruido_hist_frames: int = 12
     ruido_min_cambios: int = 4
     oscilacion_ratio: float = 0.5
+    # V4.3/T07: filtro global de eventos nocturnos sin persona (misma regla
+    # para las 42 cámaras): (A) ignora parpadeo/cambio difuso global de IR/luz
+    # y (B) exige que un disparo débil (acumulación/persistencia) tenga señal
+    # actual en su región por encima de `region_umbral` (no solo el 45 %).
+    filtro_t07: bool = True
+    filtro_luma_min: float = 1.0
+    filtro_global_max_frac: float = 0.02
 
     @property
     def n_regiones(self) -> int:
@@ -639,6 +646,11 @@ class AdaptiveMotionConfig:
             ruido_hist_frames=int(_env_float_f6(
                 "RF_MOTION_RUIDO_HIST",
                 float(_DEFECTOS_ENV_F6["RF_MOTION_RUIDO_HIST"]))),
+            filtro_t07=(str(_env_raw("RF_MOTION_FILTRO_T07") or "1").strip()
+                        .lower() not in ("0", "false", "off", "no")),
+            filtro_luma_min=_env_float_f6("RF_MOTION_LUMA_MIN", 1.0),
+            filtro_global_max_frac=_env_float_f6(
+                "RF_MOTION_GLOBAL_MAX_FRAC", 0.02),
         )
         return cls(**kw)
 
@@ -814,6 +826,35 @@ class AdaptiveMotionDetector:
             if bool(ruidosa.any()):
                 self.contadores["ruido"] += 1
         frac_eff = np.where(ruidosa, 0.0, frac)
+        # V4.3/T07 (A): cambio difuso/global de baja amplitud (parpadeo IR,
+        # AGC/compresión) repartido por la mayor parte de la rejilla: no es una
+        # persona. Se trata como iluminación y no alimenta movimiento.
+        filtro_t07 = bool(getattr(cfg, "filtro_t07", True))
+        if filtro_t07 and frac_eff.size:
+            frac_base = frac_eff >= (frac_umbral * float(cfg.persist_ratio))
+            n_debil = int(frac_base.sum())
+            max_frac = float(frac_eff.max())
+            if (n_debil >= max(3, int(round(frac_eff.size * 0.6)))
+                    and max_frac < float(cfg.filtro_global_max_frac)):
+                self.contadores["iluminacion"] += 1
+                self._brusco = False
+                self.ultimo_brusco = False
+                self.incipiente = False
+                self.ultimo_motivo = ""
+                self.last_bbox_norm = None
+                self._persist.fill(0)
+                self._persist_armed[:] = True
+                self._acum_armed[:] = True
+                alpha_r = min(1.0, max(0.0, float(cfg.acum_alpha)))
+                self._acum = (1.0 - alpha_r) * self._acum
+                self._prev2_gray = self._prev_gray
+                self._prev_blur = blur
+                self._prev_gray = gray
+                self._prev_luma = luma
+                self.motion_list.append(0)
+                self.motion_list = self.motion_list[-int(cfg.frames_a_analizar):]
+                return 0, hay_movimiento(self.motion_list,
+                                         self._frames_con_movimiento())
         # El ruido recurrente tampoco debe disparar el contorno clásico de su
         # zona: se anula en la máscara antes de buscar contornos.
         if bool(ruidosa.any()):
@@ -846,6 +887,10 @@ class AdaptiveMotionDetector:
             acum_mask = np.zeros(len(self._acum), dtype=bool)
         else:
             acum_mask = self._acum_armed & (self._acum >= acum_umbral_reg)
+            # V4.3/T07 (B): un disparo débil exige señal actual en su región
+            # por encima de region_umbral (no solo el 45 % de persist_ratio).
+            if filtro_t07 and not incipiente:
+                acum_mask = np.zeros_like(acum_mask)
             if bool(acum_mask.any()):
                 self._acum_armed &= ~acum_mask
         acum_trigger = bool(acum_mask.any())
@@ -864,6 +909,8 @@ class AdaptiveMotionDetector:
                 np.minimum(self._persist + 1, max_persist), 0)
             persist_mask = (self._persist_armed & debil_valido
                             & (self._persist >= max_persist))
+            if filtro_t07 and not incipiente:
+                persist_mask = np.zeros_like(persist_mask)
             if bool(persist_mask.any()):
                 self._persist_armed &= ~persist_mask
             # Rearme solo cuando la señal débil desaparece del todo.

@@ -458,19 +458,27 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
                             break
 
             if ladder and resolved:
-                # Revalidación por fallo repetido (ventana de 10 s): si la
-                # fuente elegida acumula fallos, se sale y el supervisor
-                # reinicia el hijo, que vuelve a recorrer la escalera.
+                # Revalidación por fallo repetido (ventana de 30 s): se vuelve
+                # a recorrer la escalera; si la fuente sigue siendo la misma no
+                # se reinicia el hijo (evita huecos de frames con errores
+                # transitorios); solo se reinicia si la escalera elige otra.
                 ahora_r = time.monotonic()
-                if ahora_r - reval_t >= 10.0:
+                if ahora_r - reval_t >= 30.0:
                     try:
                         st_r = cap.stats() if hasattr(cap, "stats") else {}
                     except Exception:  # noqa: BLE001
                         st_r = {}
                     of = int((st_r or {}).get("open_failures") or 0)
                     rc = int((st_r or {}).get("reconnects") or 0)
-                    if (of - reval_of) >= 2 or (rc - reval_rc) >= 3:
-                        raise RuntimeError("revalidar_escalera_substream")
+                    if (of - reval_of) >= 5 or (rc - reval_rc) >= 10:
+                        nuevo = None
+                        try:
+                            nuevo = _resolve_ladder(cfg)
+                        except Exception:  # noqa: BLE001
+                            nuevo = None
+                        if (nuevo
+                                and str(nuevo.get("analysis_url") or "") != url):
+                            raise RuntimeError("revalidar_escalera_substream")
                     reval_of, reval_rc, reval_t = of, rc, ahora_r
 
             ahora = clock()
