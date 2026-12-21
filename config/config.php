@@ -233,6 +233,7 @@ define("CONFIG_VIDEO_MARGEN_ESTANCIA", "30"); // segundos máx. entre vídeo y e
  * el panel oculta toda la UI de vídeos (ficha, listados, player, video.php).
  * 1: reactivar cuando haya almacenamiento suficiente. Debe coincidir con
  * RF_VIDEOS_ENABLED del .env de cada instancia (el motor stream lo lee también).
+ * Ver docs/specs/53-videos-desactivados-y-paridad.md.
  */
 define("CONFIG_VIDEOS_HABILITADOS", env_or("RF_VIDEOS_ENABLED", "0") === "1");
 if (!function_exists("videos_habilitados")) {
