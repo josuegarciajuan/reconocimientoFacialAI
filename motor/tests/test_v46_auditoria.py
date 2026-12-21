@@ -874,6 +874,30 @@ def _smoke_env(tmp_path, *, active_local, active_mail, local_sha=None,
     }
     (logs / "stream_status.json").write_text(json.dumps({
         "generation": "g1", "effective_flags": flags}), encoding="utf-8")
+    # V4.8 C02: flags efectivos POR ROL (proceso vivo) del pipeline clasico
+    # (ojos): photo consume AE, clasificador/pipeline la politica de identidad.
+    _MAP = {
+        "RF_PURITY_QUARANTINE_VETO": "purity_quarantine_veto",
+        "RF_MERGE_IMPURE_DST_GUARD": "merge_impure_dst_guard",
+        "RF_MERGE_SIDE_MOVING": "merge_side_moving",
+        "RF_HQ_IDENTITY_ASSIST": "hq_identity_assist",
+        "RF_HQ_ASSIST_REQUIRE_HQ_OFFER": "hq_assist_require_hq_offer",
+        "RF_HQ_ASSIST_REQUIRE_SAME_TRACK": "hq_assist_require_same_track",
+        "RF_HQ_ASSIST_SHADOW": "hq_assist_shadow",
+        "RF_MERGE_SINGLETON_SAME_CAM": "merge_singleton_same_cam",
+    }
+    base_flags = {}
+    for rk, v in flags.items():
+        if rk in _MAP:
+            base_flags[_MAP[rk]] = int(bool(v.get("value")
+                                            if isinstance(v, dict) else v))
+    for rol in ("clasificador", "pipeline", "photo"):
+        fl = dict(base_flags)
+        if rol == "photo":
+            fl.update({"ae_enabled": 1, "ae": 1, "ae_shadow": 0})
+        (logs / f"effective_flags_{rol}.json").write_text(json.dumps(
+            {"role": rol, "pid": os.getpid(), "started": time.time(),
+             "flags": fl}), encoding="utf-8")
     metrics = tmp_path / "metricas.jsonl"
     if metrics_ok:
         metrics.write_text(json.dumps({
