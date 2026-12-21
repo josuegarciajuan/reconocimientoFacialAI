@@ -14,6 +14,11 @@ from datetime import datetime, timezone
 
 from .catalog import CARDS, GATES, card_map, cards_by_gate, public_card, public_gates
 
+try:  # import relativo al paquete cuando se usa como ``josvision_lab.labui.store``
+    from ..realtime import validate_lat01_attempt
+except ImportError:  # pragma: no cover - import directo raro
+    from josvision_lab.realtime import validate_lat01_attempt
+
 SCHEMA = "josvision.lab-state/1"
 STATE_FILENAME = "lab-state.json"
 
@@ -33,8 +38,9 @@ class LabError(Exception):
 
 
 class LabStore:
-    def __init__(self, state_path: str):
+    def __init__(self, state_path: str, runtime=None):
         self.state_path = os.path.abspath(state_path)
+        self.runtime = runtime
         self._lock = threading.RLock()
         self._state = self._load()
         self._loaded_stamp = self._stamp()
@@ -317,7 +323,8 @@ class LabStore:
 
     def record_attempt(self, card_id: str, *, outcome: str, summary: str = "",
                        evidence: list | None = None, notes: str = "",
-                       mode: str = "browser", camera: dict | None = None) -> dict:
+                       mode: str = "browser", camera: dict | None = None,
+                       runtime_session_id: str | None = None) -> dict:
         if outcome not in ("passed", "failed"):
             raise LabError("OUTCOME_INVALID", "El resultado debe ser passed o failed", 400)
         mode = str(mode or "browser")
@@ -341,6 +348,12 @@ class LabStore:
             if current_card["status"] == "superada":
                 raise LabError("CARD_ALREADY_ACCEPTED", "La tarjeta ya está superada")
             ready = self._readiness(card["gate"])
+            validation = None
+            runtime_summary = None
+            if card_id == "LAT-01":
+                validation, runtime_summary = self._validate_lat01(
+                    outcome=outcome, mode=mode, camera_ref=camera_ref,
+                    ready=ready, runtime_session_id=runtime_session_id)
             attempt = {
                 "id": "att-" + uuid.uuid4().hex[:12],
                 "card_id": card_id,
@@ -355,10 +368,50 @@ class LabStore:
                 "camera": camera_ref,
                 "created_at": _now_iso(),
             }
+            if card_id == "LAT-01":
+                attempt["runtime_session_id"] = runtime_session_id
+                attempt["runtime"] = runtime_summary
+                attempt["validation"] = validation
             self._state["attempts"].append(attempt)
             self._state["attempts"] = self._state["attempts"][-500:]
             self._save()
             return attempt
+
+    def _validate_lat01(self, *, outcome: str, mode: str, camera_ref: dict | None,
+                        ready: dict, runtime_session_id: str | None):
+        """Validacion autoritativa de LAT-01 en el servidor (RT-10).
+
+        * Nunca se acepta una fuente sintetica.
+        * Las metricas se leen del registro del servidor, no del cliente.
+        * Un intento NEGATIVO puede registrarse sin metricas (para documentar fallos).
+        * Un intento positivo exige sesion de runtime valida y elegibilidad completa
+          (incluida la latencia fisica medida).
+        """
+        if mode != "camera":
+            raise LabError("EVIDENCE_SYNTHETIC",
+                           "LAT-01 exige una camara real; el esqueleto sintetico no mide latencia", 400)
+        if camera_ref is None:
+            raise LabError("CAMERA_REQUIRED", "LAT-01 exige indicar la camara usada", 400)
+        if outcome == "failed":
+            summary = None
+            if runtime_session_id and self.runtime is not None:
+                summary = self.runtime.summary(runtime_session_id)
+            return ({"eligible": False, "reasons": ["negative_attempt"], "checks": {}},
+                    summary)
+        if not runtime_session_id:
+            raise LabError("RUNTIME_SESSION_REQUIRED",
+                           "LAT-01 exige una sesion de runtime creada por el servidor", 400)
+        if self.runtime is None:
+            raise LabError("RUNTIME_UNAVAILABLE",
+                           "El laboratorio no tiene registro de runtime activo", 409)
+        record = self.runtime.get(runtime_session_id)
+        if record is None:
+            raise LabError("RUNTIME_SESSION_UNKNOWN",
+                           "La sesion de runtime no existe en este servidor", 404)
+        summary = self.runtime.summary(runtime_session_id)
+        validation = validate_lat01_attempt(record, expected_revision=ready["revision"],
+                                            camera_ref=camera_ref)
+        return validation, summary
 
     def decide(self, card_id: str, *, decision: str, note: str = "",
                attempt_id: str | None = None) -> dict:
@@ -391,6 +444,19 @@ class LabStore:
                 attempt = attempts[-1]
             if self._decision_for_attempt(attempt["id"]) is not None:
                 raise LabError("DECISION_EXISTS", "Ese intento ya tiene una decisión humana")
+            if card_id == "LAT-01" and decision == "accepted":
+                validation = attempt.get("validation") or {}
+                reasons = list(validation.get("reasons") or [])
+                eligible = bool(validation.get("eligible"))
+                if attempt.get("outcome") != "passed":
+                    eligible = False
+                    reasons.append("attempt_not_passed")
+                if not eligible:
+                    raise LabError(
+                        "ACCEPTANCE_BLOCKED",
+                        "LAT-01 no puede aprobarse: " + ", ".join(reasons or ["sin evidencia"]),
+                        409,
+                    )
             row = {
                 "id": "dec-" + uuid.uuid4().hex[:12],
                 "card_id": card_id,
