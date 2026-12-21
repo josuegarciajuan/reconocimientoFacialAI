@@ -51,7 +51,7 @@ def test_bench_js_rules_with_node():
     )
     assert out.returncode == 0, out.stdout + out.stderr
     res = json.loads(out.stdout)
-    assert res["ok"] is True and res["checks"] >= 25
+    assert res["ok"] is True and res["checks"] >= 34
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node no disponible")
@@ -65,6 +65,16 @@ def test_bench_and_ui_scripts_parse_with_node(tmp_path):
     for path in (js, os.path.join(LAB, "src", "josvision_lab", "labui", "bench.js")):
         chk = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
         assert chk.returncode == 0, chk.stderr
-    # La UI usa el banco y no sube imágenes al servidor.
+    # La UI usa el banco y procesa las cámaras del proyecto (MJPEG) en el navegador:
+    # nada de webcam local ni de subir imágenes al servidor.
     assert "detectForVideo" in blocks[0] and "/rf/lab/assets/pose/vision_bundle.mjs" in blocks[0]
-    assert "fetch(" not in blocks[0].split("function startCamera")[1].split("function startSynthetic")[0]
+    assert "getUserMedia" not in blocks[0] and "mediaDevices" not in blocks[0]
+    assert "cam-select" in blocks[0] and "optgroup" in blocks[0]
+    assert "Iniciar prueba" in blocks[0] and "Iniciar cámara" not in blocks[0]
+    assert "/rf/admin/api_camaras_lab.php" in blocks[0]
+    assert "/ojos/admin/api_camaras_lab.php" in blocks[0]
+    assert "sessionStorage" in blocks[0] and "josvision.benchCamera" in blocks[0]
+    assert 'id="cam"' in HTML
+    # El bucle de captura no llama a fetch: solo copia la imagen MJPEG a un canvas local.
+    tick_body = blocks[0].split("function tick(now)")[1].split("function sceneText")[0]
+    assert "fetch(" not in tick_body and "detectForVideo(work" in tick_body

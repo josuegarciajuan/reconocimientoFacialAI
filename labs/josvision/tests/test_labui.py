@@ -229,6 +229,27 @@ def test_labui_serves_pose_bench_assets_only_from_whitelist(tmp_path):
         srv.stop()
 
 
+def test_attempt_camera_reference_is_required_and_sanitized(tmp_path):
+    st = _store(tmp_path)
+    st.gate_ready("G1", revision="rev-cam", checks=["pytest"])
+    with pytest.raises(LabError) as exc:
+        st.record_attempt("PER-01", outcome="passed", mode="camera")
+    assert exc.value.code == "CAMERA_REQUIRED"
+    with pytest.raises(LabError) as exc:
+        st.record_attempt("PER-01", outcome="passed", mode="camera",
+                          camera={"source": "rf", "id": "", "name": "Sin id"})
+    assert exc.value.code == "CAMERA_INVALID"
+    attempt = st.record_attempt(
+        "PER-01", outcome="passed", mode="camera",
+        camera={"source": "ojos", "instance": "ojos", "id": "4", "name": "Oficina",
+                "live_url": "/ojos/live?id=4&token=no-debe-guardarse"},
+    )
+    assert attempt["camera"] == {"source": "ojos", "instance": "ojos",
+                                 "id": "4", "name": "Oficina"}
+    synth = st.record_attempt("PER-01", outcome="passed", mode="synthetic")
+    assert synth["camera"] is None
+
+
 def test_external_state_change_is_seen_by_long_lived_store(tmp_path):
     path = default_state_path(str(tmp_path))
     server_side = LabStore(path)      # como el servidor: abierto antes del cambio
@@ -258,8 +279,11 @@ def test_http_api_ready_attempt_decision_and_errors(tmp_path):
         assert {c["id"]: c["status"] for c in st["cards"] if c["gate"] == "G1"}["PER-01"] == "lista_para_probar"
 
         code, resp = _post(srv.url + "/api/cards/PER-01/attempts",
-                           {"outcome": "passed", "notes": "visto en cámara", "mode": "camera"})
+                           {"outcome": "passed", "notes": "visto en cámara", "mode": "camera",
+                            "camera": {"source": "rf", "instance": "laboral",
+                                       "id": "12", "name": "Pasillo"}})
         assert code == 200 and resp["attempt"]["card_id"] == "PER-01"
+        assert resp["attempt"]["camera"]["id"] == "12"
         code, resp = _post(srv.url + "/api/cards/PER-01/decision",
                            {"decision": "accepted", "note": "confirmado"})
         assert code == 200 and resp["decision"]["decision"] == "accepted"

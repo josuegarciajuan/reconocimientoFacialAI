@@ -36,7 +36,7 @@ Detalle y valores esperados (T01: 1 150 / 15 000 / 31 200 ms) en [operacion.md](
 | [estado.json](estado.json) | **Registro canónico** (única fuente de estados) |
 | [modelos/rtmpose.md](modelos/rtmpose.md) | Ficha del proveedor de pose (licencia/sha256 pendientes de la puerta 1) |
 | [modelos/mediapipe-pose.md](modelos/mediapipe-pose.md) | Pose en el navegador para `/rf/lab` (MediaPipe Pose local, Apache-2.0, sha256 fijados) |
-| ADR | [0005](../adr/0005-josvision-aislamiento-paquete-y-laboratorio.md) · [0006](../adr/0006-josvision-contratos-y-tiempos.md) · [0007](../adr/0007-josvision-politica-de-persistencia.md) · [0008](../adr/0008-josvision-transporte.md) · [0009](../adr/0009-josvision-perfiles-de-capacidad.md) · [0010](../adr/0010-josvision-proveedor-pose-fuera-del-nucleo.md) · [0011](../adr/0011-josvision-distribucion-por-buzones-en-el-laboratorio.md) · [0012](../adr/0012-josvision-ejecucion-en-vivo-backend-inyectable-y-hud-local.md) · [0013](../adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md) |
+| ADR | [0005](../adr/0005-josvision-aislamiento-paquete-y-laboratorio.md) · [0006](../adr/0006-josvision-contratos-y-tiempos.md) · [0007](../adr/0007-josvision-politica-de-persistencia.md) · [0008](../adr/0008-josvision-transporte.md) · [0009](../adr/0009-josvision-perfiles-de-capacidad.md) · [0010](../adr/0010-josvision-proveedor-pose-fuera-del-nucleo.md) · [0011](../adr/0011-josvision-distribucion-por-buzones-en-el-laboratorio.md) · [0012](../adr/0012-josvision-ejecucion-en-vivo-backend-inyectable-y-hud-local.md) · [0013](../adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md) · [0014](../adr/0014-josvision-camaras-del-proyecto-en-el-banco-visual.md) |
 
 ## Fases
 

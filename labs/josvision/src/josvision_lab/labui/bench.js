@@ -190,6 +190,46 @@
     return { poses: [poseFrom(STAND, 0.2)], note: "Puntos de muy baja confianza (low_quality)" };
   }
 
+  // ------------------------------------------------------- catálogo de cámaras
+  // Reglas puras del selector del banco visual: dos instancias (RF/Ojos) pueden
+  // repetir id de cámara; la clave interna incluye siempre la instancia.
+  function cameraKey(source, id) {
+    return String(source) + ":" + String(id);
+  }
+
+  function cameraLabel(cam) {
+    if (!cam) return "";
+    var name = String(cam.name || ("Cámara " + cam.id));
+    return name + " — cámara " + String(cam.id);
+  }
+
+  /* Normaliza la respuesta de /admin/api_camaras_lab.php. Descarta filas sin
+   * id o con URL que no sea un stream MJPEG relativo del propio servidor:
+   * nunca se aceptan URLs absolutas ni credenciales. */
+  function normalizeCameras(source, payload) {
+    var out = [];
+    var seen = {};
+    if (!payload || !Array.isArray(payload.cameras)) return out;
+    payload.cameras.forEach(function (c) {
+      if (!c || typeof c !== "object") return;
+      var id = String(c.id == null ? "" : c.id).trim();
+      if (!id || seen[id]) return;
+      var url = String(c.live_url || "");
+      if (!/^\/(?:[^?#]*\/)?live\?(?:[^#]*)$/.test(url)) return;
+      seen[id] = true;
+      var name = String(c.name == null ? "" : c.name).trim() || ("Cámara " + id);
+      out.push({
+        source: String(source),
+        instance: String(payload.instance || source),
+        id: id,
+        name: name,
+        live_url: url,
+        key: cameraKey(source, id)
+      });
+    });
+    return out;
+  }
+
   return {
     MIN_VISIBILITY: MIN_VISIBILITY,
     MIN_BODY_HEIGHT: MIN_BODY_HEIGHT,
@@ -202,6 +242,9 @@
     reliable: reliable,
     classifyScene: classifyScene,
     reliableCount: reliableCount,
-    syntheticFrame: syntheticFrame
+    syntheticFrame: syntheticFrame,
+    cameraKey: cameraKey,
+    cameraLabel: cameraLabel,
+    normalizeCameras: normalizeCameras
   };
 });

@@ -300,11 +300,31 @@ class LabStore:
             self._save()
             return ready
 
+    @staticmethod
+    def _normalize_camera(camera) -> dict | None:
+        """Referencia visible de la cámara usada en un intento (sin URL ni secreto)."""
+        if camera is None:
+            return None
+        if not isinstance(camera, dict):
+            raise LabError("CAMERA_INVALID", "La cámara del intento debe ser un objeto", 400)
+        source = str(camera.get("source") or "").strip()
+        instance = str(camera.get("instance") or "").strip()
+        cam_id = str(camera.get("id") or "").strip()
+        name = str(camera.get("name") or "").strip()
+        if not source or not cam_id or not name:
+            raise LabError("CAMERA_INVALID", "La cámara del intento requiere instancia, id y nombre", 400)
+        return {"source": source, "instance": instance or source, "id": cam_id, "name": name}
+
     def record_attempt(self, card_id: str, *, outcome: str, summary: str = "",
                        evidence: list | None = None, notes: str = "",
-                       mode: str = "browser") -> dict:
+                       mode: str = "browser", camera: dict | None = None) -> dict:
         if outcome not in ("passed", "failed"):
             raise LabError("OUTCOME_INVALID", "El resultado debe ser passed o failed", 400)
+        mode = str(mode or "browser")
+        camera_ref = self._normalize_camera(camera)
+        if mode == "camera" and camera_ref is None:
+            raise LabError("CAMERA_REQUIRED",
+                           "Un intento de cámara debe indicar la cámara usada", 400)
         with self._lock:
             self._reload_if_changed()
             card = self._card_def(card_id)
@@ -331,7 +351,8 @@ class LabStore:
                 "summary": str(summary or ""),
                 "evidence": list(evidence or []),
                 "notes": str(notes or ""),
-                "mode": str(mode or "browser"),
+                "mode": mode,
+                "camera": camera_ref,
                 "created_at": _now_iso(),
             }
             self._state["attempts"].append(attempt)
