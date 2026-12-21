@@ -120,10 +120,26 @@ if [ "$FAIL" = 1 ]; then
     exit 3
 fi
 
-# Units systemd: instalarlas si cambiaron (sin arrancarlas; el arranque es
-# controlado con deploy/start_pipeline.sh o rf_power.sh).
-if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/systemd/|deploy/install_services\.sh$)'; then
-    echo "[ojos] units/instalador cambiados -> instalando systemd"
+
+units_missing() {
+    # V4.5: alguna unit gestionada por el instalador no está copiada a
+    # /etc/systemd/system (p. ej. el commit lo integró el workflow y este
+    # checkout ya no ve diff, pero la unit nueva falta). Idempotente.
+    local tok ext f
+    for tok in $(sed -n 's/^[A-Z_]*=(\(.*\))/\1/p' "$DIR/deploy/install_services.sh" | grep -oE 'rf-[a-z0-9-]+'); do
+        for ext in service timer; do
+            [ -f "$DIR/deploy/systemd/$tok.$ext" ] || continue
+            f="/etc/systemd/system/$tok.$ext"
+            [ -f "$f" ] || { echo "$tok.$ext"; return 0; }
+        done
+    done
+}
+
+# Units systemd: instalarlas si cambiaron o si falta alguna unit gestionada
+# (sin arrancarlas; el arranque es controlado con deploy/start_pipeline.sh).
+if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/systemd/|deploy/install_services\.sh$)' \
+        || [ -n "$(units_missing)" ]; then
+    echo "[ojos] units/instalador cambiados o unit ausente -> instalando systemd"
     bash "$DIR/deploy/install_services.sh" >/dev/null
 fi
 

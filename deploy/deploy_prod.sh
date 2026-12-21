@@ -127,9 +127,25 @@ if [ -f .env ]; then
     chmod 640 .env 2>/dev/null || true
 fi
 
+
+units_missing() {
+    # V4.5: alguna unit gestionada por el instalador no está copiada a
+    # /etc/systemd/system (p. ej. el commit lo integró el workflow y este
+    # checkout ya no ve diff, pero la unit nueva falta). Idempotente.
+    local tok ext f
+    for tok in $(sed -n 's/^[A-Z_]*=(\(.*\))/\1/p' "$PROYECTO/deploy/install_services.sh" | grep -oE 'rf-[a-z0-9-]+'); do
+        for ext in service timer; do
+            [ -f "$PROYECTO/deploy/systemd/$tok.$ext" ] || continue
+            f="/etc/systemd/system/$tok.$ext"
+            [ -f "$f" ] || { echo "$tok.$ext"; return 0; }
+        done
+    done
+}
+
 # Units systemd / instalador (drop-ins de memoria, dirs runtime, .env perms).
-if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/systemd/|deploy/install_services\.sh$)'; then
-    echo "[deploy] units/instalador cambiados -> reinstalando systemd"
+if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/systemd/|deploy/install_services\.sh$)' \
+        || [ -n "$(units_missing)" ]; then
+    echo "[deploy] units/instalador cambiados o unit ausente -> reinstalando systemd"
     bash deploy/install_services.sh >/dev/null
     systemctl daemon-reload
     # Timers one-shot: enable --now es idempotente y asegura que un timer nuevo
