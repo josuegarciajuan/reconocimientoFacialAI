@@ -356,17 +356,28 @@ class CameraWorker:
         self._cap_last_reconnects = recon
 
     def process_frame(self, frame, ts: float | None = None,
-                      corrupt: bool = False) -> list[FrameCandidate]:
+                      corrupt: bool = False,
+                      motion_info: dict | None = None) -> list[FrameCandidate]:
         """Procesa un fotograma y devuelve los candidatos emitidos.
 
         Un fotograma marcado ``corrupt`` (error de decodificación) o dentro del
         periodo de estabilización tras un error/reconexión no alimenta el
         detector de movimiento (V4.2/Q03.5).
+
+        V4.3/T04: si ``motion_info`` trae el resultado calculado en el proceso
+        de captura (resize + movimiento allí), se usa directamente y no se
+        vuelve a ejecutar el detector en este proceso.
         """
         ts = self.clock() if ts is None else float(ts)
         self.last_frame_ts = ts
+        remote = motion_info if isinstance(motion_info, dict) else None
+        if remote is not None and remote.get("suppressed"):
+            self.frames += 1
+            self.motion_suppressed_frames = int(
+                getattr(self, "motion_suppressed_frames", 0)) + 1
+            return []
         suppress_until = float(getattr(self, "_motion_suppress_until", 0.0) or 0.0)
-        if corrupt or (suppress_until and ts <= suppress_until):
+        if remote is None and (corrupt or (suppress_until and ts <= suppress_until)):
             self.frames += 1
             self.motion_suppressed_frames = int(
                 getattr(self, "motion_suppressed_frames", 0)) + 1
@@ -385,27 +396,57 @@ class CameraWorker:
         while len(self._proc_samples) > 2 and self._proc_samples[0][0] < ahora - 120.0:
             self._proc_samples.popleft()
 
-        motion_frame = self.resize(frame)
-        # (el bloque de reescalado de dontCare se aplica una sola vez)
-        if not getattr(self, "_motion_rescaled", True):
+        motion_frame = None
+        if remote is not None:
+            # Movimiento calculado en el proceso hijo de captura (T04).
+            motion = remote.get("motion")
+            hay = bool(remote.get("hay"))
+            self._motion_racha = int(remote.get("racha") or 0)
+            self._incipiente = bool(remote.get("incipiente"))
+            bbox_rem = remote.get("bbox")
             try:
-                ref_w, ref_h = self._motion_rescale_ref
-                mf_h, mf_w = motion_frame.shape[:2]
-                ratio = (float(mf_w) * float(mf_h)) / max(1.0, float(ref_w) * float(ref_h))
-                cfg = getattr(self.motion, "cfg", None)
-                base_cfg = getattr(getattr(self.motion, "base", None), "cfg", None)
-                for c in (cfg, base_cfg):
-                    if c is not None and hasattr(c, "dontCare"):
-                        c.dontCare = max(1, int(round(float(c.dontCare) * ratio)))
-                self._motion_rescaled = True
-            except Exception:  # noqa: BLE001 — nunca romper el movimiento
-                self._motion_rescaled = True
-        motion, hay = self.motion.process(motion_frame)
-        if motion == 1:
-            self._motion_racha = int(getattr(self, "_motion_racha", 0)) + 1
-        elif motion is not None:
-            self._motion_racha = 0
-        self._incipiente = bool(getattr(self.motion, "incipiente", False))
+                self.motion.incipiente = self._incipiente
+                self.motion.last_bbox_norm = (
+                    tuple(bbox_rem) if bbox_rem is not None else None)
+                if hasattr(self.motion, "ultimo_motivo"):
+                    self.motion.ultimo_motivo = str(remote.get("motivo") or "")
+                if hasattr(self.motion, "ultimo_brusco"):
+                    self.motion.ultimo_brusco = bool(remote.get("brusco"))
+                if self.motion_adaptive is not None:
+                    self.motion_adaptive.contadores = dict(
+                        remote.get("contadores") or {})
+                    self.motion_adaptive.ultimo_motivo = str(
+                        remote.get("motivo") or "")
+                    self.motion_adaptive.ultimo_brusco = bool(
+                        remote.get("brusco"))
+            except Exception:  # noqa: BLE001
+                pass
+            if self.crossing_tracker is not None:
+                # Los cruces necesitan el fotograma reducido en este proceso.
+                motion_frame = self.resize(frame)
+        else:
+            motion_frame = self.resize(frame)
+        if remote is None:
+            # (el bloque de reescalado de dontCare se aplica una sola vez)
+            if not getattr(self, "_motion_rescaled", True):
+                try:
+                    ref_w, ref_h = self._motion_rescale_ref
+                    mf_h, mf_w = motion_frame.shape[:2]
+                    ratio = (float(mf_w) * float(mf_h)) / max(1.0, float(ref_w) * float(ref_h))
+                    cfg = getattr(self.motion, "cfg", None)
+                    base_cfg = getattr(getattr(self.motion, "base", None), "cfg", None)
+                    for c in (cfg, base_cfg):
+                        if c is not None and hasattr(c, "dontCare"):
+                            c.dontCare = max(1, int(round(float(c.dontCare) * ratio)))
+                    self._motion_rescaled = True
+                except Exception:  # noqa: BLE001 — nunca romper el movimiento
+                    self._motion_rescaled = True
+            motion, hay = self.motion.process(motion_frame)
+            if motion == 1:
+                self._motion_racha = int(getattr(self, "_motion_racha", 0)) + 1
+            elif motion is not None:
+                self._motion_racha = 0
+            self._incipiente = bool(getattr(self.motion, "incipiente", False))
         # Muestreo de seguridad (F6.4): comprobación periódica independiente del
         # movimiento, repartida en el tiempo entre cámaras (fase por camera_id)
         # y sujeta al presupuesto (F2) si se inyecta `presupuesto_ok`.
@@ -897,7 +938,14 @@ class CameraWorker:
                 self._note_capture_health(capture, ts)
                 # Retraso real captura->proceso (debe ser ~0 sin acumulación).
                 self.capture_lag_s = round(max(0.0, self.clock() - ts), 3)
-                self.process_frame(frame, ts=ts)
+                meta = None
+                take = getattr(capture, "take_frame_meta", None)
+                if callable(take):
+                    try:
+                        meta = take()
+                    except Exception:  # noqa: BLE001
+                        meta = None
+                self.process_frame(frame, ts=ts, motion_info=meta)
                 processed += 1
                 if max_frames is not None and processed >= max_frames:
                     break
