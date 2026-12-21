@@ -67,6 +67,8 @@ def test_labui_page_is_visual_catalog_not_technical_runner(tmp_path):
         assert "api('/api/status')" in page
         assert "Lista para probar" in page and "Superada" in page
         assert ".card.available" in page and ".card.accepted" in page
+        assert ".card.unavailable" in page and "siguiente gate" in page
+        assert "return 'unavailable next'" in page and "return 'unavailable'" in page
         assert 'src="http' not in page and 'href="http' not in page
         assert "/api/run" not in page and "Ejecutar todo" not in page
 
