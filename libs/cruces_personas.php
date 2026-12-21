@@ -25,6 +25,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . "/db.php";
 require_once __DIR__ . "/accesos.php";
+require_once __DIR__ . "/cruces_continuo.php";
 
 const CRUCE_ESTADOS_MANUALES = ["identificado_manual", "no_identificado_manual"];
 
@@ -41,6 +42,9 @@ function cruces_cfg(): array
         "body_margin" => (float)$get("CONFIG_CRUCE_IDENTIDAD_BODY_MARGIN", 0.10),
         "min_confidence" => (float)$get("CONFIG_CRUCE_IDENTIDAD_MIN_CONFIDENCE", 0.80),
         "reconcile_days" => (int)$get("CONFIG_CRUCE_IDENTIDAD_RECONCILE_DAYS", 30),
+        "continuo_s" => (int)$get("CONFIG_CRUCE_CONTINUO_S", 120),
+        "max_fotos" => (int)$get("CONFIG_CRUCE_MAX_FOTOS", 1),
+        "continuo_backup_dir" => (string)$get("CONFIG_CRUCE_CONTINUO_BACKUP_DIR", "/root/onx-backups/cruces-continuos"),
     ];
 }
 
@@ -205,6 +209,16 @@ function cruces_aplicar_auto(
         $cruce_id, $avist_antes, $avistamiento_id, $persona_antes, $persona_id,
         $estado_antes, "identificado_auto", $origen, null, $motivo
     );
+    // Cruce continuo: si esta persona ya cruzó esta línea hace poco, este cruce
+    // es continuación de aquella presencia (sin foto propia). Nunca debe tumbar
+    // la reconciliación ni la ingesta.
+    if ($persona_id !== null) {
+        try {
+            cruces_continuo_aplicar($cruce_id);
+        } catch (Throwable $e) {
+            error_log("cruces_continuo_aplicar($cruce_id): " . $e->getMessage());
+        }
+    }
 }
 
 /** Marca un cruce como no identificado (o ambiguo), limpiando la caché. */
@@ -685,4 +699,168 @@ function cruces_guardar_observacion(int $avistamiento_id, string $camara_id, arr
             $bodyOk ? (float)$body[2] : null, $bodyOk ? (float)$body[3] : null,
         ]
     );
+}
+
+/* ------------------------------------------------------------------------- */
+/* Cruce continuo por persona + línea (spec 55)                              */
+/* ------------------------------------------------------------------------- */
+
+/** Ruta del JPG de un cruce: motor/fotos_lineas/<linea>/<identificador>.jpg */
+function cruces_continuo_foto_path(array $row): string
+{
+    $lid = (int)($row["linea_id"] ?? 0);
+    $uid = preg_replace('/[^A-Za-z0-9._-]/', '', (string)($row["identificador"] ?? ""));
+    if ($lid <= 0 || $uid === "" || $uid === "." || $uid === "..") {
+        return "";
+    }
+    $raiz = defined("RUTA_PROYECTO") ? RUTA_PROYECTO : dirname(__DIR__);
+    return rtrim($raiz, "/") . "/motor/fotos_lineas/" . $lid . "/" . $uid . ".jpg";
+}
+
+/** Archiva un fichero (lo mueve al backup; nunca lo borra). */
+function cruces_continuo_archivar(string $origen, string $destino): bool
+{
+    if ($origen === "" || !is_file($origen)) {
+        return false;
+    }
+    if (is_file($destino)) {
+        return true; // ya archivado en una pasada anterior
+    }
+    $dir = dirname($destino);
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        return false;
+    }
+    if (@rename($origen, $destino)) {
+        return true;
+    }
+    return @copy($origen, $destino) && @unlink($origen);
+}
+
+/**
+ * Aplica un bloque de presencia continua: marca `continuacion_de` al principal
+ * y archiva la foto de los cruces que sobran respecto a `$maxFotos`.
+ *
+ * @param array<string, mixed> $bloque
+ * @param array<int, array<string, mixed>> $rows filas completas del bloque
+ * @return array{marcadas:int, fotos_archivadas:int}
+ */
+function cruces_continuo_aplicar_bloque(
+    array $bloque,
+    array $rows,
+    string $backupDir,
+    string $origen,
+    int $maxFotos
+): array {
+    $porId = [];
+    foreach ($rows as $r) {
+        $porId[(int)($r["id"] ?? 0)] = $r;
+    }
+    $principal = (int)($bloque["principal"] ?? 0);
+    if ($principal <= 0) {
+        return ["marcadas" => 0, "fotos_archivadas" => 0];
+    }
+    $conFoto = array_flip(cruces_continuo_ids_con_foto($bloque, $rows, $maxFotos));
+    $marcadas = 0;
+    $archivadas = 0;
+    foreach ($bloque["continuaciones"] ?? [] as $cid) {
+        $cid = (int)$cid;
+        $row = $porId[$cid] ?? null;
+        if ($row === null) {
+            continue;
+        }
+        $avist = isset($row["avistamiento_id"]) && $row["avistamiento_id"] !== null
+            ? (int)$row["avistamiento_id"] : null;
+        $persona = isset($row["persona_id"]) && $row["persona_id"] !== null
+            ? (int)$row["persona_id"] : null;
+        $estado = (string)($row["estado_asociacion"] ?? "");
+        $yaMarcado = isset($row["continuacion_de"]) && $row["continuacion_de"] !== null
+            && (int)$row["continuacion_de"] === $principal;
+        if (!$yaMarcado) {
+            DB::execute(
+                "UPDATE cruces_lineas SET continuacion_de = ?
+                  WHERE id = ? AND asociacion_bloqueada = 0",
+                [$principal, $cid]
+            );
+            $marcadas++;
+            try {
+                cruces_historial(
+                    $cid, $avist, $avist, $persona, $persona, $estado, $estado,
+                    $origen, null, "Continuacion del cruce #" . $principal
+                );
+            } catch (Throwable $e) {
+                // El historial nunca bloquea la compactación.
+            }
+        }
+        if (!isset($conFoto[$cid])) {
+            $src = cruces_continuo_foto_path($row);
+            if ($src !== "") {
+                $dest = rtrim($backupDir, "/") . "/" . (int)($row["linea_id"] ?? 0)
+                    . "/" . basename($src);
+                if (cruces_continuo_archivar($src, $dest)) {
+                    $archivadas++;
+                }
+            }
+        }
+    }
+    return ["marcadas" => $marcadas, "fotos_archivadas" => $archivadas];
+}
+
+/**
+ * Hook en vivo: tras identificar un cruce, aplica la regla de cruce continuo
+ * a su bloque (misma persona + misma línea en la ventana). Idempotente.
+ * No actúa sobre cruces con asociación manual bloqueada.
+ *
+ * @return array{marcadas:int, fotos_archivadas:int}
+ */
+function cruces_continuo_aplicar(int $cruce_id, ?array $cfg = null): array
+{
+    $vacio = ["marcadas" => 0, "fotos_archivadas" => 0];
+    $cfg = $cfg ?? cruces_cfg();
+    $gap = (int)($cfg["continuo_s"] ?? 0);
+    if ($cruce_id <= 0 || $gap <= 0) {
+        return $vacio;
+    }
+    $row = DB::selectOne("SELECT * FROM cruces_lineas WHERE id = ?", [$cruce_id]);
+    if (!$row) {
+        return $vacio;
+    }
+    if ((int)($row["asociacion_bloqueada"] ?? 0) === 1) {
+        return $vacio;
+    }
+    if (!isset($row["persona_id"]) || $row["persona_id"] === null) {
+        return $vacio;
+    }
+    $lid = (int)($row["linea_id"] ?? 0);
+    $ts = cruces_continuo_epoch($row);
+    if ($lid <= 0 || $ts === null) {
+        return $vacio;
+    }
+    $desde = cruces_dt($ts - $gap * 4);
+    $hasta = cruces_dt($ts + $gap);
+    $rows = DB::select(
+        "SELECT id, linea_id, persona_id, fecha, capture_ts, identificador,
+                body_x1_norm, body_y1_norm, body_x2_norm, body_y2_norm,
+                avistamiento_id, estado_asociacion, asociacion_bloqueada, continuacion_de
+           FROM cruces_lineas
+          WHERE linea_id = ? AND persona_id = ? AND asociacion_bloqueada = 0
+            AND COALESCE(capture_ts, fecha) BETWEEN ? AND ?
+          ORDER BY COALESCE(capture_ts, fecha), id",
+        [$lid, (int)$row["persona_id"], $desde, $hasta]
+    );
+    if (!$rows) {
+        return $vacio;
+    }
+    $bloques = cruces_continuo_agrupar($rows, $gap);
+    $out = $vacio;
+    $backup = (string)($cfg["continuo_backup_dir"] ?? "/root/onx-backups/cruces-continuos");
+    $maxFotos = (int)($cfg["max_fotos"] ?? 1);
+    foreach ($bloques as $b) {
+        if (!in_array($cruce_id, array_map("intval", $b["ids"]), true)) {
+            continue;
+        }
+        $res = cruces_continuo_aplicar_bloque($b, $rows, $backup, "auto", $maxFotos);
+        $out["marcadas"] += $res["marcadas"];
+        $out["fotos_archivadas"] += $res["fotos_archivadas"];
+    }
+    return $out;
 }
