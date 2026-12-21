@@ -244,8 +244,12 @@ if vals:
 # mejora adaptativa (RF_AE_*); `clasificador` y `pipeline` consumen la politica
 # de identidad. Un fichero de otro rol nunca tapa un valor incorrecto.
 CFG_ROLE_PY='
-import json, os, sys
+import json, os, sys, time
 root, role = sys.argv[1], sys.argv[2]
+try:
+    min_started = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
+except Exception:
+    min_started = 0.0
 keys = ("purity_quarantine_veto","merge_impure_dst_guard","merge_side_moving",
         "hq_identity_assist","hq_assist_require_hq_offer",
         "hq_assist_require_same_track","hq_assist_shadow",
@@ -256,28 +260,40 @@ keys = ("purity_quarantine_veto","merge_impure_dst_guard","merge_side_moving",
 vals = {}
 # V4.8 C02: lectura DIRECTA del fichero del ROL (mismo contrato que
 # runtime_flags.write_runtime_flags: {role,pid,started,flags}) y solo si el
-# pid sigue vivo. No se fusionan ficheros de otros roles.
-try:
-    path = os.path.join(root, "motor", "logs",
-                        f"effective_flags_{role}.json")
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    alive = False
+# pid sigue vivo. No se fusionan ficheros de otros roles. Se espera un poco
+# (arranque de procesos tras el reinicio) a que el fichero sea del proceso
+# nuevo (started >= marcador).
+for _intento in range(40):
+    vals = {}
     try:
-        pid = int(data.get("pid"))
-        os.kill(pid, 0)
-        alive = pid > 0
-    except Exception:
+        path = os.path.join(root, "motor", "logs",
+                            f"effective_flags_{role}.json")
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
         alive = False
-    if alive and str(data.get("role") or "") == str(role):
-        fl = data.get("flags") or {}
-        for k in keys:
-            if k in fl:
-                vals[k] = int(bool(fl[k]))
-        if "rescue" not in vals and "rescue_enabled" in fl:
-            vals["rescue"] = int(bool(fl["rescue_enabled"]))
-except Exception:
-    pass
+        try:
+            pid = int(data.get("pid"))
+            os.kill(pid, 0)
+            alive = pid > 0
+        except Exception:
+            alive = False
+        try:
+            started = float(data.get("started") or 0.0)
+        except Exception:
+            started = 0.0
+        fresh = (min_started <= 0.0) or (started >= min_started - 5.0)
+        if alive and fresh and str(data.get("role") or "") == str(role):
+            fl = data.get("flags") or {}
+            for k in keys:
+                if k in fl:
+                    vals[k] = int(bool(fl[k]))
+            if "rescue" not in vals and "rescue_enabled" in fl:
+                vals["rescue"] = int(bool(fl["rescue_enabled"]))
+    except Exception:
+        vals = {}
+    if vals:
+        break
+    time.sleep(0.5)
 if vals:
     print(" ".join(f"{k}={vals[k]}" for k in keys if k in vals))
 '
@@ -285,9 +301,9 @@ FLAGS_OBLIG_LOCAL=0
 if [ -n "$LOCAL_MARKER_SHA" ] && [ "$STANDBY_LOCAL" != "1" ]; then
     FLAGS_OBLIG_LOCAL=1
 fi
-CFG_OJOS_PHOTO="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" photo 2>/dev/null || true)"
-CFG_OJOS_CLASIF="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" clasificador 2>/dev/null || true)"
-CFG_OJOS_PIPE="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" pipeline 2>/dev/null || true)"
+CFG_OJOS_PHOTO="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" photo "${LOCAL_MARKER_TS:-0}" 2>/dev/null || true)"
+CFG_OJOS_CLASIF="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" clasificador "${LOCAL_MARKER_TS:-0}" 2>/dev/null || true)"
+CFG_OJOS_PIPE="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" pipeline "${LOCAL_MARKER_TS:-0}" 2>/dev/null || true)"
 check_flags_expected "ojos/photo" "$CFG_OJOS_PHOTO" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS ae_enabled=1 ae=1 ae_shadow=0"
 check_flags_expected "ojos/clasificador" "$CFG_OJOS_CLASIF" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
 check_flags_expected "ojos/pipeline" "$CFG_OJOS_PIPE" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
