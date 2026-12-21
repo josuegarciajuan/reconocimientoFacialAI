@@ -15,7 +15,7 @@ def _worker(tmp_path):
     w = InferenceWorker.__new__(InferenceWorker)
     w._base_cfg = Config()
     w._hq_frames = {}
-    w._hq_pending = {}
+    w._hq_media_pending = {}
     w.review_root = str(tmp_path)
     w.hq_queued = 0
     return w
@@ -30,7 +30,7 @@ def test_stream_encola_job_hq_al_vencer_con_un_frame(tmp_path):
     w._queue_stream_hq(
         {"session_key": "1:40:7", "local_id": 1, "camera_id": "40",
          "ts": 1000.0}, "PERSONA", "abc123")
-    assert w._hq_pending
+    assert w._hq_media_pending
     # Con un solo frame espera el plazo; el flush forzado lo encola.
     w._flush_stream_hq()
     assert w.hq_queued == 0

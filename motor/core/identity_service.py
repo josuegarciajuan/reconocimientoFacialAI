@@ -285,6 +285,9 @@ class Observation:
     # evidencia combinada sobreviva a un reinicio.
     torso: object = None
     sil: object = None
+    # V4.5 F04/D03: procedencia del pase (para validar operaciones HQ).
+    event_id: str = ""
+    generation: str = ""
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
@@ -438,6 +441,10 @@ class _Session:
     # Coherencia de la última observación añadida contra el centroide previo.
     # Es la evidencia que se transporta a la admisión de un REINFORCE.
     last_add_cos: float = 0.0
+    # V4.5 F04/D03: procedencia de la sesión (evento/generación de origen).
+    event_id: str = ""
+    generation: str = ""
+    closed: bool = False
 
     # -- utilidades ----------------------------------------------------
 
@@ -2064,7 +2071,9 @@ class AutonomousIdentityService:
     def _new_session(self, key: str, local_id: int, camera_id: str,
                      obs: Observation, now: float) -> _Session:
         s = _Session(key=key, local_id=local_id, camera_id=camera_id,
-                     created=now, last=now)
+                     created=now, last=now,
+                     event_id=str(getattr(obs, "event_id", "") or ""),
+                     generation=str(getattr(obs, "generation", "") or ""))
         s.add(obs, float(self.cfg.identity_session_cos))
         self._sessions.setdefault(key, []).append(s)
         return s
@@ -2194,8 +2203,8 @@ class AutonomousIdentityService:
                 out["status"] = "duplicate"
                 return out
             # Solo sesiones ya abiertas con persona; nunca nacimiento por HQ.
-            persons = {s.person for s in self._sessions.get(session_key, [])
-                       if s.person is not None}
+            sessions = self._sessions.get(session_key, [])
+            persons = {s.person for s in sessions if s.person is not None}
             if not persons:
                 self.hq_confirm_no_session = int(
                     getattr(self, "hq_confirm_no_session", 0)) + 1
@@ -2207,6 +2216,22 @@ class AutonomousIdentityService:
                 self.hq_confirm_rejected = int(
                     getattr(self, "hq_confirm_rejected", 0)) + 1
                 out["status"] = "rejected"
+                return out
+            # V4.5 F04/D03: validación de PROCEDENCIA antes de cualquier
+            # mutación. Una clave de sesión no basta: local/cámara/evento/
+            # generación/pista/sesión cerrada/fecha deben ser coherentes.
+            prov_err = self._hq_provenance_error(
+                obs, sessions, session_key=session_key,
+                local_id=local_id, camera_id=camera_id,
+                event_id=event_id, meta=meta)
+            if prov_err:
+                self.hq_confirm_rejected = int(
+                    getattr(self, "hq_confirm_rejected", 0)) + 1
+                self.hq_confirm_provenance_rejected = int(
+                    getattr(self, "hq_confirm_provenance_rejected", 0)) + 1
+                out["status"] = "provenance_mismatch"
+                out["reason"] = prov_err
+                out["decision"] = None
                 return out
             person = next(iter(persons))
             # Compuerta de calidad (misma política que el pase normal).
@@ -2223,30 +2248,179 @@ class AutonomousIdentityService:
                     getattr(self, "hq_confirm_rejected", 0)) + 1
                 out["status"] = "rejected"
                 return out
-            # Idempotencia acotada (se conserva solo un número finito de claves).
+            # V4.5 F03/D02: la evaluación NO confirma ni aplica nada todavía.
+            # Se registra como PROPUESTA PENDIENTE (estado "pending"): un
+            # reintento antes de la confirmación durable sigue siendo
+            # "duplicate", pero un fallo real del escritor la libera para que
+            # pueda reintentarse (ver `release_hq_confirmation`).
             if idempotency_key:
-                idem[idempotency_key] = obs.key if hasattr(obs, "key") else 1
+                idem[idempotency_key] = "pending"
                 while len(idem) > 2048:
                     idem.popitem(last=False)
             out["status"] = "confirmed"
             out["person"] = person
-            # Refuerza el representante si el HQ es mejor (decisión durable).
-            ses = [s for s in self._sessions.get(session_key, [])
-                   if s.person == person]
+            # Propuesta de refuerzo (decisión durable) si el HQ mejora el
+            # representante. NO se muta la sesión hasta que el escritor
+            # confirme la aplicación.
+            ses = [s for s in sessions if s.person == person]
             if ses and obs.quality_rank() > ses[0].published_rank:
-                ses[0].published_rank = obs.quality_rank()
-                self.reinforced = int(getattr(self, "reinforced", 0)) + 1
                 out["decision"] = IdentityDecision(
                     REINFORCE, "hq_confirm", person=person,
                     session_key=session_key, score=float(score),
                     representative=obs, admission_score=float(score),
                     admission_source="hq_confirm", admission_verified=True)
-            self.hq_confirm_confirmed = int(
-                getattr(self, "hq_confirm_confirmed", 0)) + 1
+            if idempotency_key:
+                pend = getattr(self, "_hq_confirm_pending", None)
+                if pend is None:
+                    pend = {}
+                    self._hq_confirm_pending = pend
+                pend[idempotency_key] = {
+                    "session_key": session_key,
+                    "person": person,
+                    "obs": obs,
+                    "score": float(score),
+                }
             return out
         except Exception:  # noqa: BLE001 — nunca rompe la decisión normal
             out["status"] = "rejected"
             return out
+
+    def release_hq_confirmation(self, idempotency_key: str | None, *,
+                                applied: bool, reason: str = "") -> dict:
+        """V4.5 F03/D02: cierra una confirmación HQ tras el escritor.
+
+        - ``applied=True``: el escritor persistió el resultado -> la operación
+          pasa a CONFIRMADA (se cuenta y se actualiza la sesión).
+        - ``applied=False``: fallo real del escritor -> se RETIRA la clave de
+          idempotencia para que la misma operación pueda reintentarse; nunca
+          se cuenta como confirmada.
+        """
+        out = {"ok": False, "state": "unknown"}
+        try:
+            if not idempotency_key:
+                return out
+            idem = getattr(self, "_hq_confirm_seen", None) or {}
+            pend = getattr(self, "_hq_confirm_pending", None) or {}
+            info = pend.get(idempotency_key)
+            if not applied:
+                # Liberar: reintento permitido, sin cuenta de exito.
+                pend.pop(idempotency_key, None)
+                if idem.get(idempotency_key) == "pending":
+                    idem.pop(idempotency_key, None)
+                self.hq_confirm_failed = int(
+                    getattr(self, "hq_confirm_failed", 0)) + 1
+                out.update({"ok": True, "state": "released",
+                            "reason": reason})
+                return out
+            # Aplicado: confirmación durable.
+            if idem.get(idempotency_key) == "applied":
+                out.update({"ok": True, "state": "duplicate"})
+                return out
+            idem[idempotency_key] = "applied"
+            pend.pop(idempotency_key, None)
+            if info is not None:
+                sk = info.get("session_key")
+                person = info.get("person")
+                obs = info.get("obs")
+                for s in self._sessions.get(sk, []):
+                    if (s.person == person and obs is not None
+                            and obs.quality_rank() > s.published_rank):
+                        s.published_rank = obs.quality_rank()
+                        self.reinforced = int(
+                            getattr(self, "reinforced", 0)) + 1
+                        break
+            self.hq_confirm_confirmed = int(
+                getattr(self, "hq_confirm_confirmed", 0)) + 1
+            out.update({"ok": True, "state": "applied"})
+            return out
+        except Exception:  # noqa: BLE001
+            return out
+
+    def _hq_provenance_error(self, obs: Observation, sessions,
+                             *, session_key: str, local_id: int | None,
+                             camera_id: str, event_id: str,
+                             meta: dict | None) -> str:
+        """Devuelve el motivo de contradicción de procedencia, o '' si OK.
+
+        Conservador: solo rechaza ante una contradicción DEMOSTRABLE. Un campo
+        ausente no se interpreta como contradicción (compatibilidad).
+        """
+        try:
+            meta = meta if isinstance(meta, dict) else {}
+            if not session_key or not str(session_key).strip():
+                return "contexto_incompleto"
+            parts = str(session_key).split(":")
+            if len(parts) < 2 or any(p == "" for p in parts):
+                return "contexto_incompleto"
+            # Coherencia interna de la clave (local:camara:track) con la sesión.
+            key_local = None
+            try:
+                key_local = int(parts[0])
+            except (TypeError, ValueError):
+                key_local = None
+            key_cam = str(parts[1])
+            first = sessions[0] if sessions else None
+            for s in sessions:
+                if key_local is not None and int(s.local_id) != key_local:
+                    return "session_key_incoherente"
+                if str(s.camera_id) != key_cam:
+                    return "session_key_incoherente"
+            if first is None:
+                return "contexto_incompleto"
+            # Local.
+            if local_id is not None:
+                try:
+                    if int(local_id) != int(first.local_id):
+                        return "local_distinto"
+                except (TypeError, ValueError):
+                    return "contexto_incompleto"
+            # Cámara (parámetro y de la observación).
+            if camera_id and str(camera_id) != str(first.camera_id):
+                return "camara_distinta"
+            obs_cam = getattr(obs, "camera_id", "")
+            if obs_cam and str(obs_cam) != str(first.camera_id):
+                return "camara_distinta"
+            # Evento.
+            want_ev = str(event_id or meta.get("event_id") or "")
+            obs_ev = str(getattr(obs, "event_id", "") or "")
+            ev_session = str(getattr(first, "event_id", "") or "")
+            if ev_session:
+                for cand_ev in (want_ev, obs_ev):
+                    if cand_ev and cand_ev != ev_session:
+                        return "evento_distinto"
+            # Generación.
+            want_gen = str(meta.get("generation") or "")
+            obs_gen = str(getattr(obs, "generation", "") or "")
+            gen_session = str(getattr(first, "generation", "") or "")
+            if gen_session:
+                for cand_gen in (want_gen, obs_gen):
+                    if cand_gen and cand_gen != gen_session:
+                        return "generacion_distinta"
+            # Pista.
+            track = str(meta.get("track_key") or "")
+            if track and track != str(first.key):
+                return "pista_distinta"
+            # Sesión cerrada.
+            if bool(meta.get("session_closed")) or getattr(
+                    first, "closed", False):
+                return "sesion_cerrada"
+            # Fecha incompatible (solo si el llamador aporta la fecha esperada).
+            ev_ts = meta.get("event_ts")
+            if ev_ts is not None:
+                try:
+                    tol = float(getattr(self.cfg, "hq_assist_max_age_s",
+                                        10.0) or 10.0)
+                    if abs(float(obs.ts) - float(ev_ts)) > tol:
+                        return "fecha_incompatible"
+                except (TypeError, ValueError):
+                    return "contexto_incompleto"
+            # Contexto incompleto declarado explícitamente.
+            if bool(meta.get("require_complete")):
+                if local_id is None or not camera_id:
+                    return "contexto_incompleto"
+            return ""
+        except Exception:  # noqa: BLE001 — no verificable -> rechazar
+            return "procedencia_no_verificable"
 
     def _score_person(self, obs: Observation, person: str) -> float:
         """Coseno máximo del embedding de `obs` contra las plantillas de

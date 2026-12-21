@@ -510,7 +510,7 @@ def test_worker_release_temp_resources_libera_todo(tmp_path):
     w = InferenceWorker.__new__(InferenceWorker)
     w._native_store = store
     w._hq_frames = {"1:17:0": [(1.0, FakeImg(50), [0.0, 0.0, 1.0, 1.0])]}
-    w._hq_pending = {}
+    w._hq_media_pending = {}
     w._rescue_material = {"1:17:0": [(FakeCrop(100), None, 1000.0)]}
     w._rescue_queue = q
     w._rescue_executor = None

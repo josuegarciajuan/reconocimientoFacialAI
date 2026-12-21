@@ -58,8 +58,8 @@ def _worker_stub(cfg):
     w = InferenceWorker.__new__(InferenceWorker)
     w._base_cfg = cfg
     w._tls = threading.local()
-    w._hq_pending = collections.OrderedDict()
-    w._hq_pending_lock = threading.RLock()
+    w._hq_identity_pending = collections.OrderedDict()
+    w._hq_identity_lock = threading.RLock()
     return w
 
 
