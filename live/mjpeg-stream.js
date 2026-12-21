@@ -24,6 +24,10 @@
  *   LIVE_SCALE       escala (ffmpeg -vf)           (def: 640:-2)
  *   LIVE_QUALITY     calidad JPEG (-q:v)           (def: 6)
  *   LIVE_IDLE_MS     ms que se mantiene el ffmpeg sin espectadores (def: 5000)
+ *   LIVE_LATEST_FPS  fps del modo último fotograma (def: 25)
+ *   LIVE_LATEST_SCALE escala del modo último fotograma (def: 640:-2)
+ *   LIVE_LATEST_QUALITY calidad JPEG del modo último fotograma (def: 5)
+ *   LIVE_LATEST_IDLE_MS ms que se mantiene el ffmpeg de último fotograma (def: 5000)
  *
  * Nota de seguridad: no se registran las URL RTSP (contienen credenciales); solo
  * el id de cámara y códigos de salida.
@@ -44,6 +48,10 @@ const FFMPEG = process.env.LIVE_FFMPEG || "ffmpeg";
 const FPS = parseInt(process.env.LIVE_FPS || "5", 10);
 const SCALE = process.env.LIVE_SCALE || "640:-2";
 const QUALITY = process.env.LIVE_QUALITY || "6";
+const LATEST_FPS = Math.max(1, parseInt(process.env.LIVE_LATEST_FPS || "25", 10) || 25);
+const LATEST_SCALE = process.env.LIVE_LATEST_SCALE || SCALE;
+const LATEST_QUALITY = process.env.LIVE_LATEST_QUALITY || "5";
+const LATEST_IDLE_MS = parseInt(process.env.LIVE_LATEST_IDLE_MS || "5000", 10);
 const REFRESH_MS = parseInt(process.env.LIVE_REFRESH_MS || "10000", 10);
 const IDLE_MS = parseInt(process.env.LIVE_IDLE_MS || "5000", 10);
 const TOKEN_WINDOW_S = 300; // validez del token: 5 min (2 ventanas por holgura)
@@ -188,6 +196,17 @@ const EOI = Buffer.from([0xff, 0xd9]);
 
 /** Reparte un frame JPEG a todos los espectadores (con backpressure por cliente). */
 function fanout(st, frame) {
+  const now = Date.now();
+  // El modo «último fotograma» conserva SIEMPRE solo el más reciente. Los
+  // fotogramas intermedios se sustituyen aquí y nunca llegan a encolarse.
+  const seq = st.sourceSeq + 1;
+  st.sourceSeq = seq;
+  st.latest = { seq, at: now, frame };
+  if (st.waiters && st.waiters.size) {
+    const waiters = [...st.waiters];
+    st.waiters.clear();
+    for (const wake of waiters) wake();
+  }
   if (st.subs.size === 0) return;
   const packet = frameMjpeg(frame);
   for (const res of st.subs) {
@@ -207,6 +226,10 @@ function teardown(id, code) {
   if (!st) return;
   streams.delete(id);
   if (st.idle) clearTimeout(st.idle);
+  if (st.waiters && st.waiters.size) {
+    for (const wake of [...st.waiters]) wake();
+    st.waiters.clear();
+  }
   for (const res of st.subs) {
     try {
       res.end();
@@ -229,24 +252,36 @@ function killStream(id) {
 }
 
 /** Lanza (o reutiliza) el ffmpeg de una cámara y devuelve su entrada de stream. */
-function getStream(id, url) {
+function getStream(id, url, opts = {}) {
   let st = streams.get(id);
   if (st) return st;
 
+  const latestMode = opts.latest === true;
   // `-rtsp_transport` solo aplica a RTSP; las cámaras UVC/ESP32 del bridge
   // camaraip se sirven como MJPEG HTTP y ffmpeg rechaza esa opción.
   const inputArgs = /^rtsp:/i.test(url) ? ["-rtsp_transport", "tcp"] : [];
+  // El modo último fotograma desactiva búferes de entrada/decodificación y
+  // produce a cadencia suficiente para gestos rápidos; el MJPEG del panel
+  // conserva su cadencia y coste actuales.
+  const lowLatency = latestMode
+    ? ["-fflags", "nobuffer", "-flags", "low_delay", "-analyzeduration", "1000000"]
+    : [];
+  const outFps = latestMode ? LATEST_FPS : FPS;
+  const outScale = latestMode ? LATEST_SCALE : SCALE;
+  const outQuality = latestMode ? LATEST_QUALITY : QUALITY;
   const args = [
     ...inputArgs,
+    ...lowLatency,
     "-loglevel", "error",
     "-i", url,
-    "-vf", `fps=${FPS},scale=${SCALE}`,
-    "-q:v", String(QUALITY),
+    "-vf", `fps=${outFps},scale=${outScale}`,
+    "-q:v", String(outQuality),
     "-f", "mjpeg",
     "-",
   ];
   const ff = spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "ignore"] });
-  st = { proc: ff, subs: new Set(), buf: Buffer.alloc(0), idle: null };
+  st = { proc: ff, subs: new Set(), buf: Buffer.alloc(0), idle: null,
+         latest: null, sourceSeq: 0, waiters: new Set(), latestMode };
   streams.set(id, st);
 
   ff.stdout.on("data", (chunk) => {
@@ -343,12 +378,133 @@ function handleLive(req, res) {
   req.on("close", cerrar);
 }
 
+/**
+ * Modo «último fotograma»: entrega siempre el JPEG más reciente de la cámara.
+ *
+ * - `after=<seq>` permite al cliente pedir «el siguiente distinto de este»;
+ *   la petición espera brevemente a que llegue uno nuevo (long-poll corto).
+ * - Nunca se devuelve una cola: si el cliente o el navegador se retrasan, el
+ *   siguiente GET recibe el fotograma actual y los intermedios quedan fuera.
+ * - La respuesta lleva marca de secuencia y edad en servidor para que la UI
+ *   pueda detectar acumulación sin depender del reloj del navegador.
+ */
+function handleLatest(req, res) {
+  const u = new URL(req.url, `http://${HOST}:${PORT}`);
+  const id = u.searchParams.get("id");
+  const tk = u.searchParams.get("token");
+  const afterRaw = parseInt(u.searchParams.get("after") || "0", 10);
+  const after = Number.isFinite(afterRaw) && afterRaw > 0 ? afterRaw : 0;
+
+  if (!id) {
+    res.writeHead(400, { "Content-Type": "text/plain" });
+    res.end("id requerido");
+    return;
+  }
+  if (!tokenValido(id, tk)) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("token inválido");
+    return;
+  }
+  const cam = cameras.get(String(id));
+  if (!cam) {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("cámara no disponible");
+    return;
+  }
+  const url = urlDeLaCamara(cam);
+  if (!url) {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("cámara sin URL de conexión");
+    return;
+  }
+
+  const key = `latest:${id}`;
+  const st = getStream(key, url, { latest: true });
+  if (st.idle) {
+    clearTimeout(st.idle);
+    st.idle = null;
+  }
+  const requestStartedAt = Date.now();
+
+  let finished = false;
+  let timer = null;
+
+  const scheduleIdle = () => {
+    if (st.subs.size > 0 || streams.get(key) !== st) return;
+    if (st.idle) clearTimeout(st.idle);
+    st.idle = setTimeout(() => killStream(key), LATEST_IDLE_MS);
+  };
+
+  const cleanup = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    st.waiters.delete(wake);
+  };
+
+  const send = (latest) => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    const age = Math.max(0, Date.now() - latest.at);
+    res.writeHead(200, {
+      "Content-Type": "image/jpeg",
+      "Content-Length": String(latest.frame.length),
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      Pragma: "no-cache",
+      "X-Accel-Buffering": "no",
+      "X-Frame-Seq": String(latest.seq),
+      "X-Frame-At": String(latest.at),
+      "X-Frame-Age-Ms": String(age),
+      "X-Wait-Ms": String(Math.max(0, Date.now() - requestStartedAt)),
+      "X-Frame-Replaced": String(Math.max(0, st.sourceSeq - 1)),
+      "X-Source-Seq": String(st.sourceSeq),
+    });
+    res.end(latest.frame);
+    scheduleIdle();
+  };
+
+  const armTimeout = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      res.writeHead(204, {
+        "Cache-Control": "no-store",
+        "X-Frame-Unchanged": "1",
+      });
+      res.end();
+      scheduleIdle();
+    }, 300);
+  };
+
+  function wake() {
+    if (finished) return;
+    if (streams.get(key) !== st) {
+      armTimeout();
+      return;
+    }
+    const latest = st.latest;
+    if (latest && (!after || latest.seq > after)) send(latest);
+    else armTimeout();
+  }
+
+  st.waiters.add(wake);
+  const first = st.latest;
+  if (first && (!after || first.seq > after)) send(first);
+  else armTimeout();
+}
+
 /* ------------------------------------------------------------------ */
 /* HTTP server                                                         */
 /* ------------------------------------------------------------------ */
 
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, `http://${HOST}:${PORT}`);
+  if (u.pathname === "/live/latest") {
+    handleLatest(req, res);
+    return;
+  }
   if (u.pathname === "/live") {
     handleLive(req, res);
     return;

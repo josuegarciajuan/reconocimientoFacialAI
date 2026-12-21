@@ -118,6 +118,159 @@
     return { reliable: n, total: CORE.length };
   }
 
+  // --------------------------------------------------------- brazos (G2)
+  // Misma semántica que packages/josvision/src/josvision/arms.py, adaptada a
+  // los 33 puntos de MediaPipe: h = (y_hombro - y_muñeca)/escala_hombros.
+  var ARM_MARGIN = 0.2;
+  var ARM_MIN_RAISE_MS = 150;
+  var ARM_MIN_LOWER_MS = 200;
+  var ARM_MAX_GAP_MS = 250;
+
+  function jointPos(pose, index, aspect) {
+    var p = pose && pose[index];
+    if (!reliable(p, MIN_VISIBILITY)) return null;
+    return { x: p.x * (aspect || 1), y: p.y };
+  }
+
+  function armMetrics(pose, opts) {
+    opts = opts || {};
+    var aspect = typeof opts.aspect === "number" && opts.aspect > 0 ? opts.aspect : 1;
+    var ls = jointPos(pose, 11, aspect);
+    var rs = jointPos(pose, 12, aspect);
+    var scale = null, scaleReason = "";
+    if (!ls || !rs) scaleReason = "shoulder_missing";
+    else {
+      var dx = ls.x - rs.x, dy = ls.y - rs.y;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d < 0.05) scaleReason = "scale_unreliable";
+      else scale = d;
+    }
+    function one(side, sh, wi, el) {
+      var wrist = jointPos(pose, side === "left" ? 15 : 16, aspect);
+      var shoulder = jointPos(pose, side === "left" ? 11 : 12, aspect);
+      if (!wrist) return { usable: false, reason: "wrist_missing", h_rel: null, cls: "unknown" };
+      if (!shoulder) return { usable: false, reason: "shoulder_missing", h_rel: null, cls: "unknown" };
+      if (scale === null) return { usable: false, reason: scaleReason || "scale_unreliable",
+                                   h_rel: null, cls: "unknown" };
+      var h = (shoulder.y - wrist.y) / scale;
+      var cls = h >= ARM_MARGIN ? "raised" : (h <= -ARM_MARGIN ? "lowered" : "neutral");
+      return { usable: true, reason: "", h_rel: Math.round(h * 1000) / 1000, cls: cls };
+    }
+    var left = one("left");
+    var right = one("right");
+    return { scale: scale, scale_reason: scaleReason, left: left, right: right };
+  }
+
+  function createArmTracker(opts) {
+    opts = opts || {};
+    var cfg = {
+      minRaiseMs: typeof opts.minRaiseMs === "number" ? opts.minRaiseMs : ARM_MIN_RAISE_MS,
+      minLowerMs: typeof opts.minLowerMs === "number" ? opts.minLowerMs : ARM_MIN_LOWER_MS,
+      maxGapMs: typeof opts.maxGapMs === "number" ? opts.maxGapMs : ARM_MAX_GAP_MS
+    };
+    var events = [];
+    var state = { left: fresh(), right: fresh() };
+
+    function fresh() {
+      return { phase: "idle", since: null, startAt: null, confirmed: false, lastValid: null };
+    }
+
+    function resetSide(a) {
+      a.phase = "idle";
+      a.since = null;
+      a.startAt = null;
+      a.confirmed = false;
+    }
+
+    function push(side, phase, at, start, reason) {
+      events.push({
+        type: "arm.raised", phase: phase, side: side, at: at,
+        start: start, reason: reason || null
+      });
+      if (events.length > 64) events.shift();
+    }
+
+    function interrupt(side, now, reason) {
+      var a = state[side];
+      if (a.confirmed) push(side, "closed", now, a.startAt, reason);
+      resetSide(a);
+      a.lastValid = null;
+    }
+
+    function step(side, cls, now) {
+      var a = state[side];
+      if (a.phase === "idle") {
+        if (cls === "raised") {
+          a.phase = "rising"; a.since = now; a.startAt = now;
+        }
+      } else if (a.phase === "rising") {
+        if (cls === "raised") {
+          if (now - a.since >= cfg.minRaiseMs) {
+            a.phase = "raised"; a.confirmed = true;
+            push(side, "confirmed", now, a.startAt, null);
+          }
+        } else {
+          resetSide(a); // gesto demasiado breve: no se confirma
+        }
+      } else if (a.phase === "raised") {
+        if (cls === "lowered") { a.phase = "lowering"; a.since = now; }
+      } else if (a.phase === "lowering") {
+        if (cls === "lowered") {
+          if (now - a.since >= cfg.minLowerMs) {
+            push(side, "closed", now, a.startAt, "released");
+            resetSide(a);
+          }
+        } else {
+          a.phase = "raised"; a.since = null;
+        }
+      }
+    }
+
+    function update(pose, now, uopts) {
+      uopts = uopts || {};
+      var before = events.length;
+      var scene = uopts.scene;
+      var metrics = { left: { usable: false, reason: "no_subject", cls: "unknown" },
+                      right: { usable: false, reason: "no_subject", cls: "unknown" } };
+      if (!pose || (scene && scene.status !== "ok")) {
+        var reason = scene && scene.reason === "no_subject" ? "subject_lost" : "signal_lost";
+        ["left", "right"].forEach(function (s) { interrupt(s, now, reason); });
+      } else {
+        metrics = armMetrics(pose, uopts);
+        ["left", "right"].forEach(function (s) {
+          var a = state[s];
+          var sm = metrics[s];
+          if (a.lastValid !== null && now - a.lastValid > cfg.maxGapMs) {
+            interrupt(s, now, "signal_lost");
+          }
+          if (!sm.usable) {
+            if (a.phase === "rising") resetSide(a);
+            else if (a.phase === "lowering") { a.phase = "raised"; a.since = null; }
+            a.lastValid = null;
+            return;
+          }
+          step(s, sm.cls, now);
+          a.lastValid = now;
+        });
+      }
+      return {
+        left: { phase: state.left.phase, confirmed: state.left.confirmed, metrics: metrics.left },
+        right: { phase: state.right.phase, confirmed: state.right.confirmed, metrics: metrics.right },
+        scale: metrics.scale, scale_reason: metrics.scale_reason,
+        events: events.slice(before),
+        allEvents: events.slice(-12)
+      };
+    }
+
+    return {
+      update: update,
+      reset: function () {
+        state.left = fresh(); state.right = fresh(); events = [];
+      },
+      events: function () { return events.slice(); }
+    };
+  }
+
   // ------------------------------------------------------------ sintético
   // Esqueleto determinista para probar el banco sin cámara. 33 puntos.
   function emptyPose() {
@@ -203,6 +356,62 @@
     return name + " — cámara " + String(cam.id);
   }
 
+  /* URL del modo «último fotograma» de rf-live a partir de la URL MJPEG.
+   * Mantiene el mismo prefijo de instancia (/rf o /ojos) y el mismo token. */
+  function latestUrl(liveUrl) {
+    var s = String(liveUrl || "");
+    if (!s) return "";
+    if (/\/live\/latest(?:\?|$)/.test(s)) return s;
+    return s.replace(/\/live(\?|$)/, "/live/latest$1");
+  }
+
+  /* Resumen de edades conocidas (ms) servidor→cliente. No incluye el tramo
+   * cámara→servidor, que necesita una medición física externa (LAB02.4). */
+  function summarizeLatency(ages) {
+    var xs = (ages || []).filter(function (v) {
+      return typeof v === "number" && isFinite(v) && v >= 0;
+    });
+    if (!xs.length) return { n: 0, p50: 0, p95: 0, max: 0 };
+    var s = xs.slice().sort(function (a, b) { return a - b; });
+    function pct(p) {
+      var i = Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1));
+      return Math.round(s[i]);
+    }
+    return { n: s.length, p50: pct(50), p95: pct(95), max: Math.round(s[s.length - 1]) };
+  }
+
+  /* Veredicto operativo del banco: el retraso visible debe quedar acotado y
+   * no crecer con el tiempo. Con carga, se espera descartar fotogramas, no
+   * reproducirlos tarde. */
+  function latencyVerdict(input) {
+    input = input || {};
+    var ages = input.ages || [];
+    var s = summarizeLatency(ages);
+    var recent = ages.slice(-10);
+    var earlier = ages.slice(-30, -10);
+    var avg = function (a) {
+      if (!a.length) return 0;
+      var t = 0;
+      a.forEach(function (v) { t += v; });
+      return t / a.length;
+    };
+    var growth = recent.length && earlier.length ? avg(recent) - avg(earlier) : 0;
+    var accumulating = ages.length >= 10 && growth > 80;
+    var high = s.n >= 20 && s.p95 > 100;
+    var ok = s.n >= 20 && !accumulating && !high;
+    return {
+      ok: ok,
+      accumulating: accumulating,
+      high: high,
+      measuring: s.n < 20,
+      p50: s.p50,
+      p95: s.p95,
+      max: s.max,
+      growth: Math.round(growth),
+      label: s.n < 20 ? "Midiendo" : (accumulating ? "LATENCIA ACUMULÁNDOSE" : (high ? "LATENCIA ALTA" : "Tiempo real")),
+    };
+  }
+
   /* Normaliza la respuesta de /admin/api_camaras_lab.php. Descarta filas sin
    * id o con URL que no sea un stream MJPEG relativo del propio servidor:
    * nunca se aceptan URLs absolutas ni credenciales. */
@@ -224,6 +433,7 @@
         id: id,
         name: name,
         live_url: url,
+        latest_url: latestUrl(url),
         key: cameraKey(source, id)
       });
     });
@@ -245,6 +455,11 @@
     syntheticFrame: syntheticFrame,
     cameraKey: cameraKey,
     cameraLabel: cameraLabel,
+    latestUrl: latestUrl,
+    summarizeLatency: summarizeLatency,
+    latencyVerdict: latencyVerdict,
+    armMetrics: armMetrics,
+    createArmTracker: createArmTracker,
     normalizeCameras: normalizeCameras
   };
 });

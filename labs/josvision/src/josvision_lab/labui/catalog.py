@@ -56,6 +56,19 @@ CARDS = [
            "Levanta después el brazo izquierdo."],
           ["Muévete de espaldas a la cámara y comprueba que la rotulación sigue siendo anatómica."]),
 
+    # GL · Latencia base (obligatoria antes de brazos, gestos y juegos)
+    _card("LAT-01", "Respuesta de cámara en tiempo real", "entrada", "GL",
+          "Comprobar que la imagen y la postura usan siempre el último fotograma y que el retraso no crece.",
+          "Cualquier movimiento rápido se refleja de forma inmediata; la edad del dato permanece acotada y, si hay carga, se descartan fotogramas en vez de reproducirlos tarde.",
+          ["Mueve ambas manos rápidamente delante de la cámara durante 30 s.",
+           "Detente y reanuda los movimientos varias veces.",
+           "Mantén otras ventanas abiertas y mueve las manos de nuevo.",
+           "Confirma que no hay acumulación y que la respuesta se percibe instantánea."],
+          ["La edad del dato crece o aparece LATENCIA ACUMULÁNDOSE: no debe aprobarse.",
+           "Tras una pausa, la imagen muestra fotogramas atrasados: debe saltar al último disponible.",
+           "Con el vídeo congelado debe avisarse, no mostrarse como movimiento normal."],
+          source="camera"),
+
     # G2 · Brazos y gestos
     _card("PER-04", "Reconocer brazos y manos", "personas", "G2",
           "Detectar brazo izquierdo, derecho, ambos, elevado o bajo.",
@@ -350,6 +363,7 @@ GATES = [
     {"id": "G0", "title": "Base e interfaz A+C", "technical": True,
      "summary": "Verificador reparado, catálogo y banco visual disponibles."},
     {"id": "G1", "title": "Primera persona y postura", "summary": "Presencia, esqueleto y lados anatómicos."},
+    {"id": "GL", "title": "Latencia base en tiempo real", "summary": "Último fotograma sin colas, respuesta inmediata y edad acotada; obligatoria antes de brazos, gestos y juegos."},
     {"id": "G2", "title": "Brazos y gestos", "summary": "Brazos, manos y cronología de gestos sostenidos."},
     {"id": "G3", "title": "Cámara estable y distribución", "summary": "Directo, reconexión y varios consumidores."},
     {"id": "G4", "title": "Human Pong y latencia", "summary": "Respuesta física y compromiso suavidad/retraso."},

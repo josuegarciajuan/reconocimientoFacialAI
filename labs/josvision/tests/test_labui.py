@@ -41,10 +41,12 @@ def _accept_card(store, card_id, note="ok"):
 
 
 def test_catalog_inventory_and_gate_order():
-    assert len(CARDS) == 42
-    assert len({c["id"] for c in CARDS}) == 42
-    assert [g["id"] for g in GATES] == [f"G{i}" for i in range(17)]
+    assert len(CARDS) == 43
+    assert len({c["id"] for c in CARDS}) == 43
+    assert [g["id"] for g in GATES] == ["G0", "G1", "GL", *[f"G{i}" for i in range(2, 17)]]
     assert len(cards_by_gate("G1")) == 3
+    assert len(cards_by_gate("GL")) == 1
+    assert cards_by_gate("GL")[0]["id"] == "LAT-01"
     assert len(cards_by_gate("G6")) == 7
     assert len(cards_by_gate("G9")) == 8
     assert len(cards_by_gate("G15")) == 3
@@ -75,17 +77,18 @@ def test_labui_page_is_visual_catalog_not_technical_runner(tmp_path):
         code, raw = _get(srv.url + "/api/status")
         st = json.loads(raw)
         assert code == 200
-        assert st["catalog_counts"] == {"cards": 42, "gates": 15}
-        assert len(st["cards"]) == 42
+        assert st["catalog_counts"] == {"cards": 43, "gates": 16}
+        assert len(st["cards"]) == 43
         assert st["current_gate"] == "G1"
         assert st["global_blocked"] is False
         gate = {g["id"]: g for g in st["gates"]}
         assert gate["G0"]["status"] == "accepted" and gate["G0"]["technical"] is True
         assert gate["G1"]["status"] == "pending"
+        assert gate["GL"]["status"] == "pending"
         assert gate["G2"]["status"] == "pending"
         g1_cards = [c for c in st["cards"] if c["gate"] == "G1"]
         assert {c["status"] for c in g1_cards} == {"planificada"}
-        assert all(c["status"] == "bloqueada" for c in st["cards"] if c["gate"] == "G2")
+        assert all(c["status"] == "bloqueada" for c in st["cards"] if c["gate"] in ("GL", "G2"))
         assert st["env"]["url"].endswith("/rf/lab")
         assert st["attempts"] == []
         assert {g["id"]: g for g in st["gates"]}["G1"]["checks"] == []
@@ -132,8 +135,17 @@ def test_manual_gate_approval_and_global_block(tmp_path):
     _accept_card(st, "PER-02")
     _accept_card(st, "PER-03")
     snap = st.status({})
-    assert snap["current_gate"] == "G2"
+    assert snap["current_gate"] == "GL"
     assert {g["id"]: g for g in snap["gates"]}["G1"]["status"] == "accepted"
+    assert all(c["status"] == "planificada" for c in snap["cards"] if c["gate"] == "GL")
+    assert all(c["status"] == "bloqueada" for c in snap["cards"] if c["gate"] == "G2")
+
+    # GL (latencia base) es obligatorio antes de brazos y gestos.
+    st.gate_ready("GL", revision="revL", checks=["pytest"])
+    _accept_card(st, "LAT-01")
+    snap = st.status({})
+    assert snap["current_gate"] == "G2"
+    assert {g["id"]: g for g in snap["gates"]}["GL"]["status"] == "accepted"
     assert all(c["status"] == "planificada" for c in snap["cards"] if c["gate"] == "G2")
 
     # G2: un rechazo detiene globalmente incluso lo que vendría después.
@@ -174,6 +186,9 @@ def test_invalidation_reopens_gate_and_keeps_history(tmp_path):
     st.gate_ready("G1", revision="rev1", checks=["pytest"])
     for card_id in ("PER-01", "PER-02", "PER-03"):
         _accept_card(st, card_id)
+    assert st.status({})["current_gate"] == "GL"
+    st.gate_ready("GL", revision="revL", checks=["pytest"])
+    _accept_card(st, "LAT-01")
     assert st.status({})["current_gate"] == "G2"
 
     st.invalidate_card("PER-02", reason="cambió el detector de postura")
@@ -182,7 +197,7 @@ def test_invalidation_reopens_gate_and_keeps_history(tmp_path):
     assert card["status"] == "obsoleta"
     assert snap["current_gate"] == "G1"
     assert {g["id"]: g for g in snap["gates"]}["G1"]["status"] == "waiting_approval"
-    assert len(st.status({})["decisions"]) == 3
+    assert len(st.status({})["decisions"]) == 4
 
     # Hay que repetir el intento y volver a aprobar manualmente.
     _accept_card(st, "PER-02", note="repetida tras cambio")

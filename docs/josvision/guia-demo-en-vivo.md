@@ -61,24 +61,41 @@ nice -n 19 python3 -m josvision_lab labui --port 8790 \
 ```
 
 `/rf/lab` es el **catálogo de capacidades observables** y el **banco de prueba visual** de
-JosVision. Muestra 42 tarjetas agrupadas en gates G1–G16, en el orden en que avanza el
-algoritmo. Cada tarjeta enseña qué debe verse, qué hacer, casos negativos y el estado:
+JosVision. Muestra 43 tarjetas agrupadas en gates G1–G16 más el gate bloqueante **GL**
+(Latencia base), en el orden en que avanza el algoritmo. Cada tarjeta enseña qué debe
+verse, qué hacer, casos negativos y el estado:
 `planificada`, `bloqueada`, `lista_para_probar`, `en_revision`, `superada`, `fallida` u
 `obsoleta`.
 
-**Banco de pose en el navegador (G1).** Las tarjetas `source="camera"` ejecutan MediaPipe Pose
+**Banco de pose en el navegador (G1 y GL).** Las tarjetas `source="camera"` ejecutan MediaPipe Pose
 en el navegador con la copia local `labs/josvision/src/josvision_lab/labui-assets/` (sin CDN).
 En lugar de la webcam del ordenador, el desplegable lista las **cámaras encendidas del
 proyecto**, agrupadas en **RF · Laboral** y **Ojos · Personal** (nombre e id). Elige una,
-pulsa **Iniciar prueba** y el stream MJPEG de `rf-live` se procesa en el navegador; **Detener**
-corta el stream. También sigue disponible **Esqueleto sintético** (bucle de 7 s sin cámara: de
+pulsa **Iniciar prueba**: el banco pide a `rf-live` el **último fotograma** (`/live/latest`,
+con `after=<secuencia>`) y descarta los intermedios, en lugar de acumular un MJPEG continuo.
+Solo hay una petición y una inferencia activas; si MediaPipe va más lento que la cámara, se
+salta fotogramas antiguos. **Detener** corta la lectura y libera el stream. También sigue
+disponible **Esqueleto sintético** (bucle de 7 s sin cámara: de
 pie, brazo derecho, brazo izquierdo, sin persona, dos personas, cuerpo cortado, baja
-confianza). La selección se recuerda en la pestaña (`sessionStorage`) y cada intento guarda la
-instancia, id y nombre de la cámara usada. Los fotogramas **no** se suben ni se guardan.
+confianza), salvo en **LAT-01**, que exige cámara real. La selección se recuerda en la pestaña
+(`sessionStorage`) y cada intento guarda la instancia, id y nombre de la cámara usada. Los
+fotogramas **no** se suben ni se guardan.
 En pantalla: `ESTADO: OK` o `SUSPENDIDO (<motivo>)` (`no_subject`, `multiple_persons`,
-`low_quality`, `body_cut`), FPS y edad del dato; PER-01 «Personas detectadas», PER-02 «Puntos
+`low_quality`, `body_cut`), FPS y edad conocida; PER-01 «Personas detectadas», PER-02 «Puntos
 fiables X/17» (los dudosos, q < 0,5, se dibujan gris hueco) y PER-03 rótulos `IZQ`/`DER`
-anatómicos sobre la imagen de la cámara (sin espejo). Ver
+anatómicos sobre la imagen de la cámara (sin espejo).
+
+**Gate GL · Latencia base (obligatorio antes de G2).** La tarjeta única `LAT-01` mide la
+edad conocida servidor→pantalla (cabeceras `X-Frame-Age-Ms`, `X-Wait-Ms`), la inferencia y los
+fotogramas saltados; muestra p50, p95 y máximo, y avisa `LATENCIA ACUMULÁNDOSE` o
+`LATENCIA ALTA`. Objetivo operativo: **p95 ≤ 100 ms en el tramo medido sin crecimiento**. El
+tramo cámara→servidor no lo incluye esta medición y se valida con cámara externa en LAB02.4.
+G2 (PER-04/PER-05) no puede prepararse hasta aprobar `LAT-01`; las tarjetas posteriores
+heredan el mismo conducto de último fotograma. El banco de **PER-04** muestra brazo IZQ/DER,
+estado `raised/lowered/neutral`, fase y episodios abiertos; **PER-05** muestra la cronología
+`confirmado`/`cerrado` con motivo (`released`, `signal_lost`, `subject_lost`), usando los
+umbrales de `josvision.arms` (150 ms para confirmar, 200 ms para cerrar, hueco máximo 250 ms).
+Un gesto breve no se confirma y una pérdida de señal cierra el episodio como interrumpido. Ver
 [ADR-0013](../adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md),
 [ADR-0014](../adr/0014-josvision-camaras-del-proyecto-en-el-banco-visual.md) y
 [modelos/mediapipe-pose.md](modelos/mediapipe-pose.md). Es evidencia de interfaz y postura
