@@ -340,7 +340,9 @@ SVC="$(for s in $SVC; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//'
 
 if [ -z "$SVC" ]; then
     echo "[deploy] cambios sin impacto en daemons activos (solo web/docs/standby). Pull aplicado."
-    rf_marker_set "$ROLE" "$NEW" ""
+    PREV_TS="$(rf_marker_get "$ROLE" restart_ts || true)"
+    [ -n "$PREV_TS" ] || PREV_TS="$(rf_marker_get "$ROLE" ts || true)"
+    rf_marker_set "$ROLE" "$NEW" "" "$PREV_TS"
     exit 0
 fi
 
