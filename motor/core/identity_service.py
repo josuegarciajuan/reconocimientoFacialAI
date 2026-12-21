@@ -681,6 +681,7 @@ class AutonomousIdentityService:
         clock: Callable[[], float] = time.time,
         code_factory: Callable[[], str] | None = None,
         cfg_for: Callable[[str], object] | None = None,
+        hq_ledger_path: str | None = None,
     ):
         self.store = store
         # Config GLOBAL + resolver por cámara (docs/specs/31). El cfg efectivo
@@ -756,6 +757,89 @@ class AutonomousIdentityService:
         self._template_bank = None
         self._projection = None
         self._projection_loaded = False
+        # V4.6 F03/A09: idempotencia DURABLE de la confirmacion HQ integrada
+        # con el escritor. `_hq_confirm_seen` (clave -> "applied") y
+        # `_hq_confirm_pending` se persisten en un ledger acotado en disco si
+        # se da `hq_ledger_path` (el worker lo deriva de review_root). Un
+        # reinicio conserva las claves aplicadas; las pendientes (caida antes
+        # del ACK) se consideran recuperables y las protege el ledger durable
+        # del sink frente a duplicados.
+        self._hq_ledger_path = str(hq_ledger_path) if hq_ledger_path else ""
+        self._hq_confirm_seen: collections.OrderedDict = (
+            collections.OrderedDict())
+        self._hq_confirm_pending: dict = {}
+        self._hq_confirm_attempts: dict = {}
+        self.hq_confirm_confirmed = 0
+        self.hq_confirm_rejected = 0
+        self.hq_confirm_failed = 0
+        self.hq_confirm_duplicates = 0
+        self.hq_confirm_no_session = 0
+        self.hq_confirm_provenance_rejected = 0
+        self.hq_confirm_ambiguous = 0
+        self.hq_confirm_temporal_rejected = 0
+        self.hq_confirm_terminal_error = 0
+        self._hq_ledger_load()
+
+    # -- ledger durable de confirmaciones HQ ------------------------------
+
+    def _hq_ledger_load(self) -> None:
+        path = getattr(self, "_hq_ledger_path", "")
+        if not path:
+            return
+        try:
+            import json
+            if not os.path.isfile(path):
+                return
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            applied = data.get("applied") if isinstance(data, dict) else None
+            if isinstance(applied, dict):
+                for k in list(applied)[-4096:]:
+                    self._hq_confirm_seen[str(k)] = "applied"
+            pending = data.get("pending") if isinstance(data, dict) else None
+            # Una entrada pendiente de un proceso anterior (caida antes del
+            # ACK) NO se da por aplicada: queda recuperable para que el sink
+            # (ledger durable) impida cualquier duplicado real.
+            if isinstance(pending, dict):
+                for k, info in list(pending.items())[-4096:]:
+                    self._hq_confirm_attempts[str(k)] = dict(info or {})
+        except Exception:  # noqa: BLE001 — ledger corrupto no rompe el servicio
+            return
+
+    def _hq_ledger_save(self) -> None:
+        path = getattr(self, "_hq_ledger_path", "")
+        if not path:
+            return
+        try:
+            import json
+            import tempfile
+            data = {
+                # Solo las claves realmente APLICADAS son durables; una
+                # entrada "pending" (caida antes del ACK) queda recuperable.
+                "applied": {str(k): 1 for k, v in list(
+                    (getattr(self, "_hq_confirm_seen", {}) or {}).items()
+                )[-4096:] if str(v) == "applied"},
+                "pending": {str(k): v for k, v in list(
+                    (getattr(self, "_hq_confirm_pending", {}) or {}).items()
+                )[-4096:]},
+            }
+            d = os.path.dirname(os.path.abspath(path))
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, ensure_ascii=True)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+            finally:
+                try:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                except OSError:
+                    pass
+        except Exception:  # noqa: BLE001 — el ledger nunca rompe la decision
+            return
 
     def _good_face_contradiction(self, scores: dict | None) -> bool:
         """¿El mejor candidato tiene cara buena y aun así no cuadra?
@@ -2202,6 +2286,19 @@ class AutonomousIdentityService:
                     getattr(self, "hq_confirm_duplicates", 0)) + 1
                 out["status"] = "duplicate"
                 return out
+            # V4.6 F03/F05: la correspondencia temporal debe ser DEMOSTRADA.
+            # `unknown` no puede convertirse en valido en ningun consumidor.
+            meta_d = meta if isinstance(meta, dict) else {}
+            if "temporal" in meta_d:
+                if str(meta_d.get("temporal") or "") != "demonstrated":
+                    self.hq_confirm_rejected = int(
+                        getattr(self, "hq_confirm_rejected", 0)) + 1
+                    self.hq_confirm_temporal_rejected = int(
+                        getattr(self, "hq_confirm_temporal_rejected", 0)) + 1
+                    out["status"] = "provenance_mismatch"
+                    out["reason"] = ("temporal_" + str(
+                        meta_d.get("temporal") or "unknown"))
+                    return out
             # Solo sesiones ya abiertas con persona; nunca nacimiento por HQ.
             sessions = self._sessions.get(session_key, [])
             persons = {s.person for s in sessions if s.person is not None}
@@ -2215,6 +2312,8 @@ class AutonomousIdentityService:
                 # confirmación (corrección U03.01).
                 self.hq_confirm_rejected = int(
                     getattr(self, "hq_confirm_rejected", 0)) + 1
+                self.hq_confirm_ambiguous = int(
+                    getattr(self, "hq_confirm_ambiguous", 0)) + 1
                 out["status"] = "rejected"
                 return out
             # V4.5 F04/D03: validación de PROCEDENCIA antes de cualquier
@@ -2248,15 +2347,29 @@ class AutonomousIdentityService:
                     getattr(self, "hq_confirm_rejected", 0)) + 1
                 out["status"] = "rejected"
                 return out
-            # V4.5 F03/D02: la evaluación NO confirma ni aplica nada todavía.
-            # Se registra como PROPUESTA PENDIENTE (estado "pending"): un
-            # reintento antes de la confirmación durable sigue siendo
-            # "duplicate", pero un fallo real del escritor la libera para que
-            # pueda reintentarse (ver `release_hq_confirmation`).
+            # V4.6 F06/A07: AMBIGÜEDAD DE RANKING ALTERNATIVO. La persona de
+            # la sesión debe ser inequívocamente la mejor coincidencia: si
+            # otra identidad empata, casi empata (margen) o supera el umbral
+            # de forma plausible, no se confirma.
+            alt_err = self._hq_alt_ambiguity(obs, person, float(score))
+            if alt_err:
+                self.hq_confirm_rejected = int(
+                    getattr(self, "hq_confirm_rejected", 0)) + 1
+                self.hq_confirm_ambiguous = int(
+                    getattr(self, "hq_confirm_ambiguous", 0)) + 1
+                out["status"] = "ambiguous"
+                out["reason"] = alt_err
+                return out
+            # V4.5 F03/D02 (actualizado V4.6): la evaluación NO confirma ni
+            # aplica nada todavía. Se registra como PROPUESTA PENDIENTE
+            # (estado "pending", persistida en el ledger durable): un reintento
+            # antes de la confirmación durable sigue siendo "duplicate", pero
+            # un fallo real del escritor la libera para reintento.
             if idempotency_key:
                 idem[idempotency_key] = "pending"
-                while len(idem) > 2048:
+                while len(idem) > 4096:
                     idem.popitem(last=False)
+                self._hq_ledger_save()
             out["status"] = "confirmed"
             out["person"] = person
             # Propuesta de refuerzo (decisión durable) si el HQ mejora el
@@ -2277,13 +2390,56 @@ class AutonomousIdentityService:
                 pend[idempotency_key] = {
                     "session_key": session_key,
                     "person": person,
-                    "obs": obs,
                     "score": float(score),
                 }
+                if len(pend) > 4096:
+                    for _k in list(pend)[:-4096]:
+                        pend.pop(_k, None)
+                self._hq_ledger_save()
             return out
         except Exception:  # noqa: BLE001 — nunca rompe la decisión normal
             out["status"] = "rejected"
             return out
+
+    def _hq_alt_ambiguity(self, obs: Observation, person: str,
+                          score: float) -> str:
+        """V4.6 F06/A07: motivo si otra identidad compite con `person`.
+
+        Conservador: exige que la persona de la sesion sea inequivocamente la
+        mejor coincidencia. Devuelve '' si no hay alternativa plausible.
+        """
+        try:
+            persons = []
+            try:
+                persons = [str(p) for p in (self.store.persons() or [])]
+            except Exception:  # noqa: BLE001
+                persons = []
+            others = [p for p in persons if p != str(person)]
+            if not others:
+                return ""
+            thr = float(self.secure_threshold())
+            margin = float(getattr(self.cfg, "hq_assist_alt_margin", 0.05)
+                           or 0.05)
+            best_other = -1.0
+            best_other_p = ""
+            for cod in others:
+                sc = float(self._score_person(obs, cod))
+                if sc > best_other:
+                    best_other, best_other_p = sc, cod
+            if best_other < 0.0:
+                return ""
+            # Plantillas identicas / empate practicamente exacto.
+            if abs(best_other - score) <= 1e-6 and score >= thr:
+                return f"empate_con_{best_other_p}"
+            # Segunda identidad plausible por encima del umbral.
+            if best_other >= thr:
+                return f"alternativa_sobre_umbral_{best_other_p}"
+            # Margen insuficiente frente al segundo candidato.
+            if (score - best_other) < margin:
+                return f"margen_insuficiente_{best_other_p}"
+            return ""
+        except Exception:  # noqa: BLE001 — no verificable -> ambiguo
+            return "ranking_no_verificable"
 
     def release_hq_confirmation(self, idempotency_key: str | None, *,
                                 applied: bool, reason: str = "") -> dict:
@@ -2299,25 +2455,69 @@ class AutonomousIdentityService:
         try:
             if not idempotency_key:
                 return out
-            idem = getattr(self, "_hq_confirm_seen", None) or {}
-            pend = getattr(self, "_hq_confirm_pending", None) or {}
+            idem = getattr(self, "_hq_confirm_seen", None)
+            if idem is None:
+                idem = collections.OrderedDict()
+                self._hq_confirm_seen = idem
+            pend = getattr(self, "_hq_confirm_pending", None)
+            if pend is None:
+                pend = {}
+                self._hq_confirm_pending = pend
+            attempts = getattr(self, "_hq_confirm_attempts", None)
+            if attempts is None:
+                attempts = self._hq_confirm_attempts = {}
             info = pend.get(idempotency_key)
             if not applied:
                 # Liberar: reintento permitido, sin cuenta de exito.
                 pend.pop(idempotency_key, None)
                 if idem.get(idempotency_key) == "pending":
                     idem.pop(idempotency_key, None)
+                # V4.6 F03/A09: un fallo PERMANENTE debe terminar en estado
+                # terminal explicito, sin publicacion ficticia y sin memoria
+                # creciente (la clave deja de acumularse).
+                if str(reason or "") in ("permanent_error", "permanente",
+                                         "terminal_error"):
+                    attempts.pop(idempotency_key, None)
+                    self.hq_confirm_terminal_error = int(
+                        getattr(self, "hq_confirm_terminal_error", 0)) + 1
+                    self._hq_ledger_save()
+                    out.update({"ok": True, "state": "terminal_error",
+                                "reason": reason})
+                    return out
+                tries = int((attempts.get(idempotency_key) or {}).get(
+                    "n", 0)) + 1
+                max_tries = int(getattr(
+                    self.cfg, "hq_confirm_max_retries", 5) or 5)
+                if tries >= max_tries:
+                    attempts.pop(idempotency_key, None)
+                    self.hq_confirm_terminal_error = int(
+                        getattr(self, "hq_confirm_terminal_error", 0)) + 1
+                    self._hq_ledger_save()
+                    out.update({"ok": True, "state": "terminal_error",
+                                "reason": reason, "tries": tries})
+                    return out
+                attempts[idempotency_key] = {"n": tries}
+                if len(attempts) > 4096:
+                    for _k in list(attempts)[:-4096]:
+                        attempts.pop(_k, None)
                 self.hq_confirm_failed = int(
                     getattr(self, "hq_confirm_failed", 0)) + 1
+                self._hq_ledger_save()
                 out.update({"ok": True, "state": "released",
-                            "reason": reason})
+                            "reason": reason, "tries": tries})
                 return out
             # Aplicado: confirmación durable.
             if idem.get(idempotency_key) == "applied":
+                # Un duplicado durable NO es un fallo: se informa como tal.
+                attempts.pop(idempotency_key, None)
+                self._hq_ledger_save()
                 out.update({"ok": True, "state": "duplicate"})
                 return out
             idem[idempotency_key] = "applied"
+            while len(idem) > 4096:
+                idem.popitem(last=False)
             pend.pop(idempotency_key, None)
+            attempts.pop(idempotency_key, None)
             if info is not None:
                 sk = info.get("session_key")
                 person = info.get("person")
@@ -2331,6 +2531,7 @@ class AutonomousIdentityService:
                         break
             self.hq_confirm_confirmed = int(
                 getattr(self, "hq_confirm_confirmed", 0)) + 1
+            self._hq_ledger_save()
             out.update({"ok": True, "state": "applied"})
             return out
         except Exception:  # noqa: BLE001
@@ -2414,9 +2615,21 @@ class AutonomousIdentityService:
                         return "fecha_incompatible"
                 except (TypeError, ValueError):
                     return "contexto_incompleto"
-            # Contexto incompleto declarado explícitamente.
+            # Contexto incompleto declarado explícitamente (ruta productiva:
+            # el worker aporta SIEMPRE estos metadatos; un tests que no los
+            # pase no los exige). V4.6 F05.
             if bool(meta.get("require_complete")):
                 if local_id is None or not camera_id:
+                    return "contexto_incompleto"
+                if not want_ev and not obs_ev:
+                    return "contexto_incompleto"
+                if not track:
+                    return "contexto_incompleto"
+                if ev_ts is None:
+                    return "contexto_incompleto"
+                if not obs_gen:
+                    return "contexto_incompleto"
+                if "session_closed" not in meta:
                     return "contexto_incompleto"
             return ""
         except Exception:  # noqa: BLE001 — no verificable -> rechazar
@@ -2489,6 +2702,21 @@ class AutonomousIdentityService:
         """Cierra las sesiones de una pista: promueve o descarta lo acumulado."""
         out: list[IdentityDecision] = []
         sessions = self._sessions.pop(session_key, [])
+        # V4.6 F05: marcar la sesion como cerrada antes de cualquier promocion
+        # (procedencia: una sesion cerrada no puede confirmarse por HQ).
+        for _s in sessions:
+            try:
+                _s.closed = True
+            except Exception:  # noqa: BLE001
+                pass
+        # V4.6 F05/F08: cancelar esperas HQ pendientes de esta pista al cerrar
+        # la sesion (resultado terminal explicito).
+        try:
+            cb = getattr(self, "on_session_closed", None)
+            if callable(cb):
+                cb(str(session_key))
+        except Exception:  # noqa: BLE001
+            pass
         for s in sessions:
             if s.person is not None:
                 continue
@@ -2735,6 +2963,28 @@ class AutonomousIdentityService:
             "birth_denied": self.birth_denied,
             "birth_by_path": dict(self.birth_by_path),
             "evidence_states": dict(self.evidence_states),
+            # V4.6 F03/F05/F06/F08: contadores de la confirmacion HQ directa y
+            # estado del ledger durable.
+            "hq_confirm_confirmed": int(getattr(
+                self, "hq_confirm_confirmed", 0)),
+            "hq_confirm_rejected": int(getattr(self, "hq_confirm_rejected", 0)),
+            "hq_confirm_failed": int(getattr(self, "hq_confirm_failed", 0)),
+            "hq_confirm_duplicates": int(getattr(
+                self, "hq_confirm_duplicates", 0)),
+            "hq_confirm_no_session": int(getattr(
+                self, "hq_confirm_no_session", 0)),
+            "hq_confirm_provenance_rejected": int(getattr(
+                self, "hq_confirm_provenance_rejected", 0)),
+            "hq_confirm_ambiguous": int(getattr(
+                self, "hq_confirm_ambiguous", 0)),
+            "hq_confirm_temporal_rejected": int(getattr(
+                self, "hq_confirm_temporal_rejected", 0)),
+            "hq_confirm_terminal_error": int(getattr(
+                self, "hq_confirm_terminal_error", 0)),
+            "hq_confirm_ledger_keys": len(getattr(
+                self, "_hq_confirm_seen", {}) or {}),
+            "hq_confirm_pending_keys": len(getattr(
+                self, "_hq_confirm_pending", {}) or {}),
         }
 
 

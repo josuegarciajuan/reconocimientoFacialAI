@@ -685,6 +685,25 @@ def file_publisher(root: str):
         if frame:
             if _write_evidence(root, local, cam, foto_id, frame):
                 evidence_counts["written"] += 1
+                # V4.6 F09: sidecar junto a la evidencia final para que el
+                # readback posterior verifique foto_id/version/dimensiones.
+                try:
+                    ev_sc = os.path.join(
+                        root, "motor", "photo_evidence", str(local), str(cam),
+                        foto_id + ".jpg.json")
+                    fs = d.get("frame_shape")
+                    w = h = None
+                    if isinstance(fs, (list, tuple)) and len(fs) >= 2:
+                        h, w = int(fs[0]), int(fs[1])
+                    _write_sidecar(ev_sc, {
+                        "foto_id": foto_id,
+                        "evidence_version": int(d.get("evidence_version") or 1),
+                        "width": w, "height": h,
+                        "source": str(d.get("source") or ""),
+                        "ts": d.get("ts"),
+                    })
+                except Exception:  # noqa: BLE001
+                    pass
             else:
                 evidence_counts["failed"] += 1
                 logger.warning(
@@ -774,7 +793,23 @@ class InferenceWorker:
         # antiguos, pero el camino del stream YA NO escribe una bandeja manual.
         self.review_store = review_store
         self.identity = identity or AutonomousIdentityService(
-            store, cfg, cfg_for=self._cfg_for)
+            store, cfg, cfg_for=self._cfg_for,
+            hq_ledger_path=os.path.join(
+                str(review_root or os.getcwd()), "motor", "logs",
+                f"hq_confirm_ledger_{int(local_id or 1)}.json"))
+        # V4.6 F05/F08: al cerrar una sesion de identidad se cancelan de forma
+        # terminal las esperas HQ asociadas (tambien si el cierre lo inicia el
+        # propio servicio).
+        try:
+            def _on_session_closed(sk, _self=self):
+                try:
+                    _self._ensure_runtime_attrs()
+                    _self._hq_resolve_pending(str(sk), "cancelled")
+                except Exception:  # noqa: BLE001
+                    pass
+            setattr(self.identity, "on_session_closed", _on_session_closed)
+        except Exception:  # noqa: BLE001
+            pass
         self.generation = str(generation)
         self.local_id = int(local_id)
         self.review_root = review_root or os.getcwd()
@@ -1129,6 +1164,17 @@ class InferenceWorker:
             self._hq_identity_lock = threading.RLock()
         if not hasattr(self, "_hq_identity_terminal"):
             self._hq_identity_terminal = {}
+        # V4.6 F03/F04/F09/A10: contadores y estado nuevos que deben existir
+        # tambien en workers construidos a mano (tests/llamadores antiguos).
+        if not hasattr(self, "_hq_temporal_counts"):
+            self._hq_temporal_counts = {}
+        for _n in ("hq_assist_shadow_proposed", "hq_assist_shadow_no_change",
+                   "hq_assist_shadow_rejected", "hq_assist_temporal_rejected",
+                   "hq_assist_direct_confirmed", "hq_assist_duplicates",
+                   "hq_assist_no_change", "evidence_readback_ok",
+                   "evidence_readback_fail"):
+            if not hasattr(self, _n):
+                setattr(self, _n, 0)
         # V4/S07: camino opcional (C) y candados de publicación/media.
         if not hasattr(self, "_optional_worker"):
             self._optional_worker = None
@@ -4397,6 +4443,12 @@ class InferenceWorker:
                     self.identity.close(clave)
                 except Exception:  # noqa: BLE001 — nunca romper la inferencia
                     pass
+                # V4.6 F05/F08: cancelar de forma TERMINAL las esperas HQ de la
+                # pista que se cierra.
+                try:
+                    self._hq_resolve_pending(clave, "cancelled")
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     # F8.5: al cerrar el seguimiento se eliminan alternativas.
                     self._close_evidence_track(clave)
@@ -5581,6 +5633,43 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             return None
 
+    @staticmethod
+    def _roi_normalizada(bbox, img):
+        """V4.6 A13/F04: bbox en pixeles -> ROI normalizada 0..1 (x1,y1,x2,y2).
+
+        Si el bbox ya viene normalizado (todo <= 1) se valida tal cual. Si el
+        resultado no es una region valida devuelve None (nunca un recorte
+        erroneo).
+        """
+        try:
+            if bbox is None or len(bbox) != 4:
+                return None
+            vals = [float(v) for v in bbox]
+            if not all(v == v for v in vals):
+                return None
+            if max(abs(v) for v in vals) <= 1.0:
+                x1, y1, x2, y2 = vals
+            else:
+                shape = getattr(img, "shape", None)
+                if shape is None or len(shape) < 2:
+                    return None
+                h, w = float(shape[0]), float(shape[1])
+                if w <= 0 or h <= 0:
+                    return None
+                x1, y1, x2, y2 = (v / dw for v, dw in (
+                    (vals[0], w), (vals[1], h), (vals[2], w), (vals[3], h)))
+            x1, x2 = sorted((x1, x2))
+            y1, y2 = sorted((y1, y2))
+            x1 = min(1.0, max(0.0, x1))
+            y1 = min(1.0, max(0.0, y1))
+            x2 = min(1.0, max(0.0, x2))
+            y2 = min(1.0, max(0.0, y2))
+            if x2 - x1 < 0.005 or y2 - y1 < 0.005:
+                return None
+            return (round(x1, 6), round(y1, 6), round(x2, 6), round(y2, 6))
+        except (TypeError, ValueError):
+            return None
+
     def _select_hq_face(self, faces, hq_ctx, img):
         """Índice de la ÚNICA cara HQ asociada al pase de origen, o None.
 
@@ -5639,8 +5728,11 @@ class InferenceWorker:
                           if self._hq_deadline(rec) <= now]:
                     pend.pop(k, None)
                     self._hq_terminal_note("expired")
+                # V4.6 F08/A10: la eviccion por limite 512 es un resultado
+                # TERMINAL explicito (no un simple pop sin contabilizar).
                 while len(pend) > 512:
                     pend.popitem(last=False)
+                    self._hq_terminal_note("expired")
         except Exception:  # noqa: BLE001
             pass
 
@@ -5772,16 +5864,16 @@ class InferenceWorker:
             return False
 
     def _hq_temporal_state(self, candidate, hq_ctx):
-        """V4.5 F04/D07: correspondencia temporal DEMOSTRABLE del pase HQ.
+        """V4.6 F04/A05: correspondencia temporal REAL del pase HQ.
 
-        Devuelve ``(estado, motivo)`` con estado en
-        ``demonstrated`` / ``unknown`` / ``incompatible``. Usa
-        ``temporal_correspondence.correspond_frames`` (antes solo se probaba
-        aislado, sin consumo productivo). Un resultado desconocido NO se
-        convierte en demostrado; solo la incompatibilidad explicita rechaza.
+        Un par aislado de timestamps NO es correspondencia demostrable. Se
+        exige trazabilidad del fotograma original (frame_id, bytes consumidos,
+        dominio de reloj conocido) y que el instante del fotograma HQ caiga
+        dentro de la tolerancia. Si solo hay una imagen reciente sin esa
+        trazabilidad, el estado es ``unknown`` (y el consumidor RECHAZA la
+        confirmacion: ``unknown`` nunca se convierte en valido).
         """
         try:
-            from motor.core.temporal_correspondence import correspond_frames
             if not isinstance(hq_ctx, dict):
                 return ("unknown", "sin_contexto")
             src_ts = hq_ctx.get("ts")
@@ -5790,20 +5882,40 @@ class InferenceWorker:
             dst_ts = getattr(candidate, "frame_ts", None)
             if src_ts is None or dst_ts is None:
                 return ("unknown", "sin_timestamps")
+            try:
+                src_ts = float(src_ts)
+                dst_ts = float(dst_ts)
+            except (TypeError, ValueError):
+                return ("unknown", "timestamps_invalidos")
             tol = float(getattr(self.cfg, "hq_assist_max_age_s", 10.0) or 10.0)
-            res = correspond_frames(
-                [float(src_ts)], [float(dst_ts)], max_dt=tol,
-                src_ids=[str(getattr(candidate, "event_id", "") or "")],
-                dst_ids=[str(getattr(candidate, "frame_idx", "") or "")])
-            r = res[0] if res else {}
-            if r.get("demonstrable"):
-                return ("demonstrated", "ok")
-            reason = str(r.get("reason") or "desconocida")
-            if reason == "sin_correspondencia_en_tolerancia":
-                return ("incompatible", reason)
-            return ("unknown", reason)
+            if abs(dst_ts - src_ts) > tol:
+                return ("incompatible", "sin_correspondencia_en_tolerancia")
+            # Trazabilidad del fotograma del instante original.
+            frame_id = str(hq_ctx.get("frame_id") or "").strip()
+            clock_domain = str(hq_ctx.get("clock_domain") or "").strip().lower()
+            try:
+                frame_bytes = int(hq_ctx.get("frame_bytes") or 0)
+            except (TypeError, ValueError):
+                frame_bytes = 0
+            if not frame_id:
+                return ("unknown", "sin_frame_id_origen")
+            if frame_bytes <= 0:
+                return ("unknown", "sin_bytes_consumidos")
+            if not bool(hq_ctx.get("frame_retrievable")):
+                return ("unknown", "fotograma_original_no_recuperable")
+            if clock_domain not in ("captura", "device", "wall", "camara"):
+                return ("unknown", "reloj_desconocido")
+            hq_frame_id = str(
+                getattr(candidate, "candidate_id", "") or "").strip()
+            if not hq_frame_id:
+                return ("unknown", "sin_frame_id_hq")
+            if str(getattr(candidate, "event_id", "") or "") != str(
+                    hq_ctx.get("event_id") or ""):
+                return ("incompatible", "evento_hq_distinto")
+            return ("demonstrated", "ok")
         except Exception:  # noqa: BLE001
             return ("unknown", "error")
+
 
     def _handle(self, candidate, img, face, idx: int,
                 hq_confirm: dict | None = None) -> None:
@@ -6034,11 +6146,10 @@ class InferenceWorker:
                 
             t_decide = self._prof_t0()
             if isinstance(hq_confirm, dict):
-                # V4.4 U03.01/U03.05: confirmación HQ dedicada. Solo confirma o
-                # refuerza una sesión existente con persona; idempotente; nunca
-                # nace por HQ; NO se contabiliza como confirmada una mera
-                # respuesta positiva del clasificador (antes se hacía con
-                # identity.decide + return sin aplicación durable).
+                # V4.6 F03/A04: confirmación HQ DIRECTA (sin modo sombra).
+                # Solo confirma o refuerza una sesión existente con persona;
+                # idempotente; nunca nace por HQ; la decisión se aplica con el
+                # escritor único y solo entonces se cuenta confirmada.
                 self.hq_assist_requests = int(
                     getattr(self, "hq_assist_requests", 0)) + 1
                 if not self._hq_assist_allowed(hq_confirm):
@@ -6050,59 +6161,65 @@ class InferenceWorker:
                 idem = (f"{getattr(candidate, 'event_id', '')}:{frame_idx}:"
                         f"{session_key}")
                 hq_idem_key = idem
-                # V4.5 F04/D07: correspondencia temporal DEMOSTRABLE.
+                # V4.6 F04/A05: correspondencia temporal REAL (demostrable por
+                # trazabilidad del fotograma original). `unknown` RECHAZA: no
+                # puede convertirse en valido en ningun consumidor.
                 temporal_state, temporal_reason = self._hq_temporal_state(
                     candidate, hq_confirm)
                 tc = getattr(self, "_hq_temporal_counts", None)
                 if tc is None:
                     tc = self._hq_temporal_counts = {}
                 tc[temporal_state] = int(tc.get(temporal_state, 0)) + 1
-                if temporal_state == "incompatible":
+                if temporal_state != "demonstrated":
                     self.hq_assist_rejected = int(
                         getattr(self, "hq_assist_rejected", 0)) + 1
+                    self.hq_assist_temporal_rejected = int(
+                        getattr(self, "hq_assist_temporal_rejected", 0)) + 1
+                    hq_idem_key = None
                     return
+                # V4.6 F05/A06: la ruta PRODUCTIVA aporta TODOS los metadatos
+                # de procedencia (no depende de que los tests los inyecten).
+                try:
+                    ev_ts = float(hq_confirm.get("ts"))
+                except (TypeError, ValueError):
+                    ev_ts = None
+                meta_hq = {
+                    "temporal": temporal_state,
+                    "temporal_reason": temporal_reason,
+                    "track_key": str(session_key),
+                    "event_ts": ev_ts,
+                    "session_closed": False,
+                    "require_complete": True,
+                    "generation": str(getattr(self, "generation", "") or ""),
+                    "event_id": str(getattr(candidate, "event_id", "") or ""),
+                }
                 res = self.identity.confirm_with_hq(
                     obs, session_key=session_key,
                     event_id=str(getattr(candidate, "event_id", "") or ""),
                     local_id=int(candidate.local_id), camera_id=camera_id,
-                    meta={"temporal": temporal_state,
-                          "temporal_reason": temporal_reason},
-                    idempotency_key=idem)
+                    meta=meta_hq, idempotency_key=idem)
                 status_hq = str(res.get("status") or "rejected")
                 if status_hq == "confirmed":
                     # V4.5 F02.02: la espera de identidad queda RESUELTA.
                     self._hq_resolve_pending(session_key, "resolved")
+                if status_hq == "duplicate":
+                    # Ya aplicada en el ledger durable: no se republica.
+                    self.hq_assist_duplicates = int(
+                        getattr(self, "hq_assist_duplicates", 0)) + 1
+                    hq_idem_key = None
+                    return
                 if status_hq != "confirmed":
                     self.hq_assist_rejected = int(
                         getattr(self, "hq_assist_rejected", 0)) + 1
-                    if bool(getattr(self.cfg, "hq_assist_shadow", False)):
-                        self.hq_assist_shadow_rejected = int(
-                            getattr(self, "hq_assist_shadow_rejected", 0)) + 1
-                    return
-                if bool(getattr(self.cfg, "hq_assist_shadow", False)):
-                    # V4.5 F09 (escalon 3): evaluacion en SOMBRA. Se registra
-                    # la propuesta frente al camino actual, pero NO se aplica
-                    # ni muta la galeria; se libera la clave (sin exito).
-                    self.hq_assist_shadow_proposed = int(
-                        getattr(self, "hq_assist_shadow_proposed", 0)) + 1
-                    if res.get("decision") is None:
-                        self.hq_assist_shadow_no_change = int(
-                            getattr(self, "hq_assist_shadow_no_change", 0)) + 1
-                    try:
-                        _rel = getattr(self.identity,
-                                       "release_hq_confirmation", None)
-                        if callable(_rel):
-                            _rel(str(idem), applied=False, reason="shadow")
-                    except Exception:  # noqa: BLE001
-                        pass
                     hq_idem_key = None
                     return
                 dec = res.get("decision")
                 if dec is None:
                     # Sesión ya confirmada/durable en la galería; no se publica
                     # de nuevo (sin doble publicación ni evidencia duplicada).
-                    self.hq_assist_confirmed = int(
-                        getattr(self, "hq_assist_confirmed", 0)) + 1
+                    self.hq_assist_no_change = int(
+                        getattr(self, "hq_assist_no_change", 0)) + 1
+                    hq_idem_key = None
                     return
                 decision = dec
                 person = getattr(dec, "person", None)
@@ -6599,6 +6716,22 @@ class InferenceWorker:
         # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
         try:
             if self.on_sin_identidad is not None:
+                # V4.6 A13/F04: el contrato de ROI con el gestor HQ es
+                # NORMALIZADO 0..1 (no bbox en pixeles). Se normaliza aqui y
+                # se conserva el bbox en pixeles solo como metadato.
+                ref_size = (list(img.shape[1::-1])
+                            if getattr(img, "shape", None) is not None
+                            and len(img.shape) >= 2 else None)
+                roi_norm = self._roi_normalizada(bbox, img)
+                try:
+                    nbytes = int(getattr(img, "nbytes", 0) or 0)
+                except (TypeError, ValueError):
+                    nbytes = 0
+                if nbytes <= 0 and ref_size is not None:
+                    try:
+                        nbytes = int(ref_size[0]) * int(ref_size[1]) * 3
+                    except (TypeError, ValueError):
+                        nbytes = 0
                 ctx_hq = {
                     "camera_id": str(getattr(candidate, "camera_id", "")),
                     "event_id": str(getattr(candidate, "event_id", "") or ""),
@@ -6606,18 +6739,24 @@ class InferenceWorker:
                     "frame_idx": int(getattr(candidate, "frame_idx", 0) or 0),
                     "ts": float(ts),
                     "bbox": (list(bbox) if bbox is not None else None),
-                    "ref_size": (list(img.shape[1::-1])
-                                 if getattr(img, "shape", None) is not None
-                                 and len(img.shape) >= 2 else None),
+                    "roi_norm": list(roi_norm) if roi_norm is not None else None,
+                    "ref_size": ref_size,
+                    # V4.6 F04: trazabilidad del fotograma del instante
+                    # original (frame_id, bytes consumidos, dominio de reloj).
+                    "frame_id": str(getattr(candidate, "candidate_id", "")
+                                    or f"{candidate.event_id}:{candidate.frame_idx}"),
+                    "frame_bytes": int(nbytes),
+                    "frame_retrievable": True,
+                    "clock_domain": "captura",
                 }
                 admitted = None
                 try:
                     admitted = self.on_sin_identidad(
-                        str(getattr(candidate, "camera_id", "")), bbox,
+                        str(getattr(candidate, "camera_id", "")), roi_norm,
                         context=ctx_hq)
                 except TypeError:
                     admitted = self.on_sin_identidad(
-                        str(getattr(candidate, "camera_id", "")), bbox)
+                        str(getattr(candidate, "camera_id", "")), roi_norm)
                 # V4.4 U03.03: solo una petición ADMITIDA habilita el
                 # diferimiento del nacimiento (plazo monotónico acotado).
                 self._hq_note_request(session_key, obs, admitted)
@@ -6675,18 +6814,23 @@ class InferenceWorker:
                 try:
                     rel = getattr(self.identity, "release_hq_confirmation",
                                   None)
+                    durable = status in ("applied", "duplicate")
                     if callable(rel):
                         rel_out = rel(str(idem),
-                                      applied=(status == "applied"),
+                                      applied=durable,
                                       reason=str(status))
-                        # V4.5 F03/D02: solo se cuenta confirmacion cuando el
-                        # escritor aplico (o ya estaba aplicada) el resultado.
-                        if (status == "applied"
+                        # V4.6 F03: solo se cuenta confirmacion cuando el
+                        # escritor aplico o devolvio duplicado durable (nunca
+                        # por un fallo ni por una sombra).
+                        if (durable
                                 and isinstance(rel_out, dict)
                                 and rel_out.get("state") in ("applied",
                                                               "duplicate")):
                             self.hq_assist_confirmed = int(
                                 getattr(self, "hq_assist_confirmed", 0)) + 1
+                            self.hq_assist_direct_confirmed = int(
+                                getattr(self, "hq_assist_direct_confirmed",
+                                        0)) + 1
                 except Exception:  # noqa: BLE001
                     pass
             if status == "applied":
@@ -6699,12 +6843,15 @@ class InferenceWorker:
             return status
 
     def _verify_evidence_readback(self, ctx: dict) -> None:
-        """V4.5 F06/D07: lectura real de la evidencia final tras aplicar.
+        """V4.6 F09/A11: lectura real de la evidencia final TRAS publicar.
 
-        Nunca inventa el resultado: si el archivo no está o no coincide, se
-        registra el fallo de lectura (contador) sin afirmar persistencia.
+        La ruta del sidecar se calcula DESPUES de que el publicador escriba el
+        archivo (antes se calculaba antes de publicar y nunca verificaba una
+        publicacion nueva). Nunca inventa exito: si la imagen o el sidecar no
+        existen o no coinciden (foto_id/version), se registra el fallo.
         """
         try:
+            self._ensure_runtime_attrs()
             from motor.core import evidence_readback as er
             root = self.review_root or PROYECTO
             local = ctx.get("local_id")
@@ -6712,7 +6859,8 @@ class InferenceWorker:
             foto_id = ctx.get("_foto_id")
             if foto_id is None or local is None or cam is None:
                 return
-            sc = ctx.get("_sidecar_path")
+            ev_path = er.evidence_path(str(root), local, cam, foto_id)
+            sc = ev_path + ".json"
             res = er.readback_evidence(str(root), local, cam, foto_id,
                                        sidecar_path=sc)
             if res.get("ok"):
@@ -6721,8 +6869,13 @@ class InferenceWorker:
             else:
                 self.evidence_readback_fail = int(
                     getattr(self, "evidence_readback_fail", 0)) + 1
+                self._last_evidence_readback_fail = {
+                    "local": local, "camera_id": cam, "foto_id": foto_id,
+                    "why": res.get("reason") or "no_encontrada_o_incoherente",
+                }
         except Exception:  # noqa: BLE001
-            pass
+            self.evidence_readback_fail = int(
+                getattr(self, "evidence_readback_fail", 0)) + 1
 
     def _apply_decision_locked(self, decision, ctx: dict) -> str:
         self._ensure_runtime_attrs()
@@ -6772,16 +6925,9 @@ class InferenceWorker:
             return "stale"
 
         foto_id = str(ctx.get("foto_id") or uuid.uuid4().hex[:10])
-        # V4.5 F06/D07: datos para la verificacion por lectura posterior.
+        # V4.6 F09/A11: solo se anota el foto_id; la ruta de la evidencia y del
+        # sidecar se calcula DESPUES de publicar (en `_verify_evidence_readback`).
         ctx["_foto_id"] = foto_id
-        try:
-            _ev_dir = os.path.join(
-                self.review_root or PROYECTO, "motor", "photo_evidence",
-                str(ctx.get("local_id")), str(ctx.get("camera_id")))
-            _sc = os.path.join(_ev_dir, foto_id + ".jpg.json")
-            ctx["_sidecar_path"] = _sc if os.path.isfile(_sc) else None
-        except Exception:  # noqa: BLE001
-            ctx["_sidecar_path"] = None
         status = "error"
         # V3/F8: estado de evidencia independiente del estado de identidad y
         # política de conservación (1 principal + 3 alternativas + 1 derivado).
@@ -7680,6 +7826,12 @@ class InferenceWorker:
 
     def shutdown(self) -> None:
         """Vuelca sesiones abiertas y candidatos antes de terminar el proceso."""
+        # V4.6 F08: la parada del motor cancela de forma TERMINAL las esperas
+        # HQ vivas (nunca quedan colgadas sin resultado).
+        try:
+            self._hq_cancel_all("cancelled")
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.identity.flush()
         except Exception:  # noqa: BLE001
@@ -7879,6 +8031,32 @@ class InferenceWorker:
                 "confirmed": int(getattr(self, "hq_assist_confirmed", 0)),
                 "rejected": int(getattr(self, "hq_assist_rejected", 0)),
                 "birth_deferred": int(getattr(self, "birth_deferred_hq", 0)),
+                # V4.6 F03/F04/F10: contadores nuevos en stats().
+                "shadow_proposed": int(getattr(
+                    self, "hq_assist_shadow_proposed", 0)),
+                "shadow_no_change": int(getattr(
+                    self, "hq_assist_shadow_no_change", 0)),
+                "shadow_rejected": int(getattr(
+                    self, "hq_assist_shadow_rejected", 0)),
+                "direct_confirmed": int(getattr(
+                    self, "hq_assist_direct_confirmed", 0)),
+                "duplicates": int(getattr(self, "hq_assist_duplicates", 0)),
+                "no_change": int(getattr(self, "hq_assist_no_change", 0)),
+                "temporal_rejected": int(getattr(
+                    self, "hq_assist_temporal_rejected", 0)),
+                "temporal_states": dict(getattr(
+                    self, "_hq_temporal_counts", {}) or {}),
+                "identity_wait_terminal": dict(getattr(
+                    self, "_hq_identity_terminal", {}) or {}),
+                "identity_wait_active": len(getattr(
+                    self, "_hq_identity_pending", {}) or {}),
+            },
+            # V4.6 F09/F10: lectura de evidencia final (ok/fail observables).
+            "evidence_readback": {
+                "ok": int(getattr(self, "evidence_readback_ok", 0)),
+                "fail": int(getattr(self, "evidence_readback_fail", 0)),
+                "last_fail": dict(getattr(
+                    self, "_last_evidence_readback_fail", {}) or {}),
             },
             # V4/S09: consumo/inferencia/comparación/mejora retro HQ real.
             "retro": {

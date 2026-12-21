@@ -292,8 +292,16 @@ def test_D07_temporal_desconocida_vs_incompatible_productivo(tmp_path):
     # Desconocida: sin timestamps en el contexto.
     st, _ = w._hq_temporal_state(cand_ok, {"event_id": "e1"})
     assert st == "unknown"
-    # Demostrada: mismo instante dentro de tolerancia.
-    st2, _ = w._hq_temporal_state(cand_ok, {"event_id": "e1", "ts": 100.0})
+    # V4.6 F04/A05: un par aislado de timestamps NO es correspondencia
+    # demostrable; se exige trazabilidad del fotograma original.
+    st_pair, _ = w._hq_temporal_state(
+        cand_ok, {"event_id": "e1", "ts": 100.0})
+    assert st_pair == "unknown"
+    # Demostrada: mismo instante + trazabilidad del fotograma original.
+    ctx_dem = {"event_id": "e1", "ts": 100.0, "frame_id": "f-1",
+               "frame_bytes": 1234, "frame_retrievable": True,
+               "clock_domain": "captura"}
+    st2, _ = w._hq_temporal_state(cand_ok, ctx_dem)
     assert st2 == "demonstrated"
     # Incompatible: desfase mayor que la tolerancia.
     st3, _ = w._hq_temporal_state(cand_ok, {"event_id": "e1", "ts": 500.0})

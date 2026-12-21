@@ -1488,7 +1488,11 @@ class StreamRunner:
         # Overrides por cámara (docs/specs/31): `camaras.calib` superpuesto sobre
         # el `.env`. Sin overrides, devuelve el MISMO objeto `cfg`.
         cfg_for = lambda cam: config_para_camara(cfg, cam, PROYECTO)
-        identity = AutonomousIdentityService(store, cfg, cfg_for=cfg_for)
+        identity = AutonomousIdentityService(
+            store, cfg, cfg_for=cfg_for,
+            hq_ledger_path=os.path.join(
+                PROYECTO, "motor", "logs",
+                f"hq_confirm_ledger_{local}.json"))
         self._cfg = cfg
         self._store = store
         self._identity_local = local
@@ -1792,6 +1796,12 @@ class StreamRunner:
                 self._hq_retro_skipped = int(
                     getattr(self, "_hq_retro_skipped", 0)) + 1
                 return
+            # V4.6 A13: marca wall-time de la PETICION (no del fotograma de
+            # origen) para validar la vigencia frente a la latencia de apertura
+            # del stream principal sin depender del dominio del reloj del frame.
+            if isinstance(context, dict):
+                context = dict(context)
+                context.setdefault("request_wall", time.time())
             return self._hq_manager().request(
                 camera_id, rt.spec.local_id, url, roi=roi,
                 bypass_governor=bypass, context=context)
@@ -1820,9 +1830,11 @@ class StreamRunner:
         rt.buffer.push(idx, ts, jpeg, quality=0.0, motion_ratio=0.0)
         rt.buffer.pin(idx)
         hq_confirm = None
+        assist_on = False
         try:
             cfg_hq = self._capture_cfg()
-            if (bool(getattr(cfg_hq, "hq_identity_assist", False))
+            assist_on = bool(getattr(cfg_hq, "hq_identity_assist", False))
+            if (assist_on
                     and isinstance(context, dict)
                     and context.get("session_key") and context.get("event_id")):
                 hq_confirm = dict(context)
@@ -1830,15 +1842,29 @@ class StreamRunner:
                 # (el frame se acaba de recibir del gestor HQ). Permite la
                 # guarda RF_HQ_ASSIST_REQUIRE_HQ_OFFER.
                 hq_confirm["hq_active"] = True
-                if "ts" in hq_confirm:
+                # V4.6 A13: vigencia medida desde la PETICION (cubre la
+                # apertura del main), con fallback al ts del contexto.
+                ref = hq_confirm.get("request_wall", hq_confirm.get("ts"))
+                if ref is not None:
                     try:
-                        if (time.time() - float(hq_confirm["ts"])) > float(
+                        if (time.time() - float(ref)) > float(
                                 getattr(cfg_hq, "hq_assist_max_age_s", 10.0)):
                             hq_confirm = None
                     except (TypeError, ValueError):
                         pass
         except Exception:  # noqa: BLE001
             hq_confirm = None
+        # V4.6 A13: con la asistencia HQ activa, un fotograma asociado a un
+        # pase cuyo contexto ya no es valido se DESCARTA (no se reutiliza como
+        # pase nuevo independiente ni para otra cara).
+        if assist_on and isinstance(context, dict) and context and hq_confirm is None:
+            try:
+                unpin = getattr(rt.buffer, "unpin", None)
+                if callable(unpin):
+                    unpin(idx)
+            except Exception:  # noqa: BLE001
+                pass
+            return
         cand = FrameCandidate(
             candidate_id=f"hq-{camera_id}-{self._hq_seq}",
             event_id=(str(hq_confirm.get("event_id"))
@@ -2521,6 +2547,16 @@ class StreamRunner:
                 "RF_STORAGE_PROTECTION": ("bool", False),
                 "RF_BROKER_PRIORITY_V2": ("bool", False),
                 "RF_STREAM_CAPTURE_MAX_FPS": ("float", 0.0),
+                # V4.6 F02/F03: flags de integridad y asistencia HQ DIRECTA
+                # efectivos en el proceso en marcha (los verifica el smoke).
+                "RF_PURITY_QUARANTINE_VETO": ("bool", True),
+                "RF_MERGE_IMPURE_DST_GUARD": ("bool", True),
+                "RF_MERGE_SIDE_MOVING": ("bool", True),
+                "RF_MERGE_SINGLETON_SAME_CAM": ("bool", False),
+                "RF_HQ_IDENTITY_ASSIST": ("bool", True),
+                "RF_HQ_ASSIST_REQUIRE_HQ_OFFER": ("bool", True),
+                "RF_HQ_ASSIST_REQUIRE_SAME_TRACK": ("bool", True),
+                "RF_HQ_ASSIST_SHADOW": ("bool", False),
             }
             for key, (kind, default) in others.items():
                 out[key] = describe_pref(None, key, kind, default)
@@ -2528,6 +2564,22 @@ class StreamRunner:
             return out
         except Exception:  # noqa: BLE001 — el informe nunca rompe el estado
             return {}
+
+    def _git_head_sha(self) -> str:
+        """SHA de git HEAD del checkout que ejecuta este proceso (cacheado)."""
+        cached = getattr(self, "_git_sha_cache", None)
+        if cached is not None:
+            return cached
+        try:
+            import subprocess as _sp
+            out = _sp.check_output(
+                ["git", "-C", PROYECTO, "rev-parse", "HEAD"],
+                stderr=_sp.DEVNULL, timeout=5)
+            sha = out.decode("ascii", "replace").strip()
+        except Exception:  # noqa: BLE001
+            sha = ""
+        self._git_sha_cache = sha
+        return sha
 
     def _thread_limits_status(self) -> dict:
         """Límites de hilos efectivos, calculados una sola vez tras arrancar."""
@@ -2602,6 +2654,10 @@ class StreamRunner:
             "generation": self.generation,
             "instance": self.instance,
             "started_at": self.started_at,
+            # V4.6 F02: SHA del codigo que ejecuta este proceso + marca de
+            # arranque en segundos epoch para detectar codigo obsoleto.
+            "sha": self._git_head_sha(),
+            "started_epoch": self.started_at,
             "elapsed_s": round(time.time() - self.started_at, 1) if self.started_at else 0.0,
             "cameras": cameras,
             "candidates": {

@@ -93,8 +93,9 @@ def test_merge_side_moving_usa_lado_que_se_mueve(tmp_path):
 def test_strong_neighbor_and_impure_dst_guard(tmp_path):
     import motor.consolidar_nacidos as cn
     v = _unit([1, 0, 0, 0])
-    # V4.4 U04.04: el vecino fuerte exige >=2 plantillas fuertes/frontales y
-    # >=2 coincidencias (una coincidencia aislada ya no basta).
+    # V4.4 U04.04 + V4.6 F07/A08: el vecino fuerte exige apoyos INDEPENDIENTES
+    # en origen Y destino (>=2 en cada lado) y sin contradicciones.
+    # Un solo apoyo en origen NO basta (antes si).
     _write_evidence(str(tmp_path), 1, {
         "S": [_emb_row(v, side=80.0)],
         "D": [_emb_row(v, side=80.0), _emb_row(v, side=90.0)],
@@ -102,7 +103,21 @@ def test_strong_neighbor_and_impure_dst_guard(tmp_path):
     cfg = Config()
     store = FaceStore(str(tmp_path / "face_enc_v2"))
     store.add("D", [v], [50.0], ["f"], sources=["test"])
+    assert cn._strong_neighbor_evidence(store, str(tmp_path), 1, "S", "D", cfg) is False
+    # Positivo: dos observaciones independientes compatibles en origen y dos
+    # independientes compatibles en destino (sin contradiccion).
+    va = _unit([1, 0.05, 0, 0])
+    vb = _unit([1, -0.05, 0, 0])
+    vd = _unit([1, 0.06, 0, 0])
+    _write_evidence(str(tmp_path), 1, {
+        "S": [_emb_row(va, side=80.0), _emb_row(vb, side=85.0)],
+        "D": [_emb_row(v, side=80.0), _emb_row(vd, side=90.0)],
+    })
     assert cn._strong_neighbor_evidence(store, str(tmp_path), 1, "S", "D", cfg) is True
+    _write_evidence(str(tmp_path), 1, {
+        "S": [_emb_row(v, side=80.0)],
+        "D": [_emb_row(v, side=80.0), _emb_row(v, side=90.0)],
+    })
     # Una sola plantilla fuerte NO es evidencia de vecino suficiente.
     _write_evidence(str(tmp_path), 1, {
         "S": [_emb_row(v, side=80.0)],
@@ -239,16 +254,17 @@ def test_on_hq_frame_propaga_contexto_como_confirmacion(tmp_path):
 
 
 def test_flags_nuevos_activacion_v45():
-    # V4.5 F09: escalon 1 (integridad) y escalon 3 en SOMBRA activados por
-    # defecto (global a todas las camaras). La fusion retroactiva de
-    # singletons sigue OFF (prohibida por el propietario).
+    # V4.5 F09 + V4.6 F03: escalon 1 (integridad) y escalon 3 HQ DIRECTO
+    # activados por defecto (global a todas las camaras); la ruta SOMBRA queda
+    # retirada (shadow OFF), y la fusion retroactiva de singletons sigue OFF
+    # (prohibida por el propietario).
     cfg = Config()
     assert cfg.hq_identity_assist is True
     assert cfg.purity_quarantine_veto is True
     assert cfg.merge_side_moving is True
     assert cfg.merge_impure_dst_guard is True
     assert cfg.merge_singleton_same_cam is False
-    assert cfg.hq_assist_shadow is True
+    assert cfg.hq_assist_shadow is False
     assert cfg.template_bank_max_age_d == 0.0
     # El override OFF sigue funcionando (reversion por instancia).
     cfg.hq_identity_assist = False

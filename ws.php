@@ -141,6 +141,42 @@ switch ($accion) {
         echo json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         exit;
 
+    case "metricas_clasico":
+        // V4.6 F10/A02: metricas REALES y de solo lectura del pipeline clasico
+        // (p. ej. instancia ojos). Devuelve conteos agregados por local; nunca
+        // imagenes, vectores ni credenciales. Uso: php ws.php metricas_clasico <local_id>
+        $local_id = (string) (arg(2) ?? "1");
+        $out = ["local_id" => $local_id, "fotos" => 0, "personas" => 0,
+                "estancias" => 0, "avistamientos" => 0,
+                "ultima_foto_epoch" => null];
+        try {
+            $r = DB::selectOne(
+                "SELECT COUNT(*) AS n FROM personas WHERE local_id = ? AND estado <> 'fusionada'",
+                [$local_id]);
+            $out["personas"] = (int) ($r["n"] ?? 0);
+        } catch (Throwable $e) { }
+        try {
+            $r = DB::selectOne(
+                "SELECT COUNT(*) AS n FROM estancias e JOIN personas p ON p.id = e.persona_id WHERE p.local_id = ?",
+                [$local_id]);
+            $out["estancias"] = (int) ($r["n"] ?? 0);
+        } catch (Throwable $e) { }
+        try {
+            $r = DB::selectOne(
+                "SELECT COUNT(*) AS n FROM fotos f JOIN estancias e ON e.id = f.estancia_id JOIN personas p ON p.id = e.persona_id WHERE p.local_id = ?",
+                [$local_id]);
+            $out["fotos"] = (int) ($r["n"] ?? 0);
+        } catch (Throwable $e) { }
+        try {
+            $r = DB::selectOne(
+                "SELECT COUNT(*) AS n, UNIX_TIMESTAMP(MAX(created)) AS t FROM avistamientos WHERE local_id = ?",
+                [$local_id]);
+            $out["avistamientos"] = (int) ($r["n"] ?? 0);
+            if ($r && $r["t"] !== null) { $out["ultima_foto_epoch"] = (float) $r["t"]; }
+        } catch (Throwable $e) { }
+        echo json_encode($out, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        exit;
+
     case "local_id_por_nombre":
         // Resuelve el id numérico de un local por su nombre (multi-local, spec 47).
         // Permite arrancar un servicio de captura por local sin fijar el id en

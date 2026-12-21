@@ -81,6 +81,8 @@ fi
 REMOTE_SCRIPT="$(cat <<'REMOTE'
 set -euo pipefail
 cd "__PROD_PATH__"
+. deploy/rf_deploy_marker.sh
+ROLE="laboral"
 ALL=__ALL__; NO_RESTART=__NO_RESTART__
 ALL_SERVICES="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream rf-stream-viavalentia"
 
@@ -103,12 +105,32 @@ git fetch --quiet origin main
 git pull --ff-only origin main
 NEW=$(git rev-parse HEAD)
 echo "[deploy] HEAD despues: ${NEW:0:7}"
-if [ "$OLD" = "$NEW" ]; then
+# V4.6 F02/A01: marcador fuera de git del ultimo despliegue aplicado.
+MARKER_SHA="$(rf_marker_get "$ROLE" sha || true)"
+MARKER_VALID=0
+if [ -n "$MARKER_SHA" ] && git cat-file -e "${MARKER_SHA}^{commit}" 2>/dev/null; then
+    MARKER_VALID=1
+fi
+DEPLOY_STALE="$(rf_deploy_stale "$MARKER_SHA" "$NEW")"
+CHANGED=""
+if [ "$OLD" != "$NEW" ]; then
+    CHANGED="$(git diff --name-only "$OLD" "$NEW")"
+fi
+if [ "$DEPLOY_STALE" = "1" ] && [ -z "$CHANGED" ] && [ "$MARKER_VALID" = "1" ]; then
+    CHANGED="$(git diff --name-only "$MARKER_SHA" "$NEW" 2>/dev/null || true)"
+fi
+CHANGED_NONEMPTY=0; [ -n "$CHANGED" ] && CHANGED_NONEMPTY=1
+# No hay diff fiable (workflow ya integro main y el marcador es antiguo o
+# inexistente): reiniciar todos los servicios activos gestionados.
+FORCE_ALL="$(rf_deploy_force_all_needed "$MARKER_SHA" "$NEW" "$CHANGED_NONEMPTY" "$MARKER_VALID")"
+if [ "$OLD" = "$NEW" ] && [ "$DEPLOY_STALE" = 0 ]; then
     echo "[deploy] sin cambios en produccion ($NEW)."
     exit 0
 fi
-CHANGED="$(git diff --name-only "$OLD" "$NEW")"
-echo "[deploy] ficheros cambiados: $(printf '%s\n' "$CHANGED" | grep -c .)"
+if [ "$DEPLOY_STALE" = 1 ]; then
+    echo "[deploy] marcador=${MARKER_SHA:0:7} != main=${NEW:0:7} -> despliegue real forzado (force_all=$FORCE_ALL)"
+fi
+echo "[deploy] ficheros cambiados: $(printf '%s\n' "$CHANGED" | grep -c . || true)"
 
 # ¿Motor deliberadamente en standby? (capturador disabled + inactive)
 # Evita que un deploy reactive rf: ni timers, ni clasificador-serve, ni daemons.
@@ -133,9 +155,9 @@ units_missing() {
     # /etc/systemd/system (p. ej. el commit lo integró el workflow y este
     # checkout ya no ve diff, pero la unit nueva falta). Idempotente.
     local tok ext f
-    for tok in $(sed -n 's/^[A-Z_]*=(\(.*\))/\1/p' "$PROYECTO/deploy/install_services.sh" | grep -oE 'rf-[a-z0-9-]+'); do
+    for tok in $(sed -n 's/^[A-Z_]*=(\(.*\))/\1/p' "./deploy/install_services.sh" | grep -oE 'rf-[a-z0-9-]+'); do
         for ext in service timer; do
-            [ -f "$PROYECTO/deploy/systemd/$tok.$ext" ] || continue
+            [ -f "./deploy/systemd/$tok.$ext" ] || continue
             f="/etc/systemd/system/$tok.$ext"
             [ -f "$f" ] || { echo "$tok.$ext"; return 0; }
         done
@@ -270,7 +292,7 @@ CORE_COMPARTIDO="$(printf '%s\n' "$CHANGED" | grep -E '^motor/core/' | grep -vE 
 if [ -n "$CORE_COMPARTIDO" ] || printf '%s\n' "$CHANGED" | grep -qE '^(libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
     SVC="$SVC $ALL_SERVICES"
 fi
-if [ "$ALL" = 1 ]; then
+if [ "$ALL" = 1 ] || [ "$FORCE_ALL" = 1 ]; then
     SVC=" $ALL_SERVICES"
 fi
 SVC="$(for s in $SVC; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//')"
@@ -312,6 +334,7 @@ SVC="$(for s in $SVC; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//'
 
 if [ -z "$SVC" ]; then
     echo "[deploy] cambios sin impacto en daemons activos (solo web/docs/standby). Pull aplicado."
+    rf_marker_set "$ROLE" "$NEW" ""
     exit 0
 fi
 
@@ -325,6 +348,9 @@ for s in $SVC; do
     [ "$st" = "active" ] || FAILSV=1
 done
 if [ "$FAILSV" = 0 ]; then
+    # V4.6 F02/F10: genera ya una muestra de monitorizacion con el SHA nuevo.
+    systemctl start rf-v45-metrics.service 2>/dev/null || true
+    rf_marker_set "$ROLE" "$NEW" "$SVC"
     echo "[deploy] OK — produccion actualizada y servicios en verde."
 else
     echo "[deploy] ALERTA: algun servicio no esta active (revisar journalctl)."

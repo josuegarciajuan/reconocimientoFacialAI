@@ -92,17 +92,40 @@ mkdir -p "$DIR/admin/fotos_camara"
 chown www-data:www-data "$DIR/admin/fotos_camara" 2>/dev/null || true
 chmod 775 "$DIR/admin/fotos_camara"
 
+# V4.6 F02/A01: marcador FUERA DE GIT del ultimo despliegue aplicado a ojos.
+# El workflow ya actualiza `main` antes de llamar al deploy: sin este marcador
+# OLD == NEW y no se reiniciaba nada (ojos seguia con codigo anterior).
+. "$DIR/deploy/rf_deploy_marker.sh"
+ROLE="ojos"
+
 OLD="$(git -C "$DIR" rev-parse HEAD)"
 if [ "$NO_PULL" = 0 ]; then
     git -C "$DIR" fetch --quiet origin main
     git -C "$DIR" pull --ff-only origin main
 fi
 NEW="$(git -C "$DIR" rev-parse HEAD)"
-CHANGED="$(git -C "$DIR" diff --name-only "$OLD" "$NEW")"
+MARKER_SHA="$(rf_marker_get "$ROLE" sha || true)"
+MARKER_VALID=0
+if [ -n "$MARKER_SHA" ] && git -C "$DIR" cat-file -e "${MARKER_SHA}^{commit}" 2>/dev/null; then
+    MARKER_VALID=1
+fi
+DEPLOY_STALE="$(rf_deploy_stale "$MARKER_SHA" "$NEW")"
+CHANGED=""
+if [ "$OLD" != "$NEW" ]; then
+    CHANGED="$(git -C "$DIR" diff --name-only "$OLD" "$NEW")"
+fi
+if [ "$DEPLOY_STALE" = "1" ] && [ -z "$CHANGED" ] && [ "$MARKER_VALID" = "1" ]; then
+    CHANGED="$(git -C "$DIR" diff --name-only "$MARKER_SHA" "$NEW" 2>/dev/null || true)"
+fi
+CHANGED_NONEMPTY=0; [ -n "$CHANGED" ] && CHANGED_NONEMPTY=1
+FORCE_ALL="$(rf_deploy_force_all_needed "$MARKER_SHA" "$NEW" "$CHANGED_NONEMPTY" "$MARKER_VALID")"
 if [ "$OLD" = "$NEW" ]; then
     echo "[ojos] sin cambios de código ($NEW)."
 else
     echo "[ojos] $OLD -> $NEW"
+fi
+if [ "$DEPLOY_STALE" = 1 ]; then
+    echo "[ojos] marcador=${MARKER_SHA:0:7} != main=${NEW:0:7} -> despliegue real forzado (force_all=$FORCE_ALL)"
 fi
 
 # Gate de sintaxis de lo cambiado.
@@ -193,8 +216,15 @@ if [ "$NO_RESTART" = 1 ]; then
 fi
 
 SVC="$(affected_services "$CHANGED")"
+if [ "$FORCE_ALL" = 1 ]; then
+    # V4.6 F02/A01: sin diff fiable (workflow ya integro main) se reinician
+    # todos los servicios gestionados; los disabled+inactive se filtran abajo
+    # (nunca se reactiva el standby deliberado).
+    SVC="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream rf-stream-viavalentia"
+fi
 if [ -z "${SVC// /}" ]; then
     echo "[ojos] cambios sin impacto en daemons activos (solo web/docs/labs). Pull aplicado."
+    rf_marker_set "$ROLE" "$NEW" ""
     exit 0
 fi
 
@@ -219,6 +249,7 @@ SERVICES="$ACTIVOS"
 
 if [ -z "${SERVICES// /}" ]; then
     echo "[ojos] standby: no hay servicios activos que reiniciar."
+    rf_marker_set "$ROLE" "$NEW" ""
     exit 0
 fi
 
@@ -235,4 +266,7 @@ if [ "$FAILSV" = 1 ]; then
     echo "[ojos] AVISO: algún servicio no está active; revisa journalctl" >&2
     exit 5
 fi
+# V4.6 F02/F10: genera ya una muestra de monitorizacion con el SHA nuevo.
+systemctl start rf-v45-metrics.service 2>/dev/null || true
+rf_marker_set "$ROLE" "$NEW" "$SERVICES"
 echo "[ojos] deploy OK"
