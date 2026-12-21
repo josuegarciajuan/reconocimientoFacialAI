@@ -73,6 +73,124 @@ def _recv(conn):
     return None
 
 
+class _MotionChild:
+    """Resize + detección de movimiento dentro del proceso de captura (V4.3/T04).
+
+    Replica la configuración y la envoltura adaptativa del runner; publica el
+    resultado por fotograma como metadatos (sin arrays extra por IPC).
+    """
+
+    def __init__(self, mcfg: dict, camera_id: str = ""):
+        import cv2  # noqa: F401 — asegura OpenCV antes de medir
+
+        from motor.core.motion import MotionConfig, MotionDetector
+
+        self.scale = float(mcfg.get("scale") or 0.5)
+        self.stabilize_s = max(0.0, float(mcfg.get("stabilize_s") or 0.0))
+        _pg = mcfg.get("publish_grace_s")
+        self.grace_s = max(0.0, float(3.0 if _pg is None else _pg))
+        _ka = mcfg.get("keepalive_s")
+        self.keepalive_s = max(0.05, float(0.5 if _ka is None else _ka))
+        self.racha = 0
+        self.last_motion_ts = 0.0
+        self.last_publish_ts = 0.0
+        self.suppress_until = 0.0
+        self._last_decerr = 0
+        self._last_recon = 0
+        self.rescale_ref = mcfg.get("rescale_ref")
+        self.rescaled = self.rescale_ref is None
+        base = MotionDetector(MotionConfig(
+            segundos_analizar=int(mcfg.get("segundos_analizar") or 2),
+            porcentaje_mov=int(mcfg.get("porcentaje_mov") or 60),
+            dontCare=int(mcfg.get("dontCare") or 220),
+            fps=int(mcfg.get("fps") or 12),
+            sensibilidad=max(1, int(mcfg.get("sensibilidad") or 1)),
+            threshold=(int(mcfg["threshold"]) if mcfg.get("threshold") is not None else 21),
+            blur=(int(mcfg["blur"]) if mcfg.get("blur") is not None else 21),
+            dilate=(int(mcfg["dilate"]) if mcfg.get("dilate") is not None else 2),
+        ))
+        det = base
+        try:
+            from motor.core.stream_sampling import envolver, motion_adaptive_enabled
+
+            if motion_adaptive_enabled():
+                det = envolver(base, camera_id=camera_id)
+        except Exception:  # noqa: BLE001
+            det = base
+        self.det = det
+
+    def _suppression(self, ts: float, stats) -> bool:
+        if self.stabilize_s <= 0:
+            return False
+        if not isinstance(stats, dict):
+            return ts <= self.suppress_until
+        try:
+            decerr = int(stats.get("decode_errors") or 0)
+            recon = int(stats.get("reconnects") or 0)
+        except (TypeError, ValueError):
+            return ts <= self.suppress_until
+        if decerr > self._last_decerr or recon > self._last_recon:
+            self.suppress_until = max(
+                self.suppress_until, float(ts) + self.stabilize_s)
+        self._last_decerr = decerr
+        self._last_recon = recon
+        return float(ts) <= self.suppress_until
+
+    def process(self, frame, ts: float, stats):
+        """Devuelve ``(meta, publicar)`` para este fotograma."""
+        import cv2
+
+        if self._suppression(ts, stats):
+            return {"suppressed": True}, True
+        if self.scale and self.scale != 1.0:
+            motion_frame = cv2.resize(frame, None, fx=self.scale, fy=self.scale)
+        else:
+            motion_frame = frame
+        if not self.rescaled:
+            try:
+                ref_w, ref_h = self.rescale_ref
+                mf_h, mf_w = motion_frame.shape[:2]
+                ratio = (float(mf_w) * float(mf_h)) / max(
+                    1.0, float(ref_w) * float(ref_h))
+                for c in (getattr(self.det, "cfg", None),
+                          getattr(getattr(self.det, "base", None), "cfg", None)):
+                    if c is not None and hasattr(c, "dontCare"):
+                        c.dontCare = max(
+                            1, int(round(float(c.dontCare) * ratio)))
+            except Exception:  # noqa: BLE001
+                pass
+            self.rescaled = True
+        motion, hay = self.det.process(motion_frame)
+        if motion == 1:
+            self.racha += 1
+        elif motion is not None:
+            self.racha = 0
+        if hay or motion == 1:
+            self.last_motion_ts = float(ts)
+        bbox = getattr(self.det, "last_bbox_norm", None)
+        meta = {
+            "suppressed": False,
+            "motion": motion,
+            "hay": bool(hay),
+            "racha": int(self.racha),
+            "incipiente": bool(getattr(self.det, "incipiente", False)),
+            "bbox": (list(bbox) if bbox is not None else None),
+            "motivo": str(getattr(self.det, "ultimo_motivo", "") or ""),
+            "brusco": bool(getattr(self.det, "ultimo_brusco", False)),
+            "contadores": dict(getattr(self.det, "contadores", {}) or {}),
+            "adaptive": bool(getattr(self.det, "adaptativo", False)),
+        }
+        interes = bool(
+            motion == 1 or hay or meta["incipiente"]
+            or (self.last_motion_ts > 0
+                and (float(ts) - self.last_motion_ts) <= self.grace_s))
+        keepalive = (float(ts) - self.last_publish_ts) >= self.keepalive_s
+        if interes or keepalive:
+            self.last_publish_ts = float(ts)
+            return meta, True
+        return meta, False
+
+
 def _child_loop(conn, stop_evt, cfg: dict, opener=None,
                 clock=time.time) -> None:
     """Bucle del proceso hijo: captura con ``LatestFrameCapture`` y publica.
@@ -121,6 +239,13 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
     published = -1          # slot publicado (-1 = ninguno)
     seq = 0
     last_stats = 0.0
+    motion_child = None
+    if cfg.get("motion"):
+        try:
+            motion_child = _MotionChild(cfg["motion"],
+                                        camera_id=str(cfg.get("camera_id") or ""))
+        except Exception:  # noqa: BLE001 — sin movimiento local se sigue igual
+            motion_child = None
     try:
         while not stop_evt.is_set():
             msg = _recv(conn)
@@ -132,6 +257,17 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
                 arr = np.asarray(frame)
                 if arr.dtype != np.uint8:
                     arr = arr.astype(np.uint8, copy=False)
+                meta = None
+                publicar = True
+                if motion_child is not None:
+                    try:
+                        st_m = cap.stats() if hasattr(cap, "stats") else {}
+                        meta, publicar = motion_child.process(arr, float(ts), st_m)
+                    except Exception:  # noqa: BLE001 — nunca romper captura
+                        meta, publicar = None, True
+                if not publicar:
+                    # Sin movimiento ni keepalive: no se copia a shm.
+                    continue
                 if shape != tuple(arr.shape):
                     # Formato nuevo (primer frame, reconexión con otra
                     # resolución): el padre crea otro par de slots.
@@ -164,7 +300,8 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
                         seq += 1
                         try:
                             conn.send({"t": "frame", "seq": seq,
-                                       "slot": destino, "ts": ts})
+                                       "slot": destino, "ts": ts,
+                                       "meta": meta})
                         except Exception:  # noqa: BLE001
                             break
 
@@ -424,6 +561,7 @@ class IsolatedFrameCapture:
         opener=None,
         clock=time.time,
         rng: random.Random | None = None,
+        motion_cfg: dict | None = None,
         autostart: bool = True,
         name: str = "isolated-capture",
     ):
@@ -451,6 +589,7 @@ class IsolatedFrameCapture:
         self._spawn = spawn or _default_spawn
         self._opener = opener
         self._name = name
+        self.motion_cfg = dict(motion_cfg) if isinstance(motion_cfg, dict) else None
         self._ctx = mp.get_context("spawn")
 
         self.metrics = metrics or CaptureMetrics(
@@ -467,6 +606,7 @@ class IsolatedFrameCapture:
         self._shm: _ShmPair | None = None
         self._retired: list[_ShmPair] = []
         self._pending: tuple[int, int, float] | None = None
+        self._pending_meta: dict | None = None
         self._has_new = False
         self._last_seq = 0
 
@@ -528,6 +668,8 @@ class IsolatedFrameCapture:
                 return (False, None, 0.0, self.dropped)
             self._has_new = False
             self._pending = None
+            self._last_meta = self._pending_meta
+            self._pending_meta = None
             self._last_seq = seq
 
         lag = max(0.0, self._wall() - float(ts))
@@ -535,6 +677,12 @@ class IsolatedFrameCapture:
         self.last_frame_ts = float(ts)
         self.metrics.frame_delivered(lag_s=lag)
         return (True, frame, float(ts), self.dropped)
+
+    def take_frame_meta(self) -> dict | None:
+        """Metadatos de movimiento del último fotograma entregado (o None)."""
+        meta = getattr(self, "_last_meta", None)
+        self._last_meta = None
+        return meta if isinstance(meta, dict) else None
 
     # Atributos que `CameraWorker._sync_capture` lee como getattr: sin ellos el
     # estado mostraría reconexiones a 0 aunque el hijo las acumule.
@@ -633,6 +781,7 @@ class IsolatedFrameCapture:
             "jitter": self.backoff_jitter,
             "stable_reset_s": self.stable_reset_s,
             "stderr_path": self._stderr_path,
+            "motion": self.motion_cfg,
         }
 
     def _backoff_actual(self, intento: int) -> float:
@@ -892,6 +1041,8 @@ class IsolatedFrameCapture:
                 self.dropped += 1
                 self.metrics.frame_replaced()
             self._pending = (seq, slot, ts)
+            meta = msg.get("meta")
+            self._pending_meta = meta if isinstance(meta, dict) else None
             self._has_new = True
             self._cond.notify_all()
 

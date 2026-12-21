@@ -108,6 +108,7 @@ Environment=RF_STREAM_CAPTURE_MAX_FPS=8
 Environment=RF_STREAM_MOTION_SUBSTREAM=1
 # V4.3/T03: inferencia (detección + embedding) en proceso hijo aislado
 # con prioridad propia; el runner conserva identidad y publicación.
+Environment=RF_CAPTURE_MOTION_CHILD=1
 Environment=RF_INFER_PROCESS=1
 Environment=RF_INFER_PROCESSES=1
 Environment=RF_INFER_LANES=3

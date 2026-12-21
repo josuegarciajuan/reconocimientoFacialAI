@@ -1017,6 +1017,36 @@ class StreamRunner:
         offset = self._startup_offset(spec.camera_id)
         perfil = spec.stream_profile()
         etiqueta = f"{perfil['channel']}/{perfil['subtype']}".strip("/")
+        # V4.3/T04: resize + detección de movimiento en el proceso de captura.
+        motion_cfg = None
+        if aislada and _env_flag_int("RF_CAPTURE_MOTION_CHILD", 0):
+            try:
+                eff_fps = max(1, min(float(spec.fps), float(self.max_fps))
+                              if self.max_fps else float(spec.fps))
+                motion_cfg = {
+                    "segundos_analizar": int(spec.segundos_analizar),
+                    "porcentaje_mov": int(spec.porcentaje_mov),
+                    "dontCare": int(spec.dontCare),
+                    "fps": int(round(eff_fps)),
+                    "sensibilidad": max(1, int(spec.sensibilidad)),
+                    "threshold": (int(spec.threshold)
+                                  if spec.threshold is not None else 21),
+                    "blur": int(spec.blur) if spec.blur is not None else 21,
+                    "dilate": int(spec.dilate) if spec.dilate is not None else 2,
+                    "scale": float(self.resize),
+                    "stabilize_s": float(_env_flag_float(
+                        "RF_MOTION_STABILIZE_S", 2.0)),
+                    "publish_grace_s": float(_env_flag_float(
+                        "RF_CAPTURE_MOTION_GRACE_S", 3.0)),
+                    "keepalive_s": float(_env_flag_float(
+                        "RF_CAPTURE_KEEPALIVE_S", 0.5)),
+                    "rescale_ref": (
+                        [960, 540]
+                        if (getattr(spec, "analysis_fallback_url", "")
+                            and self._motion_substream_enabled) else None),
+                }
+            except Exception:  # noqa: BLE001 — sin config se queda en-hilo
+                motion_cfg = None
 
         def factory(url: str, open_ms: int, read_ms: int):
             from motor.stream_capture_metrics import CaptureMetrics
@@ -1037,6 +1067,7 @@ class StreamRunner:
                     stage_profiler=self.stage_profiler,
                     backoff_jitter=self.reconnect_jitter,
                     startup_delay_s=offset, metrics=metrics,
+                    motion_cfg=motion_cfg,
                 )
             from motor.core.stream_capture import LatestFrameCapture
 
