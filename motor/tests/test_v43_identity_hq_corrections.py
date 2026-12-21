@@ -93,18 +93,26 @@ def test_merge_side_moving_usa_lado_que_se_mueve(tmp_path):
 def test_strong_neighbor_and_impure_dst_guard(tmp_path):
     import motor.consolidar_nacidos as cn
     v = _unit([1, 0, 0, 0])
+    # V4.4 U04.04: el vecino fuerte exige >=2 plantillas fuertes/frontales y
+    # >=2 coincidencias (una coincidencia aislada ya no basta).
     _write_evidence(str(tmp_path), 1, {
         "S": [_emb_row(v, side=80.0)],
-        "D": [_emb_row(v, side=80.0)],
+        "D": [_emb_row(v, side=80.0), _emb_row(v, side=90.0)],
     })
     cfg = Config()
     store = FaceStore(str(tmp_path / "face_enc_v2"))
     store.add("D", [v], [50.0], ["f"], sources=["test"])
     assert cn._strong_neighbor_evidence(store, str(tmp_path), 1, "S", "D", cfg) is True
+    # Una sola plantilla fuerte NO es evidencia de vecino suficiente.
+    _write_evidence(str(tmp_path), 1, {
+        "S": [_emb_row(v, side=80.0)],
+        "D": [_emb_row(v, side=80.0)],
+    })
+    assert cn._strong_neighbor_evidence(store, str(tmp_path), 1, "S", "D", cfg) is False
     # Distinto vecino → sin evidencia fuerte.
     _write_evidence(str(tmp_path), 1, {
         "S": [_emb_row(_unit([0, 1, 0, 0]), side=80.0)],
-        "D": [_emb_row(v, side=80.0)],
+        "D": [_emb_row(v, side=80.0), _emb_row(v, side=90.0)],
     })
     assert cn._strong_neighbor_evidence(store, str(tmp_path), 1, "S", "D", cfg) is False
     # Guarda en _merge_pair: destino impuro sin vecino fuerte retiene.
@@ -137,8 +145,14 @@ def test_singleton_same_camera_pairs(tmp_path, monkeypatch):
     cfg = Config()
     cfg.merge_singleton_same_cam = True
     store = _MiniStore({"A": [v], "B": [v], "C": [v]})
+    # V4.4 U04.05: sin historial de pases no se pueden verificar
+    # contradicciones → se retiene (no se generan pares).
+    assert cn._singleton_same_camera_pairs(
+        store, cfg, str(tmp_path), 1, {"A", "B", "C"}, set()) == []
+    # Con historial (sin coocurrencia) sí se generan los pares de misma cámara.
+    rows = [{"ts": 1.0}]
     pairs = cn._singleton_same_camera_pairs(
-        store, cfg, str(tmp_path), 1, {"A", "B", "C"}, set())
+        store, cfg, str(tmp_path), 1, {"A", "B", "C"}, set(), rows)
     assert ["A", "B"] in pairs
     assert not any("C" in p for p in pairs)
 

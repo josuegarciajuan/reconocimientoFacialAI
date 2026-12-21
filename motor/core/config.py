@@ -1292,16 +1292,18 @@ class Config:
             ruta, "RF_HQ_CAPTURE", cfg.hq_capture_enabled)
         cfg.hq_max_concurrent = get_int(
             ruta, "RF_HQ_MAX_CONCURRENT", cfg.hq_max_concurrent)
-        cfg.hq_identity_assist = get_bool(
+        # V4.4 U03.06: precedencia entorno del proceso (systemd) > .env >
+        # default, igual que el resto de flags operativos.
+        cfg.hq_identity_assist = _env_pref_bool(
             ruta, "RF_HQ_IDENTITY_ASSIST", cfg.hq_identity_assist)
-        cfg.hq_assist_min_analysis_side = get_float(
+        cfg.hq_assist_min_analysis_side = _env_pref_float(
             ruta, "RF_HQ_ASSIST_MIN_ANALYSIS_SIDE",
             cfg.hq_assist_min_analysis_side)
-        cfg.hq_assist_wait_birth_s = get_float(
+        cfg.hq_assist_wait_birth_s = _env_pref_float(
             ruta, "RF_HQ_ASSIST_WAIT_BIRTH_S", cfg.hq_assist_wait_birth_s)
-        cfg.hq_assist_max_age_s = get_float(
+        cfg.hq_assist_max_age_s = _env_pref_float(
             ruta, "RF_HQ_ASSIST_MAX_AGE_S", cfg.hq_assist_max_age_s)
-        cfg.hq_assist_require_same_track = get_bool(
+        cfg.hq_assist_require_same_track = _env_pref_bool(
             ruta, "RF_HQ_ASSIST_REQUIRE_SAME_TRACK",
             cfg.hq_assist_require_same_track)
         cfg.retro_max_age_s = get_float(
@@ -1857,24 +1859,25 @@ class Config:
             ruta, "RF_TEMPLATE_BANK_MIN_SHARPNESS", cfg.template_bank_min_sharpness)
         cfg.template_bank_weight = get_float(
             ruta, "RF_TEMPLATE_BANK_WEIGHT", cfg.template_bank_weight)
-        cfg.template_bank_max_age_d = get_float(
+        cfg.template_bank_max_age_d = _env_pref_float(
             ruta, "RF_TEMPLATE_BANK_MAX_AGE_D", cfg.template_bank_max_age_d)
 
         cfg.purity_audit = get_bool(ruta, "RF_PURITY_AUDIT", cfg.purity_audit)
         cfg.purity_quarantine = get_bool(
             ruta, "RF_PURITY_QUARANTINE", cfg.purity_quarantine)
         cfg.purity_p5 = get_float(ruta, "RF_PURITY_P5", cfg.purity_p5)
-        cfg.purity_quarantine_veto = get_bool(
+        # V4.4 U03.06: precedencia entorno > .env > default.
+        cfg.purity_quarantine_veto = _env_pref_bool(
             ruta, "RF_PURITY_QUARANTINE_VETO", cfg.purity_quarantine_veto)
-        cfg.merge_side_moving = get_bool(
+        cfg.merge_side_moving = _env_pref_bool(
             ruta, "RF_MERGE_SIDE_MOVING", cfg.merge_side_moving)
-        cfg.merge_impure_dst_guard = get_bool(
+        cfg.merge_impure_dst_guard = _env_pref_bool(
             ruta, "RF_MERGE_IMPURE_DST_GUARD", cfg.merge_impure_dst_guard)
-        cfg.merge_impure_neighbor_cos = get_float(
+        cfg.merge_impure_neighbor_cos = _env_pref_float(
             ruta, "RF_MERGE_IMPURE_NEIGHBOR_COS", cfg.merge_impure_neighbor_cos)
-        cfg.merge_singleton_same_cam = get_bool(
+        cfg.merge_singleton_same_cam = _env_pref_bool(
             ruta, "RF_MERGE_SINGLETON_SAME_CAM", cfg.merge_singleton_same_cam)
-        cfg.merge_singleton_cos = get_float(
+        cfg.merge_singleton_cos = _env_pref_float(
             ruta, "RF_MERGE_SINGLETON_COS", cfg.merge_singleton_cos)
 
         _pc = str(get(ruta, "RF_POSE_CALIB", cfg.pose_calib) or "shadow").strip().lower()

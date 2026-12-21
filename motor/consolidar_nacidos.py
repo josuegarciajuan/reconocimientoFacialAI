@@ -311,12 +311,45 @@ def _max_evidence_side(ruta: str | None, local_id: str | None,
     return max(sides) if sides else None
 
 
+def _moving_evidence_side(ruta: str | None, local_id: str | None,
+                          cod: str) -> float | None:
+    """Lado de la evidencia MÁS RECIENTE de `cod` (el pase que se mueve).
+
+    V4.4 U04.03: el máximo histórico (`_max_evidence_side`) no equivale a la
+    observación concreta que motiva la fusión. Se toma la fila más reciente
+    con `ts` y `side` válidos; si no puede determinarse, devuelve None y la
+    operación debe RETENERSE (no asumir calidad).
+    """
+    best_ts = None
+    best_side = None
+    for r in _evidence_rows(ruta, local_id, cod):
+        try:
+            ts = float(r.get("ts") or 0.0)
+            side = float(r.get("side") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if ts <= 0.0 or side <= 0.0:
+            continue
+        if best_ts is None or ts > best_ts:
+            best_ts = ts
+            best_side = side
+    return best_side
+
+
 def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
                            a: str, b: str, cfg: Config) -> bool:
     """¿Hay al menos una cara de calidad suficiente en el par que se fusiona?"""
     min_side = float(getattr(cfg, "consolidate_min_face_side", 0.0) or 0.0)
     if min_side <= 0:
         return True
+    if bool(getattr(cfg, "merge_side_moving", False)):
+        # V4.4 U04.03: evaluar el lado de la observación que MOTIVA la fusión
+        # (la evidencia más reciente del origen `a`), no el máximo histórico
+        # del par. Si no se puede determinar, RETENER (no asumir calidad).
+        sm = _moving_evidence_side(ruta, local_id, a)
+        if sm is None:
+            return False
+        return float(sm) >= min_side
     sa = _max_evidence_side(ruta, local_id, a)
     sb = _max_evidence_side(ruta, local_id, b)
     # Sin datos de tamaño (instalaciones antiguas/tests) no se bloquea: se
@@ -324,15 +357,16 @@ def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
     # llega al mínimo, no se fusiona.
     if sa is None and sb is None:
         return True
-    if bool(getattr(cfg, "merge_side_moving", False)) and sa is not None:
-        # V4.3 corrección (2): evaluar el lado de la cara que se mueve
-        # (`a`=src/origen del pase que motiva la fusión), no el máximo del par.
-        return float(sa) >= min_side
     return max(sa or 0.0, sb or 0.0) >= min_side
 
 
 def _strong_vecs_from_rows(rows: list[dict], cfg: Config) -> list[np.ndarray]:
-    """Embeddings normalizados de filas de evidencia con cara fuerte."""
+    """Embeddings normalizados de filas de evidencia con cara FUERTE y frontal.
+
+    V4.4 U04.04: se exige tamaño (>= identity_gallery_min_side) y orientación
+    frontal comprobadas. Una fila sin `side` o sin `pose` reconocible NO se
+    considera evidencia fuerte (antes `side=0` y `pose=None` pasaban).
+    """
     import base64
 
     min_side = float(getattr(cfg, "identity_gallery_min_side", 56.0))
@@ -340,10 +374,10 @@ def _strong_vecs_from_rows(rows: list[dict], cfg: Config) -> list[np.ndarray]:
     for r in rows or []:
         try:
             side = float(r.get("side") or 0.0)
-            pose = r.get("pose")
-            if side and side < min_side:
+            if side <= 0.0 or side < min_side:
                 continue
-            if pose not in (None, "f", "frontal"):
+            pose = str(r.get("pose") or "").strip().lower()
+            if pose not in ("f", "frontal"):
                 continue
             raw = base64.b64decode(str(r.get("emb") or ""))
             if not raw:
@@ -359,27 +393,29 @@ def _strong_vecs_from_rows(rows: list[dict], cfg: Config) -> list[np.ndarray]:
 
 def _strong_neighbor_evidence(store: FaceStore, ruta: str, local_id: str,
                               src: str, dst: str, cfg: Config) -> bool:
-    """¿Hay evidencia de vecino fuerte entre src y dst (para destinos impuros)?"""
+    """¿Hay evidencia de vecino fuerte entre src y dst (para destinos impuros)?
+
+    V4.4 U04.04: solo filas de ledger fuertes y frontales (NO todas las
+    plantillas del destino sospechoso), y se exige evidencia de >=2 plantillas
+    fuertes y >=2 coincidencias (una coincidencia aislada no basta).
+    """
     try:
         src_rows = _evidence_rows(ruta, local_id, src)
         dst_rows = _evidence_rows(ruta, local_id, dst)
         src_v = _strong_vecs_from_rows(src_rows, cfg)
         dst_v = _strong_vecs_from_rows(dst_rows, cfg)
-        # Galería del destino (todas sus plantillas) como vecinos.
-        encs = store.person_encodings(dst) if store is not None else None
-        if encs is not None and len(encs):
-            for v in np.asarray(encs, dtype=np.float32):
-                n = float(np.linalg.norm(v))
-                if n > 1e-9:
-                    dst_v.append(v / n)
-        if not src_v or not dst_v:
+        if not src_v or len(dst_v) < 2:
             return False
         thr = float(getattr(cfg, "merge_impure_neighbor_cos", 0.55))
         best = 0.0
+        pairs = 0
         for a in src_v:
             for b in dst_v:
-                best = max(best, float(np.dot(a, b)))
-        return best >= thr
+                c = float(np.dot(a, b))
+                best = max(best, c)
+                if c >= thr:
+                    pairs += 1
+        return best >= thr and pairs >= 2
     except Exception:  # noqa: BLE001
         return False
 
@@ -389,7 +425,25 @@ def _singleton_same_camera_pairs(store: FaceStore, cfg: Config,
                                  known_codes: set[str],
                                  never_blocked: set,
                                  rows: list[dict] | None = None) -> list[list[str]]:
-    """Pares de singletons puros de la misma cámara con evidencia de vecino."""
+    """Pares de singletons puros de la misma cámara con evidencia de vecino.
+
+    V4.4 U04.05:
+    - Sin historial de pases no se pueden verificar contradicciones -> se
+      RETIENE (no se generan pares).
+    - Los bloqueos por coocurrencia se recalculan aquí a partir de `rows`
+      (no dependen de que otros flags hayan cargado el historial).
+    - Un fallo en la comprobación de pureza NO se interpreta como "puro": se
+      retiene esa ficha.
+    """
+    if not rows:
+        return []
+    try:
+        from motor.core import continuity
+        local_blocked = (continuity.blocking_pairs(rows, cfg)
+                         | continuity.hard_blocking_pairs(rows, cfg))
+    except Exception:  # noqa: BLE001 — no se puede verificar -> retener
+        return []
+    never_blocked = set(never_blocked or set()) | local_blocked
     try:
         from motor.core.gallery_health import purity_suspect
     except Exception:  # noqa: BLE001
@@ -402,9 +456,9 @@ def _singleton_same_camera_pairs(store: FaceStore, cfg: Config,
                 if store.count(cod) > 1:
                     continue
             ev = _evidence_rows(ruta, local_id, cod)
-            if len(ev) > 1:
+            if len(ev) != 1:
                 continue
-            cam = str((ev[0].get("camera_id") if ev else "") or "")
+            cam = str(ev[0].get("camera_id") or "")
             if not cam:
                 continue
             if purity_suspect is not None:
@@ -412,8 +466,8 @@ def _singleton_same_camera_pairs(store: FaceStore, cfg: Config,
                     if store is not None and purity_suspect(
                             store, cod, float(getattr(cfg, "purity_p5", 0.20))):
                         continue
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception:  # noqa: BLE001 — pureza no verificable
+                    continue
             vec = _face_centroid(store, cfg, ruta, local_id, cod)
             if vec is None:
                 continue
@@ -1190,7 +1244,10 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
                     if coherence(store, dst) < min_coh:
                         impuro = True
         except Exception:  # noqa: BLE001
-            impuro = False
+            # V4.4 U04.04: si la verificación de pureza NO puede completarse,
+            # se trata como sospechosa (impuro=True) y se exige vecino fuerte;
+            # antes una excepción se interpretaba como "no impuro" y fusionaba.
+            impuro = True
         if impuro and not _strong_neighbor_evidence(
                 store, ruta, local_id, src, dst, cfg):
             log(f"[consolidar] RETENIDA fusión {src}->{dst}: destino impuro "
@@ -1410,7 +1467,10 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
     }
 
     rows: list[dict] = []
-    if do_cont or do_runner or do_combined:
+    # V4.4 U04.05: si los singletons están activos también hace falta el
+    # historial de pases para verificar coocurrencias/contradicciones; una
+    # combinación de flags no puede impedir cargar ese historial.
+    if do_cont or do_runner or do_combined or do_singleton:
         try:
             rows = _read_passes(ruta, local_id)
         except Exception:  # noqa: BLE001 — sin ledger no hay continuidad
@@ -1562,8 +1622,9 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             pair = frozenset((canon, other))
             # La evidencia combinada NO levanta bloqueos: si el par co-ocurre
             # (blando o duro) no se fusiona jamás.
-            pair_blocked = pair in (never_blocked if op == "merge_combined"
-                                    else blocked)
+            pair_blocked = pair in (
+                never_blocked if op in ("merge_combined", "merge_singleton")
+                else blocked)
             if pair_blocked:
                 log(f"[consolidar] {op}: {other} co-ocurre con {canon} "
                     f"(personas distintas), no se fusiona")

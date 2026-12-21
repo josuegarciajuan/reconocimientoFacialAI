@@ -1722,13 +1722,18 @@ class StreamRunner:
             pass
 
     def _hq_request(self, camera_id: str, roi=None, *, first: bool = False,
-                    context: dict | None = None) -> None:
+                    context: dict | None = None) -> str | None:
         """Pide una sesión HQ (main) para la cámara si procede.
 
         V4.2/Q03: la petición del primer candidato de evento (``first=True``)
         se autoriza con un token bucket global aunque el governor esté en
         CRÍTICO (no queda bloqueada por ``permite_prioridad(5)``); las demás
         peticiones siguen sujetas al governor.
+
+        V4.4 U03.03: devuelve el estado de admisión del gestor HQ
+        (``started``/``active`` = admitida; cualquier otro valor u ``None`` =
+        no admitida) para que el worker solo difiera nacimientos ante
+        solicitudes realmente admitidas.
         """
         try:
             if self.mode != "authority":
@@ -1787,11 +1792,11 @@ class StreamRunner:
                 self._hq_retro_skipped = int(
                     getattr(self, "_hq_retro_skipped", 0)) + 1
                 return
-            self._hq_manager().request(
+            return self._hq_manager().request(
                 camera_id, rt.spec.local_id, url, roi=roi,
                 bypass_governor=bypass, context=context)
         except Exception:  # noqa: BLE001 — el HQ nunca rompe la captura normal
-            pass
+            return None
 
     def _on_hq_frame(self, camera_id: str, local_id: int, ts: float,
                      jpeg: bytes, roi=None, context: dict | None = None) -> None:

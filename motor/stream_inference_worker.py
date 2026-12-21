@@ -879,6 +879,12 @@ class InferenceWorker:
         self.hq_assist_confirmed = 0
         self.hq_assist_rejected = 0
         self.birth_deferred_hq = 0
+        # V4.4 U03.03: peticiones HQ realmente admitidas y su plazo (reloj
+        # monotónico) para diferir el nacimiento. Acotado; nunca espera
+        # indefinida (si el plazo vence o no hay petición admitida, decide la
+        # política normal).
+        self._hq_pending: collections.OrderedDict = collections.OrderedDict()
+        self._hq_pending_lock = threading.RLock()
         # Metadatos por persona para la admisión (pose/silueta del encoding).
         self._pose_cache: dict[str, str] = {}
         self._sil_cache: dict[str, object] = {}
@@ -1051,6 +1057,10 @@ class InferenceWorker:
                    "hq_assist_rejected", "birth_deferred_hq"):
             if not hasattr(self, _n):
                 setattr(self, _n, 0)
+        if not hasattr(self, "_hq_pending"):
+            self._hq_pending = collections.OrderedDict()
+        if not hasattr(self, "_hq_pending_lock"):
+            self._hq_pending_lock = threading.RLock()
         # V4/S07: camino opcional (C) y candados de publicación/media.
         if not hasattr(self, "_optional_worker"):
             self._optional_worker = None
@@ -3158,14 +3168,31 @@ class InferenceWorker:
                     t_handle = time.perf_counter()
                     hq_ctx = (getattr(candidate, "hq_context", None)
                               if es_hq_confirm else None)
+                    hq_face_idx = 0
+                    hq_ambiguous = False
+                    if es_hq_confirm:
+                        # V4.4 U03.01: la confirmación HQ solo se aplica a UNA
+                        # cara inequívocamente asociada al pase de origen. El
+                        # mismo hq_context a varias caras (contenido del
+                        # defecto) queda prohibido: si no hay correspondencia
+                        # única, no se confirma nada ni se procesa como pase
+                        # nuevo.
+                        hq_face_idx = self._select_hq_face(faces, hq_ctx, img)
+                        if hq_face_idx is None:
+                            hq_ambiguous = True
+                            self.hq_assist_requests = int(
+                                getattr(self, "hq_assist_requests", 0)) + 1
+                            self.hq_assist_rejected = int(
+                                getattr(self, "hq_assist_rejected", 0)) + 1
+                            faces = []
                     for idx, face in enumerate(faces):
-                        if hq_ctx is not None:
+                        if hq_ctx is not None and idx == hq_face_idx:
                             self._handle(candidate, img, face, idx,
                                          hq_confirm=hq_ctx)
                         else:
                             self._handle(candidate, img, face, idx)
                         self._drain_pending()
-                    if not faces:
+                    if not faces and not hq_ambiguous:
                         # Presencia sin ninguna cara detectada (spec 34): pase
                         # real con cuerpo/ROI pero sin rostro utilizable.
                         # V4/S07: publicación obligatoria fuera de B (encode
@@ -5408,6 +5435,129 @@ class InferenceWorker:
         from motor.core.model import reembed_face
         return reembed_face(img, kps)
 
+    def _hq_face_region_hit(self, face, hq_ctx, img):
+        """¿El centro de `face` (coords HQ) cae en la región del pase origen?
+
+        Mapea la bbox de análisis (`hq_ctx["bbox"]`) al tamaño de la imagen
+        HQ usando `hq_ctx["ref_size"]`. Devuelve True/False, o None si falta
+        información para verificarlo (correspondencia no demostrable).
+        """
+        try:
+            bbox_an = hq_ctx.get("bbox") if isinstance(hq_ctx, dict) else None
+            ref = hq_ctx.get("ref_size") if isinstance(hq_ctx, dict) else None
+            shape = getattr(img, "shape", None)
+            if (not bbox_an or not ref or len(ref) < 2
+                    or shape is None or len(shape) < 2):
+                return None
+            sx = float(shape[1]) / max(1.0, float(ref[0]))
+            sy = float(shape[0]) / max(1.0, float(ref[1]))
+            x1 = float(bbox_an[0]) * sx
+            y1 = float(bbox_an[1]) * sy
+            x2 = float(bbox_an[2]) * sx
+            y2 = float(bbox_an[3]) * sy
+            fb = getattr(face, "bbox", (0, 0, 0, 0))
+            cx = (float(fb[0]) + float(fb[2])) / 2.0
+            cy = (float(fb[1]) + float(fb[3])) / 2.0
+            mw = 0.25 * max(1.0, x2 - x1)
+            mh = 0.25 * max(1.0, y2 - y1)
+            return ((x1 - mw) <= cx <= (x2 + mw)
+                    and (y1 - mh) <= cy <= (y2 + mh))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _select_hq_face(self, faces, hq_ctx, img):
+        """Índice de la ÚNICA cara HQ asociada al pase de origen, o None.
+
+        V4.4 U03.01: nunca se entrega el mismo hq_context a varias caras. Con
+        una sola cara se acepta salvo contradicción explícita; con varias se
+        exige que exactamente una caiga en la región mapeada.
+        """
+        if not faces:
+            return None
+        if len(faces) == 1:
+            r = self._hq_face_region_hit(faces[0], hq_ctx, img)
+            return None if r is False else 0
+        hits = []
+        for i, f in enumerate(faces):
+            if self._hq_face_region_hit(f, hq_ctx, img) is True:
+                hits.append(i)
+        if len(hits) == 1:
+            return hits[0]
+        return None
+
+    def _hq_get_lock(self):
+        lk = getattr(self, "_hq_pending_lock", None)
+        if lk is None:
+            lk = threading.RLock()
+            self._hq_pending_lock = lk
+        return lk
+
+    def _hq_prune_pending(self, now: float | None = None) -> None:
+        """Elimina plazos HQ vencidos y acota el mapa (sin esperas indefinidas)."""
+        try:
+            now = time.monotonic() if now is None else float(now)
+            pend = getattr(self, "_hq_pending", None)
+            if pend is None:
+                return
+            with self._hq_get_lock():
+                for k in [k for k, dl in list(pend.items()) if dl <= now]:
+                    pend.pop(k, None)
+                while len(pend) > 512:
+                    pend.popitem(last=False)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hq_note_request(self, session_key: str, obs, admitted) -> None:
+        """Registra una petición HQ ADMITIDA para diferir el nacimiento.
+
+        V4.4 U03.03: solo se aplaza por una solicitud realmente admitida
+        (``started``/``active``), nunca por una rechazada (governor/pausa/
+        presupuesto). El plazo usa reloj monotónico.
+        """
+        try:
+            cfg = self.cfg
+            if not bool(getattr(cfg, "hq_identity_assist", False)):
+                return
+            wait_s = float(getattr(cfg, "hq_assist_wait_birth_s", 0.0) or 0.0)
+            if wait_s <= 0:
+                return
+            if isinstance(admitted, str) and admitted in ("started", "active"):
+                now = time.monotonic()
+                pend = getattr(self, "_hq_pending", None)
+                if pend is None:
+                    pend = collections.OrderedDict()
+                    self._hq_pending = pend
+                with self._hq_get_lock():
+                    pend[str(session_key)] = now + wait_s
+                self._hq_prune_pending(now)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hq_birth_defer_active(self, session_key: str, obs) -> bool:
+        """¿Debe diferirse el nacimiento de este pase esperando HQ?"""
+        try:
+            cfg = self.cfg
+            if not bool(getattr(cfg, "hq_identity_assist", False)):
+                return False
+            wait_s = float(getattr(cfg, "hq_assist_wait_birth_s", 0.0) or 0.0)
+            if wait_s <= 0:
+                return False
+            side = float(getattr(obs, "face_side", 0.0) or 0.0)
+            min_side = float(getattr(cfg, "hq_assist_min_analysis_side",
+                                    40.0) or 40.0)
+            if side >= min_side:
+                return False
+            if not bool(getattr(cfg, "hq_capture_enabled", True)):
+                return False
+            now = time.monotonic()
+            self._hq_prune_pending(now)
+            pend = getattr(self, "_hq_pending", {})
+            with self._hq_get_lock():
+                dl = pend.get(str(session_key))
+            return dl is not None and now < float(dl)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _handle(self, candidate, img, face, idx: int,
                 hq_confirm: dict | None = None) -> None:
         # A3: "embed" cubre la preparación de la observación (embedding ya
@@ -5631,35 +5781,56 @@ class InferenceWorker:
                     size_bytes=int(getattr(img, "nbytes", 0) or 0))
                 
             t_decide = self._prof_t0()
-            decision = self.identity.decide(
-                obs, local_id=int(candidate.local_id),
-                camera_id=camera_id, session_key=session_key)
-            self._prof_t1("decide", t_decide)
-            self.lock_wait_s += time.time() - t0
             if isinstance(hq_confirm, dict):
+                # V4.4 U03.01/U03.05: confirmación HQ dedicada. Solo confirma o
+                # refuerza una sesión existente con persona; idempotente; nunca
+                # nace por HQ; NO se contabiliza como confirmada una mera
+                # respuesta positiva del clasificador (antes se hacía con
+                # identity.decide + return sin aplicación durable).
                 self.hq_assist_requests = int(
                     getattr(self, "hq_assist_requests", 0)) + 1
-                if (str(getattr(decision, "action", "")) == MATCH
-                        and getattr(decision, "person", None)):
-                    self.hq_assist_confirmed = int(
-                        getattr(self, "hq_assist_confirmed", 0)) + 1
-                else:
+                idem = (f"{getattr(candidate, 'event_id', '')}:{frame_idx}:"
+                        f"{session_key}")
+                res = self.identity.confirm_with_hq(
+                    obs, session_key=session_key,
+                    event_id=str(getattr(candidate, "event_id", "") or ""),
+                    local_id=int(candidate.local_id), camera_id=camera_id,
+                    idempotency_key=idem)
+                status_hq = str(res.get("status") or "rejected")
+                if status_hq != "confirmed":
                     self.hq_assist_rejected = int(
                         getattr(self, "hq_assist_rejected", 0)) + 1
-                # Confirmación HQ: nunca publica ni crea nacimiento por sí sola.
-                return
-            if (bool(getattr(self.cfg, "hq_identity_assist", False))
-                    and float(getattr(self.cfg, "hq_assist_wait_birth_s", 0.0)
-                              or 0.0) > 0
-                    and str(getattr(decision, "action", "")) == PROVISIONAL
-                    and float(getattr(obs, "face_side", 0.0) or 0.0)
-                    < float(getattr(self.cfg, "hq_assist_min_analysis_side",
-                                    40.0) or 40.0)
-                    and bool(getattr(self.cfg, "hq_capture_enabled", True))):
-                self.birth_deferred_hq = int(
-                    getattr(self, "birth_deferred_hq", 0)) + 1
-                decision = dataclasses.replace(
-                    decision, action=DEFER, reason="hq_birth_wait")
+                    return
+                dec = res.get("decision")
+                self.hq_assist_confirmed = int(
+                    getattr(self, "hq_assist_confirmed", 0)) + 1
+                if dec is None:
+                    # Sesión ya confirmada/durable en la galería; no se publica
+                    # de nuevo (sin doble publicación ni evidencia duplicada).
+                    return
+                decision = dec
+                person = getattr(dec, "person", None)
+            else:
+                # V4.4 U03.03/U03.04: el diferimiento de nacimiento se decide
+                # ANTES de crear el código (dentro de identity.decide, sin
+                # mutar la sesión). Ya no se reemplaza una decisión PROVISIONAL
+                # por DEFER después de haber asignado código y auditado.
+                defer_birth = self._hq_birth_defer_active(session_key, obs)
+                if defer_birth:
+                    decision = self.identity.decide(
+                        obs, local_id=int(candidate.local_id),
+                        camera_id=camera_id, session_key=session_key,
+                        defer_birth=True)
+                else:
+                    # Compatibilidad con dobles de prueba/identity sin el kwarg.
+                    decision = self.identity.decide(
+                        obs, local_id=int(candidate.local_id),
+                        camera_id=camera_id, session_key=session_key)
+                if str(getattr(decision, "reason", "")) == "hq_birth_wait":
+                    self.birth_deferred_hq = int(
+                        getattr(self, "birth_deferred_hq", 0)) + 1
+            self._prof_t1("decide", t_decide)
+            self.lock_wait_s += time.time() - t0
 
             # C3 (2026-12-04): perfil/oblicua -> escalera (torso/atributos/
             # VLM/OpenAI). El pase NUNCA se descarta por ser perfil.
@@ -6116,17 +6287,22 @@ class InferenceWorker:
                     "session_key": str(session_key or ""),
                     "frame_idx": int(getattr(candidate, "frame_idx", 0) or 0),
                     "ts": float(ts),
+                    "bbox": (list(bbox) if bbox is not None else None),
                     "ref_size": (list(img.shape[1::-1])
                                  if getattr(img, "shape", None) is not None
                                  and len(img.shape) >= 2 else None),
                 }
+                admitted = None
                 try:
-                    self.on_sin_identidad(
+                    admitted = self.on_sin_identidad(
                         str(getattr(candidate, "camera_id", "")), bbox,
                         context=ctx_hq)
                 except TypeError:
-                    self.on_sin_identidad(
+                    admitted = self.on_sin_identidad(
                         str(getattr(candidate, "camera_id", "")), bbox)
+                # V4.4 U03.03: solo una petición ADMITIDA habilita el
+                # diferimiento del nacimiento (plazo monotónico acotado).
+                self._hq_note_request(session_key, obs, admitted)
         except Exception:  # noqa: BLE001
             pass
         return status
