@@ -440,7 +440,10 @@ function PlayerScrub(pct) {
     PlayerRender();
 }
 
+const RF_VIDEOS_HABILITADOS = <?= (function_exists("videos_habilitados") && videos_habilitados()) ? "true" : "false"; ?>;
+
 function PlayerVerVideo(videoId, camaraDesc, fecha, personaId, personaNombre) {
+    if (!RF_VIDEOS_HABILITADOS) return;
     PlayerPausar();
     if (typeof rfVideoModal === "function") {
         rfVideoModal(
@@ -491,7 +494,7 @@ function PlayerRenderPasos() {
     pts.forEach(function (p, i) {
         const fecha = new Date(p.t * 1000);
         const hora = fecha.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
-        const tiene = p.video_id ? 1 : 0;
+        const tiene = RF_VIDEOS_HABILITADOS && p.video_id ? 1 : 0;
         html += '<button type="button" class="camino-paso button button--sm ' + (tiene ? "bg-theme-1 text-white" : "bg-gray-800 text-gray-400")
             + '" onclick="if(' + tiene + '){PlayerVerVideo(' + p.video_id + ',\'' + PlayerEsc(p.desc).replace(/'/g, "\\'")
             + '\',\'' + hora + '\',' + Player.ruta.persona_id + ',\'' + PlayerEsc(Player.ruta.nombre).replace(/'/g, "\\'") + '\');}else{PlayerScrub('

@@ -27,17 +27,25 @@ Cada cambio se trabaja en una copia aislada (`git worktree`, rama `work/<id>`), 
 en `main` y se publica con `push` (ver comando `/git-workflow`). Nunca commitear `.env`,
 secretos, `data/`, `*.pickle`, `*.bak`, etc.
 
-## Regla obligatoria: desplegar cada cambio a producción
+## Regla obligatoria: desplegar cada cambio a las dos instancias
 
 Al cerrar cualquier cambio (tras el merge en `main` y el `git push`), **ejecutar siempre
 desde el árbol principal**:
 
 ```bash
-bash deploy/deploy_prod.sh
+bash deploy/ojos/deploy_all.sh
 ```
 
-No dar un cambio por terminado sin desplegarlo, salvo que el usuario indique lo contrario.
-`deploy_prod.sh`:
+Esto despliega laboral (`mail`, vía SSH) **y** ojos (`liveyourdre2`, checkout local).
+No dar un cambio por terminado sin desplegarlo a ambas instancias.
+
+Si el cambio toca el motor que corre en la flota de SuperServer, sincronizar también
+la copia de workers con `deploy/docker/sync_motor_code.sh` (o definir
+`RF_WORKER_NODES="ip1 ip2"` al ejecutar `deploy_all.sh`). El `.env.worker` de los
+workers se regenera con `deploy/docker/distribute_runtime.sh` y solo debe contener
+claves compartidas de algoritmo (nunca claves de instancia).
+
+`deploy_prod.sh` (solo laboral):
 
 1. hace `git pull --ff-only origin main` en producción;
 2. aplica un gate de sintaxis (`php -l` / `py_compile`) sobre lo cambiado;

@@ -96,8 +96,16 @@ else
     echo "[ojos] la BD ya tiene $TABLES tablas; no se reimporta"
 fi
 
-# Marcar como aplicadas las migraciones históricas ya incluidas en el esquema.
-ls -1 "$DIR"/sql/*.sql 2>/dev/null | xargs -r -n1 basename | sort > "$SECRETS_DIR/applied_sql.txt"
+# Marcar como aplicadas SOLO las migraciones incluidas en el snapshot
+# `schema.sql` (lista versionada). Las migraciones futuras nuevas se aplicarán
+# en el primer `deploy_ojos.sh`; antes se marcaban todas las de sql/ aunque el
+# snapshot no las contuviera y una provisión limpia quedaba incompleta.
+APPLIED_SNAPSHOT="$DIR/deploy/ojos/schema.applied.txt"
+if [ -f "$APPLIED_SNAPSHOT" ]; then
+    sort -u "$APPLIED_SNAPSHOT" > "$SECRETS_DIR/applied_sql.txt"
+else
+    ls -1 "$DIR"/sql/*.sql 2>/dev/null | xargs -r -n1 basename | sort > "$SECRETS_DIR/applied_sql.txt"
+fi
 
 # --- 3. Local y 5 cámaras (solo si están vacíos) ----------------------------
 mysql -uroot "$DB_NAME" <<SQL
@@ -173,6 +181,7 @@ desired = {
     "RF_BRAND_INSTALL_SUB": "Tu ojo personal, como una app: sin barra del navegador y siempre a mano.",
     "RF_CAMERA_STATUS_URL": "http://127.0.0.1:8111/camaraip/status",
     "RF_SNAP_WIDTH": "640",
+    "RF_VIDEOS_ENABLED": "0",
     "RF_FTP_USER": "",
     "RF_FTP_PASS": "",
     "RF_LLM_API_KEY": "",

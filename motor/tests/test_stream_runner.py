@@ -9,6 +9,7 @@ from motor.core.stream_buffer import StreamRingBuffer
 from motor.stream_runner import (
     CameraSpec,
     StreamRunner,
+    is_supported_stream_url,
     load_specs_from_json,
 )
 
@@ -25,6 +26,14 @@ def _spec(cam="17", url="rtsp://user:secret@10.0.0.1/stream") -> CameraSpec:
         dontCare=220,
         sensibilidad=1,
     )
+
+
+def test_supported_stream_url_accepts_rtsp_and_http_mjpeg():
+    assert is_supported_stream_url("rtsp://h/stream")
+    assert is_supported_stream_url("http://127.0.0.1:8111/camaraip/stream?camera=esp32-oficina")
+    assert is_supported_stream_url("https://cam.local/mjpeg")
+    assert not is_supported_stream_url("file:///tmp/x.mp4")
+    assert not is_supported_stream_url("")
 
 
 def test_camera_spec_from_dict_and_public():
@@ -78,7 +87,8 @@ def test_authority_uses_real_spool(tmp_path):
     assert (tmp_path / "applied").is_dir()
 
 
-def test_authority_builds_clip_writer(tmp_path):
+def test_authority_builds_clip_writer(tmp_path, monkeypatch):
+    monkeypatch.setenv("RF_VIDEOS_ENABLED", "1")
     runner = StreamRunner([_spec()], mode="authority",
                           spool_root=str(tmp_path / "spool"),
                           clip_root=str(tmp_path / "clips"),
@@ -86,6 +96,17 @@ def test_authority_builds_clip_writer(tmp_path):
     assert runner.clip_writer is not None
     st = runner.status()
     assert st["clips"]["max_queue"] >= 1
+
+
+def test_authority_no_clip_writer_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("RF_VIDEOS_ENABLED", raising=False)
+    runner = StreamRunner([_spec()], mode="authority",
+                          spool_root=str(tmp_path / "spool"),
+                          clip_root=str(tmp_path / "clips"),
+                          legacy_check=lambda: False)
+    assert runner.clip_writer is None
+    assert runner.status()["clips"] is None
+    assert not (tmp_path / "clips").exists()
 
 
 def test_authority_prewarm_can_be_disabled(tmp_path):

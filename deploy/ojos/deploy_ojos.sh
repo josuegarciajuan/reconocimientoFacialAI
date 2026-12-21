@@ -256,7 +256,8 @@ if ! systemctl is-enabled --quiet rf-capturador 2>/dev/null && ! systemctl is-ac
 fi
 # Respetar SIEMPRE las unidades disabled+inactive (mismo criterio que
 # deploy_prod.sh): un `systemctl restart` las arrancaría. En ojos rf-stream
-# queda así porque solo admite cámaras RTSP y las de ojos son MJPEG.
+# puede quedar así mientras ojos no haya migrado a rf-stream authority
+# (el runner ya admite RTSP y HTTP/MJPEG; ver docs/specs/53).
 ACTIVOS=""
 for s in $SVC; do
     if systemctl is-enabled --quiet "$s" 2>/dev/null || systemctl is-active --quiet "$s" 2>/dev/null; then
@@ -266,6 +267,28 @@ for s in $SVC; do
     fi
 done
 SERVICES="$ACTIVOS"
+
+# Si rf-stream está habilitado/activo en authority (camino al que migramos ojos),
+# los productores legacy (capturador/detector) no deben arrancar: crearían doble
+# escritura de clips/vídeos. Se excluyen y se detienen si quedaran vivos.
+STREAM_AUTHORITY=0
+if systemctl is-enabled --quiet rf-stream 2>/dev/null || systemctl is-active --quiet rf-stream 2>/dev/null; then
+    MODE_STREAM="$(grep -m1 '^RF_STREAM_MODE=' "$DIR/.env" 2>/dev/null | cut -d= -f2- | tr -d ' \t"')"
+    [ "${MODE_STREAM:-shadow}" = "authority" ] && STREAM_AUTHORITY=1
+fi
+if [ "$STREAM_AUTHORITY" = 1 ]; then
+    SVC_FILTERED=""
+    for s in $SERVICES; do
+        case "$s" in
+            rf-capturador|rf-detector)
+                echo "[ojos] stream authority: se omite $s (doble escritura)"
+                ;;
+            *) SVC_FILTERED="$SVC_FILTERED $s" ;;
+        esac
+    done
+    SERVICES="$SVC_FILTERED"
+    systemctl stop rf-capturador rf-detector 2>/dev/null || true
+fi
 
 if [ -z "${SERVICES// /}" ]; then
     echo "[ojos] standby: no hay servicios activos que reiniciar."

@@ -113,7 +113,9 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
                 <th class="border-b-2 text-center">LINEA</th>
                 <th class="border-b-2 text-center">DIRECCION</th>
                 <th class="border-b-2 text-center">PERSONA</th>
+                <?php if (function_exists("videos_habilitados") && videos_habilitados()): ?>
                 <th class="border-b-2 text-center">VÍDEO</th>
+                <?php endif; ?>
                 <th class="border-b-2 text-center">FOTOS</th>
                 <th class="border-b-2 text-center rf-col-acciones">CORREGIR</th>
             </tr>
@@ -184,6 +186,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
                     <span class="text-xs text-gray-500 dark:text-gray-600">—</span>
                     <?php endif; ?>
                 </td>
+                <?php if (function_exists("videos_habilitados") && videos_habilitados()): ?>
                 <td class="text-center border-b">
                     <?php if ($video_id_cruce > 0): ?>
                     <a href="javascript:;" title="Ver el vídeo del movimiento"
@@ -197,6 +200,7 @@ $lineas = DB::select("SELECT id, nombre FROM lineas WHERE " . $lineas_where, $li
                     <span class="text-xs text-gray-500 dark:text-gray-600">—</span>
                     <?php endif; ?>
                 </td>
+                <?php endif; ?>
                 <td class="text-center border-b">
                     <div class="flex sm:justify-center">
                         <img alt="Foto del cruce en <?= htmlspecialchars($cr["linea_nombre"] ?? "línea"); ?>" onclick="verFoto('<?= $js_quote($imagen); ?>','Cruce · <?= $js_quote($cr["linea_nombre"] ?? "Línea"); ?>')" onerror="this.style.display='none'" class="img-thumb cursor-pointer" src="<?= htmlspecialchars($imagen); ?>">

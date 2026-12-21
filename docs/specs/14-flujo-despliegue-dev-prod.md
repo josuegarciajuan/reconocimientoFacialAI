@@ -37,7 +37,10 @@ El sistema de reconocimiento facial se despliega en **dos servidores**:
 
 > **git = código, no datos.** Cada CAMBIO se trabaja en una copia aislada
 > (`git worktree`), se integra en `main` y se publica con `push`; después el cambio
-> **se despliega automáticamente a producción** con `deploy/deploy_prod.sh`.
+> **se despliega automáticamente a las dos instancias** con `deploy/ojos/deploy_all.sh`
+> (`deploy_prod.sh` para laboral/mail + `deploy_ojos.sh` para ojos/liveyourdre2).
+> Si cambia el motor de la flota SuperServer, usar también `RF_WORKER_NODES` o
+> `deploy/docker/sync_motor_code.sh`.
 
 ## Flujo por cambio (dev → producción)
 

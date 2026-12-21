@@ -8,6 +8,7 @@ require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/fechas.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
 
+$videos_habilitados = function_exists("videos_habilitados") && videos_habilitados();
 $local_id = (int)$_SESSION["local_id"];
 $camara_filtro = (isset($_GET["camara"]) && $_GET["camara"] !== "" && $_GET["camara"] !== "-") ? (int)$_GET["camara"] : 0;
 $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $_GET["persona_id"] !== "-") ? (int)$_GET["persona_id"] : 0;
@@ -125,7 +126,9 @@ try {
                 <th class="border-b-2 text-center">PERSONA</th>
                 <th class="border-b-2 text-center">CÁMARA</th>
                 <th class="border-b-2 text-center">FOTOS</th>
+                <?php if ($videos_habilitados): ?>
                 <th class="border-b-2 text-center">VÍDEO</th>
+                <?php endif; ?>
                 <th class="border-b-2 text-center">TIEMPO</th>
                 <th class="border-b-2 text-center rf-col-acciones">ACCIONES</th>
             </tr>
@@ -198,6 +201,7 @@ try {
                         <?php endif; ?>
                     </div>
                 </td>
+                <?php if ($videos_habilitados): ?>
                 <td class="text-center border-b">
                     <?php if ($video_id > 0): ?>
                     <a href="javascript:;" title="Ver el vídeo del movimiento"
@@ -211,6 +215,7 @@ try {
                     <span class="text-xs text-gray-500 dark:text-gray-600">—</span>
                     <?php endif; ?>
                 </td>
+                <?php endif; ?>
                 <td class="text-center border-b"><?= formato_duracion($tiempo); ?></td>
             </tr>
         <?php

@@ -42,13 +42,20 @@ for NODE in "$@"; do
     # secretos y rutas/URLs locales. NUNCA viajan credenciales.
     ENV_FILTER='
 import re,sys
-EXC=re.compile(r"(PASS|KEY|SECRET|TOKEN|LLM|OPENAI|DB_|FTP_|AUTOLOGIN|RF_URL|RF_RUTA|RF_PYTHON|VLM_BASE_URL|VLM_MODEL|VLM_NUM|VLM_TIMEOUT|VLM_KEEP_ALIVE|VLM_MAX_PENDING|VLM_RAM)", re.I)
+# Claves de INSTANCIA (no deben viajar al runtime compartido de los workers):
+# credenciales, URLs/rutas locales, marca/PWA, auth, proyecto SuperServer y
+# modo de pipeline. Solo pasan claves de ALGORITMO/captura compartidas.
+EXC=re.compile(r"(PASS|KEY|SECRET|TOKEN|LLM|OPENAI|DB_|FTP_|AUTOLOGIN|RF_URL|RF_RUTA|RF_PYTHON|RF_WS_URL|RF_INSTANCE|RF_AUTH_MODE|RF_BASE_PATH|RF_SUPERSERVER_PROJECT|RF_STREAM_MODE|RF_BRAND_|RF_CAMERA_|RF_SNAP_|RF_LIVE_|VLM_BASE_URL|VLM_MODEL|VLM_NUM|VLM_TIMEOUT|VLM_KEEP_ALIVE|VLM_MAX_PENDING|VLM_RAM)", re.I)
 keep=[]
+seen=set()
 for line in sys.stdin:
     line=line.strip()
     if not line.startswith("RF_"): continue
     if EXC.search(line): continue
     if line.startswith(("RF_VLM_ENABLED=","RF_OPENAI_ENABLED=")): continue
+    key=line.split("=",1)[0]
+    if key in seen: continue
+    seen.add(key)
     keep.append(line)
 keep += ["RF_VLM_ENABLED=0","RF_OPENAI_ENABLED=0"]
 print("\n".join(keep))
