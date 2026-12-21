@@ -2029,12 +2029,28 @@ class InferenceWorker:
         try:
             gov = getattr(self, "resource_governor", None)
             if gov is not None:
+                # V4.8 C04: el estado CRITICO si satura; en ALTO el governor
+                # bloqueaba la mejora adaptativa PARA SIEMPRE (todos los
+                # contadores AE a 0 con el governor en ALTO por latencia/PSI).
+                # Se permite un goteo acotado (1 trabajo por intervalo) que
+                # conserva el objetivo de no inundar CPU y produce trabajo real.
+                if str(getattr(gov, "estado_efectivo", lambda: getattr(
+                        gov, "estado", ""))() or "").upper() == "CRITICO":
+                    return True
                 permite = getattr(gov, "permite_prioridad", None)
                 if callable(permite) and not bool(permite(5)):
-                    return True
-                if str(getattr(gov, "estado", "") or "").upper() in (
-                        "ALTO", "CRITICO"):
-                    return True
+                    trickle = getattr(gov, "permite_trickle", None)
+                    ok_trickle = False
+                    if callable(trickle):
+                        try:
+                            ok_trickle = bool(trickle("ae", prioridad=5))
+                        except Exception:  # noqa: BLE001
+                            ok_trickle = False
+                    if ok_trickle:
+                        self.ae_governor_trickle = int(getattr(
+                            self, "ae_governor_trickle", 0)) + 1
+                    else:
+                        return True
         except Exception:  # noqa: BLE001
             pass
         return False
@@ -4796,6 +4812,19 @@ class InferenceWorker:
             except Exception:  # noqa: BLE001
                 governor_ok = True
             if not governor_ok:
+                # V4.8 C04: no quedar bloqueado PARA SIEMPRE en ALTO. Se
+                # concede trabajo de rescate con goteo acotado (1 por
+                # intervalo) mientras el governor no esté en CRITICO.
+                trickle = getattr(gov, "permite_trickle", None)
+                if callable(trickle):
+                    try:
+                        governor_ok = bool(trickle("rescue", prioridad=7))
+                    except Exception:  # noqa: BLE001
+                        governor_ok = False
+                if governor_ok:
+                    self.rescue_governor_trickle = int(
+                        getattr(self, "rescue_governor_trickle", 0)) + 1
+            if not governor_ok:
                 self.rescue_governor_skipped = int(
                     getattr(self, "rescue_governor_skipped", 0)) + 1
                 try:
@@ -5939,7 +5968,27 @@ class InferenceWorker:
                 open_s = 8.0
             tol = float(getattr(self.cfg, "hq_assist_max_age_s", 10.0)
                         or 10.0) + max(0.0, open_s)
-            if abs(dst_ts - src_ts) > tol:
+            # V4.8 C06: el fotograma HQ es un fotograma principal RECIENTE
+            # (capturado tras la peticion), no el fotograma del instante
+            # exacto. Cuando el contexto trae `request_wall` (lo anade el
+            # runner al pedir/refrescar la sesion), la ventana se mide desde la
+            # PETICION (cubre la apertura real del main), no desde el ts del
+            # fotograma de analisis: con colas de inferencia lentas (p95 ~40 s)
+            # exigir |hq_ts - frame_ts| <= tol rechazaba todo HQ valido. Se
+            # sigue rechazando un fotograma anterior al pase o fuera de
+            # ventana, y la huella/tamano del fotograma original se verifican
+            # siempre.
+            try:
+                req_wall = hq_ctx.get("request_wall")
+                req_wall = (float(req_wall) if req_wall is not None else None)
+            except (TypeError, ValueError):
+                req_wall = None
+            if req_wall is not None:
+                if abs(dst_ts - req_wall) > tol:
+                    return ("incompatible", "sin_correspondencia_en_tolerancia")
+                if dst_ts < src_ts - 2.0:
+                    return ("incompatible", "fotograma_hq_anterior_al_pase")
+            elif abs(dst_ts - src_ts) > tol:
                 return ("incompatible", "sin_correspondencia_en_tolerancia")
             # Trazabilidad del fotograma del instante original.
             frame_id = str(hq_ctx.get("frame_id") or "").strip()
@@ -5991,6 +6040,87 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             return ("unknown", "error")
 
+
+    def _maybe_request_hq(self, candidate, img, bbox, session_key, obs, ts,
+                          hq_confirm=None) -> None:
+        """V4.8 C01: UNICO punto de disparo HQ para toda cara procesable.
+
+        Antes `on_sin_identidad()` solo se invocaba en `_publish_sin_rostro`
+        (descartes/diferidos/sin rostro): la ruta normal (MATCH, PROVISIONAL,
+        REINFORCE) nunca enviaba contexto y las sesiones HQ abiertas desde
+        `_on_candidate` (context=None) generaban fotogramas sin contexto
+        (context_absent=100 %, hq_assist_requests=0). Ahora el disparo ocurre
+        una sola vez por cara, en `_handle`, con contexto normalizado y
+        trazabilidad real del fotograma original, sin duplicar peticiones ni
+        mezclar cámaras/eventos (los candidatos `hq`/`hq_confirm` no vuelven a
+        pedir HQ).
+        """
+        if self.on_sin_identidad is None:
+            return
+        src = str(getattr(candidate, "source", "") or "")
+        if hq_confirm is not None or src in ("hq", "hq_confirm"):
+            return
+        # V4.6 A13/F04: el contrato de ROI con el gestor HQ es NORMALIZADO
+        # 0..1 (no bbox en píxeles). Se normaliza aquí y se conserva el bbox
+        # en píxeles solo como metadato.
+        ref_size = (list(img.shape[1::-1])
+                    if getattr(img, "shape", None) is not None
+                    and len(img.shape) >= 2 else None)
+        roi_norm = self._roi_normalizada(bbox, img)
+        try:
+            nbytes = int(getattr(img, "nbytes", 0) or 0)
+        except (TypeError, ValueError):
+            nbytes = 0
+        if nbytes <= 0 and ref_size is not None:
+            try:
+                nbytes = int(ref_size[0]) * int(ref_size[1]) * 3
+            except (TypeError, ValueError):
+                nbytes = 0
+        # V4.7 B02: la trazabilidad NO se auto-declara. Se recupera el
+        # fotograma ORIGINAL de la fuente real (buffer/retro) y solo si se
+        # obtiene se marca recuperable con su huella y tamaño reales.
+        hq_fid = str(getattr(candidate, "candidate_id", "")
+                     or f"{candidate.event_id}:{candidate.frame_idx}")
+        hq_fidx = int(getattr(candidate, "frame_idx", 0) or 0)
+        src_res = self._resolve_original_frame(
+            getattr(candidate, "local_id", 0),
+            getattr(candidate, "camera_id", ""), hq_fid, hq_fidx)
+        if src_res and src_res.get("ok"):
+            src_sha = str(src_res.get("sha256") or "")
+            try:
+                src_size = int(src_res.get("size") or 0)
+            except (TypeError, ValueError):
+                src_size = 0
+            src_clock = str(src_res.get("clock_domain") or "captura")
+            src_ok = bool(src_sha and src_size > 0)
+        else:
+            src_sha, src_size, src_clock, src_ok = "", 0, "", False
+        ctx_hq = {
+            "camera_id": str(getattr(candidate, "camera_id", "")),
+            "event_id": str(getattr(candidate, "event_id", "") or ""),
+            "session_key": str(session_key or ""),
+            "frame_idx": hq_fidx,
+            "ts": float(ts),
+            "bbox": (list(bbox) if bbox is not None else None),
+            "roi_norm": list(roi_norm) if roi_norm is not None else None,
+            "ref_size": ref_size,
+            "frame_id": hq_fid,
+            "frame_sha256": src_sha,
+            "frame_bytes": int(src_size),
+            "frame_retrievable": bool(src_ok),
+            "clock_domain": src_clock,
+        }
+        admitted = None
+        try:
+            admitted = self.on_sin_identidad(
+                str(getattr(candidate, "camera_id", "")), roi_norm,
+                context=ctx_hq)
+        except TypeError:
+            admitted = self.on_sin_identidad(
+                str(getattr(candidate, "camera_id", "")), roi_norm)
+        # V4.4 U03.03: solo una petición ADMITIDA habilita el diferimiento del
+        # nacimiento (plazo monotónico acotado).
+        self._hq_note_request(session_key, obs, admitted)
 
     def _handle(self, candidate, img, face, idx: int,
                 hq_confirm: dict | None = None) -> None:
@@ -6202,6 +6332,16 @@ class InferenceWorker:
             self._remember_rescue_material(
                 session_key, img, face, bbox,
                 event_id=str(getattr(candidate, "event_id", "") or ""))
+            # V4.8 C01: disparo HQ unico para TODA cara procesable (MATCH,
+            # PROVISIONAL, REINFORCE y tambien descartes/diferidos), con
+            # contexto de pase y trazabilidad real. Los candidatos HQ ya no
+            # vuelven a pedir HQ (sin bucles ni peticiones duplicadas).
+            try:
+                self._maybe_request_hq(
+                    candidate, img, bbox, session_key, obs, ts,
+                    hq_confirm=hq_confirm)
+            except Exception:  # noqa: BLE001 — el HQ nunca rompe la captura
+                pass
             if hq_on:
                 try:
                     geo = tuple(float(v) for v in (bbox or ()))
@@ -6796,75 +6936,9 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
         status = self._apply_decision(decision, ctx_sr)
-        # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
-        try:
-            if self.on_sin_identidad is not None:
-                # V4.6 A13/F04: el contrato de ROI con el gestor HQ es
-                # NORMALIZADO 0..1 (no bbox en pixeles). Se normaliza aqui y
-                # se conserva el bbox en pixeles solo como metadato.
-                ref_size = (list(img.shape[1::-1])
-                            if getattr(img, "shape", None) is not None
-                            and len(img.shape) >= 2 else None)
-                roi_norm = self._roi_normalizada(bbox, img)
-                try:
-                    nbytes = int(getattr(img, "nbytes", 0) or 0)
-                except (TypeError, ValueError):
-                    nbytes = 0
-                if nbytes <= 0 and ref_size is not None:
-                    try:
-                        nbytes = int(ref_size[0]) * int(ref_size[1]) * 3
-                    except (TypeError, ValueError):
-                        nbytes = 0
-                # V4.7 B02: la trazabilidad NO se auto-declara. Se recupera el
-                # fotograma ORIGINAL de la fuente real (buffer/retro) y solo si
-                # se obtiene se marca recuperable con su huella y tamano reales.
-                hq_fid = str(getattr(candidate, "candidate_id", "")
-                             or f"{candidate.event_id}:{candidate.frame_idx}")
-                hq_fidx = int(getattr(candidate, "frame_idx", 0) or 0)
-                src_res = self._resolve_original_frame(
-                    getattr(candidate, "local_id", 0),
-                    getattr(candidate, "camera_id", ""), hq_fid, hq_fidx)
-                if src_res and src_res.get("ok"):
-                    src_sha = str(src_res.get("sha256") or "")
-                    try:
-                        src_size = int(src_res.get("size") or 0)
-                    except (TypeError, ValueError):
-                        src_size = 0
-                    src_clock = str(
-                        src_res.get("clock_domain") or "captura")
-                    src_ok = bool(src_sha and src_size > 0)
-                else:
-                    src_sha, src_size, src_clock, src_ok = "", 0, "", False
-                ctx_hq = {
-                    "camera_id": str(getattr(candidate, "camera_id", "")),
-                    "event_id": str(getattr(candidate, "event_id", "") or ""),
-                    "session_key": str(session_key or ""),
-                    "frame_idx": hq_fidx,
-                    "ts": float(ts),
-                    "bbox": (list(bbox) if bbox is not None else None),
-                    "roi_norm": list(roi_norm) if roi_norm is not None else None,
-                    "ref_size": ref_size,
-                    # V4.7 B02: trazabilidad REAL (huella/tamano recuperados
-                    # del fotograma original; nunca True por defecto).
-                    "frame_id": hq_fid,
-                    "frame_sha256": src_sha,
-                    "frame_bytes": int(src_size),
-                    "frame_retrievable": bool(src_ok),
-                    "clock_domain": src_clock,
-                }
-                admitted = None
-                try:
-                    admitted = self.on_sin_identidad(
-                        str(getattr(candidate, "camera_id", "")), roi_norm,
-                        context=ctx_hq)
-                except TypeError:
-                    admitted = self.on_sin_identidad(
-                        str(getattr(candidate, "camera_id", "")), roi_norm)
-                # V4.4 U03.03: solo una petición ADMITIDA habilita el
-                # diferimiento del nacimiento (plazo monotónico acotado).
-                self._hq_note_request(session_key, obs, admitted)
-        except Exception:  # noqa: BLE001
-            pass
+        # V4.8 C01: el disparo HQ ya se hizo en el unico punto de `_handle`
+        # (`_maybe_request_hq`, con contexto y trazabilidad) para toda cara
+        # procesable; aqui no se duplica.
         return status
 
     def _is_deferred_mode(self) -> bool:
