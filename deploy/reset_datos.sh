@@ -117,9 +117,9 @@ PREV_FILE="${MODE_FILE}.rf-prev"
 # Servicios que escriben datos (se detienen durante el reset).
 # rf-live NO va aquí: el "En Directo" debe seguir visible durante y después del
 # reset. rf-reprocesa es un oneshot de larga duración: se para aparte.
-SERVICIOS=(rf-capturador rf-detector rf-clasificador rf-conciliador \
-           rf-vinculador rf-alarmador rf-photo rf-panel-control rf-pipeline \
-           rf-stream)
+SERVICIOS=(rf-capturador rf-detector rf-clasificador rf-clasificador-serve \
+           rf-conciliador rf-vinculador rf-alarmador rf-photo \
+           rf-panel-control rf-pipeline rf-stream)
 STOP_EXTRA=(rf-reprocesa)
 LIVE_SERVICE=rf-live
 
@@ -724,7 +724,14 @@ fi
 # clasificador.py, que corren bajo rf-capturador/rf-detector/rf-clasificador-serve.
 LEGACY=(rf-capturador rf-detector rf-conciliador rf-vinculador \
         rf-alarmador rf-pipeline rf-panel-control rf-clasificador-serve)
+INSTANCIA="$(grep -E "^RF_INSTANCE=" "${ENV_FILE}" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
 for svc in "${SERVICIOS[@]}"; do
+  # ojos captura por MJPEG a través del bridge: rf-stream (solo RTSP) no aplica
+  # y debe quedar apagado/deshabilitado tras el reset.
+  if [[ "${svc}" == "rf-stream" && "${INSTANCIA}" == "ojos" ]]; then
+    cmd "Standby rf-stream (ojos: cámaras MJPEG)" systemctl disable --now rf-stream 2>/dev/null || true
+    continue
+  fi
   if [[ "${STREAM_AUTHORITY}" == "1" ]]; then
     skip=0
     for legacy in "${LEGACY[@]}"; do

@@ -55,7 +55,9 @@ def test_reset_fails_closed_without_project() -> None:
 def test_reset_covers_stream_pipeline() -> None:
     text = (DEPLOY / "reset_datos.sh").read_text(encoding="utf-8")
     # rf-stream escribe datos: debe pararse y sus directorios vaciarse.
-    assert "rf-stream" in text.split("SERVICIOS=(", 1)[1].split(")", 1)[0]
+    servicios = text.split("SERVICIOS=(", 1)[1].split(")", 1)[0]
+    assert "rf-stream" in servicios
+    assert "rf-clasificador-serve" in servicios
     for token in ("motor/stream_clips", "motor/stream_spool", "motor/revision_index"):
         assert token in text, f"reset_datos.sh no borra {token}"
 
@@ -73,6 +75,7 @@ def test_reset_authority_solo_si_rf_stream_esta_operativo() -> None:
     assert "STREAM_AUTHORITY=0" in text
     assert "systemctl is-enabled --quiet rf-stream" in text
     assert 'if [[ "${STREAM_AUTHORITY}" == "1" ]]; then' in text
+    assert 'if [[ "${svc}" == "rf-stream" && "${INSTANCIA}" == "ojos" ]]' in text
 
 
 def test_cancel_is_project_scoped() -> None:
