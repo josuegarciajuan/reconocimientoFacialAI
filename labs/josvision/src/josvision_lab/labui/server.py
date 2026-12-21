@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -23,7 +24,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .store import LabError, LabStore, default_state_path
 from .ui import HTML
-from ..realtime import RuntimeRegistry, RuntimeService
+from ..realtime import (
+    CameraResolver, ProviderNotAvailableError, RuntimeRegistry, RuntimeService,
+)
 from .. import versioning
 
 PREFIX = "/rf/lab"
@@ -98,6 +101,65 @@ class LabApp:
         )
         self.store = LabStore(default_state_path(ctx["out_root"]), runtime=self.registry)
 
+        # Endpoint WebSocket para el consumidor visual (JVR1) a traves de esta UI.
+        # El navegador solo recibe la ruta relativa, el canal y un token HMAC por
+        # sesion; el puerto interno del transporte nunca se expone.
+        self.ws_path = "/rf/lab/ws"
+
+    def proxy_websocket(self, handler) -> None:
+        port = self.realtime.transport_port
+        if port is None:
+            handler._send(503, b"runtime sin transporte activo", "text/plain; charset=utf-8")
+            return
+        upgrade = (handler.headers.get("Upgrade") or "").lower()
+        if upgrade != "websocket":
+            handler._send(426, b"se requiere Upgrade: websocket", "text/plain; charset=utf-8")
+            return
+        query = ""
+        if "?" in handler.path:
+            query = handler.path.split("?", 1)[1]
+        target = "/ws" + (("?" + query) if query else "")
+        lines = [f"GET {target} HTTP/1.1"]
+        for k, v in handler.headers.items():
+            lines.append(f"{k}: {v}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        try:
+            upstream = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            handler._send(502, b"transporte no disponible", "text/plain; charset=utf-8")
+            return
+        try:
+            upstream.sendall(raw)
+        except OSError:
+            upstream.close()
+            handler._send(502, b"transporte rechazo la conexion", "text/plain; charset=utf-8")
+            return
+        client = handler.connection
+        handler.close_connection = True
+
+        def pump(src, dst):
+            try:
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+        t.start()
+        pump(client, upstream)
+        t.join(timeout=2.0)
+        try:
+            upstream.close()
+        except OSError:
+            pass
     def env(self) -> dict:
         loaded_check = versioning.compare_loaded(self.loaded, self.ctx.get("repo_root"))
         return {
@@ -197,6 +259,9 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == PREFIX + "/api/realtime/status":
                 self._json(200, {"ok": True, "loaded": app.loaded,
                                  "realtime": app.realtime.status()})
+            elif path == PREFIX + "/ws":
+                app.proxy_websocket(self)
+                return
             elif path.startswith(PREFIX + "/api/realtime/sessions/"):
                 sid = path[len(PREFIX + "/api/realtime/sessions/"):].strip("/")
                 snap = app.realtime.snapshot(sid)
@@ -234,6 +299,20 @@ class _Handler(BaseHTTPRequestHandler):
                     notes=str(body.get("notes") or ""), actor=str(body.get("actor") or "opencode"),
                 )
                 self._json(200, {"ok": True, "ready": ready})
+            elif path.startswith(PREFIX + "/api/gates/") and path.endswith("/renew"):
+                gate_id = path[len(PREFIX + "/api/gates/"):-len("/renew")].strip("/")
+                ready = app.store.renew_gate_ready(
+                    gate_id,
+                    revision=str(body.get("revision") or ""),
+                    checks=body.get("checks") if isinstance(body.get("checks"), list) else [],
+                    notes=str(body.get("notes") or ""),
+                    actor=str(body.get("actor") or "opencode"),
+                    fingerprint=str(body.get("fingerprint") or ""),
+                    components=(body.get("components") if isinstance(body.get("components"), dict)
+                                else None),
+                    reason=str(body.get("reason") or ""),
+                )
+                self._json(200, {"ok": True, "ready": ready})
             elif path == PREFIX + "/api/realtime/sessions":
                 try:
                     info = app.realtime.start_session(
@@ -244,10 +323,13 @@ class _Handler(BaseHTTPRequestHandler):
                     )
                 except PermissionError as exc:
                     raise LabError("REALTIME_DISABLED", str(exc), 409)
+                except ProviderNotAvailableError as exc:
+                    raise LabError("PROVIDER_UNAVAILABLE", str(exc), 503)
                 except ValueError as exc:
-                    raise LabError("REALTIME_CONFIG_INVALID", str(exc), 400)
-                except (RuntimeError, LabError):
-                    raise
+                    message = str(exc)
+                    code = ("CAMERA_UNKNOWN" if message.startswith("instance_not_configured")
+                            else "REALTIME_CONFIG_INVALID")
+                    raise LabError(code, message, 400)
                 self._json(200, {"ok": True, "session": info})
             elif path.startswith(PREFIX + "/api/cards/") and path.endswith("/attempts"):
                 card_id = path[len(PREFIX + "/api/cards/"):-len("/attempts")].strip("/")
@@ -312,6 +394,10 @@ class LabUiServer:
             realtime_enabled = os.environ.get("JOSVISION_LABUI_REALTIME", "") == "1"
         if mediapipe_model is None:
             mediapipe_model = os.environ.get("JOSVISION_MEDIAPIPE_MODEL") or None
+        if mediapipe_model is None:
+            default_model = os.path.join(POSE_ASSETS_DIR, "pose_landmarker_lite.task")
+            if os.path.isfile(default_model):
+                mediapipe_model = default_model
         ctx = {
             "python": sys.executable,
             "repo_root": repo_root if repo_root is not None else find_repo_root(),

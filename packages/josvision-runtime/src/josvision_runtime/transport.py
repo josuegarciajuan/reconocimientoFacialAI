@@ -161,8 +161,12 @@ class Subscriber:
             self._cond.notify_all()
 
     def record_presentation(self, report: dict) -> None:
+        # El servidor sella la hora de recepcion (el reloj del cliente no se usa
+        # para calcular la tasa visual: solo como dato de diagnostico).
+        stamped = dict(report)
+        stamped["_received_s"] = time.time()
         with self._cond:
-            self._present_reports.append(dict(report))
+            self._present_reports.append(stamped)
 
     # -- consumidor ----------------------------------------------------------
     def next_batch(self, timeout_s: float = 0.05):
@@ -709,3 +713,16 @@ class TransportServer:
         with self._lock:
             subs = list(self._subscribers.get(channel, []))
             return {"channel": channel, "subscribers": [s.stats() for s in subs]}
+
+    def presentation_reports(self, channel: Optional[str] = None) -> list[dict]:
+        """Confirmaciones de presentacion recibidas de los consumidores (selladas por el servidor)."""
+        with self._lock:
+            if channel is None:
+                subs = [s for lst in self._subscribers.values() for s in lst]
+            else:
+                subs = list(self._subscribers.get(channel, []))
+        out: list[dict] = []
+        for sub in subs:
+            out.extend(sub.present_reports())
+        out.sort(key=lambda r: float(r.get("_received_s") or 0.0))
+        return out

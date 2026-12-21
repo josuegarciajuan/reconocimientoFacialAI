@@ -12,6 +12,7 @@ from .buffers import (
 from .calibration import (
     CalibrationAnalyzer, FlashSchedule, ReferenceEvent, calibration_procedure, detect_flashes,
 )
+from .cameras import CameraResolver, CameraSourceError
 from .capture import CaptureLoop
 from .diagnostics import (
     COUNTER_NAMES, DIAGNOSTIC_CODES, Diagnostic, FrameCounters, TimeSeries, diagnose,
