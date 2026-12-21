@@ -1803,27 +1803,45 @@ class StreamRunner:
             bypass = False
             if gov is not None and not gov.permite_prioridad(
                     PRIORIDADES["mejora_resolucion"]):
-                if not first:
-                    self.governor_shed = int(
-                        getattr(self, "governor_shed", 0)) + 1
-                    return
                 mgr = self._hq_manager()
                 cam_s = str(camera_id)
-                if not mgr.is_active(cam_s):
+                active = bool(mgr.is_active(cam_s))
+                if not first and not active:
+                    # V4.8 C01/C04: en ALTO el governor no debe impedir para
+                    # siempre la peticion HQ de una cara: goteo acotado.
+                    trickle = getattr(gov, "permite_trickle", None)
+                    ok_trickle = False
+                    if callable(trickle):
+                        try:
+                            ok_trickle = bool(trickle("hq_request",
+                                                      prioridad=5))
+                        except Exception:  # noqa: BLE001
+                            ok_trickle = False
+                    if not ok_trickle:
+                        self.governor_shed = int(
+                            getattr(self, "governor_shed", 0)) + 1
+                        return
+                    self._hq_gov_trickle = int(
+                        getattr(self, "_hq_gov_trickle", 0)) + 1
+                    first = True
+                if first and not active:
                     if not self._hq_first_token():
                         self._hq_first_rate_limited = int(
                             getattr(self, "_hq_first_rate_limited", 0)) + 1
                         return
                 # Mantén permitidos los candidatos HQ de esta sesión mientras
                 # dure su ventana/keepalive (la sesión refresca su deadline).
+                # V4.8 C01: refrescar el CONTEXTO de una sesión ya activa no
+                # abre ninguna conexión nueva y se permite siempre.
                 keep = float(getattr(self._capture_cfg(),
                                      "hq_keepalive_s", 20.0) or 20.0)
                 window = float(getattr(self._capture_cfg(),
                                        "hq_window_s", 3.0) or 3.0)
                 self._hq_gov_bypass_until[cam_s] = (
                     time.monotonic() + keep + window + 5.0)
-                self._hq_first_bypassed = int(
-                    getattr(self, "_hq_first_bypassed", 0)) + 1
+                if first:
+                    self._hq_first_bypassed = int(
+                        getattr(self, "_hq_first_bypassed", 0)) + 1
                 bypass = True
             # URL realmente usada por el worker (puede haber caído a main por
             # fallback de fuente); si ya es main no se abre otra sesión HQ.
@@ -1980,6 +1998,23 @@ class StreamRunner:
                 # V4.2/Q06: presupuesto acotado para el segundo candidato de
                 # cada evento (mejor foto) aunque el governor esté restrictivo.
                 permitido = self._gov_permite_segundo(candidate)
+            if not permitido:
+                # V4.8 C04: en ALTO (sostenido por latencia/PSI) los candidatos
+                # opcionales (retro, mejor foto, hq_confirm) se descartaban
+                # todos para siempre (retro consumed=0). Goteo acotado por
+                # fuente con el mismo governor, sin inundar CPU.
+                trickle = getattr(gov, "permite_trickle", None)
+                if callable(trickle):
+                    try:
+                        _src = str(getattr(candidate, "source", "") or "opt")
+                        permitido = bool(trickle(
+                            f"cand:{_src}",
+                            prioridad=int(getattr(candidate, "priority", 0))))
+                        if permitido:
+                            self.governor_trickle = int(
+                                getattr(self, "governor_trickle", 0)) + 1
+                    except Exception:  # noqa: BLE001
+                        permitido = False
             if not permitido:
                 self.supervisor.drop_candidate(worker, candidate)
                 self.governor_shed = int(getattr(self, "governor_shed", 0)) + 1

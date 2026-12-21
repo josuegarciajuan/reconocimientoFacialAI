@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import struct
+import time
 
 
 def _sha256_file(path: str) -> str | None:
@@ -244,3 +245,102 @@ def readback_evidence(root: str, local, cam, foto_id, *,
     except Exception:  # noqa: BLE001
         out["reason"] = "excepcion_lectura"
         return out
+
+
+# ===========================================================================
+# V4.8 C03: sidecars huerfanos antiguos (.jpg.json sin JPEG asociado)
+# ===========================================================================
+
+def scan_orphan_sidecars(root: str) -> list[str]:
+    """Lista los `.jpg.json` de motor/photo_evidence SIN `.jpg` asociado.
+
+    Solo lectura. No toca JPEG reales ni sidecars con pareja; los sidecars
+    referenciados por `final_index.json` ya no viven en staging, pero se
+    comprueba igualmente su ruta final para no archivar nada referenciado.
+    """
+    base = os.path.join(str(root), "motor", "photo_evidence")
+    out: list[str] = []
+    if not os.path.isdir(base):
+        return out
+    referenced: set[str] = set()
+    try:
+        with open(final_index_path(root), encoding="utf-8") as fh:
+            data = json.load(fh)
+        for ent in (data.get("entries") or {}).values():
+            p = ent.get("path")
+            if p:
+                referenced.add(os.path.normpath(os.path.join(str(root), p)))
+    except Exception:  # noqa: BLE001
+        pass
+    for dirpath, _dirs, files in os.walk(base):
+        if os.path.basename(dirpath) == "photo_evidence_archive":
+            continue
+        for name in files:
+            if not name.endswith(".jpg.json"):
+                continue
+            sc = os.path.join(dirpath, name)
+            jpg = sc[:-len(".json")]
+            if os.path.isfile(jpg):
+                continue
+            if os.path.normpath(jpg) in referenced:
+                continue
+            out.append(sc)
+    return sorted(out)
+
+
+def archive_orphan_sidecars(root: str, *, apply: bool = False,
+                            archive_root: str | None = None,
+                            stamp: str | None = None) -> dict:
+    """Archiva de forma segura y trazable los sidecars huerfanos.
+
+    - NUNCA borra evidencia: MUEVE cada `.jpg.json` huerfano a
+      `motor/photo_evidence_archive/<stamp>/<ruta relativa>`.
+    - NUNCA toca JPEG reales ni sidecars con JPEG pareja.
+    - Escribe `manifest.json` con la lista (ruta, bytes, sha256, destino), los
+      totales y el instante; contabilidad completa para auditoria.
+    - `apply=False` hace solo el recuento (dry-run).
+    """
+    base = os.path.join(str(root), "motor", "photo_evidence")
+    orphans = scan_orphan_sidecars(root)
+    stamp = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest_base = archive_root or os.path.join(
+        str(root), "motor", "photo_evidence_archive", stamp)
+    report = {
+        "root": str(root), "apply": bool(apply), "stamp": stamp,
+        "archive_dir": dest_base, "orphans": len(orphans),
+        "moved": 0, "bytes": 0, "errors": [], "entries": [],
+    }
+    if not apply or not orphans:
+        report["entries"] = [os.path.relpath(p, str(root)) for p in orphans]
+        return report
+    os.makedirs(dest_base, exist_ok=True)
+    manifest_path = os.path.join(dest_base, "manifest.json")
+    for sc in orphans:
+        rel = os.path.relpath(sc, base)
+        dst = os.path.join(dest_base, rel)
+        entry = {"rel": os.path.relpath(sc, str(root)),
+                 "dest": os.path.relpath(dst, str(root)),
+                 "bytes": 0, "sha256": None, "ok": False}
+        try:
+            entry["bytes"] = os.path.getsize(sc)
+            entry["sha256"] = _sha256_file(sc)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.exists(dst):
+                dst = dst + ".dup"
+            os.replace(sc, dst)
+            entry["dest"] = os.path.relpath(dst, str(root))
+            entry["ok"] = True
+            report["moved"] += 1
+            report["bytes"] += entry["bytes"]
+        except OSError as exc:
+            report["errors"].append(f"{rel}: {exc}")
+        report["entries"].append(entry)
+    # Manifiesto atomico (contabilidad).
+    try:
+        tmp = manifest_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, manifest_path)
+    except OSError as exc:
+        report["errors"].append(f"manifest: {exc}")
+    return report

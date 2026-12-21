@@ -369,10 +369,17 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    # V4.7 B06: publicar los flags efectivos del proceso real (ojos).
+    # V4.8 C02: publicar los flags EFECTIVOS del proceso real (ojos) usando la
+    # configuracion real del proceso (Config.from_env). Antes se escribian con
+    # los valores por defecto de Config() (distintos de los consumidos).
     try:
+        from motor.core.config import Config
         from motor.core.runtime_flags import write_runtime_flags
-        write_runtime_flags(args.ruta, role="pipeline")
+        try:
+            _cfg_flags = Config.from_env(args.ruta)
+        except Exception:  # noqa: BLE001
+            _cfg_flags = None
+        write_runtime_flags(args.ruta, role="pipeline", config=_cfg_flags)
     except Exception:  # noqa: BLE001
         pass
 

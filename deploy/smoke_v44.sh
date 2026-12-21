@@ -125,9 +125,11 @@ done
 OJO_CAPT_EN="$(systemctl is-enabled rf-capturador 2>/dev/null || true)"
 OJO_CAPT_AC="$(systemctl is-active rf-capturador 2>/dev/null || true)"
 LOCAL_REQUIRED=""
+STANDBY_LOCAL=0
 if [ "$OJO_CAPT_EN" = "disabled" ] && [ "$OJO_CAPT_AC" != "active" ]; then
     log "[smoke] ojos motor en standby intencionado (rf-capturador disabled+inactive)"
     LOCAL_REQUIRED="rf-live"
+    STANDBY_LOCAL=1
     require_active "ojos" rf-live
 else
     LOCAL_REQUIRED="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-photo rf-pipeline rf-live rf-vinculador"
@@ -230,30 +232,65 @@ try:
                 src = "status"
 except Exception:
     pass
-# 2) flags efectivos del PROCESO REAL del pipeline clasico (ojos): runtime_flags.
-if not vals:
-    try:
-        sys.path.insert(0, root)
-        from motor.core.runtime_flags import read_runtime_flags
-        rt = read_runtime_flags(root, alive_only=True)
-        fl = rt.get("flags") or {}
-        if isinstance(fl, dict):
-            for k in keys:
-                if k in fl:
-                    vals[k] = int(bool(fl[k]))
-            if "rescue" not in vals and "rescue_enabled" in fl:
-                vals["rescue"] = int(bool(fl["rescue_enabled"]))
-            if vals:
-                src = "runtime_flags"
-    except Exception:
-        pass
+# V4.8 C02: NO se fusionan ficheros runtime_flags de roles distintos en este
+# script (eso mezclaba flags de photo/clasificador/pipeline). Los flags del
+# pipeline clasico de ojos se verifican POR ROL con CFG_ROLE_PY mas abajo.
 if vals:
     print(" ".join(f"{k}={vals[k]}" for k in keys if k in vals))
 '
-CFG_OJOS="$(cd "$DIR" && python3 -c "$CFG_PY" "$DIR" 2>/dev/null || true)"
+# V4.8 C02: flags efectivos POR ROL del proceso real (sin fusionar ficheros de
+# roles distintos). Cada rol tiene su propio fichero runtime_flags y el smoke
+# comprueba el que consume ese proceso. En clasico el rol `photo` consume la
+# mejora adaptativa (RF_AE_*); `clasificador` y `pipeline` consumen la politica
+# de identidad. Un fichero de otro rol nunca tapa un valor incorrecto.
+CFG_ROLE_PY='
+import json, os, sys
+root, role = sys.argv[1], sys.argv[2]
+keys = ("purity_quarantine_veto","merge_impure_dst_guard","merge_side_moving",
+        "hq_identity_assist","hq_assist_require_hq_offer",
+        "hq_assist_require_same_track","hq_assist_shadow",
+        "merge_singleton_same_cam",
+        "multiscale_detect","ae_enabled","ae","ae_shadow","retro_buffer",
+        "rescue","rescue_fusion","keep_low_quality",
+        "preserve_native_resolution","best_photo_v3")
+vals = {}
+# V4.8 C02: lectura DIRECTA del fichero del ROL (mismo contrato que
+# runtime_flags.write_runtime_flags: {role,pid,started,flags}) y solo si el
+# pid sigue vivo. No se fusionan ficheros de otros roles.
+try:
+    path = os.path.join(root, "motor", "logs",
+                        f"effective_flags_{role}.json")
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    alive = False
+    try:
+        pid = int(data.get("pid"))
+        os.kill(pid, 0)
+        alive = pid > 0
+    except Exception:
+        alive = False
+    if alive and str(data.get("role") or "") == str(role):
+        fl = data.get("flags") or {}
+        for k in keys:
+            if k in fl:
+                vals[k] = int(bool(fl[k]))
+        if "rescue" not in vals and "rescue_enabled" in fl:
+            vals["rescue"] = int(bool(fl["rescue_enabled"]))
+except Exception:
+    pass
+if vals:
+    print(" ".join(f"{k}={vals[k]}" for k in keys if k in vals))
+'
 FLAGS_OBLIG_LOCAL=0
-if [ -n "$LOCAL_MARKER_SHA" ]; then FLAGS_OBLIG_LOCAL=1; fi
-check_flags_expected "ojos" "$CFG_OJOS" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
+if [ -n "$LOCAL_MARKER_SHA" ] && [ "$STANDBY_LOCAL" != "1" ]; then
+    FLAGS_OBLIG_LOCAL=1
+fi
+CFG_OJOS_PHOTO="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" photo 2>/dev/null || true)"
+CFG_OJOS_CLASIF="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" clasificador 2>/dev/null || true)"
+CFG_OJOS_PIPE="$(cd "$DIR" && python3 -c "$CFG_ROLE_PY" "$DIR" pipeline 2>/dev/null || true)"
+check_flags_expected "ojos/photo" "$CFG_OJOS_PHOTO" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS ae_enabled=1 ae=1 ae_shadow=0"
+check_flags_expected "ojos/clasificador" "$CFG_OJOS_CLASIF" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
+check_flags_expected "ojos/pipeline" "$CFG_OJOS_PIPE" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
 
 # --- mail (prod por SSH, rol laboral: pipeline stream) ----------------------
 SSH=()

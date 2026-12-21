@@ -315,6 +315,51 @@ class ResourceGovernor:
         """¿Deben pausarse las mejoras secundarias (resolución/HQ/restauración)?"""
         return self.estado_efectivo() in ("ALTO", "CRITICO")
 
+    def permite_trickle(self, bucket: str = "generic", *, prioridad=None,
+                        intervalo_s: float | None = None,
+                        ahora: float | None = None) -> bool:
+        """V4.8 C04: trabajo opcional ACOTADO cuando el estado es ALTO.
+
+        El governor puede permanecer en ALTO de forma sostenida (latencia p95 o
+        PSI altos por carga de la máquina) y antes eso bloqueaba PARA SIEMPRE
+        los componentes de captura (rescate prioridad 7, AE/mejora prioridad 5,
+        retro/mejor foto). Esta concesión de "goteo" permite como máximo un
+        trabajo opcional por ``intervalo_s`` y bucket mientras el estado sea
+        ALTO (nunca en CRITICO), de modo que el trabajo real y medible sigue
+        ocurriendo sin inundar CPU.
+
+        Si la prioridad ya está permitida normalmente devuelve True sin
+        consumir cupo.
+        """
+        if prioridad is not None and self.permite_prioridad(prioridad):
+            return True
+        estado = self.estado_efectivo(ahora)
+        if estado != "ALTO":
+            return False
+        if intervalo_s is None:
+            try:
+                intervalo_s = float(
+                    os.environ.get("RF_RESOURCE_TRICKLE_S") or 15.0)
+            except (TypeError, ValueError):
+                intervalo_s = 15.0
+        intervalo_s = max(1.0, float(intervalo_s))
+        if ahora is None:
+            try:
+                now = float(self.reloj())
+            except Exception:  # noqa: BLE001
+                now = time.monotonic()
+        else:
+            now = float(ahora)
+        store = getattr(self, "_trickle_last", None)
+        if store is None:
+            store = self._trickle_last = {}
+        key = str(bucket or "generic")
+        last = store.get(key)
+        if last is not None and (now - float(last)) < intervalo_s:
+            return False
+        store[key] = now
+        return True
+
     # -- transición ------------------------------------------------------
     def _anotar(self, ahora: float, nuevo: str, causa: str) -> None:
         anterior = self.estado
