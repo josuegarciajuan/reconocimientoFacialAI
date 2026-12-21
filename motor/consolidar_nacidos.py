@@ -311,6 +311,20 @@ def _max_evidence_side(ruta: str | None, local_id: str | None,
     return max(sides) if sides else None
 
 
+def _has_evidence_ledger(ruta: str | None, local_id: str | None) -> bool:
+    """¿La instancia escribe el ledger de evidencia (`identity_evidence`)?
+
+    Solo el pipeline de stream lo alimenta (`stream_inference_worker`). El
+    pipeline clásico de clips no lo escribe: en esas instancias el lado de la
+    observación que "se mueve" (V4.4 U04.03) no puede determinarse NUNCA, y
+    retener por ello bloqueaba el 100 % de las fusiones (duplicados sin
+    consolidar). Sin ledger se vuelve al criterio histórico del máximo del par.
+    """
+    if not ruta or not local_id:
+        return False
+    return os.path.isfile(_evidence_path(str(ruta), str(local_id)))
+
+
 def _moving_evidence_side(ruta: str | None, local_id: str | None,
                           cod: str) -> float | None:
     """Lado de la evidencia MÁS RECIENTE de `cod` (el pase que se mueve).
@@ -371,7 +385,8 @@ def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
     min_side = float(getattr(cfg, "consolidate_min_face_side", 0.0) or 0.0)
     if min_side <= 0:
         return True
-    if bool(getattr(cfg, "merge_side_moving", False)):
+    if (bool(getattr(cfg, "merge_side_moving", False))
+            and _has_evidence_ledger(ruta, local_id)):
         # V4.4 U04.03: evaluar el lado de la observación que MOTIVA la fusión
         # (la evidencia más reciente del origen `a`), no el máximo histórico
         # del par. Si no se puede determinar, RETENER (no asumir calidad).
