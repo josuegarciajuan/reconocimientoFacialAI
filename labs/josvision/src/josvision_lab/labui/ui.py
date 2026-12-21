@@ -28,7 +28,15 @@ main{padding:22px 24px 60px;min-width:0}
 h3.section{font-size:13px;color:#b8c9dc;margin:26px 0 10px;text-transform:uppercase;letter-spacing:.08em}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:11px}
 .card{background:linear-gradient(160deg,#111c29,#0d151f);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer;transition:.14s;position:relative;overflow:hidden;min-height:142px}
-.card:hover{border-color:#315273;transform:translateY(-1px)}.card.available{border-color:#1d6a96;box-shadow:inset 3px 0 0 var(--acc)}.card.accepted{border-color:#17633a}.card.failed{border-color:#7f1d1d;box-shadow:inset 3px 0 0 var(--bad)}.card.blocked{opacity:.58}.card.future{opacity:.8}
+.card:hover{border-color:#315273;transform:translateY(-1px)}
+.card.available{background:linear-gradient(155deg,#0d3147,#0b1f31);border:2px solid #38bdf8;box-shadow:inset 5px 0 0 #38bdf8,0 0 24px rgba(56,189,248,.18)}
+.card.available:hover{border-color:#7dd3fc;box-shadow:inset 5px 0 0 #7dd3fc,0 0 30px rgba(56,189,248,.28)}
+.card.review{background:linear-gradient(155deg,#33260d,#21190b);border:2px solid #f59e0b;box-shadow:inset 5px 0 0 #f59e0b,0 0 20px rgba(245,158,11,.14)}
+.card.obsolete{background:linear-gradient(155deg,#23143a,#181026);border:2px solid #a78bfa;box-shadow:inset 5px 0 0 #a78bfa}
+.card.accepted{background:linear-gradient(155deg,#0e3520,#0a2115);border:2px solid #22c55e;box-shadow:inset 5px 0 0 #22c55e,0 0 18px rgba(34,197,94,.15)}
+.card.failed{background:linear-gradient(155deg,#3a1717,#241010);border:2px solid #ef4444;box-shadow:inset 5px 0 0 var(--bad)}
+.card.blocked{opacity:.46;filter:saturate(.35)}.card.future{opacity:.72}
+.legend{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 14px;color:#9fb3c8;font-size:11px}.legend span{display:inline-flex;gap:5px;align-items:center}.legend i{width:10px;height:10px;border-radius:3px;display:inline-block;border:1px solid transparent}.legend .lg-ready{background:#0d3147;border-color:#38bdf8}.legend .lg-review{background:#33260d;border-color:#f59e0b}.legend .lg-ok{background:#0e3520;border-color:#22c55e}.legend .lg-bad{background:#3a1717;border-color:#ef4444}.legend .lg-off{background:#1b2838;border-color:#3a4d63}
 .card-top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}.card-id{font:700 11px ui-monospace,monospace;color:#7ea4c9}.card h4{margin:5px 0 6px;font-size:14px}.card p{margin:0;color:var(--mut);font-size:12px}
 .state{font-size:10px;font-weight:800;border-radius:99px;padding:2px 7px;white-space:nowrap;background:#1b2838;color:#a9bdd2}
 .state.lista_para_probar{background:#0c3552;color:#8ddcff}.state.en_revision{background:#3a2b0b;color:#fbd38d}.state.superada{background:#0f3a22;color:#86efac}.state.fallida{background:#421616;color:#fca5a5}.state.obsoleta{background:#332052;color:#d8b4fe}
@@ -59,6 +67,7 @@ textarea{width:100%;min-height:76px;background:#09111b;color:var(--txt);border:1
   <main>
     <div class="gatebar" id="gates"></div>
     <div id="banner"></div>
+    <div class="legend"><span><i class="lg-ready"></i>Lista para probar</span><span><i class="lg-review"></i>En revisión</span><span><i class="lg-ok"></i>Superada</span><span><i class="lg-bad"></i>Fallida</span><span><i class="lg-off"></i>Bloqueada / planificada</span></div>
     <div class="toolbar" id="filters"></div>
     <div id="catalog"><div class="muted">Cargando catálogo…</div></div>
   </main>
@@ -124,7 +133,7 @@ function passFilter(c){
   if(selectedFilter==='obsoletas'&&c.status!=='obsoleta')return false;
   return true;
 }
-function cardClass(c){return c.status==='superada'?'accepted':c.status==='fallida'?'failed':available(c)?'available':(c.status==='bloqueada'?'blocked':'future');}
+function cardClass(c){if(c.status==='superada')return 'accepted';if(c.status==='fallida')return 'failed';if(c.status==='en_revision')return 'review';if(c.status==='obsoleta')return 'obsolete';if(c.status==='lista_para_probar')return 'available';return c.status==='bloqueada'?'blocked':'future';}
 function renderCatalog(){
   const cards=S.cards.filter(passFilter);
   if(!cards.length){$('catalog').innerHTML='<div class="notice">No hay tarjetas con estos filtros.</div>';return;}
