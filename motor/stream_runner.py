@@ -357,7 +357,7 @@ class StreamRunner:
         mode: str = "shadow",
         spool_root: str | None = None,
         clip_root: str | None = None,
-        clip_retention_days: float = 7.0,
+        clip_retention_days: float = 4.0,
         clip_frames_dump: int = 12,
         generation: str | None = None,
         instance: str = "rf",
@@ -1860,7 +1860,9 @@ class StreamRunner:
                         self._storage_cleanup()
                     except Exception:  # noqa: BLE001
                         pass
-                    next_cleanup = time.time() + 600.0
+                    next_cleanup = time.time() + (
+                        60.0 if getattr(self.clip_writer, "last_cleanup_truncated", False)
+                        or self._cleanup_running else 600.0)
                 time.sleep(0.5)
         finally:
             stop.set()
@@ -2498,7 +2500,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--resize", type=float, default=0.5)
     ap.add_argument("--spool-root", default=None)
     ap.add_argument("--clip-root", default=None)
-    ap.add_argument("--clip-retention-days", type=float, default=7.0)
+    ap.add_argument("--clip-retention-days", type=float,
+                    default=_env_flag_float("RF_CLIP_RETENTION_DAYS", 4.0),
+                    help="días de retención de stream_clips (.mp4, sidecar y "
+                         "frames_dump); por defecto 4 (D1 V4.3)")
     ap.add_argument("--clip-frames", type=int,
                     default=_env_flag_int("RF_STREAM_CLIP_FRAMES", 12),
                     help="fotogramas JPEG por clip para el oráculo de pases (0 = off)")

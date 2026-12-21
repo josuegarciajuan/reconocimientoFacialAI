@@ -124,3 +124,65 @@ def test_cleanup_files_dry_run(tmp_path):
     res = cleanup_files(str(d), max_age_s=10, suffixes=(".mp4",), dry_run=True,
                         now=2000)
     assert res["count"] == 1 and f.exists()
+
+
+def test_retention_default_4_days_y_frames_dump(tmp_path):
+    """D1 V4.3: retención por defecto 4 días; borra .mp4, sidecar y carpeta
+    de fotogramas volcados; nunca toca lo más nuevo que 4 días."""
+    w = ClipWriter(str(tmp_path), encoder=_encoder_ok, frames_dump=2)
+    assert w.retention_s == 4 * 86400.0
+    job = ClipJob(clip_id="viejo", local_id=1, camera_id="17", event_id="evt",
+                  frames=[(0, 1000.0, b"jpg0"), (1, 1001.0, b"jpg1")])
+    w.submit(job)
+    w.drain()
+    w.submit(ClipJob(clip_id="nuevo", local_id=1, camera_id="17",
+                     event_id="evt2", frames=[(0, 2000.0, b"jpg")]))
+    w.drain()
+    d = tmp_path / "1" / "17"
+    old_mp4 = d / "viejo.mp4"
+    old_dir = d / "viejo"
+    old_side = d / "viejo.mp4.json"
+    assert old_mp4.exists() and old_side.exists() and old_dir.is_dir()
+    old_ts = 1_000_000.0
+    os.utime(old_mp4, (old_ts, old_ts))
+    os.utime(old_side, (old_ts, old_ts))
+    os.utime(old_dir, (old_ts, old_ts))
+    new_mp4 = d / "nuevo.mp4"
+    new_ts = old_ts + 3 * 86400.0
+    os.utime(new_mp4, (new_ts, new_ts))
+    now = old_ts + 4 * 86400.0 + 10.0
+    res = w.cleanup(now=now)
+    assert not old_mp4.exists() and not old_side.exists()
+    assert not old_dir.exists()
+    assert new_mp4.exists()
+    assert res["count"] == 1
+
+
+def test_cleanup_batch_bounded_and_oldest_first(tmp_path):
+    d = tmp_path / "b"
+    d.mkdir()
+    files = []
+    for i in range(10):
+        f = d / f"c{i}.mp4"
+        f.write_bytes(b"x")
+        ts = 1000.0 + i
+        os.utime(f, (ts, ts))
+        files.append(f)
+    res = cleanup_files(str(d), max_age_s=10, suffixes=(".mp4",), now=2000,
+                        max_files=3)
+    assert res["count"] == 3 and res["truncated"] is True
+    assert not files[0].exists() and not files[2].exists()
+    assert files[3].exists()
+    res2 = cleanup_files(str(d), max_age_s=10, suffixes=(".mp4",), now=2000,
+                         max_files=100)
+    assert res2["count"] == 7 and res2["truncated"] is False
+
+
+def test_cleanup_time_budget_zero_removes_all(tmp_path):
+    d = tmp_path / "t"
+    d.mkdir()
+    f = d / "a.mp4"
+    f.write_bytes(b"x")
+    os.utime(f, (100, 100))
+    res = cleanup_files(str(d), max_age_s=10, now=200, time_budget_s=0)
+    assert res["count"] == 1 and res["truncated"] is False
