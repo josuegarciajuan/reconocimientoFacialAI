@@ -351,9 +351,11 @@ class CameraRuntime:
 
 
 def hq_frame_max_age_s(cfg) -> float:
-    """V4.7 B01: antiguedad maxima admitida de un contexto HQ desde la
-    PETICION. Debe cubrir la latencia real de apertura del stream principal
-    (hq_open_timeout_ms), no solo ``hq_assist_max_age_s``.
+    """V4.7 B01 / V4.8 C01: antiguedad maxima admitida de un contexto HQ desde
+    la PETICION. Debe cubrir la latencia real de apertura del stream principal
+    (hq_open_timeout_ms) y la vigencia del contexto en el gestor
+    (open + window + keepalive), para no descartar como huérfano un fotograma
+    que el gestor entrega CON contexto valido.
     """
     try:
         base = float(getattr(cfg, "hq_assist_max_age_s", 10.0) or 10.0)
@@ -363,7 +365,16 @@ def hq_frame_max_age_s(cfg) -> float:
         open_s = float(getattr(cfg, "hq_open_timeout_ms", 8000) or 0) / 1000.0
     except (TypeError, ValueError):
         open_s = 8.0
-    return max(base, base + max(0.0, open_s))
+    try:
+        window = float(getattr(cfg, "hq_window_s", 3.0) or 3.0)
+    except (TypeError, ValueError):
+        window = 3.0
+    try:
+        keep = float(getattr(cfg, "hq_keepalive_s", 20.0) or 20.0)
+    except (TypeError, ValueError):
+        keep = 20.0
+    return max(base, base + max(0.0, open_s),
+               max(0.0, open_s) + window + keep)
 
 
 class StreamRunner:
@@ -1887,8 +1898,47 @@ class StreamRunner:
         # V4.2/Q03: no inundar el broker/spool con fotogramas HQ de la misma
         # cámara si ya hay un candidato pendiente (la evidencia HQ es una
         # alternativa por evento, no un flujo continuo).
+        # V4.8 C01: con inferencia lenta (p95 ~40 s) el broker casi siempre
+        # tiene un candidato pendiente de la cámara y TODOS los fotogramas HQ
+        # con contexto válido se descartaban como throttled => 0 evaluaciones
+        # HQ. Se permite UN candidato hq_confirm por (evento, sesión) aunque
+        # haya pendientes (idempotente en identidad por clave), y se sigue
+        # limitando el resto.
+        _ctx_ok = (isinstance(context, dict)
+                   and bool(context.get("session_key"))
+                   and bool(context.get("event_id")))
+        _hq_confirm_ok = False
+        if _ctx_ok:
+            try:
+                _ref = context.get("request_wall", context.get("ts"))
+                if _ref is not None and (time.time() - float(_ref)) > float(
+                        hq_frame_max_age_s(self._capture_cfg())):
+                    _ctx_ok = False
+            except Exception:  # noqa: BLE001
+                _ctx_ok = False
+        if _ctx_ok:
+            try:
+                _key = (f"{context.get('event_id')}:"
+                        f"{context.get('session_key')}")
+                _recent = getattr(self, "_hq_confirm_recent", None)
+                if _recent is None:
+                    _recent = self._hq_confirm_recent = {}
+                _now = time.time()
+                _last = _recent.get(_key)
+                if _last is None or (_now - float(_last)) > 30.0:
+                    _recent[_key] = _now
+                    _hq_confirm_ok = True
+                    if len(_recent) > 4096:
+                        try:
+                            _recent.pop(next(iter(_recent)))
+                        except StopIteration:
+                            pass
+            except Exception:  # noqa: BLE001
+                _hq_confirm_ok = False
         try:
-            if int(self.broker.pending_by_camera().get(str(camera_id), 0)) >= 1:
+            if (not _hq_confirm_ok
+                    and int(self.broker.pending_by_camera().get(
+                        str(camera_id), 0)) >= 1):
                 self._hq_throttled = int(getattr(self, "_hq_throttled", 0)) + 1
                 return
         except Exception:  # noqa: BLE001
