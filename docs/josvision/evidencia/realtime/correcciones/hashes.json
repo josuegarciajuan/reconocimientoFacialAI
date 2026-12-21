@@ -1,0 +1,49 @@
+{
+  "files": {
+    "cor01-verificadores.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor01-verificadores.json",
+      "sha256": "28180dfd3b714f4a5e29b486b880464a727fea17ced44850b713bacde51d0f4d"
+    },
+    "cor02-runtime.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor02-runtime.json",
+      "sha256": "7bcfb834977fb43b244d00dc463725c4c56eefab66a8934b9846aa7b353f1b6f"
+    },
+    "cor03-fuentes.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor03-fuentes.json",
+      "sha256": "10d2aaa1b60729ed655c1462072fb7a47d3ba720c04b95b4bb3dd864ffa6e36f"
+    },
+    "cor04-integracion.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor04-integracion.json",
+      "sha256": "e82c1629555e3ce98ff7ca0f97c27ee57eacf5675ae7710115a3e3daaf6a5886"
+    },
+    "cor05-modelo-real.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor05-modelo-real.json",
+      "sha256": "9fd73b7d8a7ed3cf476b00c8569257eceaaadc013c4d4371f7e6fc7fc1882360"
+    },
+    "cor06-e2e.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor06-e2e.json",
+      "sha256": "3a9e9632948a7757c71a988d02f3a4d6f439a5a3cd83ae58accc2f7be62dd325"
+    },
+    "cor07-estabilidad.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor07-estabilidad.json",
+      "sha256": "da3e7d64c8f0e81241578132b38aa4cca496b87b803b2df0a64d93897bf5d85d"
+    },
+    "cor07-multicamara.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor07-multicamara.json",
+      "sha256": "5ab219734c9d7af9a8beef0e63ea4ad6ceeb5316b26b037ff509f5aac988b95d"
+    },
+    "cor07-rendimiento.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor07-rendimiento.json",
+      "sha256": "a3f6502affbbdfaa46227cdfeea2ec7ffe7de293a7404b400279abe39ac8fc54"
+    },
+    "cor08-despliegue.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/cor08-despliegue.json",
+      "sha256": "9efd2fb120ff9ffc055fcff8749e26c68599f97a3035f90cc70764dc6b4e75d4"
+    },
+    "correcciones-summary.json": {
+      "path": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/docs/josvision/evidencia/realtime/correcciones/correcciones-summary.json",
+      "sha256": "416ba1e1f1a67a0fa02af9ce9e90701301dfc0b70b8a1deeaa442a16c4c4e093"
+    }
+  },
+  "schema": "josvision.rt-corrections-hashes/1"
+}

@@ -1,0 +1,410 @@
+{
+  "command": "python3 labs/josvision/verify_realtime_corrections.py --multicamera",
+  "date": "2026-12-21T23:14:31Z",
+  "evidence_level": "SYNTHETIC_VIDEO+REAL_MODEL_BENCH",
+  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "limitations": "Multicamara con proveedor SIMULADO (planificador/equidad) y con modelo REAL en banco corto con escena artificial; no acredita capacidad multicamara con personas reales.",
+  "metrics": {
+    "note": "las cifras reales son de banco corto en host compartido",
+    "real_model_runs": [
+      {
+        "cameras": 2,
+        "date": "2026-12-21T23:14:14Z",
+        "host": "liveyourdre2",
+        "human_subject_present": false,
+        "note": "escena artificial sin persona: mide CAPACIDAD de inferencia real; no certifica seguimiento humano ni latencia fisica",
+        "ok": true,
+        "per_camera": [
+          {
+            "camera": 0,
+            "counters": {
+              "frames_decode_failed": 0,
+              "frames_decoded": 275,
+              "frames_dropped": 56,
+              "frames_duplicated": 0,
+              "frames_expired": 16,
+              "frames_failed": 0,
+              "frames_inference_completed": 217,
+              "frames_inference_failed": 0,
+              "frames_inference_started": 218,
+              "frames_invalid": 0,
+              "frames_mismatch": 0,
+              "frames_out_of_order": 0,
+              "frames_out_of_order_results": 0,
+              "frames_published": 201,
+              "frames_rendered": 0,
+              "frames_replaced": 1,
+              "frames_result_dropped": 0,
+              "frames_selected": 274,
+              "frames_source_declared": 0,
+              "frames_source_received": 275,
+              "frames_unique": 275
+            },
+            "diagnostics": [
+              "SOURCE_TIMING_UNKNOWN",
+              "PROFILE_NOT_SATISFIED"
+            ],
+            "inference_p50_ms": 36.291,
+            "inference_p95_ms": 81.627,
+            "input_fps": 27.651,
+            "internal_p50_ms": 50.771,
+            "internal_p95_ms": 92.118,
+            "internal_p99_ms": 98.468,
+            "latency_samples": 195,
+            "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+            "perception_fps": 24.55,
+            "pose_status_sample": 0.0,
+            "provider": "mediapipe-pose-server",
+            "provider_is_real": true,
+            "reconcile_ok": true,
+            "rss_mb": 233.7,
+            "verdict_reasons": [
+              "max_gap_ms_exceeds",
+              "quality_below_min",
+              "coverage_not_ok:INSUFFICIENT_COVERAGE",
+              "source_timing_unknown"
+            ],
+            "verdict_satisfied": false
+          },
+          {
+            "camera": 1,
+            "counters": {
+              "frames_decode_failed": 0,
+              "frames_decoded": 265,
+              "frames_dropped": 49,
+              "frames_duplicated": 0,
+              "frames_expired": 16,
+              "frames_failed": 0,
+              "frames_inference_completed": 215,
+              "frames_inference_failed": 0,
+              "frames_inference_started": 216,
+              "frames_invalid": 0,
+              "frames_mismatch": 0,
+              "frames_out_of_order": 0,
+              "frames_out_of_order_results": 0,
+              "frames_published": 199,
+              "frames_rendered": 0,
+              "frames_replaced": 0,
+              "frames_result_dropped": 0,
+              "frames_selected": 265,
+              "frames_source_declared": 0,
+              "frames_source_received": 265,
+              "frames_unique": 265
+            },
+            "diagnostics": [
+              "SOURCE_TIMING_UNKNOWN",
+              "PROFILE_NOT_SATISFIED"
+            ],
+            "inference_p50_ms": 35.537,
+            "inference_p95_ms": 82.428,
+            "input_fps": 27.762,
+            "internal_p50_ms": 52.499,
+            "internal_p95_ms": 83.314,
+            "internal_p99_ms": 93.033,
+            "latency_samples": 199,
+            "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+            "perception_fps": 24.429,
+            "pose_status_sample": 0.0,
+            "provider": "mediapipe-pose-server",
+            "provider_is_real": true,
+            "reconcile_ok": false,
+            "rss_mb": 233.7,
+            "verdict_reasons": [
+              "max_gap_ms_exceeds",
+              "quality_below_min",
+              "coverage_not_ok:INSUFFICIENT_COVERAGE",
+              "source_timing_unknown"
+            ],
+            "verdict_satisfied": false
+          }
+        ],
+        "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+        "profile": {
+          "id": "GENERAL_REALTIME",
+          "max_p95_ms": 100.0,
+          "min_fps": 20.0,
+          "version": "general-realtime/1"
+        },
+        "provider": {
+          "hardware": "cpu (XNNPACK)",
+          "is_real": true,
+          "model": "pose_landmarker_lite",
+          "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+          "name": "mediapipe-pose-server"
+        },
+        "resolution": [
+          320,
+          240
+        ],
+        "schema": "josvision.rt-real-model-bench/1",
+        "seconds_effective": 10.62,
+        "seconds_requested": 10.0,
+        "source_fps": 30.0
+      },
+      {
+        "cameras": 3,
+        "date": "2026-12-21T23:14:29Z",
+        "host": "liveyourdre2",
+        "human_subject_present": false,
+        "note": "escena artificial sin persona: mide CAPACIDAD de inferencia real; no certifica seguimiento humano ni latencia fisica",
+        "ok": true,
+        "per_camera": [
+          {
+            "camera": 0,
+            "counters": {
+              "frames_decode_failed": 0,
+              "frames_decoded": 275,
+              "frames_dropped": 59,
+              "frames_duplicated": 0,
+              "frames_expired": 20,
+              "frames_failed": 0,
+              "frames_inference_completed": 215,
+              "frames_inference_failed": 0,
+              "frames_inference_started": 216,
+              "frames_invalid": 0,
+              "frames_mismatch": 0,
+              "frames_out_of_order": 0,
+              "frames_out_of_order_results": 0,
+              "frames_published": 195,
+              "frames_rendered": 0,
+              "frames_replaced": 0,
+              "frames_result_dropped": 0,
+              "frames_selected": 275,
+              "frames_source_declared": 0,
+              "frames_source_received": 275,
+              "frames_unique": 275
+            },
+            "diagnostics": [
+              "SOURCE_TIMING_UNKNOWN",
+              "PROFILE_NOT_SATISFIED"
+            ],
+            "inference_p50_ms": 37.267,
+            "inference_p95_ms": 98.015,
+            "input_fps": 25.43,
+            "internal_p50_ms": 53.684,
+            "internal_p95_ms": 86.144,
+            "internal_p99_ms": 93.751,
+            "latency_samples": 181,
+            "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+            "perception_fps": 21.246,
+            "pose_status_sample": 0.0,
+            "provider": "mediapipe-pose-server",
+            "provider_is_real": true,
+            "reconcile_ok": false,
+            "rss_mb": 291.13,
+            "verdict_reasons": [
+              "max_gap_ms_exceeds",
+              "quality_below_min",
+              "coverage_not_ok:INSUFFICIENT_COVERAGE",
+              "source_timing_unknown"
+            ],
+            "verdict_satisfied": false
+          },
+          {
+            "camera": 1,
+            "counters": {
+              "frames_decode_failed": 0,
+              "frames_decoded": 270,
+              "frames_dropped": 57,
+              "frames_duplicated": 0,
+              "frames_expired": 20,
+              "frames_failed": 0,
+              "frames_inference_completed": 211,
+              "frames_inference_failed": 0,
+              "frames_inference_started": 212,
+              "frames_invalid": 0,
+              "frames_mismatch": 0,
+              "frames_out_of_order": 0,
+              "frames_out_of_order_results": 0,
+              "frames_published": 191,
+              "frames_rendered": 0,
+              "frames_replaced": 0,
+              "frames_result_dropped": 0,
+              "frames_selected": 270,
+              "frames_source_declared": 0,
+              "frames_source_received": 270,
+              "frames_unique": 270
+            },
+            "diagnostics": [
+              "SOURCE_TIMING_UNKNOWN",
+              "PROFILE_NOT_SATISFIED"
+            ],
+            "inference_p50_ms": 37.473,
+            "inference_p95_ms": 96.915,
+            "input_fps": 25.153,
+            "internal_p50_ms": 52.028,
+            "internal_p95_ms": 87.912,
+            "internal_p99_ms": 97.997,
+            "latency_samples": 184,
+            "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+            "perception_fps": 20.464,
+            "pose_status_sample": 0.0,
+            "provider": "mediapipe-pose-server",
+            "provider_is_real": true,
+            "reconcile_ok": true,
+            "rss_mb": 291.13,
+            "verdict_reasons": [
+              "max_gap_ms_exceeds",
+              "quality_below_min",
+              "coverage_not_ok:INSUFFICIENT_COVERAGE",
+              "source_timing_unknown"
+            ],
+            "verdict_satisfied": false
+          },
+          {
+            "camera": 2,
+            "counters": {
+              "frames_decode_failed": 0,
+              "frames_decoded": 262,
+              "frames_dropped": 56,
+              "frames_duplicated": 0,
+              "frames_expired": 22,
+              "frames_failed": 0,
+              "frames_inference_completed": 204,
+              "frames_inference_failed": 0,
+              "frames_inference_started": 205,
+              "frames_invalid": 0,
+              "frames_mismatch": 0,
+              "frames_out_of_order": 0,
+              "frames_out_of_order_results": 0,
+              "frames_published": 182,
+              "frames_rendered": 0,
+              "frames_replaced": 0,
+              "frames_result_dropped": 0,
+              "frames_selected": 262,
+              "frames_source_declared": 0,
+              "frames_source_received": 262,
+              "frames_unique": 262
+            },
+            "diagnostics": [
+              "SOURCE_TIMING_UNKNOWN",
+              "INFERENCE_TOO_SLOW",
+              "PROFILE_NOT_SATISFIED"
+            ],
+            "inference_p50_ms": 37.307,
+            "inference_p95_ms": 105.328,
+            "input_fps": 25.394,
+            "internal_p50_ms": 51.338,
+            "internal_p95_ms": 87.372,
+            "internal_p99_ms": 98.69,
+            "latency_samples": 181,
+            "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+            "perception_fps": 21.258,
+            "pose_status_sample": 0.0,
+            "provider": "mediapipe-pose-server",
+            "provider_is_real": true,
+            "reconcile_ok": true,
+            "rss_mb": 291.13,
+            "verdict_reasons": [
+              "max_gap_ms_exceeds",
+              "quality_below_min",
+              "coverage_not_ok:INSUFFICIENT_COVERAGE",
+              "source_timing_unknown"
+            ],
+            "verdict_satisfied": false
+          }
+        ],
+        "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+        "profile": {
+          "id": "GENERAL_REALTIME",
+          "max_p95_ms": 100.0,
+          "min_fps": 20.0,
+          "version": "general-realtime/1"
+        },
+        "provider": {
+          "hardware": "cpu (XNNPACK)",
+          "is_real": true,
+          "model": "pose_landmarker_lite",
+          "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+          "name": "mediapipe-pose-server"
+        },
+        "resolution": [
+          320,
+          240
+        ],
+        "schema": "josvision.rt-real-model-bench/1",
+        "seconds_effective": 10.95,
+        "seconds_requested": 10.0,
+        "source_fps": 30.0
+      }
+    ],
+    "simulated": {
+      "note": "capacidad con proveedor SIMULADO; no acredita capacidad con modelo real",
+      "provider": {
+        "delay_ms": 5,
+        "is_real": false,
+        "name": "simulated-pose"
+      },
+      "runs": [
+        {
+          "achieved_fps": [
+            29.048
+          ],
+          "cameras": 1,
+          "completed_per_camera": [
+            88
+          ],
+          "inference_p95_ms": 5.912,
+          "min_fps_met": [
+            true
+          ],
+          "pending_total": 0,
+          "saturation": false
+        },
+        {
+          "achieved_fps": [
+            28.95,
+            29.225,
+            29.34
+          ],
+          "cameras": 3,
+          "completed_per_camera": [
+            87,
+            88,
+            88
+          ],
+          "inference_p95_ms": 6.719,
+          "min_fps_met": [
+            true,
+            true,
+            true
+          ],
+          "pending_total": 0,
+          "saturation": false
+        },
+        {
+          "achieved_fps": [
+            29.335,
+            29.121,
+            29.312,
+            29.347,
+            29.391
+          ],
+          "cameras": 5,
+          "completed_per_camera": [
+            89,
+            88,
+            88,
+            89,
+            88
+          ],
+          "inference_p95_ms": 7.62,
+          "min_fps_met": [
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "pending_total": 0,
+          "saturation": false
+        }
+      ]
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "schema": "josvision.rt-corrections-evidence/1"
+}

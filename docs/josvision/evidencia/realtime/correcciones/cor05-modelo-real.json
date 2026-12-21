@@ -1,0 +1,268 @@
+{
+  "command": "verify_realtime_corrections.py --real-model",
+  "date": "2026-12-21T23:06:03Z",
+  "evidence_level": "REAL_MODEL",
+  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "human_video_blocked": true,
+  "limitations": "Proveedor real MediaPipe ejecutado sobre escenas artificiales: acredita que el modelo real ejecuta en servidor; NO acredita seguimiento de movimiento humano (no hay video humano autorizado en el repositorio: COR-05 BLOQUEADO).",
+  "metrics": {
+    "human_tracking_status": "BLOCKED_NO_AUTHORIZED_HUMAN_VIDEO",
+    "human_video_authorized": [],
+    "model": {
+      "expected_sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+      "hash_ok": true,
+      "name": "pose_landmarker_lite",
+      "path": "labs/josvision/src/josvision_lab/labui-assets/pose_landmarker_lite.task",
+      "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+      "version": "pose_landmarker_lite/float16/1"
+    },
+    "probes": {
+      "image_1": {
+        "frames_inferred": 1,
+        "inference_ms": {
+          "max": 123.437,
+          "mean": 123.437,
+          "p50": 123.437,
+          "p95": 123.437
+        },
+        "input": "image",
+        "ok": true,
+        "provider": {
+          "available": true,
+          "capabilities": [
+            "body.pose2d"
+          ],
+          "hardware": "cpu (XNNPACK)",
+          "inference_time_note": "medido por el planificador (reloj monotono local)",
+          "input_size": null,
+          "is_real": true,
+          "joints": [
+            "nose",
+            "left_eye",
+            "right_eye",
+            "left_ear",
+            "right_ear",
+            "left_shoulder",
+            "right_shoulder",
+            "left_elbow",
+            "right_elbow",
+            "left_wrist",
+            "right_wrist",
+            "left_hip",
+            "right_hip",
+            "left_knee",
+            "right_knee",
+            "left_ankle",
+            "right_ankle"
+          ],
+          "limitations": [
+            "hasta 2 poses; se exige una sola persona para escena valida",
+            "sin profundidad; coordenadas normalizadas en la imagen",
+            "ejecucion sincrona (CPU); no hay GPU asincrona"
+          ],
+          "model": "pose_landmarker_lite",
+          "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+          "model_version": "pose_landmarker_lite/float16/1",
+          "name": "mediapipe-pose-server",
+          "precision": "float16 weights / float32 compute",
+          "unavailable_reason": "",
+          "version": "mediapipe-1.5.0"
+        },
+        "python": "3.10.12",
+        "sample_results": [
+          {
+            "detected": true,
+            "frame": "image",
+            "has_left_wrist": true,
+            "has_right_wrist": true,
+            "joints_total": 17,
+            "joints_visible": 5,
+            "quality": 0.993558,
+            "reason": "body_cut",
+            "status": "degraded"
+          }
+        ],
+        "statuses": {
+          "degraded:body_cut": 1
+        },
+        "warmup": {
+          "first_inference_ms": 39.86,
+          "load_ms": 291.73
+        }
+      },
+      "image_output": {
+        "frames_inferred": 1,
+        "inference_ms": {
+          "max": 37.028,
+          "mean": 37.028,
+          "p50": 37.028,
+          "p95": 37.028
+        },
+        "input": "image",
+        "ok": true,
+        "provider": {
+          "available": true,
+          "capabilities": [
+            "body.pose2d"
+          ],
+          "hardware": "cpu (XNNPACK)",
+          "inference_time_note": "medido por el planificador (reloj monotono local)",
+          "input_size": null,
+          "is_real": true,
+          "joints": [
+            "nose",
+            "left_eye",
+            "right_eye",
+            "left_ear",
+            "right_ear",
+            "left_shoulder",
+            "right_shoulder",
+            "left_elbow",
+            "right_elbow",
+            "left_wrist",
+            "right_wrist",
+            "left_hip",
+            "right_hip",
+            "left_knee",
+            "right_knee",
+            "left_ankle",
+            "right_ankle"
+          ],
+          "limitations": [
+            "hasta 2 poses; se exige una sola persona para escena valida",
+            "sin profundidad; coordenadas normalizadas en la imagen",
+            "ejecucion sincrona (CPU); no hay GPU asincrona"
+          ],
+          "model": "pose_landmarker_lite",
+          "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+          "model_version": "pose_landmarker_lite/float16/1",
+          "name": "mediapipe-pose-server",
+          "precision": "float16 weights / float32 compute",
+          "unavailable_reason": "",
+          "version": "mediapipe-1.5.0"
+        },
+        "python": "3.10.12",
+        "sample_results": [
+          {
+            "detected": false,
+            "frame": "image",
+            "has_left_wrist": false,
+            "has_right_wrist": false,
+            "joints_total": 0,
+            "joints_visible": 0,
+            "quality": 0.0,
+            "reason": "no_subject",
+            "status": "no_subject"
+          }
+        ],
+        "statuses": {
+          "no_subject:no_subject": 1
+        },
+        "warmup": {
+          "first_inference_ms": 64.48,
+          "load_ms": 273.42
+        }
+      },
+      "synthetic": {
+        "frames_inferred": 30,
+        "inference_ms": {
+          "max": 47.987,
+          "mean": 33.915,
+          "p50": 32.99,
+          "p95": 47.37
+        },
+        "input": "synthetic",
+        "ok": true,
+        "provider": {
+          "available": true,
+          "capabilities": [
+            "body.pose2d"
+          ],
+          "hardware": "cpu (XNNPACK)",
+          "inference_time_note": "medido por el planificador (reloj monotono local)",
+          "input_size": null,
+          "is_real": true,
+          "joints": [
+            "nose",
+            "left_eye",
+            "right_eye",
+            "left_ear",
+            "right_ear",
+            "left_shoulder",
+            "right_shoulder",
+            "left_elbow",
+            "right_elbow",
+            "left_wrist",
+            "right_wrist",
+            "left_hip",
+            "right_hip",
+            "left_knee",
+            "right_knee",
+            "left_ankle",
+            "right_ankle"
+          ],
+          "limitations": [
+            "hasta 2 poses; se exige una sola persona para escena valida",
+            "sin profundidad; coordenadas normalizadas en la imagen",
+            "ejecucion sincrona (CPU); no hay GPU asincrona"
+          ],
+          "model": "pose_landmarker_lite",
+          "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+          "model_version": "pose_landmarker_lite/float16/1",
+          "name": "mediapipe-pose-server",
+          "precision": "float16 weights / float32 compute",
+          "unavailable_reason": "",
+          "version": "mediapipe-1.5.0"
+        },
+        "python": "3.10.12",
+        "sample_results": [
+          {
+            "detected": false,
+            "frame": "synthetic-0",
+            "has_left_wrist": false,
+            "has_right_wrist": false,
+            "joints_total": 0,
+            "joints_visible": 0,
+            "quality": 0.0,
+            "reason": "no_subject",
+            "status": "no_subject"
+          },
+          {
+            "detected": false,
+            "frame": "synthetic-1",
+            "has_left_wrist": false,
+            "has_right_wrist": false,
+            "joints_total": 0,
+            "joints_visible": 0,
+            "quality": 0.0,
+            "reason": "no_subject",
+            "status": "no_subject"
+          },
+          {
+            "detected": false,
+            "frame": "synthetic-2",
+            "has_left_wrist": false,
+            "has_right_wrist": false,
+            "joints_total": 0,
+            "joints_visible": 0,
+            "quality": 0.0,
+            "reason": "no_subject",
+            "status": "no_subject"
+          }
+        ],
+        "statuses": {
+          "no_subject:no_subject": 30
+        },
+        "warmup": {
+          "first_inference_ms": 41.55,
+          "load_ms": 212.65
+        }
+      }
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS_PARCIAL",
+  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "schema": "josvision.rt-corrections-evidence/1"
+}
