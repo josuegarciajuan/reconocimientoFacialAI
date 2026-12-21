@@ -707,6 +707,21 @@ class StreamRunner:
                                                        decodificar_ventana_ffmpeg)
         except Exception:  # noqa: BLE001
             return
+        # V4.3/T09(a): presupuesto global de decodificaciones simultáneas
+        # (máx RF_F4_RETRO_MAX_DECODE, default 2) y tope global de taps
+        # (RF_F4_RETRO_MAX_TAPS, 0=sin tope para tests; 2 en units). Los taps
+        # son procesos ffmpeg demux (copia, sin decode) y una caída suya jamás
+        # toca la captura ordinaria.
+        try:
+            _max_dec = max(1, int(os.environ.get(
+                "RF_F4_RETRO_MAX_DECODE") or 2))
+        except (TypeError, ValueError):
+            _max_dec = 2
+        try:
+            _max_taps = max(0, int(os.environ.get(
+                "RF_F4_RETRO_MAX_TAPS") or 0))
+        except (TypeError, ValueError):
+            _max_taps = 0
         if svc.decoder is None:
             # F4B-FIX5: timeout de decode configurable (por defecto 30 s). Bajo
             # carga CRÍTICA (PSI alto) el tiempo de pared de un decode corto
@@ -717,11 +732,23 @@ class StreamRunner:
             except (TypeError, ValueError):
                 _to = 30.0
             _to = max(1.0, _to)
-            svc.decoder = (
-                lambda pkg, t0, t1, _t=_to: decodificar_ventana_ffmpeg(
-                    pkg, t0, t1, timeout_s=_t))
+            if not hasattr(self, "_retro_decode_sem"):
+                self._retro_decode_sem = threading.BoundedSemaphore(_max_dec)
+
+            def _decode_limitado(pkg, t0, t1, _t=_to,
+                                 _sem=self._retro_decode_sem):
+                if not _sem.acquire(timeout=max(5.0, _t)):
+                    return None
+                try:
+                    return decodificar_ventana_ffmpeg(
+                        pkg, t0, t1, timeout_s=_t)
+                finally:
+                    _sem.release()
+
+            svc.decoder = _decode_limitado
         activas = set(svc.camaras_activas)
         global_retro = bool(getattr(svc, "global_activo", False))
+        candidatos = []
         for spec in specs or []:
             cid = str(getattr(spec, "camera_id", ""))
             if not cid:
@@ -729,6 +756,21 @@ class StreamRunner:
             if not global_retro and cid not in activas:
                 continue
             if cid in getattr(self, "_retro_taps", {}):
+                continue
+            candidatos.append(spec)
+        if _max_taps and len(candidatos) > _max_taps:
+            # Reparto global por turnos horarios (misma regla para todas las
+            # cámaras, sin listas): se rotan los taps del presupuesto.
+            candidatos.sort(key=lambda sp: str(getattr(sp, "camera_id", "")))
+            n = len(candidatos)
+            inicio = int(time.time() // 3600) % n
+            elegidos = [candidatos[(inicio + i) % n]
+                        for i in range(_max_taps)]
+            self._retro_taps_limited = int(len(candidatos) - len(elegidos))
+            candidatos = elegidos
+        for spec in candidatos:
+            cid = str(getattr(spec, "camera_id", ""))
+            if not cid:
                 continue
             url = str(getattr(spec, "url", "") or "")
             if not url:
