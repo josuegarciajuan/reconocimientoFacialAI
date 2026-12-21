@@ -55,8 +55,11 @@ def _git_sha(ruta: str) -> str:
 def construir_muestra(ruta: str = ".") -> dict:
     """Muestra agregada (sin datos sensibles) de una toma de solo lectura."""
     from motor.audit import capture_baseline as cb
+    # permitir_php=True: necesario para descubrir establecimientos/cámaras en
+    # instancias de pipeline clásico (ojos no escribe stream_status*.json).
+    # Coste medido ~0.2 s/muestra (cada 60 s -> <0.4 % de una CPU).
     inf = cb.ejecutar_captura(ruta=ruta, intervalo_s=1.0, iteraciones=1,
-                              permitir_php=False)
+                              permitir_php=True)
     establecimientos: dict = {}
     for loc, est in (inf.get("establecimientos") or {}).items():
         camaras = {}
