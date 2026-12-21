@@ -1922,6 +1922,20 @@ def _apply_calib_weights(cfg, ruta: str) -> bool:
 _SERVE_MAX_INTENTOS = 3  # reintentos de una petición antes de moverla a failed/
 
 
+def _consolidar_pendientes(args, cfg: Config, store, log_fn=log) -> None:
+    """Ejecuta un tick de consolidación de identidades recién nacidas.
+
+    Se usa tanto en el bucle clásico como en el aplicador persistente (`--serve`):
+    antes este último retornaba antes del bucle y la cola `pending.jsonl` no se
+    drenaba nunca, dejando como identidades definitivas cada `new`/`uncertain`.
+    """
+    try:
+        from motor.consolidar_nacidos import run_once  # noqa: E402
+        run_once(args.ruta, args.local_id, cfg, store, log=log_fn)
+    except Exception as e:  # noqa: BLE001 — nunca rompe el daemon
+        log_fn(f"[consolidar] error: {e}")
+
+
 def _serve(args, cfg: Config, store, feedback) -> int:
     """Aplicador persistente por local (F5).
 
@@ -1936,6 +1950,7 @@ def _serve(args, cfg: Config, store, feedback) -> int:
         f"(cola motor/clasificador_daemon/{args.local_id})")
     q.write_pid(args.ruta, args.local_id)  # autoridad de "vivo" para el bridge (F14)
     ultima_calib = 0.0
+    ultima_consolidacion = 0.0
     intentos_por_peticion: dict[str, int] = {}
     while True:
         try:
@@ -1944,6 +1959,9 @@ def _serve(args, cfg: Config, store, feedback) -> int:
             if ahora - ultima_calib > 60:
                 ultima_calib = ahora
                 _apply_calib_weights(cfg, args.ruta)
+            if ahora - ultima_consolidacion > cfg.consolidate_interval_s:
+                ultima_consolidacion = ahora
+                _consolidar_pendientes(args, cfg, store)
             for req in q.list_requests(args.ruta, args.local_id):
                 path = req["path"]
                 try:
@@ -2103,11 +2121,7 @@ def main() -> int:
             # consolidate_interval_s; es barata si la cola está vacía.
             if now - _last_consolidar > cfg.consolidate_interval_s:
                 _last_consolidar = now
-                try:
-                    from motor.consolidar_nacidos import run_once  # noqa: E402
-                    run_once(args.ruta, args.local_id, cfg, store, log=log)
-                except Exception as e:  # noqa: BLE001 — nunca rompe el daemon
-                    log(f"[consolidar] error: {e}")
+                _consolidar_pendientes(args, cfg, store)
             # reload periódico de pesos calibrados (timer rf-calibra a las 05:10)
             if now - _last_calib_check > 60:
                 _last_calib_check = now
