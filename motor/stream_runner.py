@@ -946,6 +946,12 @@ class StreamRunner:
                 scw = None
                 orig_default_encoder = None
         fallback_url = getattr(spec, "analysis_fallback_url", "") or None
+        # V4.3/T05: con escalera en el hijo de captura, el fallback ciego del
+        # worker (15 s sin frames) competía con la sonda de la escalera y caía
+        # a main antes de tiempo (cam19). La escalera ya cae por sí sola al
+        # principal y revalida ante fallos; se desactiva el fallback antiguo.
+        if getattr(spec, "analysis_candidates", None):
+            fallback_url = None
         try:
             worker = CameraWorker(
                 local_id=spec.local_id,
@@ -972,7 +978,9 @@ class StreamRunner:
                 governor=getattr(self, "resource_governor", None),
                 fallback_url=fallback_url,
                 motion_rescale_ref=(
-                    (960, 540) if (fallback_url and self._motion_substream_enabled)
+                    (960, 540)
+                    if (getattr(spec, "analysis_fallback_url", "")
+                        and self._motion_substream_enabled)
                     else None),
                 on_stream_resolved=self._note_stream_resolved,
                 on_crossing=(
