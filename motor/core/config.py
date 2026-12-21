@@ -351,6 +351,11 @@ class Config:
     # Fase 2: captura RTSP main en sesión caliente (pool).
     hq_capture_enabled: bool = True           # RF_HQ_CAPTURE
     hq_max_concurrent: int = 2                # RF_HQ_MAX_CONCURRENT
+    hq_identity_assist: bool = False           # RF_HQ_IDENTITY_ASSIST
+    hq_assist_min_analysis_side: float = 40.0  # RF_HQ_ASSIST_MIN_ANALYSIS_SIDE
+    hq_assist_wait_birth_s: float = 4.0        # RF_HQ_ASSIST_WAIT_BIRTH_S
+    hq_assist_max_age_s: float = 10.0          # RF_HQ_ASSIST_MAX_AGE_S
+    hq_assist_require_same_track: bool = True  # RF_HQ_ASSIST_REQUIRE_SAME_TRACK
     hq_window_s: float = 3.0                  # RF_HQ_WINDOW_S
     hq_fps: float = 4.0                       # RF_HQ_FPS
     hq_cooldown_s: float = 2.0                # RF_HQ_COOLDOWN_S
@@ -1072,12 +1077,19 @@ class Config:
     template_bank_min_norm: float = 0.0       # RF_TEMPLATE_BANK_MIN_NORM
     template_bank_min_sharpness: float = 0.0  # RF_TEMPLATE_BANK_MIN_SHARPNESS
     template_bank_weight: float = 0.5         # RF_TEMPLATE_BANK_WEIGHT
+    template_bank_max_age_d: float = 0.0      # RF_TEMPLATE_BANK_MAX_AGE_D (0=sin corte)
 
     # Auditor de pureza: fichas cuyo percentil 5 interno es menor que su
     # similitud con otra ficha se ponen en cuarentena (sin borrar).
     purity_audit: bool = True                 # RF_PURITY_AUDIT
     purity_quarantine: bool = True            # RF_PURITY_QUARANTINE
     purity_p5: float = 0.20                   # RF_PURITY_P5
+    purity_quarantine_veto: bool = False      # RF_PURITY_QUARANTINE_VETO
+    merge_side_moving: bool = False           # RF_MERGE_SIDE_MOVING
+    merge_impure_dst_guard: bool = False      # RF_MERGE_IMPURE_DST_GUARD
+    merge_impure_neighbor_cos: float = 0.55   # RF_MERGE_IMPURE_NEIGHBOR_COS
+    merge_singleton_same_cam: bool = False    # RF_MERGE_SINGLETON_SAME_CAM
+    merge_singleton_cos: float = 0.60         # RF_MERGE_SINGLETON_COS
 
     # Calibración por pose/calidad (offline; `shadow` solo registra).
     pose_calib: str = "active"                # RF_POSE_CALIB
@@ -1280,6 +1292,18 @@ class Config:
             ruta, "RF_HQ_CAPTURE", cfg.hq_capture_enabled)
         cfg.hq_max_concurrent = get_int(
             ruta, "RF_HQ_MAX_CONCURRENT", cfg.hq_max_concurrent)
+        cfg.hq_identity_assist = get_bool(
+            ruta, "RF_HQ_IDENTITY_ASSIST", cfg.hq_identity_assist)
+        cfg.hq_assist_min_analysis_side = get_float(
+            ruta, "RF_HQ_ASSIST_MIN_ANALYSIS_SIDE",
+            cfg.hq_assist_min_analysis_side)
+        cfg.hq_assist_wait_birth_s = get_float(
+            ruta, "RF_HQ_ASSIST_WAIT_BIRTH_S", cfg.hq_assist_wait_birth_s)
+        cfg.hq_assist_max_age_s = get_float(
+            ruta, "RF_HQ_ASSIST_MAX_AGE_S", cfg.hq_assist_max_age_s)
+        cfg.hq_assist_require_same_track = get_bool(
+            ruta, "RF_HQ_ASSIST_REQUIRE_SAME_TRACK",
+            cfg.hq_assist_require_same_track)
         cfg.retro_max_age_s = get_float(
             ruta, "RF_F4_RETRO_MAX_AGE_S", cfg.retro_max_age_s)
         cfg.retro_jpeg_q = get_int(
@@ -1833,11 +1857,25 @@ class Config:
             ruta, "RF_TEMPLATE_BANK_MIN_SHARPNESS", cfg.template_bank_min_sharpness)
         cfg.template_bank_weight = get_float(
             ruta, "RF_TEMPLATE_BANK_WEIGHT", cfg.template_bank_weight)
+        cfg.template_bank_max_age_d = get_float(
+            ruta, "RF_TEMPLATE_BANK_MAX_AGE_D", cfg.template_bank_max_age_d)
 
         cfg.purity_audit = get_bool(ruta, "RF_PURITY_AUDIT", cfg.purity_audit)
         cfg.purity_quarantine = get_bool(
             ruta, "RF_PURITY_QUARANTINE", cfg.purity_quarantine)
         cfg.purity_p5 = get_float(ruta, "RF_PURITY_P5", cfg.purity_p5)
+        cfg.purity_quarantine_veto = get_bool(
+            ruta, "RF_PURITY_QUARANTINE_VETO", cfg.purity_quarantine_veto)
+        cfg.merge_side_moving = get_bool(
+            ruta, "RF_MERGE_SIDE_MOVING", cfg.merge_side_moving)
+        cfg.merge_impure_dst_guard = get_bool(
+            ruta, "RF_MERGE_IMPURE_DST_GUARD", cfg.merge_impure_dst_guard)
+        cfg.merge_impure_neighbor_cos = get_float(
+            ruta, "RF_MERGE_IMPURE_NEIGHBOR_COS", cfg.merge_impure_neighbor_cos)
+        cfg.merge_singleton_same_cam = get_bool(
+            ruta, "RF_MERGE_SINGLETON_SAME_CAM", cfg.merge_singleton_same_cam)
+        cfg.merge_singleton_cos = get_float(
+            ruta, "RF_MERGE_SINGLETON_COS", cfg.merge_singleton_cos)
 
         _pc = str(get(ruta, "RF_POSE_CALIB", cfg.pose_calib) or "shadow").strip().lower()
         cfg.pose_calib = _pc if _pc in ("off", "shadow", "active") else "shadow"

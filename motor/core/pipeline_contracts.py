@@ -554,6 +554,8 @@ class FrameCandidate:
     source_ref: str = ""
     ref_size: tuple[int, int] = ()
     track_frame_idx: int | None = None
+    # V4.3 identidad/HQ: contexto del pase de análisis que pidió HQ.
+    hq_context: dict | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -575,6 +577,8 @@ class FrameCandidate:
             "source_ref": self.source_ref,
             "ref_size": list(self.ref_size or ()),
             "track_frame_idx": self.track_frame_idx,
+            **({"hq_context": dict(self.hq_context)}
+               if isinstance(self.hq_context, dict) else {}),
         }
 
     @classmethod
@@ -615,6 +619,8 @@ class FrameCandidate:
                 None if d.get("track_frame_idx") is None
                 else int(d.get("track_frame_idx"))
             ),
+            hq_context=(dict(d.get("hq_context"))
+                        if isinstance(d.get("hq_context"), dict) else None),
         )
 
 

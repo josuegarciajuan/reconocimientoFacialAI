@@ -875,6 +875,10 @@ class InferenceWorker:
         # A3: candado de decisión (3 hilos comparten worker y servicio).
         self._decision_lock = threading.RLock()
         self.lock_wait_s = 0.0
+        self.hq_assist_requests = 0
+        self.hq_assist_confirmed = 0
+        self.hq_assist_rejected = 0
+        self.birth_deferred_hq = 0
         # Metadatos por persona para la admisión (pose/silueta del encoding).
         self._pose_cache: dict[str, str] = {}
         self._sil_cache: dict[str, object] = {}
@@ -1043,6 +1047,10 @@ class InferenceWorker:
         """
         if not hasattr(self, "max_frame_age_s"):
             self.max_frame_age_s = 0.0
+        for _n in ("hq_assist_requests", "hq_assist_confirmed",
+                   "hq_assist_rejected", "birth_deferred_hq"):
+            if not hasattr(self, _n):
+                setattr(self, _n, 0)
         # V4/S07: camino opcional (C) y candados de publicación/media.
         if not hasattr(self, "_optional_worker"):
             self._optional_worker = None
@@ -2986,7 +2994,8 @@ class InferenceWorker:
             frame_ts = started
         frame_age = max(0.0, started - frame_ts)
         source = str(getattr(candidate, "source", "") or "")
-        es_hq = source == "hq"
+        es_hq_confirm = source == "hq_confirm"
+        es_hq = source in ("hq", "hq_confirm")
         es_retro = source == "retro"
         es_extra = bool(es_hq or es_retro)
         retro_consumed_ok = False
@@ -3147,8 +3156,14 @@ class InferenceWorker:
                             pass
                     phase = "handle"
                     t_handle = time.perf_counter()
+                    hq_ctx = (getattr(candidate, "hq_context", None)
+                              if es_hq_confirm else None)
                     for idx, face in enumerate(faces):
-                        self._handle(candidate, img, face, idx)
+                        if hq_ctx is not None:
+                            self._handle(candidate, img, face, idx,
+                                         hq_confirm=hq_ctx)
+                        else:
+                            self._handle(candidate, img, face, idx)
                         self._drain_pending()
                     if not faces:
                         # Presencia sin ninguna cara detectada (spec 34): pase
@@ -5393,7 +5408,8 @@ class InferenceWorker:
         from motor.core.model import reembed_face
         return reembed_face(img, kps)
 
-    def _handle(self, candidate, img, face, idx: int) -> None:
+    def _handle(self, candidate, img, face, idx: int,
+                hq_confirm: dict | None = None) -> None:
         # A3: "embed" cubre la preparación de la observación (embedding ya
         # calculado por el detector + calidad/nitidez/pose de la cara).
         t_embed = self._prof_t0()
@@ -5582,8 +5598,15 @@ class InferenceWorker:
                                       float(bbox[2]) * sx, float(bbox[3]) * sy)
                 except Exception:  # noqa: BLE001
                     track_bbox = bbox
-            tid = self._track_for(camera_id, track_bbox, track_frame_idx, ts)
-            session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
+            if (isinstance(hq_confirm, dict)
+                    and bool(getattr(self.cfg, "hq_assist_require_same_track",
+                                     True))
+                    and hq_confirm.get("session_key")):
+                session_key = str(hq_confirm.get("session_key"))
+                tid = session_key.rsplit(":", 1)[-1]
+            else:
+                tid = self._track_for(camera_id, track_bbox, track_frame_idx, ts)
+                session_key = f"{int(candidate.local_id)}:{camera_id}:{tid}"
             # V3/F11B (C5): el material de rescate no depende de HQ (es barato
             # y debe existir antes de la decisión). V4/S07: HQ y mejor foto
             # pasan al camino opcional (C) con imagen propia en el mensaje.
@@ -5613,6 +5636,30 @@ class InferenceWorker:
                 camera_id=camera_id, session_key=session_key)
             self._prof_t1("decide", t_decide)
             self.lock_wait_s += time.time() - t0
+            if isinstance(hq_confirm, dict):
+                self.hq_assist_requests = int(
+                    getattr(self, "hq_assist_requests", 0)) + 1
+                if (str(getattr(decision, "action", "")) == MATCH
+                        and getattr(decision, "person", None)):
+                    self.hq_assist_confirmed = int(
+                        getattr(self, "hq_assist_confirmed", 0)) + 1
+                else:
+                    self.hq_assist_rejected = int(
+                        getattr(self, "hq_assist_rejected", 0)) + 1
+                # Confirmación HQ: nunca publica ni crea nacimiento por sí sola.
+                return
+            if (bool(getattr(self.cfg, "hq_identity_assist", False))
+                    and float(getattr(self.cfg, "hq_assist_wait_birth_s", 0.0)
+                              or 0.0) > 0
+                    and str(getattr(decision, "action", "")) == PROVISIONAL
+                    and float(getattr(obs, "face_side", 0.0) or 0.0)
+                    < float(getattr(self.cfg, "hq_assist_min_analysis_side",
+                                    40.0) or 40.0)
+                    and bool(getattr(self.cfg, "hq_capture_enabled", True))):
+                self.birth_deferred_hq = int(
+                    getattr(self, "birth_deferred_hq", 0)) + 1
+                decision = dataclasses.replace(
+                    decision, action=DEFER, reason="hq_birth_wait")
 
             # C3 (2026-12-04): perfil/oblicua -> escalera (torso/atributos/
             # VLM/OpenAI). El pase NUNCA se descarta por ser perfil.
@@ -6063,8 +6110,23 @@ class InferenceWorker:
         # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
         try:
             if self.on_sin_identidad is not None:
-                self.on_sin_identidad(
-                    str(getattr(candidate, "camera_id", "")), bbox)
+                ctx_hq = {
+                    "camera_id": str(getattr(candidate, "camera_id", "")),
+                    "event_id": str(getattr(candidate, "event_id", "") or ""),
+                    "session_key": str(session_key or ""),
+                    "frame_idx": int(getattr(candidate, "frame_idx", 0) or 0),
+                    "ts": float(ts),
+                    "ref_size": (list(img.shape[1::-1])
+                                 if getattr(img, "shape", None) is not None
+                                 and len(img.shape) >= 2 else None),
+                }
+                try:
+                    self.on_sin_identidad(
+                        str(getattr(candidate, "camera_id", "")), bbox,
+                        context=ctx_hq)
+                except TypeError:
+                    self.on_sin_identidad(
+                        str(getattr(candidate, "camera_id", "")), bbox)
         except Exception:  # noqa: BLE001
             pass
         return status
@@ -7245,6 +7307,12 @@ class InferenceWorker:
                 getattr(self, "identity", None), "calidad_fiable_accepts", 0)),
             "apariencia_hits": int(getattr(self, "apariencia_hits", 0)),
             "hq_faces": int(getattr(self, "hq_faces", 0)),
+            "hq_assist": {
+                "requests": int(getattr(self, "hq_assist_requests", 0)),
+                "confirmed": int(getattr(self, "hq_assist_confirmed", 0)),
+                "rejected": int(getattr(self, "hq_assist_rejected", 0)),
+                "birth_deferred": int(getattr(self, "birth_deferred_hq", 0)),
+            },
             # V4/S09: consumo/inferencia/comparación/mejora retro HQ real.
             "retro": {
                 "consumed": int(getattr(self, "retro_consumed", 0)),

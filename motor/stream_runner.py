@@ -1549,7 +1549,7 @@ class StreamRunner:
             det_size_high=(int(getattr(cfg, "det_size", 1280)),
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
-            on_sin_identidad=lambda cam, roi=None: self._hq_request(cam, roi),
+            on_sin_identidad=lambda cam, roi=None, context=None: self._hq_request(cam, roi, context=context),
             on_retro_feedback=self._retro_feedback,
             facezones_for=zones_for, facezones_save=zones_save,
             max_frame_age_s=self.max_frame_age_s,
@@ -1721,7 +1721,8 @@ class StreamRunner:
         except Exception:  # noqa: BLE001 — diagnóstico, nunca rompe la captura
             pass
 
-    def _hq_request(self, camera_id: str, roi=None, *, first: bool = False) -> None:
+    def _hq_request(self, camera_id: str, roi=None, *, first: bool = False,
+                    context: dict | None = None) -> None:
         """Pide una sesión HQ (main) para la cámara si procede.
 
         V4.2/Q03: la petición del primer candidato de evento (``first=True``)
@@ -1788,12 +1789,12 @@ class StreamRunner:
                 return
             self._hq_manager().request(
                 camera_id, rt.spec.local_id, url, roi=roi,
-                bypass_governor=bypass)
+                bypass_governor=bypass, context=context)
         except Exception:  # noqa: BLE001 — el HQ nunca rompe la captura normal
             pass
 
     def _on_hq_frame(self, camera_id: str, local_id: int, ts: float,
-                     jpeg: bytes, roi=None) -> None:
+                     jpeg: bytes, roi=None, context: dict | None = None) -> None:
         """Recibe un recorte del main y lo encola como candidato `source=hq`."""
         rt = self._runtime_for(camera_id)
         if rt is None or not jpeg:
@@ -1813,9 +1814,26 @@ class StreamRunner:
         idx = 1_000_000 + self._hq_seq
         rt.buffer.push(idx, ts, jpeg, quality=0.0, motion_ratio=0.0)
         rt.buffer.pin(idx)
+        hq_confirm = None
+        try:
+            cfg_hq = self._capture_cfg()
+            if (bool(getattr(cfg_hq, "hq_identity_assist", False))
+                    and isinstance(context, dict)
+                    and context.get("session_key") and context.get("event_id")):
+                hq_confirm = dict(context)
+                if "ts" in hq_confirm:
+                    try:
+                        if (time.time() - float(hq_confirm["ts"])) > float(
+                                getattr(cfg_hq, "hq_assist_max_age_s", 10.0)):
+                            hq_confirm = None
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:  # noqa: BLE001
+            hq_confirm = None
         cand = FrameCandidate(
             candidate_id=f"hq-{camera_id}-{self._hq_seq}",
-            event_id=f"hq-{camera_id}",
+            event_id=(str(hq_confirm.get("event_id"))
+                      if hq_confirm is not None else f"hq-{camera_id}"),
             local_id=int(local_id),
             camera_id=str(camera_id),
             frame_idx=idx,
@@ -1826,9 +1844,11 @@ class StreamRunner:
             priority=(2 if getattr(self, "broker_v2", False)
                       else int(CandidatePriority.QUALITY_IMPROVEMENT)),
             keep_evidence=False,
-            reasons=("hq",),
+            reasons=(("hq", "hq_confirm") if hq_confirm is not None
+                     else ("hq",)),
             roi=tuple(roi) if roi is not None else None,
-            source="hq",
+            source=("hq_confirm" if hq_confirm is not None else "hq"),
+            hq_context=hq_confirm,
         )
         res = self.supervisor.submit(rt.worker, cand)
         name = getattr(res, "value", str(res))
