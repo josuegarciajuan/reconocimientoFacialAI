@@ -200,6 +200,11 @@ class LabStore:
                 "cards": [c["id"] for c in cards],
                 "ready_id": ready.get("ready_id") if ready else None,
                 "revision": ready.get("revision") if ready else None,
+                "fingerprint": ready.get("fingerprint") if ready else None,
+                "components": ready.get("components") if ready else None,
+                "renewed_from": ready.get("renewed_from") if ready else None,
+                "renewal_reason": ready.get("renewal_reason") if ready else None,
+                "history_count": len(ready.get("history") or []) if ready else 0,
                 "ready_at": ready.get("ready_at") if ready else None,
                 "checks": ready.get("checks", []) if ready else [],
                 "notes": ready.get("notes", "") if ready else "",
@@ -303,6 +308,97 @@ class LabStore:
                 "ready_at": _now_iso(),
             }
             self._state["gates"][gate_id] = ready
+            self._save()
+            return ready
+
+    def renew_gate_ready(self, gate_id: str, *, revision: str, checks: list | None = None,
+                         notes: str = "", actor: str = "opencode", fingerprint: str = "",
+                         components: dict | None = None, reason: str = "") -> dict:
+        """Renovacion tecnica AUDITADA de la preparacion de un gate ya listo (COR-08).
+
+        - Conserva el historial completo (``history`` del gate + ``gate_renewals``).
+        - No fabrica rechazos ni decisiones humanas: las aprobaciones de gates
+          anteriores (p. ej. G1) quedan intactas; las decisiones de intentos de
+          esta preparacion siguen en ``decisions`` como historial.
+        - La nueva preparacion tiene un ``ready_id`` NUEVO: los intentos de la
+          revision anterior NO cuentan como evidencia de la nueva (y la
+          validacion de sesion exige revision exacta, por lo que una sesion
+          obsoleta no puede aprobar LAT-01).
+        - No permite renovar un gate ya superado (G2 sigue bloqueado) ni un gate
+          fallido (eso exige un intento nuevo legitimo, no una renovacion).
+        """
+        with self._lock:
+            self._reload_if_changed()
+            gate = self._gate_def(gate_id)
+            if gate.get("technical"):
+                raise LabError("GATE_TECHNICAL", "Un gate técnico no se activa desde el catálogo")
+            snap = self._snapshot()
+            current = next(g for g in snap["gates"] if g["id"] == gate_id)
+            if current["status"] == "accepted":
+                raise LabError("GATE_ACCEPTED", "El gate ya está superado; no se renueva")
+            if snap["current_gate"] != gate_id:
+                raise LabError("GATE_NOT_CURRENT",
+                               f"Solo puede renovarse el gate actual ({snap['current_gate']}); "
+                               f"recibido {gate_id}")
+            if current["status"] == "failed":
+                raise LabError("GATE_FAILED",
+                               "Un gate fallido exige un intento nuevo legitimo, no una renovación")
+            previous = self._readiness(gate_id)
+            if previous is None or current["status"] not in ("ready", "waiting_approval"):
+                raise LabError("GATE_NOT_READY_TO_RENEW",
+                               "Solo se renueva la preparacion tecnica de un gate ya listo")
+            revision = str(revision or "").strip()
+            fingerprint = str(fingerprint or "").strip()
+            reason = str(reason or "").strip()
+            checks = list(checks or [])
+            if not revision:
+                raise LabError("REVISION_REQUIRED", "La renovación exige la revisión vigente")
+            if not fingerprint:
+                raise LabError("FINGERPRINT_REQUIRED",
+                               "La renovación exige el fingerprint reproducible de componentes")
+            if not checks:
+                raise LabError("CHECKS_REQUIRED", "La renovación exige las comprobaciones superadas")
+            if not reason:
+                raise LabError("REASON_REQUIRED", "La renovación debe justificarse (motivo auditado)")
+            old_rev = str(previous.get("revision") or "")
+            old_fp = str(previous.get("fingerprint") or "")
+            if revision == old_rev and fingerprint == old_fp:
+                raise LabError("RENEWAL_UNCHANGED",
+                               "La revisión y el fingerprint ya coinciden con la preparación vigente")
+            history = list(previous.get("history") or [])
+            history.append({
+                "replaced_at": _now_iso(),
+                "ready_id": previous.get("ready_id"),
+                "revision": old_rev,
+                "fingerprint": old_fp,
+                "checks": list(previous.get("checks") or []),
+                "notes": previous.get("notes") or "",
+                "ready_at": previous.get("ready_at"),
+                "replaced_by_actor": str(actor),
+                "renewal_reason": reason,
+            })
+            ready = {
+                "gate_id": gate_id,
+                "ready_id": "rdy-" + uuid.uuid4().hex[:12],
+                "revision": revision,
+                "fingerprint": fingerprint,
+                "components": dict(components or {}),
+                "checks": checks,
+                "notes": str(notes or ""),
+                "actor": str(actor or "opencode"),
+                "ready_at": _now_iso(),
+                "renewed_from": previous.get("ready_id"),
+                "renewal_reason": reason,
+                "history": history,
+            }
+            self._state["gates"][gate_id] = ready
+            self._state.setdefault("gate_renewals", []).append({
+                "gate_id": gate_id, "at": _now_iso(), "actor": str(actor),
+                "previous_ready_id": previous.get("ready_id"),
+                "previous_revision": old_rev, "previous_fingerprint": old_fp,
+                "revision": revision, "fingerprint": fingerprint,
+                "checks": checks, "reason": reason,
+            })
             self._save()
             return ready
 
