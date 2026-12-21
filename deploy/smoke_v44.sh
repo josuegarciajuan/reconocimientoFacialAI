@@ -127,6 +127,31 @@ else
     done
 fi
 
+# --- V4.5 F10: monitorizacion automatica (housekeeping en ambas instancias) --
+CHECKS=$((CHECKS+1))
+MON_LOCAL="$(systemctl is-active rf-v45-metrics.timer 2>/dev/null || true)"
+log "[smoke] ojos rf-v45-metrics.timer=$MON_LOCAL (requerido)"
+if [ "$MON_LOCAL" != "active" ]; then
+    fail "ojos: monitorizacion rf-v45-metrics.timer no activa ($MON_LOCAL)"
+fi
+if [ "${#SSH[@]}" -gt 0 ]; then
+    CHECKS=$((CHECKS+1))
+    MON_MAIL="$("${SSH[@]}" "systemctl is-active rf-v45-metrics.timer 2>/dev/null || true" 2>/dev/null || true)"
+    log "[smoke] mail rf-v45-metrics.timer=$MON_MAIL (requerido)"
+    if [ "$MON_MAIL" != "active" ]; then
+        fail "mail: monitorizacion rf-v45-metrics.timer no activa ($MON_MAIL)"
+    fi
+fi
+
+# --- V4.5 F09: configuracion efectiva de flags (informativo, no bloquea) ----
+CFG_PY='from motor.core.config import Config; c=Config.from_env("."); print(" ".join(k+"="+str(int(bool(getattr(c,k,None)))) for k in ("purity_quarantine_veto","merge_impure_dst_guard","merge_side_moving","hq_identity_assist","hq_assist_shadow","merge_singleton_same_cam")))'
+CFG_OJOS="$(cd "$DIR" && python3 -c "$CFG_PY" 2>/dev/null || true)"
+log "[smoke] ojos flags_efectivos: ${CFG_OJOS:-no_verificado}"
+if [ "${#SSH[@]}" -gt 0 ]; then
+    CFG_MAIL="$("${SSH[@]}" "cd '$PROD_PATH' && python3 -c '$CFG_PY' 2>/dev/null || true" 2>/dev/null || true)"
+    log "[smoke] mail flags_efectivos: ${CFG_MAIL:-no_verificado}"
+fi
+
 # --- cobertura obligatoria --------------------------------------------------
 if [ "$CHECKS" -lt 3 ]; then
     fail "comprobaciones obligatorias insuficientes ($CHECKS)"

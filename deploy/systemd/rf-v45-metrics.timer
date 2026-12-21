@@ -1,0 +1,11 @@
+[Unit]
+Description=RF V4.5 monitorizacion automatica cada 60 s (retencion 72 h)
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=false
+Unit=rf-v45-metrics.service
+
+[Install]
+WantedBy=timers.target
