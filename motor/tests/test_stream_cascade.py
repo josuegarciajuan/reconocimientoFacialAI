@@ -78,6 +78,9 @@ def _cfg(**kw):
     cfg.min_layer_conf = 0.75
     cfg.llm_min_conf = 0.90
     cfg.low_band_min_agreements = 2
+    cfg.purity_quarantine_veto = False
+    cfg.merge_side_moving = False
+    cfg.merge_impure_dst_guard = False
     for k, v in kw.items():
         setattr(cfg, k, v)
     return cfg

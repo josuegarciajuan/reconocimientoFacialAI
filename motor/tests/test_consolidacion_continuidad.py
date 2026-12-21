@@ -44,6 +44,9 @@ def _cfg(**kw):
     # La vía de continuidad se prueba aislada del grupo de centroides.
     cfg.identity_dup_group_cos = 0.50
     cfg.consolidate_runnerup = False
+    cfg.purity_quarantine_veto = False
+    cfg.merge_side_moving = False
+    cfg.merge_impure_dst_guard = False
     for k, v in kw.items():
         setattr(cfg, k, v)
     return cfg

@@ -107,6 +107,11 @@ def _cfg(**kw):
     cfg.identity_session_min_obs = 2
     cfg.identity_excellent_sharpness = 1e9
     cfg.identity_pose_aware = False
+    # V4.5: estas pruebas fijan el camino base (sin las guardas de integridad
+    # activadas globalmente por defecto); las guardas se prueban en U04/V45.
+    cfg.purity_quarantine_veto = False
+    cfg.merge_side_moving = False
+    cfg.merge_impure_dst_guard = False
     for k, v in kw.items():
         setattr(cfg, k, v)
     return cfg
