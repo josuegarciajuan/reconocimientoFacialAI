@@ -35,7 +35,7 @@ h3.section{font-size:13px;color:#b8c9dc;margin:26px 0 10px;text-transform:upperc
 .card.obsolete{background:linear-gradient(155deg,#23143a,#181026);border:2px solid #a78bfa;box-shadow:inset 5px 0 0 #a78bfa}
 .card.accepted{background:linear-gradient(155deg,#0e3520,#0a2115);border:2px solid #22c55e;box-shadow:inset 5px 0 0 #22c55e,0 0 18px rgba(34,197,94,.15)}
 .card.failed{background:linear-gradient(155deg,#3a1717,#241010);border:2px solid #ef4444;box-shadow:inset 5px 0 0 var(--bad)}
-.card.blocked{opacity:.46;filter:saturate(.35)}.card.future{opacity:.72}
+.card.unavailable{opacity:.46;filter:saturate(.35)}.card.unavailable.next{border-style:dashed;border-color:#52647a}.card.unavailable:hover{opacity:.65}
 .legend{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 14px;color:#9fb3c8;font-size:11px}.legend span{display:inline-flex;gap:5px;align-items:center}.legend i{width:10px;height:10px;border-radius:3px;display:inline-block;border:1px solid transparent}.legend .lg-ready{background:#0d3147;border-color:#38bdf8}.legend .lg-review{background:#33260d;border-color:#f59e0b}.legend .lg-ok{background:#0e3520;border-color:#22c55e}.legend .lg-bad{background:#3a1717;border-color:#ef4444}.legend .lg-off{background:#1b2838;border-color:#3a4d63}
 .card-top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}.card-id{font:700 11px ui-monospace,monospace;color:#7ea4c9}.card h4{margin:5px 0 6px;font-size:14px}.card p{margin:0;color:var(--mut);font-size:12px}
 .state{font-size:10px;font-weight:800;border-radius:99px;padding:2px 7px;white-space:nowrap;background:#1b2838;color:#a9bdd2}
@@ -133,13 +133,13 @@ function passFilter(c){
   if(selectedFilter==='obsoletas'&&c.status!=='obsoleta')return false;
   return true;
 }
-function cardClass(c){if(c.status==='superada')return 'accepted';if(c.status==='fallida')return 'failed';if(c.status==='en_revision')return 'review';if(c.status==='obsoleta')return 'obsolete';if(c.status==='lista_para_probar')return 'available';return c.status==='bloqueada'?'blocked':'future';}
+function cardClass(c){if(c.status==='superada')return 'accepted';if(c.status==='fallida')return 'failed';if(c.status==='en_revision')return 'review';if(c.status==='obsoleta')return 'obsolete';if(c.status==='lista_para_probar')return 'available';if(c.status==='planificada'&&c.gate===S.current_gate)return 'unavailable next';return 'unavailable';}
 function renderCatalog(){
   const cards=S.cards.filter(passFilter);
   if(!cards.length){$('catalog').innerHTML='<div class="notice">No hay tarjetas con estos filtros.</div>';return;}
   const groups=[];S.gates.forEach(g=>{if(g.technical)return;const cs=cards.filter(c=>c.gate===g.id);if(cs.length)groups.push([g,cs]);});
   $('catalog').innerHTML=groups.map(([g,cs])=>'<h3 class="section">'+g.id+' · '+esc(g.title)+' <span class="muted" style="text-transform:none;font-weight:400">— '+GLABEL[g.status]+'</span></h3><div class="grid">'+cs.map(c=>{
-    return '<article class="card '+cardClass(c)+'" data-card="'+c.id+'"><div class="card-top"><span class="card-id">'+c.id+'</span><span class="state '+c.status+'">'+LABEL[c.status]+'</span></div><h4>'+esc(c.title)+'</h4><p>'+esc(c.description)+'</p><div class="card-meta"><span>'+esc(c.category_title)+'</span><span>·</span><span>'+c.gate+'</span>'+(c.blocking?'<span>· bloqueante</span>':'')+'</div></article>';
+    return '<article class="card '+cardClass(c)+'" data-card="'+c.id+'"><div class="card-top"><span class="card-id">'+c.id+'</span><span class="state '+c.status+'">'+LABEL[c.status]+'</span></div><h4>'+esc(c.title)+'</h4><p>'+esc(c.description)+'</p><div class="card-meta"><span>'+esc(c.category_title)+'</span><span>·</span><span>'+c.gate+'</span>'+(c.status==='planificada'&&c.gate===S.current_gate?'<span>· siguiente gate</span>':'')+(c.blocking?'<span>· bloqueante</span>':'')+'</div></article>';
   }).join('')+'</div>').join('');
   document.querySelectorAll('[data-card]').forEach(el=>el.onclick=()=>openCard(el.dataset.card));
 }
