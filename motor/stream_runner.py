@@ -1455,7 +1455,7 @@ class StreamRunner:
                     lanes_per_process=_env_flag_int("RF_INFER_LANES", 3),
                     nice=_env_flag_int("RF_INFER_NICE", -5),
                     det_low=int(self.det_size_low), det_high=det_high,
-                    preload=False)
+                    preload=True)
                 self.infer_process = client
                 _min = 0.3
                 low_fn = lambda img, c=client, lo=int(self.det_size_low), m=_min:                     c.analyze(img, det_size=lo, min_score=m)
