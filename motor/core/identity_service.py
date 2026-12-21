@@ -1381,8 +1381,15 @@ class AutonomousIdentityService:
                       person: str, score: float = 0.0) -> None:
         if not bool(getattr(self.cfg, "identity_cam_memory", True)) or not person:
             return
-        self._cam_memory[(int(local_id), str(camera_id))] = (
-            float(obs.ts or self.clock()), person, obs.embedding, float(score))
+        key = (int(local_id), str(camera_id))
+        new_ts = float(obs.ts or self.clock())
+        prev = self._cam_memory.get(key)
+        # V4.4 U05.02: una operacion historica (retro/diferida, con ts anterior)
+        # NO debe modificar el orden ni el estado temporal de la operacion en
+        # directo. Solo se actualiza si la observacion es igual o mas reciente.
+        if prev is not None and new_ts < float(prev[0]):
+            return
+        self._cam_memory[key] = (new_ts, person, obs.embedding, float(score))
 
     def _cam_match(self, obs: Observation, camera_id: str, local_id: int,
                    now: float) -> tuple[str, float] | None:

@@ -172,6 +172,112 @@ def _camara_vacia() -> dict:
     }
 
 
+_PAT_EXPIRADO = ("ttl", "expir", "caduc", "stale", "timeout", "max_age")
+_PAT_TRANSFERIDO = ("transfer", "handoff", "retro")
+_PAT_RECUPERADO = ("recover", "recuper", "rescue", "rescate")
+_CAUSAS_PERDIDA = {
+    "caducidad_administrativa": ("ttl", "expir", "caduc", "stale", "timeout",
+                                 "max_age"),
+    "sustitucion_valida": ("best_photo", "supersed", "replaced", "mejor_foto",
+                           "update"),
+    "material_inexistente": ("no_frame", "missing", "no_material",
+                             "decode_error", "sin_frame", "missing_frame"),
+    "saturacion_temporal": ("full", "shed", "overload", "stale_queue"),
+    "presupuesto_agotado": ("budget", "governor", "rate_limit", "throttl",
+                            "presupuesto"),
+    "fallo_consumidor": ("consumer", "sink_error", "publish_fail", "error",
+                         "exception"),
+    "trabajo_obsoleto_resuelto": ("duplicate", "already", "idempot",
+                                  "obsolete", "ya_resuelto"),
+}
+
+
+def _status_en_ventana(status: dict, t0, t1) -> bool:
+    """¿Los contadores acumulados del status caben en la ventana pedida?
+
+    Los contadores de `status` son acumulados desde `started_at` hasta ahora.
+    Si se pide una ventana que empieza después de `started_at` (o termina antes
+    del snapshot), mezclarlos con el ledger filtrado sumaría periodos distintos.
+    """
+    if t0 is None and t1 is None:
+        return True
+    started = _v.ts_de(status, "started_at")
+    if started is None:
+        return False
+    try:
+        elapsed = float(status.get("elapsed_s") or 0.0)
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    ended = started + max(0.0, elapsed)
+    if t0 is not None and started < t0:
+        return False
+    if t1 is not None and ended > t1:
+        return False
+    return True
+
+
+def clasificar_cohortes(ledger: list[dict], status: dict | None = None) -> dict:
+    """Separa trabajo en curso / completado / descartado / expirado /
+    transferido / recuperado sin mezclar generaciones o periodos."""
+    out = {"en_curso": 0, "completado": 0, "descartado": 0, "expirado": 0,
+           "transferido": 0, "recuperado": 0}
+    for rec in ledger or []:
+        verdict = str(rec.get("verdict") or "")
+        reason = str(rec.get("reason") or "").lower()
+        if verdict in VERDICTOS_PUBLICADOS:
+            out["completado"] += 1
+        elif verdict == "discard":
+            out["descartado"] += 1
+        if any(k in reason for k in _PAT_EXPIRADO):
+            out["expirado"] += 1
+        if any(k in reason for k in _PAT_TRANSFERIDO):
+            out["transferido"] += 1
+        if any(k in reason for k in _PAT_RECUPERADO):
+            out["recuperado"] += 1
+    try:
+        cand = (status or {}).get("candidates") or {}
+        out["en_curso"] = int(cand.get("pending") or cand.get("queued") or 0)
+    except Exception:  # noqa: BLE001
+        out["en_curso"] = 0
+    return out
+
+
+def clasificar_causas_perdida(ledger: list[dict], status: dict | None = None) -> dict:
+    """Clasifica motivos de perdida/descartes por causa tecnica (V4.5 U05.01)."""
+    out = {k: 0 for k in _CAUSAS_PERDIDA}
+    out["perdida_definitiva"] = 0
+    out["reinicio"] = 0
+    # Orden de prioridad: causas mas especificas primero (p. ej. un
+    # `decode_error` es material inexistente, no un fallo generico de consumidor).
+    orden = [
+        ("caducidad_administrativa", _CAUSAS_PERDIDA["caducidad_administrativa"]),
+        ("sustitucion_valida", _CAUSAS_PERDIDA["sustitucion_valida"]),
+        ("material_inexistente", _CAUSAS_PERDIDA["material_inexistente"]),
+        ("trabajo_obsoleto_resuelto", _CAUSAS_PERDIDA["trabajo_obsoleto_resuelto"]),
+        ("presupuesto_agotado", _CAUSAS_PERDIDA["presupuesto_agotado"]),
+        ("saturacion_temporal", _CAUSAS_PERDIDA["saturacion_temporal"]),
+        ("fallo_consumidor", _CAUSAS_PERDIDA["fallo_consumidor"]),
+    ]
+    for rec in ledger or []:
+        verdict = str(rec.get("verdict") or "")
+        reason = str(rec.get("reason") or "").lower()
+        matched = False
+        for causa, keys in orden:
+            if any(k in reason for k in keys):
+                out[causa] += 1
+                matched = True
+                break
+        if verdict == "discard" and not matched:
+            out["perdida_definitiva"] += 1
+    try:
+        st = status or {}
+        out["reinicio"] = int(st.get("restarts")
+                              or st.get("restart_count") or 0)
+    except Exception:  # noqa: BLE001
+        out["reinicio"] = 0
+    return out
+
+
 def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
                      local_id: str, *, generation: str | None = None,
                      since=None, until=None,
@@ -190,6 +296,11 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
     t0 = _v.parse_instante(since)
     t1 = _v.parse_instante(until)
     if generation and str(status.get("generation") or "") not in ("", str(generation)):
+        status = {}
+    # V4.4 U00.03: los contadores del status son acumulados desde started_at;
+    # no se mezclan con una ventana/periodo distintos.
+    status_en_ventana = _status_en_ventana(status, t0, t1)
+    if not status_en_ventana:
         status = {}
     ledger = [r for r in (ledger or [])
               if _v.coincide_generacion(r, generation)
@@ -352,7 +463,10 @@ def construir_embudo(status: dict, ledger: list[dict], sidecars: list[dict],
     }
     return {"global": glob, "camaras": filas, "total": total_fila,
             "camaras_esperadas": esperadas,
-            "cobertura_camaras": cobertura_camaras}
+            "cobertura_camaras": cobertura_camaras,
+            "status_en_ventana": bool(status_en_ventana),
+            "cohortes": clasificar_cohortes(ledger, status),
+            "causas_perdida": clasificar_causas_perdida(ledger, status)}
 
 
 # ---------------------------------------------------------------------------

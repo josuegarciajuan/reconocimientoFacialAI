@@ -336,6 +336,35 @@ def _moving_evidence_side(ruta: str | None, local_id: str | None,
     return best_side
 
 
+def _retener_fusion(ruta: str | None, op: str, src: str, dst: str,
+                    motivo: str, *, log=None, extra: dict | None = None) -> None:
+    """Registra una operación de fusión RETENIDA para revisión.
+
+    V4.4 U04: toda retención (destino impuro, evidencia no determinable,
+    historial no disponible) queda en un JSONL runtime fuera de git para poder
+    listarla y revisarla. Nunca lanza.
+    """
+    try:
+        if log is not None:
+            try:
+                log(f"[consolidar] RETENIDA fusión {src}->{dst}: {motivo}")
+            except Exception:  # noqa: BLE001
+                pass
+        if not ruta:
+            return
+        ruta_log = os.path.join(str(ruta), "motor", "logs",
+                                "merges_retenidas.jsonl")
+        os.makedirs(os.path.dirname(ruta_log), exist_ok=True)
+        rec = {"ts": time.time(), "op": op, "src": src, "dst": dst,
+               "motivo": motivo}
+        if extra:
+            rec.update(extra)
+        with open(ruta_log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except Exception:  # noqa: BLE001 — la auditoría de retención nunca rompe
+        pass
+
+
 def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
                            a: str, b: str, cfg: Config) -> bool:
     """¿Hay al menos una cara de calidad suficiente en el par que se fusiona?"""
@@ -348,6 +377,8 @@ def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
         # del par. Si no se puede determinar, RETENER (no asumir calidad).
         sm = _moving_evidence_side(ruta, local_id, a)
         if sm is None:
+            _retener_fusion(ruta, "merge_quality", str(a), str(b),
+                            "evidencia_no_determinable")
             return False
         return float(sm) >= min_side
     sa = _max_evidence_side(ruta, local_id, a)
@@ -391,6 +422,19 @@ def _strong_vecs_from_rows(rows: list[dict], cfg: Config) -> list[np.ndarray]:
     return out
 
 
+def _store_person_centroid(store, cod: str):
+    """Centroide L2-normalizado de las plantillas de `cod` en la galería."""
+    try:
+        encs = store.person_encodings(cod) if store is not None else None
+        if encs is None or len(encs) == 0:
+            return None
+        m = np.asarray(encs, dtype=np.float32).mean(axis=0)
+        n = float(np.linalg.norm(m))
+        return m / n if n > 1e-9 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _strong_neighbor_evidence(store: FaceStore, ruta: str, local_id: str,
                               src: str, dst: str, cfg: Config) -> bool:
     """¿Hay evidencia de vecino fuerte entre src y dst (para destinos impuros)?
@@ -398,6 +442,9 @@ def _strong_neighbor_evidence(store: FaceStore, ruta: str, local_id: str,
     V4.4 U04.04: solo filas de ledger fuertes y frontales (NO todas las
     plantillas del destino sospechoso), y se exige evidencia de >=2 plantillas
     fuertes y >=2 coincidencias (una coincidencia aislada no basta).
+    V4.4 U04-B: además, "sin contradicción": si un vector fuerte del origen se
+    parece claramente MÁS a otra persona de la galería que al destino, no se
+    acepta como vecino fuerte.
     """
     try:
         src_rows = _evidence_rows(ruta, local_id, src)
@@ -415,7 +462,29 @@ def _strong_neighbor_evidence(store: FaceStore, ruta: str, local_id: str,
                 best = max(best, c)
                 if c >= thr:
                     pairs += 1
-        return best >= thr and pairs >= 2
+        if not (best >= thr and pairs >= 2):
+            return False
+        # Comprobación de contradicción contra otras identidades de la galería.
+        try:
+            others = []
+            persons = store.persons() if store is not None else []
+            for cod in persons:
+                if str(cod) == str(dst):
+                    continue
+                oc = _store_person_centroid(store, str(cod))
+                if oc is not None:
+                    others.append(oc)
+            if others:
+                margin = float(getattr(
+                    cfg, "merge_impure_contradiction_margin", 0.05))
+                for a in src_v:
+                    other_best = max(float(np.dot(a, oc)) for oc in others)
+                    dst_best_a = max(float(np.dot(a, b)) for b in dst_v)
+                    if other_best >= thr and other_best > dst_best_a + margin:
+                        return False
+        except Exception:  # noqa: BLE001 — no verificable -> no vecino fuerte
+            return False
+        return True
     except Exception:  # noqa: BLE001
         return False
 
@@ -436,12 +505,16 @@ def _singleton_same_camera_pairs(store: FaceStore, cfg: Config,
       retiene esa ficha.
     """
     if not rows:
+        _retener_fusion(ruta, "merge_singleton", "", "",
+                        "historial_no_disponible")
         return []
     try:
         from motor.core import continuity
         local_blocked = (continuity.blocking_pairs(rows, cfg)
                          | continuity.hard_blocking_pairs(rows, cfg))
     except Exception:  # noqa: BLE001 — no se puede verificar -> retener
+        _retener_fusion(ruta, "merge_singleton", "", "",
+                        "historial_no_verificable")
         return []
     never_blocked = set(never_blocked or set()) | local_blocked
     try:
@@ -1250,18 +1323,8 @@ def _merge_pair(ruta: str, local_id: str, store: FaceStore, src: str, dst: str,
             impuro = True
         if impuro and not _strong_neighbor_evidence(
                 store, ruta, local_id, src, dst, cfg):
-            log(f"[consolidar] RETENIDA fusión {src}->{dst}: destino impuro "
-                f"sin vecino fuerte")
-            try:
-                ruta_log = os.path.join(ruta, "motor", "logs",
-                                        "merges_retenidas.jsonl")
-                os.makedirs(os.path.dirname(ruta_log), exist_ok=True)
-                with open(ruta_log, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({
-                        "ts": time.time(), "op": op, "src": src, "dst": dst,
-                        "motivo": "destino_impuro_sin_vecino_fuerte"}) + "\n")
-            except Exception:  # noqa: BLE001
-                pass
+            _retener_fusion(ruta, op, src, dst,
+                            "destino_impuro_sin_vecino_fuerte", log=log)
             return False
     if store.person(dst) is None and estados:
         estado_dst = estados.get(dst)

@@ -356,6 +356,7 @@ class Config:
     hq_assist_wait_birth_s: float = 4.0        # RF_HQ_ASSIST_WAIT_BIRTH_S
     hq_assist_max_age_s: float = 10.0          # RF_HQ_ASSIST_MAX_AGE_S
     hq_assist_require_same_track: bool = True  # RF_HQ_ASSIST_REQUIRE_SAME_TRACK
+    hq_assist_require_hq_offer: bool = False   # RF_HQ_ASSIST_REQUIRE_HQ_OFFER
     hq_window_s: float = 3.0                  # RF_HQ_WINDOW_S
     hq_fps: float = 4.0                       # RF_HQ_FPS
     hq_cooldown_s: float = 2.0                # RF_HQ_COOLDOWN_S
@@ -1306,6 +1307,9 @@ class Config:
         cfg.hq_assist_require_same_track = _env_pref_bool(
             ruta, "RF_HQ_ASSIST_REQUIRE_SAME_TRACK",
             cfg.hq_assist_require_same_track)
+        cfg.hq_assist_require_hq_offer = _env_pref_bool(
+            ruta, "RF_HQ_ASSIST_REQUIRE_HQ_OFFER",
+            cfg.hq_assist_require_hq_offer)
         cfg.retro_max_age_s = get_float(
             ruta, "RF_F4_RETRO_MAX_AGE_S", cfg.retro_max_age_s)
         cfg.retro_jpeg_q = get_int(
