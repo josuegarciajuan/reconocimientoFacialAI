@@ -4,5 +4,5 @@
   "push": true,
   "gates": [],
   "deploy": "bash deploy/ojos/deploy_all.sh",
-  "smoke": ""
+  "smoke": "bash deploy/smoke_v44.sh"
 }

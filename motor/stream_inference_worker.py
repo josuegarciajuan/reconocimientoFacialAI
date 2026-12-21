@@ -477,6 +477,51 @@ def _p_fiable_valor(obs, cfg) -> float | None:
         return None
 
 
+def _evidence_provenance_fields(ctx: dict, *, decision=None, img_shape=None,
+                                processed_shape=None, sharpness=None,
+                                treatment=None, photo_score=None) -> dict:
+    """Construye los bloques provenance/temporal/calidad_evidencia (V4.4).
+
+    No lanza: si algo falta, deja campos null/desconocidos en vez de inventar.
+    """
+    out = {}
+    try:
+        from motor.core.image_provenance import (
+            build_evidence_provenance, build_quality_record)
+        from motor.core.temporal_trace import build_temporal_trace
+        orig = ((int(img_shape[1]), int(img_shape[0]))
+                if img_shape is not None and len(img_shape) >= 2 else None)
+        proc = ((int(processed_shape[1]), int(processed_shape[0]))
+                if processed_shape is not None and len(processed_shape) >= 2
+                else None)
+        prov = build_evidence_provenance(
+            ctx, decision, original_size=orig, processed_size=proc)
+        out["provenance"] = prov
+        out["temporal"] = build_temporal_trace(
+            recepcion=ctx.get("ts_recepcion", ctx.get("capture_ts",
+                                                      ctx.get("ts"))),
+            candidato=ctx.get("ts_candidato", ctx.get("ts")),
+            solicitud_hq=ctx.get("ts_solicitud_hq"),
+            procesamiento=ctx.get("ts_procesamiento"),
+            captura_origen=ctx.get("ts_captura_origen"),
+            dominio_captura=ctx.get("dominio_captura"))
+        out["calidad_evidencia"] = build_quality_record({
+            "original_width": prov.get("original_width"),
+            "original_height": prov.get("original_height"),
+            "processed_width": prov.get("processed_width"),
+            "processed_height": prov.get("processed_height"),
+            "original_sharpness": (sharpness if sharpness is not None
+                                   else ctx.get("sharpness")),
+            "noise": ctx.get("noise"),
+            "treatment": (treatment if treatment is not None
+                          else ctx.get("enhancement")),
+            "quality_label": None,
+        }, selection_reason=photo_score)
+    except Exception:  # noqa: BLE001 — metadatos nunca rompen la publicación
+        pass
+    return out
+
+
 def build_sidecar(d: dict) -> dict:
     """Sidecar de avistamiento (spec 37) a partir de la decisión publicada.
 
@@ -567,7 +612,21 @@ def build_sidecar(d: dict) -> dict:
         # foto por pista) y selección de mejor fotografía (solo si aplica).
         "evidence_version": int(d.get("evidence_version") or 0),
         "best_photo": d.get("best_photo"),
+        # V4.4 U01/U02/U06: trazabilidad temporal, procedencia y calidad.
+        # Si el publicador no trae la traza, se deriva de los campos planos
+        # (sin inventar captura_origen: queda desconocida).
+        "temporal": (d.get("temporal") or _temporal_fallback(d)),
+        "provenance": d.get("provenance"),
+        "calidad_evidencia": d.get("calidad_evidencia"),
     }
+
+
+def _temporal_fallback(d: dict) -> dict | None:
+    try:
+        from motor.core.temporal_trace import from_sidecar_fields
+        return from_sidecar_fields(d)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _write_sidecar(path: str, payload: dict) -> bool:
@@ -5443,18 +5502,27 @@ class InferenceWorker:
         información para verificarlo (correspondencia no demostrable).
         """
         try:
+            from motor.core import geometry_map as gmap
             bbox_an = hq_ctx.get("bbox") if isinstance(hq_ctx, dict) else None
             ref = hq_ctx.get("ref_size") if isinstance(hq_ctx, dict) else None
             shape = getattr(img, "shape", None)
             if (not bbox_an or not ref or len(ref) < 2
                     or shape is None or len(shape) < 2):
                 return None
-            sx = float(shape[1]) / max(1.0, float(ref[0]))
-            sy = float(shape[0]) / max(1.0, float(ref[1]))
-            x1 = float(bbox_an[0]) * sx
-            y1 = float(bbox_an[1]) * sy
-            x2 = float(bbox_an[2]) * sx
-            y2 = float(bbox_an[3]) * sy
+            dst_size = (int(shape[1]), int(shape[0]))
+            src_size = (int(ref[0]), int(ref[1]))
+            # V4.4 U02.03: transformacion DEMOSTRABLE. Si los encuadres no
+            # comparten aspecto y no hay content_rect/letterbox conocido, la
+            # correspondencia no es demostrable -> None.
+            rect = hq_ctx.get("content_rect") if isinstance(hq_ctx, dict) else None
+            if rect is not None:
+                tf = gmap.derive_transform(src_size, dst_size, mode="crop",
+                                           content_rect=rect)
+            else:
+                tf = gmap.same_framing_transform(src_size, dst_size)
+            if tf is None:
+                return None
+            x1, y1, x2, y2 = tf.map_bbox(bbox_an)
             fb = getattr(face, "bbox", (0, 0, 0, 0))
             cx = (float(fb[0]) + float(fb[2])) / 2.0
             cy = (float(fb[1]) + float(fb[3])) / 2.0
@@ -5555,6 +5623,24 @@ class InferenceWorker:
             with self._hq_get_lock():
                 dl = pend.get(str(session_key))
             return dl is not None and now < float(dl)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _hq_assist_allowed(self, hq_confirm) -> bool:
+        """Guarda RF_HQ_ASSIST_REQUIRE_HQ_OFFER (V4.4 U03-A).
+
+        Con el flag ON solo se confirma si HQ esta habilitado/activo (el
+        contexto trae ``hq_active`` de una sesion HQ real). Con el flag OFF no
+        añade restriccion (comportamiento V4.3).
+        """
+        try:
+            cfg = self.cfg
+            if not bool(getattr(cfg, "hq_capture_enabled", True)):
+                return False
+            if bool(getattr(cfg, "hq_assist_require_hq_offer", False)):
+                return bool(isinstance(hq_confirm, dict)
+                            and hq_confirm.get("hq_active"))
+            return True
         except Exception:  # noqa: BLE001
             return False
 
@@ -5789,6 +5875,12 @@ class InferenceWorker:
                 # identity.decide + return sin aplicación durable).
                 self.hq_assist_requests = int(
                     getattr(self, "hq_assist_requests", 0)) + 1
+                if not self._hq_assist_allowed(hq_confirm):
+                    # RF_HQ_ASSIST_REQUIRE_HQ_OFFER: sin oferta HQ activa no se
+                    # confirma (ni se muta identidad).
+                    self.hq_assist_rejected = int(
+                        getattr(self, "hq_assist_rejected", 0)) + 1
+                    return
                 idem = (f"{getattr(candidate, 'event_id', '')}:{frame_idx}:"
                         f"{session_key}")
                 res = self.identity.confirm_with_hq(
@@ -5953,6 +6045,15 @@ class InferenceWorker:
                 # guarda de orden y son idempotentes por clave de sesión).
                 "late": (self._is_deferred_mode() or source_c == "retro"),
             }
+            try:
+                pub_ctx.update(_evidence_provenance_fields(
+                    pub_ctx, decision=decision,
+                    img_shape=getattr(img, "shape", None),
+                    processed_shape=getattr(display_img, "shape", None),
+                    sharpness=sharpness, treatment=ae_meta,
+                    photo_score=pub_ctx.get("photo_score")))
+            except Exception:  # noqa: BLE001 — metadatos nunca rompen la publicacion
+                pass
             # V4/S07: la publicación inmediata (admisión + escritura del sink)
             # es obligatoria pero puede ser lenta: se ejecuta en el camino
             # opcional (C) con escritor único, sin retener la primera
@@ -6253,7 +6354,7 @@ class InferenceWorker:
                     self.apariencia_hits = int(getattr(self, "apariencia_hits", 0)) + 1
         except Exception:  # noqa: BLE001
             ap_persona, ap_cos = "", 0.0
-        status = self._apply_decision(decision, {
+        ctx_sr = {
             "sin_rostro": True, "crop": crop, "frame": frame_ev,
             "apariencia_persona": ap_persona, "apariencia_cos": ap_cos,
             "event_id": candidate.event_id,
@@ -6275,9 +6376,21 @@ class InferenceWorker:
                             if photo_score is not None and hasattr(
                                 photo_score, "score") else None),
             "evidence_version": 1,
+            "source": str(getattr(candidate, "source", "") or ""),
             "late": (self._is_deferred_mode()
                      or str(getattr(candidate, "source", "") or "") == "retro"),
-        })
+        }
+        try:
+            ctx_sr.update(_evidence_provenance_fields(
+                ctx_sr, decision=decision,
+                img_shape=getattr(img, "shape", None),
+                processed_shape=getattr(display_img, "shape", None),
+                sharpness=float(getattr(obs, "sharpness", 0.0) or 0.0),
+                treatment=ae_meta,
+                photo_score=ctx_sr.get("photo_score")))
+        except Exception:  # noqa: BLE001
+            pass
+        status = self._apply_decision(decision, ctx_sr)
         # Spec 50, Fase 2: disparo reactivo de la captura HQ si aún hay pista.
         try:
             if self.on_sin_identidad is not None:
@@ -6548,6 +6661,9 @@ class InferenceWorker:
                 "enhancement": ctx.get("enhancement"),
                 "evidence_version": int(ctx.get("evidence_version") or 0),
                 "best_photo": ctx.get("best_photo"),
+                "temporal": ctx.get("temporal"),
+                "provenance": ctx.get("provenance"),
+                "calidad_evidencia": ctx.get("calidad_evidencia"),
             })
         self._prof_t1("publish", t_pub)
         # Re-adquirir para las mutaciones posteriores a la publicación.

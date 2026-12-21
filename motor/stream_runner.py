@@ -1826,6 +1826,10 @@ class StreamRunner:
                     and isinstance(context, dict)
                     and context.get("session_key") and context.get("event_id")):
                 hq_confirm = dict(context)
+                # V4.4 U03-A: esta confirmacion procede de una sesion HQ activa
+                # (el frame se acaba de recibir del gestor HQ). Permite la
+                # guarda RF_HQ_ASSIST_REQUIRE_HQ_OFFER.
+                hq_confirm["hq_active"] = True
                 if "ts" in hq_confirm:
                     try:
                         if (time.time() - float(hq_confirm["ts"])) > float(
