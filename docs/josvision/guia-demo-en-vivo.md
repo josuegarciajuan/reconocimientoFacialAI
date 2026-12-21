@@ -48,9 +48,9 @@ real sin tocar código.
     no existe en el servidor sin escritorio).
   * `--hud none` → solo consola/JSON y registro.
 
-## 0-bis. UI de laboratorio en `/rf/lab` (recomendada para probar y ver PASS/FAIL)
+## 0-bis. Laboratorio visual en `/rf/lab` (catálogo A + banco de prueba C)
 
-Interfaz local propria (NO toca el panel `admin/`, Apache ni el motor):
+Interfaz local propia (NO toca el panel `admin/`, Apache ni el motor):
 
 ```bash
 nice -n 19 python3 -m josvision_lab labui --port 8790 \
@@ -60,13 +60,30 @@ nice -n 19 python3 -m josvision_lab labui --port 8790 \
 #   ssh -L 8790:127.0.0.1:8790 root@92.113.151.136   ->  http://127.0.0.1:8790/rf/lab
 ```
 
-En la página tienes una tarjeta por comprobación con **Ejecutar** (y **Ejecutar todo**):
-`live-synthetic`, `live-replay`, `lab02-synthetic`, `lab03-synthetic`, `lab04-synthetic`,
-`lab05-synthetic`, `tests`, `verify-lab00` y `live-real` (solo se habilita si arrancaste con
-`--model`; sin él se muestra omitida con nota «puerta 1 PENDIENTE»). Cada tarjeta enseña
-PASA/FALLA/OMITIDA, el resumen JSON y la salida. Las ejecuciones se guardan en
-`/tmp/opencode/josvision-labui/` (o `--out-root`). Sin `--model` todo es sintético; con
-`--model` la prueba real dura `--duration-s` (10 s por defecto) y usa `--camera`.
+`/rf/lab` es el **catálogo de capacidades observables** y el **banco de prueba visual** de
+JosVision. Muestra 42 tarjetas agrupadas en gates G1–G16, en el orden en que avanza el
+algoritmo. Cada tarjeta enseña qué debe verse, qué hacer, casos negativos y el estado:
+`planificada`, `bloqueada`, `lista_para_probar`, `en_revision`, `superada`, `fallida` u
+`obsoleta`.
+
+- Las pruebas técnicas (pytest, `verify_lab00.py`, build, regresión) **no** se lanzan desde
+  `/rf/lab`: las ejecuta OpenCode tras cada cambio.
+- Cuando OpenCode termina y verifica un lote, habilita el gate actual con
+  `python3 -m josvision_lab labui-state --out-root <dir> ready --gate G1 --check "pytest -q" ...`.
+  Esto activa **todas** las tarjetas de ese gate a la vez.
+- El operador abre cada tarjeta disponible, realiza la prueba visual (cámara/vídeo/simulación),
+  registra el intento y decide manualmente **Aprobar** o **Rechazar**.
+- Un gate solo se supera cuando todas sus tarjetas bloqueantes están aprobadas. Si una se
+  rechaza, se detiene todo el desarrollo posterior (`global_blocked`) hasta corregir y volver
+  a preparar el gate con una revisión nueva.
+- Cambios relevantes pueden invalidar una aprobación: la tarjeta pasa a `obsoleta` y exige
+  repetir la prueba (`labui-state invalidate --card PER-02 --reason "..."`).
+
+El estado se persiste en `<out-root>/lab-state.json` (por defecto
+`/tmp/opencode/josvision-labui/lab-state.json`). La API es `GET /rf/lab/api/status`,
+`GET /rf/lab/api/cards/<id>`, `POST /rf/lab/api/gates/<id>/ready`,
+`POST /rf/lab/api/cards/<id>/attempts`, `POST /rf/lab/api/cards/<id>/decision` y
+`POST /rf/lab/api/cards/<id>/invalidate`. El servidor sigue escuchando solo en `127.0.0.1`.
 
 ## 1. Prueba sintética primero (sin cámara, sin pesos) — debe dar valores conocidos
 

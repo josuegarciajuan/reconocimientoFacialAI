@@ -54,7 +54,7 @@ def main(argv=None) -> int:
     l04.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
     l05 = sub.add_parser("lab05-synthetic", help="LAB05: coreografía, forma/amplitud, ritmo y validación sintéticas")
     l05.add_argument("--out-json", help="escribe el resumen JSON en esta ruta")
-    ui = sub.add_parser("labui", help="UI local de laboratorio en /rf/lab (solo 127.0.0.1)")
+    ui = sub.add_parser("labui", help="catálogo y banco visual en /rf/lab (solo 127.0.0.1)")
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8790)
     ui.add_argument("--model", help="pesos RTMPose ONNX (si se pasa, habilita la prueba real)")
@@ -63,6 +63,18 @@ def main(argv=None) -> int:
     ui.add_argument("--out-root", default="/tmp/opencode/josvision-labui")
     ui.add_argument("--repo-root", help="raíz del checkout (se autodetecta si se omite)")
     ui.add_argument("--duration-s", type=float, default=10.0)
+    st = sub.add_parser("labui-state", help="estado del catálogo /rf/lab: habilitar gate o invalidar tarjeta")
+    st.add_argument("--out-root", default="/tmp/opencode/josvision-labui")
+    stsub = st.add_subparsers(dest="state_cmd", required=True)
+    st_ready = stsub.add_parser("ready", help="habilita el gate actual tras verificar en OpenCode")
+    st_ready.add_argument("--gate", required=True)
+    st_ready.add_argument("--revision", default="", help="commit probado (vacíO: HEAD del repo)")
+    st_ready.add_argument("--check", action="append", default=[], help="comprobación técnica superada (repetible)")
+    st_ready.add_argument("--notes", default="")
+    st_inv = stsub.add_parser("invalidate", help="marca obsoleta una aprobación por cambio relevante")
+    st_inv.add_argument("--card", required=True)
+    st_inv.add_argument("--reason", default="")
+    st_status = stsub.add_parser("status", help="resumen legible del estado")
     lr = sub.add_parser("live-run", help="M1: demo en vivo (cámara+pose+HUD+registro); --synthetic sin puerta 1")
     lr.add_argument("--out", required=True, help="directorio raíz de resultados (se crea)")
     lr.add_argument("--run-id", required=True)
@@ -159,6 +171,36 @@ def main(argv=None) -> int:
     if a.cmd == "labui":
         from .labui.server import cmd_labui
         return cmd_labui(a)
+    if a.cmd == "labui-state":
+        import os
+        from .labui.server import find_repo_root
+        from .labui.store import LabError, LabStore, default_state_path
+        store = LabStore(default_state_path(a.out_root))
+        try:
+            if a.state_cmd == "ready":
+                rev = a.revision
+                if not rev:
+                    import subprocess
+                    root = find_repo_root()
+                    if root:
+                        r = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"],
+                                           capture_output=True, text=True, check=False)
+                        rev = r.stdout.strip()
+                out = store.gate_ready(a.gate, revision=rev, checks=a.check, notes=a.notes)
+                print(json.dumps({"ok": True, "ready": out}, ensure_ascii=False))
+            elif a.state_cmd == "invalidate":
+                out = store.invalidate_card(a.card, reason=a.reason)
+                print(json.dumps({"ok": True, "invalidation": out}, ensure_ascii=False))
+            else:
+                snap = store.status({})
+                print(json.dumps({"ok": True, "current_gate": snap["current_gate"],
+                                  "global_blocked": snap["global_blocked"],
+                                  "failure": snap["failure"]}, ensure_ascii=False))
+        except LabError as exc:
+            print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}},
+                             ensure_ascii=False))
+            return 1
+        return 0
     return 2
 
 
