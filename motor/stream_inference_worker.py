@@ -6075,6 +6075,27 @@ class InferenceWorker:
                 if status_hq != "confirmed":
                     self.hq_assist_rejected = int(
                         getattr(self, "hq_assist_rejected", 0)) + 1
+                    if bool(getattr(self.cfg, "hq_assist_shadow", False)):
+                        self.hq_assist_shadow_rejected = int(
+                            getattr(self, "hq_assist_shadow_rejected", 0)) + 1
+                    return
+                if bool(getattr(self.cfg, "hq_assist_shadow", False)):
+                    # V4.5 F09 (escalon 3): evaluacion en SOMBRA. Se registra
+                    # la propuesta frente al camino actual, pero NO se aplica
+                    # ni muta la galeria; se libera la clave (sin exito).
+                    self.hq_assist_shadow_proposed = int(
+                        getattr(self, "hq_assist_shadow_proposed", 0)) + 1
+                    if res.get("decision") is None:
+                        self.hq_assist_shadow_no_change = int(
+                            getattr(self, "hq_assist_shadow_no_change", 0)) + 1
+                    try:
+                        _rel = getattr(self.identity,
+                                       "release_hq_confirmation", None)
+                        if callable(_rel):
+                            _rel(str(idem), applied=False, reason="shadow")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    hq_idem_key = None
                     return
                 dec = res.get("decision")
                 if dec is None:

@@ -68,6 +68,9 @@ def _cfg(**kw) -> Config:
     cfg.identity_dup_group_cos = 0.50     # el grupo biométrico no interviene
     cfg.consolidate_runnerup = False      # runner-up no es señal por defecto
     cfg.combined_evidence = True
+    cfg.purity_quarantine_veto = False
+    cfg.merge_side_moving = False
+    cfg.merge_impure_dst_guard = False
     for k, v in kw.items():
         setattr(cfg, k, v)
     return cfg

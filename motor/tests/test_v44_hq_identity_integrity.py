@@ -96,7 +96,9 @@ def _write_evidence(root, local, persons):
 
 def test_HQ01_flags_off_comportamiento_anterior():
     cfg = Config()
-    assert cfg.hq_identity_assist is False
+    # V4.5 F09: el flag se activa globalmente; se prueba el camino OFF
+    # explicitamente para comprobar compatibilidad con la version anterior.
+    cfg.hq_identity_assist = False
     assert cfg.hq_assist_wait_birth_s == 4.0
     assert cfg.hq_assist_max_age_s == 10.0
     assert cfg.hq_assist_require_same_track is True

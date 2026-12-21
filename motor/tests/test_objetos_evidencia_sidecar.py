@@ -67,6 +67,9 @@ def _cfg(**kw) -> Config:
     cfg.consolidate_continuity = False
     cfg.consolidation_groups = False
     cfg.consolidation_use_evidence = True
+    cfg.purity_quarantine_veto = False
+    cfg.merge_side_moving = False
+    cfg.merge_impure_dst_guard = False
     for k, v in kw.items():
         setattr(cfg, k, v)
     return cfg

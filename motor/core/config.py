@@ -351,12 +351,17 @@ class Config:
     # Fase 2: captura RTSP main en sesión caliente (pool).
     hq_capture_enabled: bool = True           # RF_HQ_CAPTURE
     hq_max_concurrent: int = 2                # RF_HQ_MAX_CONCURRENT
-    hq_identity_assist: bool = False           # RF_HQ_IDENTITY_ASSIST
+    # V4.5 F09 (escalon 3): activado GLOBALMENTE en modo SOMBRA para evaluar
+    # sin mutar identidades (ver hq_assist_shadow) hasta validar trabajo real.
+    hq_identity_assist: bool = True            # RF_HQ_IDENTITY_ASSIST
     hq_assist_min_analysis_side: float = 40.0  # RF_HQ_ASSIST_MIN_ANALYSIS_SIDE
     hq_assist_wait_birth_s: float = 4.0        # RF_HQ_ASSIST_WAIT_BIRTH_S
     hq_assist_max_age_s: float = 10.0          # RF_HQ_ASSIST_MAX_AGE_S
     hq_assist_require_same_track: bool = True  # RF_HQ_ASSIST_REQUIRE_SAME_TRACK
-    hq_assist_require_hq_offer: bool = False   # RF_HQ_ASSIST_REQUIRE_HQ_OFFER
+    hq_assist_require_hq_offer: bool = True    # RF_HQ_ASSIST_REQUIRE_HQ_OFFER
+    # V4.5: con sombra ON, confirm_with_hq se EVALUA (propuesta) y se registra,
+    # pero NO se publica/muta identidad (comparación propuesta vs camino actual).
+    hq_assist_shadow: bool = True              # RF_HQ_ASSIST_SHADOW
     hq_window_s: float = 3.0                  # RF_HQ_WINDOW_S
     hq_fps: float = 4.0                       # RF_HQ_FPS
     hq_cooldown_s: float = 2.0                # RF_HQ_COOLDOWN_S
@@ -1085,9 +1090,11 @@ class Config:
     purity_audit: bool = True                 # RF_PURITY_AUDIT
     purity_quarantine: bool = True            # RF_PURITY_QUARANTINE
     purity_p5: float = 0.20                   # RF_PURITY_P5
-    purity_quarantine_veto: bool = False      # RF_PURITY_QUARANTINE_VETO
-    merge_side_moving: bool = False           # RF_MERGE_SIDE_MOVING
-    merge_impure_dst_guard: bool = False      # RF_MERGE_IMPURE_DST_GUARD
+    # V4.5 F09 (escalon 1, integridad): activadas GLOBALMENTE por defecto.
+    # Son protecciones conservadoras (deferir/re tener) verificadas por D01-D08.
+    purity_quarantine_veto: bool = True       # RF_PURITY_QUARANTINE_VETO
+    merge_side_moving: bool = True            # RF_MERGE_SIDE_MOVING
+    merge_impure_dst_guard: bool = True       # RF_MERGE_IMPURE_DST_GUARD
     merge_impure_neighbor_cos: float = 0.55   # RF_MERGE_IMPURE_NEIGHBOR_COS
     merge_singleton_same_cam: bool = False    # RF_MERGE_SINGLETON_SAME_CAM
     merge_singleton_cos: float = 0.60         # RF_MERGE_SINGLETON_COS
@@ -1310,6 +1317,8 @@ class Config:
         cfg.hq_assist_require_hq_offer = _env_pref_bool(
             ruta, "RF_HQ_ASSIST_REQUIRE_HQ_OFFER",
             cfg.hq_assist_require_hq_offer)
+        cfg.hq_assist_shadow = _env_pref_bool(
+            ruta, "RF_HQ_ASSIST_SHADOW", cfg.hq_assist_shadow)
         cfg.retro_max_age_s = get_float(
             ruta, "RF_F4_RETRO_MAX_AGE_S", cfg.retro_max_age_s)
         cfg.retro_jpeg_q = get_int(

@@ -238,11 +238,18 @@ def test_on_hq_frame_propaga_contexto_como_confirmacion(tmp_path):
     assert c2.source == "hq" and c2.event_id == "hq-15"
 
 
-def test_flags_nuevos_default_off():
+def test_flags_nuevos_activacion_v45():
+    # V4.5 F09: escalon 1 (integridad) y escalon 3 en SOMBRA activados por
+    # defecto (global a todas las camaras). La fusion retroactiva de
+    # singletons sigue OFF (prohibida por el propietario).
     cfg = Config()
-    assert cfg.hq_identity_assist is False
-    assert cfg.purity_quarantine_veto is False
-    assert cfg.merge_side_moving is False
-    assert cfg.merge_impure_dst_guard is False
+    assert cfg.hq_identity_assist is True
+    assert cfg.purity_quarantine_veto is True
+    assert cfg.merge_side_moving is True
+    assert cfg.merge_impure_dst_guard is True
     assert cfg.merge_singleton_same_cam is False
+    assert cfg.hq_assist_shadow is True
     assert cfg.template_bank_max_age_d == 0.0
+    # El override OFF sigue funcionando (reversion por instancia).
+    cfg.hq_identity_assist = False
+    assert cfg.hq_identity_assist is False

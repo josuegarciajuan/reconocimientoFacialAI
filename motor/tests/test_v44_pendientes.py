@@ -69,7 +69,7 @@ def _worker_stub(cfg):
 
 def test_U03A_require_hq_offer_default_and_precedence(tmp_path, monkeypatch):
     cfg = Config()
-    assert cfg.hq_assist_require_hq_offer is False
+    assert cfg.hq_assist_require_hq_offer is True
     (tmp_path / ".env").write_text(
         "RF_HQ_ASSIST_REQUIRE_HQ_OFFER=1\n", encoding="utf-8")
     monkeypatch.delenv("RF_HQ_ASSIST_REQUIRE_HQ_OFFER", raising=False)
@@ -81,8 +81,9 @@ def test_U03A_require_hq_offer_default_and_precedence(tmp_path, monkeypatch):
 def test_U03A_hq_assist_allowed():
     cfg = Config()
     w = _worker_stub(cfg)
-    # Flag OFF: no añade restricción (aunque falte hq_active o HQ deshabilitado
-    # en captura, se mantiene el comportamiento V4.3).
+    # V4.5 F09: el flag se activa globalmente; se prueba explicitamente OFF
+    # para comprobar el comportamiento V4.3 sin restriccion.
+    cfg.hq_assist_require_hq_offer = False
     assert w._hq_assist_allowed({"session_key": "1:15:1"}) is True
     cfg.hq_assist_require_hq_offer = True
     # Flag ON: exige HQ activo en el contexto.

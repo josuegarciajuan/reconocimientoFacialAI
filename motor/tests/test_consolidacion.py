@@ -18,7 +18,9 @@ def _e(k: int, noise: float = 0.0, seed: int = 0) -> np.ndarray:
 
 
 def _cfg(**kw):
-    base = dict(consolidate_min_cos=0.50, consolidate_min_margin=0.05)
+    base = dict(consolidate_min_cos=0.50, consolidate_min_margin=0.05,
+                merge_side_moving=False, merge_impure_dst_guard=False,
+                purity_quarantine_veto=False)
     base.update(kw)
     return Config(**base)
 

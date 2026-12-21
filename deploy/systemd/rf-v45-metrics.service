@@ -1,0 +1,11 @@
+[Unit]
+Description=RF V4.5 recogida automatica de metricas agregadas (solo lectura)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/reconocimientoFacial
+ExecStart=/bin/sh -c 'cd /root/reconocimientoFacial && (motor/venv/bin/python -m motor.audit.monitor_v45 --ruta /root/reconocimientoFacial --out /var/lib/rf-v45-metrics/metricas.jsonl --retencion-h 72 || python3 -m motor.audit.monitor_v45 --ruta /root/reconocimientoFacial --out /var/lib/rf-v45-metrics/metricas.jsonl --retencion-h 72)'
+User=root
+Nice=15
+TimeoutStartSec=120
