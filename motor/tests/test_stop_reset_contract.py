@@ -78,6 +78,12 @@ def test_reset_authority_solo_si_rf_stream_esta_operativo() -> None:
     assert 'if [[ "${svc}" == "rf-stream" && "${INSTANCIA}" == "ojos" ]]' in text
 
 
+def test_reset_restaura_modo_superserver_al_arrancar() -> None:
+    text = (DEPLOY / "reset_datos.sh").read_text(encoding="utf-8")
+    assert "Restaurar modo ${MODO_PREV}" in text
+    assert 'MODO_PREV}" == "superserver"' in text
+
+
 def test_cancel_is_project_scoped() -> None:
     text = (DEPLOY / "taildeck_cancel.py").read_text(encoding="utf-8")
     assert 'j.get("project") == project' in text
