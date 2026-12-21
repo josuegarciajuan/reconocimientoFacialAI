@@ -339,6 +339,21 @@ class HQCaptureManager:
     def _cfg(self, name: str, default):
         return getattr(self.cfg, name, default) if self.cfg is not None else default
 
+    @staticmethod
+    def _roi_valida(roi):
+        """ROI normalizada 0..1 en orden (x1,y1,x2,y2), o None si invalida."""
+        try:
+            if roi is None or len(roi) != 4:
+                return None
+            x1, y1, x2, y2 = (float(v) for v in roi)
+            if not all(0.0 <= v <= 1.0 for v in (x1, y1, x2, y2)):
+                return None
+            if x2 <= x1 or y2 <= y1:
+                return None
+            return (x1, y1, x2, y2)
+        except (TypeError, ValueError):
+            return None
+
     # -- API -------------------------------------------------------------
 
     def is_active(self, camera_id: str) -> bool:
@@ -381,15 +396,27 @@ class HQCaptureManager:
         now = self.clock()
         keep = max(0.0, float(self._cfg("hq_keepalive_s", 20.0) or 0.0))
         window = max(0.5, float(self._cfg("hq_window_s", 3.0) or 3.0))
+        # V4.6 A13/F04: la vigencia del contexto debe cubrir la latencia de
+        # APERTURA del stream principal (medido ~4.9 s P50; hasta open_timeout).
+        # Antes expiraba a `window` (3 s) y el primer fotograma del main (a ~5 s)
+        # llegaba sin contexto -> no producia ninguna evaluacion HQ real.
+        open_s = max(0.0, float(self._cfg("hq_open_timeout_ms", 8000) or 0) / 1000.0)
+        ctx_ttl = max(window, open_s + window,
+                      float(self._cfg("hq_assist_max_age_s", 10.0) or 10.0))
+        # Contrato de ROI: DEBE ser normalizado (0..1) en orden (x1,y1,x2,y2).
+        # Un bbox en pixeles (valores > 1) recortaria mal el main; se rechaza.
+        roi_norm = self._roi_valida(roi)
+        if roi is not None and roi_norm is None:
+            self.stats["bad_roi"] += 1
         with self._lock:
             sess = self._sessions.get(cam)
             if sess is not None:
-                sess.roi = tuple(roi) if roi is not None else sess.roi
+                sess.roi = roi_norm if roi_norm is not None else sess.roi
                 if isinstance(context, dict):
                     # V4.4 U03.02: nueva petición lógica con su plazo; NO se
                     # pisa el contexto de una petición anterior. Si coexisten
                     # contextos de eventos distintos, queda ambiguo (None).
-                    sess.add_context(context, now, window)
+                    sess.add_context(context, now, ctx_ttl)
                 sess.deadline = max(sess.deadline, now + window + keep)
                 self.stats["refreshed"] += 1
                 return "active"
@@ -404,12 +431,12 @@ class HQCaptureManager:
             self._last_start[cam] = now
             sess = _Session(
                 camera_id=cam, local_id=int(local_id), url=url,
-                roi=tuple(roi) if roi is not None else None,
+                roi=roi_norm,
                 deadline=now + window + keep,
                 stop=threading.Event(),
                 bypass_governor=bool(bypass_governor))
             if isinstance(context, dict):
-                sess.add_context(context, now, window)
+                sess.add_context(context, now, ctx_ttl)
             self._sessions[cam] = sess
         try:
             t = threading.Thread(

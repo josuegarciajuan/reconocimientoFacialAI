@@ -475,25 +475,43 @@ def _strong_neighbor_evidence(store: FaceStore, ruta: str, local_id: str,
         dst_rows = _evidence_rows(ruta, local_id, dst)
         src_v = _strong_vecs_from_rows(src_rows, cfg)
         dst_v = _strong_vecs_from_rows(dst_rows, cfg)
-        if not src_v or len(dst_v) < 2:
-            return False
-        # V4.5 F05/D05: dos observaciones REPETIDAS del origen (vectores casi
-        # identicos) NO son dos apoyos independientes. Se deduplican antes de
-        # contar coincidencias; de lo contrario una sola observacion duplicada
-        # contra un unico destino compatible bastaba para dar "vecino fuerte".
+        # V4.5 F05/D05 + V4.6 F07/A08: apoyos INDEPENDIENTES en origen Y
+        # destino. Se deduplican ambos lados (dos combinaciones contra la
+        # MISMA observacion de destino no son dos apoyos).
         src_v = _independent_support_vecs(src_v)
-        if not src_v:
+        dst_v = _independent_support_vecs(dst_v)
+        if len(src_v) < 2 or len(dst_v) < 2:
             return False
         thr = float(getattr(cfg, "merge_impure_neighbor_cos", 0.55))
-        best = 0.0
-        pairs = 0
+        # Matriz de compatibilidad.
+        src_best = []
         for a in src_v:
-            for b in dst_v:
-                c = float(np.dot(a, b))
-                best = max(best, c)
-                if c >= thr:
-                    pairs += 1
-        if not (best >= thr and pairs >= 2):
+            src_best.append(max(float(np.dot(a, b)) for b in dst_v))
+        dst_best = []
+        for b in dst_v:
+            dst_best.append(max(float(np.dot(a, b)) for a in src_v))
+        best = max(src_best) if src_best else 0.0
+        # Contradiccion: una observacion fuerte del origen que NO coincide con
+        # el destino, o una fila fuerte del destino que NO coincide con el
+        # origen (contradiccion interna del destino, aunque no exista otra
+        # identidad en la galeria).
+        if any(x < thr for x in src_best):
+            return False
+        if any(x < thr for x in dst_best):
+            return False
+        matched_src = sum(1 for x in src_best if x >= thr)
+        matched_dst = sum(1 for x in dst_best if x >= thr)
+        if best < thr or matched_src < 2 or matched_dst < 2:
+            return False
+        # Coherencia interna del destino: dos filas fuertes que no son
+        # coherentes entre si evidencian una ficha interna contradictoria.
+        try:
+            floor = max(0.0, thr - 0.25)
+            for i in range(len(dst_v)):
+                for j in range(i + 1, len(dst_v)):
+                    if float(np.dot(dst_v[i], dst_v[j])) < floor:
+                        return False
+        except Exception:  # noqa: BLE001
             return False
         # Comprobación de contradicción contra otras identidades de la galería.
         try:

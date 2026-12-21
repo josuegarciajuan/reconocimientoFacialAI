@@ -437,9 +437,12 @@ def test_U04_contradiccion_vecino_fuerte(tmp_path):
     from motor.core.store import FaceStore
     v = _unit([1, 0, 0, 0])
     other = _unit([0, 1, 0, 0])
+    # V4.6 F07: apoyos independientes en origen Y destino (>=2 cada lado).
+    va, vb = _unit([1, 0.05, 0, 0]), _unit([1, -0.05, 0, 0])
+    vd = _unit([1, 0.06, 0, 0])
     _write_evidence(str(tmp_path), 1, {
-        "S": [_emb_row(v, side=80.0)],
-        "D": [_emb_row(v, side=80.0), _emb_row(v, side=90.0)],
+        "S": [_emb_row(va, side=80.0), _emb_row(vb, side=85.0)],
+        "D": [_emb_row(v, side=80.0), _emb_row(vd, side=90.0)],
     })
     store = FaceStore(str(tmp_path / "face_enc_v2"))
     store.add("D", [v], [50.0], ["f"], sources=["test"])
@@ -447,9 +450,10 @@ def test_U04_contradiccion_vecino_fuerte(tmp_path):
                                         Config()) is True
     # Otra persona "X" se parece MÁS al origen que el destino => contradicción.
     store.add("X", [other], [50.0], ["f"], sources=["test"])
+    oa, ob = _unit([0.05, 1, 0, 0]), _unit([-0.05, 1, 0, 0])
     _write_evidence(str(tmp_path), 1, {
-        "S": [_emb_row(other, side=80.0)],
-        "D": [_emb_row(v, side=80.0), _emb_row(v, side=90.0)],
+        "S": [_emb_row(oa, side=80.0), _emb_row(ob, side=85.0)],
+        "D": [_emb_row(v, side=80.0), _emb_row(vd, side=90.0)],
     })
     assert cn._strong_neighbor_evidence(store, str(tmp_path), 1, "S", "D",
                                         Config()) is False
@@ -521,9 +525,11 @@ def test_U04_destino_impuro_con_vecino_fuerte_no_retiene(tmp_path):
     import motor.core.gallery_health as gh
     from motor.core.store import FaceStore
     v = _unit([1, 0, 0, 0])
+    va, vb = _unit([1, 0.05, 0, 0]), _unit([1, -0.05, 0, 0])
+    vd = _unit([1, 0.06, 0, 0])
     _write_evidence(str(tmp_path), 1, {
-        "S": [_emb_row(v, side=80.0)],
-        "D": [_emb_row(v, side=80.0), _emb_row(v, side=90.0)],
+        "S": [_emb_row(va, side=80.0), _emb_row(vb, side=85.0)],
+        "D": [_emb_row(v, side=80.0), _emb_row(vd, side=90.0)],
     })
     store = FaceStore(str(tmp_path / "face_enc_v2"))
     store.add("D", [v], [50.0], ["f"], sources=["test"])

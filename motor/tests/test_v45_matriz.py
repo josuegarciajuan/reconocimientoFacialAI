@@ -505,21 +505,21 @@ def test_V4536_contador_concordante_con_resultado_terminal(tmp_path, monkeypatch
 
 def test_V4530_configuracion_efectiva_on_off(tmp_path, monkeypatch):
     cfg = Config()
-    # Activacion global por defecto (escalon 1 y sombra).
+    # V4.6: activacion global por defecto (escalon 1 y HQ DIRECTO, sin sombra).
     assert cfg.purity_quarantine_veto is True
     assert cfg.merge_impure_dst_guard is True
     assert cfg.merge_side_moving is True
     assert cfg.hq_identity_assist is True
     assert cfg.hq_assist_require_hq_offer is True
-    assert cfg.hq_assist_shadow is True
+    assert cfg.hq_assist_shadow is False
     # Override OFF por entorno (reversion global).
     monkeypatch.setenv("RF_PURITY_QUARANTINE_VETO", "0")
     monkeypatch.setenv("RF_HQ_IDENTITY_ASSIST", "0")
-    monkeypatch.setenv("RF_HQ_ASSIST_SHADOW", "0")
+    monkeypatch.setenv("RF_HQ_ASSIST_SHADOW", "1")
     cfg2 = Config.from_env(str(tmp_path))
     assert cfg2.purity_quarantine_veto is False
     assert cfg2.hq_identity_assist is False
-    assert cfg2.hq_assist_shadow is False
+    assert cfg2.hq_assist_shadow is True
     # Override ON via .env.
     (tmp_path / ".env").write_text(
         "RF_MERGE_SINGLETON_SAME_CAM=1\n", encoding="utf-8")

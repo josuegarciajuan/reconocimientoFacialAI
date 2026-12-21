@@ -221,9 +221,9 @@ def test_HQ06_respuesta_tardia_rechazada_por_max_age():
     StreamRunner._on_hq_frame(fake, "15", 1, time.time(), b"jpg",
                               None, ctx_viejo)
     cand = fake.supervisor.cand
-    # Caducado -> vuelve a ser el candidato HQ clásico (sin confirmación).
-    assert cand.source == "hq" and cand.event_id == "hq-15"
-    assert cand.hq_context is None
+    # V4.6 A13: con la asistencia HQ activa, un fotograma asociado a un pase
+    # cuyo contexto caducó se DESCARTA: no se reutiliza como pase nuevo.
+    assert cand is None
 
 
 def _svc_with_confirmed_session(vec=None):

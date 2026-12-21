@@ -351,17 +351,21 @@ class Config:
     # Fase 2: captura RTSP main en sesión caliente (pool).
     hq_capture_enabled: bool = True           # RF_HQ_CAPTURE
     hq_max_concurrent: int = 2                # RF_HQ_MAX_CONCURRENT
-    # V4.5 F09 (escalon 3): activado GLOBALMENTE en modo SOMBRA para evaluar
-    # sin mutar identidades (ver hq_assist_shadow) hasta validar trabajo real.
+    # V4.6 F03: asistencia HQ DIRECTA (sin modo sombra productivo). La
+    # confirmación se evalua, valida y APLICA con el escritor unico.
     hq_identity_assist: bool = True            # RF_HQ_IDENTITY_ASSIST
     hq_assist_min_analysis_side: float = 40.0  # RF_HQ_ASSIST_MIN_ANALYSIS_SIDE
     hq_assist_wait_birth_s: float = 4.0        # RF_HQ_ASSIST_WAIT_BIRTH_S
     hq_assist_max_age_s: float = 10.0          # RF_HQ_ASSIST_MAX_AGE_S
     hq_assist_require_same_track: bool = True  # RF_HQ_ASSIST_REQUIRE_SAME_TRACK
     hq_assist_require_hq_offer: bool = True    # RF_HQ_ASSIST_REQUIRE_HQ_OFFER
-    # V4.5: con sombra ON, confirm_with_hq se EVALUA (propuesta) y se registra,
-    # pero NO se publica/muta identidad (comparación propuesta vs camino actual).
-    hq_assist_shadow: bool = True              # RF_HQ_ASSIST_SHADOW
+    # V4.6 F03/A09: la ruta sombra productiva queda RETIRADA. El flag existe
+    # solo como override de compatibilidad y su default es OFF; cuando esta
+    # OFF (default) la confirmacion se aplica directamente.
+    hq_assist_shadow: bool = False             # RF_HQ_ASSIST_SHADOW (off)
+    # V4.6 F06/A07: margen minimo frente al segundo candidato para confirmar
+    # por HQ. Un empate o casi-empate con otra identidad es ambiguo -> rechazo.
+    hq_assist_alt_margin: float = 0.05         # RF_HQ_ASSIST_ALT_MARGIN
     hq_window_s: float = 3.0                  # RF_HQ_WINDOW_S
     hq_fps: float = 4.0                       # RF_HQ_FPS
     hq_cooldown_s: float = 2.0                # RF_HQ_COOLDOWN_S
@@ -1319,6 +1323,8 @@ class Config:
             cfg.hq_assist_require_hq_offer)
         cfg.hq_assist_shadow = _env_pref_bool(
             ruta, "RF_HQ_ASSIST_SHADOW", cfg.hq_assist_shadow)
+        cfg.hq_assist_alt_margin = _env_pref_float(
+            ruta, "RF_HQ_ASSIST_ALT_MARGIN", cfg.hq_assist_alt_margin)
         cfg.retro_max_age_s = get_float(
             ruta, "RF_F4_RETRO_MAX_AGE_S", cfg.retro_max_age_s)
         cfg.retro_jpeg_q = get_int(

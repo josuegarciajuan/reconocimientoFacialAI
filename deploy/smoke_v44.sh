@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-# smoke_v44.sh — verificacion post-deploy de solo lectura (V4.4 U08.01, V4.5 F00.04).
+# smoke_v44.sh — verificacion post-deploy de solo lectura (V4.4 U08.01, V4.5 F00.04,
+# V4.6 F02/A12).
 #
-# Verifica que el SHA de `main` esta desplegado en AMBOS locales (laboral/mail
-# por SSH y personal/ojos en el checkout local) y que los servicios
-# OBLIGATORIOS segun el ROL de cada instancia estan activos. No modifica nada.
-# Escribe un informe fuera de git en /root/.opencode/rf-v45-run/smoke-last.txt
-# (y copia en rf-v44-run si existe).
-#
-# Sale con codigo != 0 ante:
-#   - SHA de main indeterminado o incorrecto en cualquier instancia;
-#   - imposibilidad de verificar el despliegue obligatorio (host/SSH caido);
-#   - motor requerido inactivo (respetando el standby intencionado de ojos);
-#   - ausencia de una comprobacion obligatoria.
+# Verifica:
+#   - SHA de main == origin/main == HEAD local (ojos) == HEAD prod (mail);
+#   - marcador fuera de git del ultimo despliegue (SHA y marca de tiempo);
+#   - servicios OBLIGATORIOS segun ROL de cada instancia activos;
+#   - procesos arrancados DESPUES del despliegue (sin codigo obsoleto);
+#   - flags efectivos del PROCESO EN MARCHA (stream_status) o de la config
+#     efectiva verificada, con valores esperados (no informativo: falla);
+#   - timer de monitorizacion activo y muestra reciente con metricas reales;
+#   - coherencia de generacion tras el arranque.
+# Sale con codigo != 0 ante cualquier incumplimiento obligatorio.
 # La ausencia momentanea de personas o cobertura NO provoca fallo.
 # =============================================================================
 set -uo pipefail
@@ -23,6 +23,18 @@ REPORT_DIR="/root/.opencode/rf-v45-run"
 mkdir -p "$REPORT_DIR" 2>/dev/null || true
 REPORT="${REPORT_DIR}/smoke-last.txt"
 : > "$REPORT" 2>/dev/null || true
+METRICS_FILE="${RF_METRICS_FILE:-/var/lib/rf-v45-metrics/metricas.jsonl}"
+
+if [ -f "$DIR/deploy/rf_deploy_marker.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$DIR/deploy/rf_deploy_marker.sh"
+fi
+marker_get_local() {
+    # $1 = rol, $2 = clave
+    if declare -F rf_marker_get >/dev/null 2>&1; then
+        rf_marker_get "$1" "$2" || true
+    fi
+}
 
 env_get() {
     local k="$1" d="${2:-}" v=""
@@ -36,9 +48,11 @@ env_get() {
 log() { echo "$*" | tee -a "$REPORT"; }
 
 MAIN_SHA="$(git -C "$DIR" rev-parse main 2>/dev/null || true)"
+ORIGIN_SHA="$(git -C "$DIR" rev-parse --verify -q origin/main 2>/dev/null || true)"
 LOCAL_SHA="$(git -C "$DIR" rev-parse HEAD 2>/dev/null || true)"
 log "smoke_v44 $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 log "main=$MAIN_SHA"
+log "origin/main=$ORIGIN_SHA"
 log "local(ojos)=$LOCAL_SHA"
 
 FAIL=0
@@ -59,9 +73,35 @@ require_active() {  # $1=prefijo  $2..=servicios
     done
 }
 
+# Flags esperados (V4.6): integridad ON, asistencia HQ DIRECTA ON, sombra OFF,
+# fusion retroactiva de singletons OFF (prohibida por el propietario).
+EXPECTED_FLAGS="purity_quarantine_veto=1 merge_impure_dst_guard=1 merge_side_moving=1 hq_identity_assist=1 hq_assist_require_hq_offer=1 hq_assist_require_same_track=1 hq_assist_shadow=0 merge_singleton_same_cam=0"
+
+check_flags_expected() {  # $1=prefijo $2=salida "k=v ..." $3=obligatorio(0/1)
+    local pfx="$1" got="$2" oblig="${3:-0}" kv k v exp
+    log "[smoke] $pfx flags_efectivos: ${got:-no_verificado}"
+    if [ -z "$got" ]; then
+        [ "$oblig" = "1" ] && fail "$pfx flags efectivos NO verificables en el proceso en marcha"
+        return 0
+    fi
+    CHECKS=$((CHECKS+1))
+    for kv in $EXPECTED_FLAGS; do
+        k="${kv%%=*}"; exp="${kv#*=}"
+        v="$(printf '%s\n' $got | sed -n "s/^${k}=//p" | head -1)"
+        if [ -z "$v" ]; then
+            fail "$pfx flag $k ausente en la configuracion efectiva"
+        elif [ "$v" != "$exp" ]; then
+            fail "$pfx flag $k=$v != esperado $exp"
+        fi
+    done
+}
+
 # --- SHA obligatorio --------------------------------------------------------
 if [ -z "$MAIN_SHA" ]; then
     fail "no se pudo determinar el SHA de main"
+fi
+if [ -n "$ORIGIN_SHA" ] && [ -n "$MAIN_SHA" ] && [ "$ORIGIN_SHA" != "$MAIN_SHA" ]; then
+    fail "origin/main ($ORIGIN_SHA) != main ($MAIN_SHA)"
 fi
 if [ -z "$LOCAL_SHA" ]; then
     fail "no se pudo determinar el SHA local (ojos)"
@@ -72,7 +112,6 @@ else
 fi
 
 # --- ojos (local, rol personal: pipeline clasico + MJPEG) -------------------
-# rf-stream / rf-stream-viavalentia estan en STANDBY por diseno en ojos.
 for s in rf-stream rf-stream-viavalentia; do
     st="$(systemctl is-active "$s" 2>/dev/null || true)"
     log "[smoke] ojos $s=$st (standby por diseno, no exigido)"
@@ -80,14 +119,103 @@ done
 
 OJO_CAPT_EN="$(systemctl is-enabled rf-capturador 2>/dev/null || true)"
 OJO_CAPT_AC="$(systemctl is-active rf-capturador 2>/dev/null || true)"
+LOCAL_REQUIRED=""
 if [ "$OJO_CAPT_EN" = "disabled" ] && [ "$OJO_CAPT_AC" != "active" ]; then
-    # Motor en standby intencionado: solo rf-live es obligatorio.
     log "[smoke] ojos motor en standby intencionado (rf-capturador disabled+inactive)"
+    LOCAL_REQUIRED="rf-live"
     require_active "ojos" rf-live
 else
+    LOCAL_REQUIRED="rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-photo rf-pipeline rf-live rf-vinculador"
     require_active "ojos" rf-capturador rf-detector rf-clasificador \
         rf-clasificador-serve rf-photo rf-pipeline rf-live rf-vinculador
 fi
+
+# --- V4.6 F02: marcador local de despliegue (ojos) --------------------------
+LOCAL_MARKER_SHA="$(marker_get_local ojos sha)"
+LOCAL_MARKER_TS="$(marker_get_local ojos ts)"
+if [ -n "$LOCAL_MARKER_SHA" ]; then
+    log "[smoke] ojos marcador_despliegue=${LOCAL_MARKER_SHA:0:7} ts=${LOCAL_MARKER_TS:-?}"
+    CHECKS=$((CHECKS+1))
+    if [ -n "$MAIN_SHA" ] && [ "$LOCAL_MARKER_SHA" != "$MAIN_SHA" ]; then
+        fail "ojos: marcador desplegado ($LOCAL_MARKER_SHA) != main ($MAIN_SHA)"
+    fi
+fi
+
+# --- V4.6 F02: procesos arrancados DESPUES del despliegue (ojos) ------------
+proc_start_epoch() {  # $1=servicio
+    systemctl show -p ActiveEnterTimestamp --timestamp=unix --value "$1" 2>/dev/null \
+        | head -1 | tr -d '[:space:]' || true
+}
+if [ -n "$LOCAL_MARKER_TS" ]; then
+    CHECKS=$((CHECKS+1))
+    for s in $LOCAL_REQUIRED; do
+        ep="$(proc_start_epoch "$s")"
+        case "$ep" in
+            ''|*[!0-9.]*) fail "ojos: no se pudo verificar el arranque de $s (codigo obsoleto?)" ;;
+            *)
+                if [ "${ep%.*}" -lt "$((LOCAL_MARKER_TS - 300))" ]; then
+                    fail "ojos: $s arranco antes del despliegue (${ep%.*} < ${LOCAL_MARKER_TS})"
+                fi
+                ;;
+        esac
+    done
+fi
+
+# --- V4.6 F11: flags efectivos del proceso en marcha (ojos) ----------------
+CFG_PY='
+import json, glob, os, sys
+root = sys.argv[1]
+keys = ("purity_quarantine_veto","merge_impure_dst_guard","merge_side_moving",
+        "hq_identity_assist","hq_assist_require_hq_offer",
+        "hq_assist_require_same_track","hq_assist_shadow",
+        "merge_singleton_same_cam")
+vals = {}
+src = "none"
+try:
+    sts = sorted(glob.glob(os.path.join(root, "motor", "logs", "stream_status*.json")),
+                 key=os.path.getmtime)
+    if sts:
+        with open(sts[-1], encoding="utf-8") as fh:
+            st = json.load(fh)
+        ef = st.get("effective_flags") or {}
+        mapping = {
+            "purity_quarantine_veto": "RF_PURITY_QUARANTINE_VETO",
+            "merge_impure_dst_guard": "RF_MERGE_IMPURE_DST_GUARD",
+            "merge_side_moving": "RF_MERGE_SIDE_MOVING",
+            "hq_identity_assist": "RF_HQ_IDENTITY_ASSIST",
+            "hq_assist_require_hq_offer": "RF_HQ_ASSIST_REQUIRE_HQ_OFFER",
+            "hq_assist_require_same_track": "RF_HQ_ASSIST_REQUIRE_SAME_TRACK",
+            "hq_assist_shadow": "RF_HQ_ASSIST_SHADOW",
+            "merge_singleton_same_cam": "RF_MERGE_SINGLETON_SAME_CAM",
+        }
+        if isinstance(ef, dict) and any(k in ef for k in mapping.values()):
+            for k, rk in mapping.items():
+                if rk in ef:
+                    v = ef[rk]
+                    if isinstance(v, dict):
+                        v = v.get("value")
+                    vals[k] = int(bool(v))
+            if vals:
+                src = "status"
+except Exception:
+    pass
+if not vals:
+    try:
+        sys.path.insert(0, root)
+        from motor.core.config import Config
+        c = Config.from_env(root)
+        for k in keys:
+            vals[k] = int(bool(getattr(c, k, False)))
+        src = "config"
+    except Exception:
+        pass
+if vals:
+    print(" ".join(f"{k}={vals[k]}" for k in keys if k in vals))
+'
+CFG_OJOS="$(cd "$DIR" && python3 -c "$CFG_PY" "$DIR" 2>/dev/null || true)"
+FLAGS_OBLIG_LOCAL=0
+if [ -n "$LOCAL_MARKER_SHA" ]; then FLAGS_OBLIG_LOCAL=1; fi
+check_flags_expected "ojos" "$CFG_OJOS" "$FLAGS_OBLIG_LOCAL"
 
 # --- mail (prod por SSH, rol laboral: pipeline stream) ----------------------
 SSH=()
@@ -96,6 +224,7 @@ PROD_USER="$(env_get RF_PROD_SSH_USER root)"
 PROD_PASS="$(env_get RF_PROD_SSH_PASS)"
 PROD_PORT="$(env_get RF_PROD_SSH_PORT 22)"
 PROD_PATH="$(env_get RF_PROD_PATH /root/reconocimientoFacial)"
+MAIL_REQUIRED="rf-stream rf-stream-viavalentia rf-clasificador rf-photo rf-live"
 if [ -z "$PROD_HOST" ] || ! command -v ssh >/dev/null 2>&1; then
     fail "mail: sin RF_PROD_HOST o ssh: despliegue obligatorio NO verificable"
 elif [ -n "$PROD_PASS" ] && ! command -v sshpass >/dev/null 2>&1; then
@@ -116,8 +245,12 @@ else
     else
         CHECKS=$((CHECKS+1))
     fi
+    PROD_ORIGIN="$("${SSH[@]}" "git -C '$PROD_PATH' rev-parse --verify -q origin/main 2>/dev/null" 2>/dev/null || true)"
+    if [ -n "$PROD_ORIGIN" ] && [ -n "$MAIN_SHA" ] && [ "$PROD_ORIGIN" != "$MAIN_SHA" ]; then
+        fail "mail: origin/main ($PROD_ORIGIN) != main ($MAIN_SHA)"
+    fi
     # Servicios obligatorios de laboral (pipeline stream).
-    for s in rf-stream rf-stream-viavalentia rf-clasificador rf-photo rf-live; do
+    for s in $MAIL_REQUIRED; do
         CHECKS=$((CHECKS+1))
         st="$("${SSH[@]}" "systemctl is-active '$s' 2>/dev/null || true" 2>/dev/null || true)"
         log "[smoke] mail $s=$st (requerido)"
@@ -125,9 +258,40 @@ else
             fail "mail servicio requerido inactivo: $s ($st)"
         fi
     done
+    # Marcador de despliegue de laboral.
+    MAIL_MARKER="$("${SSH[@]}" "cat '${RF_DEPLOY_MARKER_DIR:-/var/lib/rf-deploy}/laboral/last_deploy.txt' 2>/dev/null || true" 2>/dev/null || true)"
+    MAIL_MARKER_SHA="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^sha=' | cut -d= -f2- || true)"
+    MAIL_MARKER_TS="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^ts=' | cut -d= -f2- || true)"
+    if [ -n "$MAIL_MARKER_SHA" ]; then
+        log "[smoke] mail marcador_despliegue=${MAIL_MARKER_SHA:0:7} ts=${MAIL_MARKER_TS:-?}"
+        CHECKS=$((CHECKS+1))
+        if [ -n "$MAIN_SHA" ] && [ "$MAIL_MARKER_SHA" != "$MAIN_SHA" ]; then
+            fail "mail: marcador desplegado ($MAIL_MARKER_SHA) != main ($MAIN_SHA)"
+        fi
+        if [ -n "$MAIL_MARKER_TS" ]; then
+            for s in $MAIL_REQUIRED; do
+                ep="$("${SSH[@]}" "systemctl show -p ActiveEnterTimestamp --timestamp=unix --value '$s' 2>/dev/null || true" 2>/dev/null || true | tr -d '[:space:]')"
+                case "$ep" in
+                    ''|*[!0-9.]*) fail "mail: no se pudo verificar el arranque de $s" ;;
+                    *)
+                        if [ "${ep%.*}" -lt "$((MAIL_MARKER_TS - 300))" ]; then
+                            fail "mail: $s arranco antes del despliegue (${ep%.*} < ${MAIL_MARKER_TS})"
+                        fi
+                        ;;
+                esac
+            done
+        fi
+    fi
+    # Flags efectivos en mail.
+    CFG_MAIL="$("${SSH[@]}" "cd '$PROD_PATH' && python3 -c '$CFG_PY' '$PROD_PATH' 2>/dev/null || true" 2>/dev/null || true)"
+    if [ -n "$MAIL_MARKER_SHA" ]; then
+        check_flags_expected "mail" "$CFG_MAIL" 1
+    else
+        check_flags_expected "mail" "$CFG_MAIL" 0
+    fi
 fi
 
-# --- V4.5 F10: monitorizacion automatica (housekeeping en ambas instancias) --
+# --- V4.5 F10 / V4.6: monitorizacion automatica (housekeeping en ambas) -----
 CHECKS=$((CHECKS+1))
 MON_LOCAL="$(systemctl is-active rf-v45-metrics.timer 2>/dev/null || true)"
 log "[smoke] ojos rf-v45-metrics.timer=$MON_LOCAL (requerido)"
@@ -143,13 +307,88 @@ if [ "${#SSH[@]}" -gt 0 ]; then
     fi
 fi
 
-# --- V4.5 F09: configuracion efectiva de flags (informativo, no bloquea) ----
-CFG_PY='from motor.core.config import Config; c=Config.from_env("."); print(" ".join(k+"="+str(int(bool(getattr(c,k,None)))) for k in ("purity_quarantine_veto","merge_impure_dst_guard","merge_side_moving","hq_identity_assist","hq_assist_shadow","merge_singleton_same_cam")))'
-CFG_OJOS="$(cd "$DIR" && python3 -c "$CFG_PY" 2>/dev/null || true)"
-log "[smoke] ojos flags_efectivos: ${CFG_OJOS:-no_verificado}"
-if [ "${#SSH[@]}" -gt 0 ]; then
-    CFG_MAIL="$("${SSH[@]}" "cd '$PROD_PATH' && python3 -c '$CFG_PY' 2>/dev/null || true" 2>/dev/null || true)"
-    log "[smoke] mail flags_efectivos: ${CFG_MAIL:-no_verificado}"
+# --- V4.6 F10: muestra reciente con metricas reales (si hay marcador) -------
+METRICS_PY='
+import json, os, sys, time
+path = sys.argv[1]
+try:
+    mtime_ok = os.path.isfile(path)
+except Exception:
+    mtime_ok = False
+if not mtime_ok:
+    print("MISSING")
+    raise SystemExit(0)
+last = None
+try:
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            last = m
+except Exception:
+    print("ERROR")
+    raise SystemExit(0)
+if not last:
+    print("EMPTY")
+    raise SystemExit(0)
+age = time.time() - float(last.get("ts") or 0)
+ests = last.get("establecimientos") or {}
+ok_est = 0
+for loc, est in ests.items():
+    if not isinstance(est, dict):
+        continue
+    met = est.get("metricas") or {}
+    has_met = isinstance(met, dict) and len(met) > 0
+    nonzero = any(int(v or 0) > 0 for v in met.values()) if isinstance(met, dict) else False
+    cams = est.get("camaras") or {}
+    cams_pres = any(isinstance(c, dict) and c.get("presente")
+                    for c in cams.values()) if isinstance(cams, dict) else False
+    if est.get("presente") and str(est.get("generacion") or "") and has_met \
+            and (nonzero or cams_pres):
+        ok_est += 1
+print(json.dumps({"age_s": round(age, 1), "establecimientos": len(ests),
+                  "ok_est": ok_est, "sha": str(last.get("sha") or "")}))
+'
+check_metrics_fresh() {  # $1=prefijo $2=salida $3=obligatorio
+    local pfx="$1" out="$2" oblig="${3:-0}"
+    if [ "$out" = "MISSING" ] || [ -z "$out" ]; then
+        [ "$oblig" = "1" ] && fail "$pfx monitorizacion sin muestra (archivo ausente)"
+        return 0
+    fi
+    CHECKS=$((CHECKS+1))
+    case "$out" in
+        MISSING*) fail "$pfx monitorizacion sin muestra reciente" ; return 0 ;;
+        EMPTY*|ERROR*) fail "$pfx monitorizacion sin datos legibles" ; return 0 ;;
+    esac
+    age="$(printf '%s' "$out" | python3 -c "import json,sys; d=json.load(sys.stdin); print(int(d.get('age_s', 1e9)))" 2>/dev/null || echo 999999)"
+    okest="$(printf '%s' "$out" | python3 -c "import json,sys; d=json.load(sys.stdin); print(int(d.get('ok_est', 0)))" 2>/dev/null || echo 0)"
+    if [ "${age:-999999}" -gt 300 ]; then
+        fail "$pfx muestra de monitorizacion obsoleta (${age}s)"
+    fi
+    if [ "${okest:-0}" -lt 1 ]; then
+        fail "$pfx muestra de monitorizacion sin metrics reales/presente/generacion"
+    fi
+    if [ -n "${4:-}" ]; then
+        msha="$(printf '%s' "$out" | python3 -c "import json,sys; print(json.load(sys.stdin).get('sha','') or '')" 2>/dev/null || true)"
+        if [ -n "$msha" ] && [ "$msha" != "$4" ]; then
+            fail "$pfx muestra de monitorizacion con SHA obsoleto ($msha != $4)"
+        fi
+    fi
+}
+if [ -n "$LOCAL_MARKER_SHA" ]; then
+    M_LOCAL="$(python3 -c "$METRICS_PY" "$METRICS_FILE" 2>/dev/null || echo MISSING)"
+    log "[smoke] ojos monitorizacion=$M_LOCAL"
+    check_metrics_fresh "ojos" "$M_LOCAL" 1 "$MAIN_SHA"
+fi
+if [ "${#SSH[@]}" -gt 0 ] && [ -n "${MAIL_MARKER_SHA:-}" ]; then
+    M_MAIL="$("${SSH[@]}" "python3 -c '$METRICS_PY' '$METRICS_FILE' 2>/dev/null || echo MISSING" 2>/dev/null || echo MISSING)"
+    log "[smoke] mail monitorizacion=$M_MAIL"
+    check_metrics_fresh "mail" "$M_MAIL" 1 "$MAIN_SHA"
 fi
 
 # --- cobertura obligatoria --------------------------------------------------
@@ -172,6 +411,9 @@ fi
 
 if [ -d /root/.opencode/rf-v44-run ]; then
     cp -f "$REPORT" /root/.opencode/rf-v44-run/smoke-last.txt 2>/dev/null || true
+fi
+if [ -d /root/.opencode/rf-v46-run ]; then
+    cp -f "$REPORT" /root/.opencode/rf-v46-run/smoke-last.txt 2>/dev/null || true
 fi
 log "[smoke] resultado: $([ "$FAIL" -eq 0 ] && echo OK || echo FAIL) chequeos=$CHECKS"
 exit "$FAIL"

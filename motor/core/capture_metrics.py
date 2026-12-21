@@ -37,6 +37,7 @@ import argparse
 import glob
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -122,6 +123,44 @@ METRICAS_CLAVE: dict[str, tuple[str, ...]] = {
     "eventos_pendientes_recuperacion": ("broker.events_pending_recovery",),
     "eventos_sin_resolver": ("broker.events_unresolved",),
     "primeros_no_procesados": ("broker.first_candidate_not_processed",),
+    # V4.6 F03/F04/F09/F10: contadores nuevos de HQ/identidad/readback.
+    "hq_assist_requests": ("inference.hq_assist.requests",),
+    "hq_assist_confirmed": ("inference.hq_assist.confirmed",),
+    "hq_assist_rejected": ("inference.hq_assist.rejected",),
+    "hq_assist_direct_confirmed": ("inference.hq_assist.direct_confirmed",),
+    "hq_assist_shadow_proposed": ("inference.hq_assist.shadow_proposed",),
+    "hq_assist_shadow_rejected": ("inference.hq_assist.shadow_rejected",),
+    "hq_assist_duplicates": ("inference.hq_assist.duplicates",),
+    "hq_assist_temporal_rejected": (
+        "inference.hq_assist.temporal_rejected",),
+    "hq_assist_birth_deferred": ("inference.hq_assist.birth_deferred",),
+    "hq_confirm_confirmed": ("inference.identity.hq_confirm_confirmed",),
+    "hq_confirm_rejected": ("inference.identity.hq_confirm_rejected",),
+    "hq_confirm_failed": ("inference.identity.hq_confirm_failed",),
+    "hq_confirm_duplicates": ("inference.identity.hq_confirm_duplicates",),
+    "hq_confirm_ambiguous": ("inference.identity.hq_confirm_ambiguous",),
+    "hq_confirm_terminal_error": (
+        "inference.identity.hq_confirm_terminal_error",),
+    "evidence_readback_ok": ("inference.evidence_readback.ok",),
+    "evidence_readback_fail": ("inference.evidence_readback.fail",),
+    "esperas_hq_expired": (
+        "inference.hq_assist.identity_wait_terminal.expired",),
+    "esperas_hq_cancelled": (
+        "inference.hq_assist.identity_wait_terminal.cancelled",),
+    "esperas_hq_resolved": (
+        "inference.hq_assist.identity_wait_terminal.resolved",),
+    "contadores_temporales_ok": (
+        "inference.hq_assist.temporal_states.demonstrated",),
+    "contadores_temporales_unknown": (
+        "inference.hq_assist.temporal_states.unknown",),
+    "contadores_temporales_incompatible": (
+        "inference.hq_assist.temporal_states.incompatible",),
+    # V4.6 F10: pipeline clasico (p. ej. ojos) medido de la BD real.
+    "clasico_fotos": ("classic.fotos",),
+    "clasico_personas": ("classic.personas",),
+    "clasico_estancias": ("classic.estancias",),
+    "clasico_avistamientos": ("classic.avistamientos",),
+    "fusiones_retenidas": ("classic.merges_retenidas",),
 }
 
 #: Prefijos de contadores que se resumen como motivos de rechazo.
@@ -631,6 +670,13 @@ def normalizar_snapshot(status: dict, local_id: str) -> dict:
         # Subsecciones con contadores.
         if isinstance(inf.get("rescue"), dict):
             _contar_enteros(inf["rescue"], "inference.rescue", contadores)
+        if isinstance(inf.get("hq_assist"), dict):
+            _contar_enteros(inf["hq_assist"], "inference.hq_assist",
+                            contadores)
+        if isinstance(inf.get("evidence_readback"), dict):
+            _contar_enteros(inf["evidence_readback"],
+                            "inference.evidence_readback", contadores,
+                            "last_fail")
         if isinstance(inf.get("identity"), dict):
             _contar_enteros(inf["identity"], "inference.identity", contadores)
         if isinstance(inf.get("admission_reasons"), dict):
@@ -651,6 +697,10 @@ def normalizar_snapshot(status: dict, local_id: str) -> dict:
             _contar_enteros(
                 inf["attempts"], "inference.attempts", contadores,
                 "timings_monotonic_s", "clock_domains", "privacy", "version")
+
+    # classic: contadores del pipeline clasico (BD real consultada por ws.php).
+    if isinstance(status.get("classic"), dict):
+        _contar_enteros(status["classic"], "classic", contadores)
 
     # hq: actividad del gestor y candidatos.
     hq = status.get("hq")
@@ -729,6 +779,57 @@ def normalizar_snapshot(status: dict, local_id: str) -> dict:
             else None),
         "stop_reason": (status.get("lifecycle") or {}).get("stop_reason")
         if isinstance(status.get("lifecycle"), dict) else None,
+        # V4.6 F10: campos exigidos por la monitorizacion ampliada.
+        "pendientes": _a_entero(
+            (status.get("broker") or {}).get("pending")
+            if isinstance(status.get("broker"), dict) else None),
+        "edad_max_cola_s": _a_numero(
+            (status.get("broker") or {}).get("oldest_pending_s")
+            if isinstance(status.get("broker"), dict)
+            else (status.get("broker") or {}).get("oldest_frame_age_s")
+            if isinstance(status.get("broker"), dict) else None),
+        "diferidos": _a_entero(
+            inf.get("deferred") if isinstance(inf, dict) else None),
+        "caducados": _a_entero(
+            (status.get("candidates") or {}).get("stale")
+            if isinstance(status.get("candidates"), dict) else None),
+        "duplicados": _a_entero(
+            (status.get("candidates") or {}).get("duplicates")
+            if isinstance(status.get("candidates"), dict) else None),
+        "fallos_persistencia": _a_entero(
+            ((inf or {}).get("publication") or {}).get("errors")
+            if isinstance(inf, dict)
+            and isinstance(inf.get("publication"), dict) else None),
+        "evidencias_escritas": _a_entero(
+            (((inf or {}).get("publication") or {}).get("evidence") or {}
+             ).get("written")
+            if isinstance(inf, dict) else None),
+        "evidencias_fallidas": _a_entero(
+            (((inf or {}).get("publication") or {}).get("evidence") or {}
+             ).get("failed")
+            if isinstance(inf, dict) else None),
+        "mejor_foto_persistidas": _a_entero(
+            ((inf or {}).get("best_photo") or {}).get("persisted")
+            if isinstance(inf, dict)
+            and isinstance(inf.get("best_photo"), dict) else None),
+        "latencias": (dict((inf or {}).get("latency_s") or {})
+                      if isinstance(inf, dict)
+                      and isinstance(inf.get("latency_s"), dict) else {}),
+        "readback_ok": _a_entero(
+            ((inf or {}).get("evidence_readback") or {}).get("ok")
+            if isinstance(inf, dict)
+            and isinstance(inf.get("evidence_readback"), dict) else None),
+        "readback_fail": _a_entero(
+            ((inf or {}).get("evidence_readback") or {}).get("fail")
+            if isinstance(inf, dict)
+            and isinstance(inf.get("evidence_readback"), dict) else None),
+        "gobernador": (dict((status.get("resources") or {}).get("governor")
+                            or {})
+                       if isinstance(status.get("resources"), dict) else {}),
+        "memoria": (dict((status.get("resources") or {}).get("storage") or {})
+                    if isinstance(status.get("resources"), dict) else {}),
+        "spool": (dict(status.get("spool") or {})
+                  if isinstance(status.get("spool"), dict) else {}),
     }
 
     consumo_etapas = {}
@@ -765,6 +866,12 @@ def normalizar_snapshot(status: dict, local_id: str) -> dict:
         "medidores": medidores,
         "camaras": camaras,
         "consumo_etapas": consumo_etapas,
+        # V4.6 F02/F10: flags efectivos del proceso (si el estado los expone).
+        "effective_flags": (dict(status.get("effective_flags") or {})
+                            if isinstance(status.get("effective_flags"), dict)
+                            else {}),
+        "sha": str(status.get("sha") or ""),
+        "started_epoch": _a_numero(status.get("started_epoch")),
     }
 
 
@@ -1098,6 +1205,139 @@ def _medias_consolidadas(por_local: dict[str, dict]) -> dict[str, dict[str, int]
     return out
 
 
+_SERVICIOS_CLASICOS = ("rf-capturador", "rf-detector", "rf-clasificador",
+                       "rf-clasificador-serve", "rf-photo", "rf-pipeline",
+                       "rf-vinculador", "rf-escucha")
+
+
+def metricas_clasico_php(ruta: str, local: str, *,
+                         timeout: float = 10.0) -> dict:
+    """V4.6 F10/A02: metricas REALES del pipeline clasico via ws.php (solo lectura)."""
+    ws = os.path.join(ruta, "ws.php")
+    if not os.path.isfile(ws):
+        return {}
+    try:
+        r = subprocess.run(["php", ws, "metricas_clasico", str(local)],
+                           capture_output=True, text=True, timeout=timeout,
+                           cwd=ruta)
+        data = json.loads(r.stdout.strip() or "{}")
+        return data if isinstance(data, dict) else {}
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return {}
+
+
+def _systemctl_activos(servicios) -> list[str]:
+    """Servicios classicos ACTIVE segun systemd (vaciolo si no hay systemctl)."""
+    try:
+        r = subprocess.run(["systemctl", "is-active", *servicios],
+                           capture_output=True, text=True, timeout=5)
+        lines = (r.stdout or "").strip().splitlines()
+        return [s for s, st in zip(servicios, lines) if st.strip() == "active"]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _start_epoch_min(servicios) -> float | None:
+    try:
+        r = subprocess.run(
+            ["systemctl", "show", "-p", "ActiveEnterTimestamp",
+             "--timestamp=unix", "--value", *servicios],
+            capture_output=True, text=True, timeout=5)
+        vals = []
+        for line in (r.stdout or "").strip().splitlines():
+            line = line.strip()
+            try:
+                v = float(line)
+                if v > 0:
+                    vals.append(v)
+            except ValueError:
+                continue
+        return min(vals) if vals else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_sha(ruta: str) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(ruta), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL, timeout=5)
+        return out.decode("ascii", "replace").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def descubrir_estado_clasico(ruta: str, local: str, *,
+                             permitir_php: bool = True) -> dict:
+    """Construye un snapshot tipo stream-status para el pipeline CLASICO.
+
+    V4.6 F10/A02: ojos (pipeline clasico) no escribe ``stream_status*.json``;
+    antes la monitorizacion daba ``presente=false`` y ceros. Aqui se comprueba
+    la presencia real (servicios systemd activos), la generacion (SHA + arranque
+    de servicios) y las metricas reales de BD via ``ws.php`` (solo lectura).
+    """
+    if not permitir_php:
+        return {}
+    ws = os.path.join(ruta, "ws.php")
+    if not os.path.isfile(ws):
+        return {}
+    activos = _systemctl_activos(_SERVICIOS_CLASICOS)
+    if not activos:
+        return {}
+    sha = _git_sha(ruta)
+    start = _start_epoch_min(activos) or time.time()
+    now = time.time()
+    datos = metricas_clasico_php(ruta, local)
+    # Camaras activas reales (dinamicas, de la BD).
+    cams = []
+    try:
+        r = subprocess.run(
+            ["php", ws, "listado_camaras_bench", str(local)],
+            capture_output=True, text=True, timeout=10, cwd=ruta)
+        arr = json.loads(r.stdout.strip() or "[]")
+        if isinstance(arr, list):
+            for d in arr:
+                if isinstance(d, dict) and d.get("cam") not in (None, ""):
+                    cams.append({"camera_id": str(d.get("cam")),
+                                 "local_id": str(local),
+                                 "frames": int(datos.get("fotos") or 0)})
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
+    capturando = any(s in activos for s in (
+        "rf-capturador", "rf-detector", "rf-clasificador",
+        "rf-clasificador-serve"))
+    if not capturando:
+        cams = []
+    fotos = int(datos.get("fotos") or 0)
+    estancias = int(datos.get("estancias") or 0)
+    personas = int(datos.get("personas") or 0)
+    avist = int(datos.get("avistamientos") or 0)
+    return {
+        "mode": "classic",
+        "generation": f"clasico:{sha[:12]}:{int(start)}",
+        "instance": socket.gethostname(),
+        "sha": sha,
+        "started_at": start,
+        "started_epoch": start,
+        "elapsed_s": round(max(0.0, now - start), 1),
+        "ts": now,
+        "cameras": cams,
+        "events": {"total": estancias, "kept_evidence": fotos},
+        "candidates": {"accepted": fotos},
+        "classic": {
+            "fotos": fotos,
+            "personas": personas,
+            "estancias": estancias,
+            "avistamientos": avist,
+            "servicios_activos": len(activos),
+            "ultima_foto_epoch": _a_numero(datos.get("ultima_foto_epoch")),
+        },
+        "health": {"state": "ok" if activos else "unavailable",
+                   "reasons": []},
+        "effective_flags": {},
+    }
+
+
 class RecolectorCaptura:
     """Recoge métricas de captura de todos los locales y calcula intervalos."""
 
@@ -1148,6 +1388,18 @@ class RecolectorCaptura:
             camaras_config=self.camaras_config,
             archivo=self.archivo_camaras,
             permitir_php=self.permitir_php, estados=estados)
+
+        # V4.6 F10/A02: locales sin stream-status (pipeline clasico) se miden
+        # con su estado real (servicios + BD via ws.php), no con ceros.
+        for local in list(configuradas):
+            ent = estados.get(local) or {}
+            st_actual = ent.get("status") or {}
+            if not st_actual.get("cameras") and not st_actual.get("generation"):
+                cl = descubrir_estado_clasico(
+                    self.ruta, str(local),
+                    permitir_php=self.permitir_php)
+                if cl:
+                    estados[str(local)] = {"path": None, "status": cl}
 
         snaps: dict[str, dict] = {}
         locales_tot = set(estados) | set(configuradas)
@@ -1279,6 +1531,10 @@ def construir_informe(*, ruta: str, snaps: dict[str, dict],
             "consumo_etapas": dict(snap.get("consumo_etapas") or {}),
             "medidores": dict(snap.get("medidores") or {}),
             "camaras": camaras_rep,
+            # V4.6 F02/F10: flags efectivos y version procedentes del estado.
+            "flags_efectivos": dict(snap.get("effective_flags") or {}),
+            "sha_proceso": str(snap.get("sha") or ""),
+            "started_epoch": snap.get("started_epoch"),
         }
         resumen_est[local] = {
             "nombre": _nombre_local(local),
