@@ -229,6 +229,22 @@ def test_labui_serves_pose_bench_assets_only_from_whitelist(tmp_path):
         srv.stop()
 
 
+def test_external_state_change_is_seen_by_long_lived_store(tmp_path):
+    path = default_state_path(str(tmp_path))
+    server_side = LabStore(path)      # como el servidor: abierto antes del cambio
+    cli_side = LabStore(path)         # como `labui-state ready --gate G1`
+    cli_side.gate_ready("G1", revision="rev1", checks=["pytest"])
+    snap = server_side.status({})
+    assert snap["current_gate"] == "G1"
+    assert {c["id"]: c["status"] for c in snap["cards"]
+            if c["gate"] == "G1"}["PER-01"] == "lista_para_probar"
+    # El servidor registra un intento sin pisar lo que escribió el CLI.
+    server_side.record_attempt("PER-01", outcome="passed")
+    fresh = LabStore(path).status({})
+    assert fresh["current_gate"] == "G1"
+    assert any(a["card_id"] == "PER-01" for a in fresh["attempts"])
+
+
 def test_http_api_ready_attempt_decision_and_errors(tmp_path):
     srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=None)
     srv.start()

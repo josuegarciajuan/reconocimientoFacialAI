@@ -37,6 +37,22 @@ class LabStore:
         self.state_path = os.path.abspath(state_path)
         self._lock = threading.RLock()
         self._state = self._load()
+        self._loaded_stamp = self._stamp()
+
+    def _stamp(self):
+        try:
+            st = os.stat(self.state_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _reload_if_changed(self):
+        """El CLI ``labui-state`` y el servidor comparten el fichero de estado: si
+        otro proceso lo cambió, se relee antes de operar para no pisar el cambio."""
+        stamp = self._stamp()
+        if stamp != self._loaded_stamp:
+            self._state = self._load()
+            self._loaded_stamp = stamp
 
     # ------------------------------------------------------------------ carga
     def _empty(self) -> dict:
@@ -69,6 +85,7 @@ class LabStore:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self._state, fh, ensure_ascii=False, indent=2, sort_keys=True)
         os.replace(tmp, self.state_path)
+        self._loaded_stamp = self._stamp()
 
     # ------------------------------------------------------------ utilidades
     @staticmethod
@@ -228,12 +245,14 @@ class LabStore:
     # ------------------------------------------------------------- consulta
     def status(self, env: dict | None = None) -> dict:
         with self._lock:
+            self._reload_if_changed()
             data = self._snapshot()
             data["env"] = env or {}
             return data
 
     def card(self, card_id: str) -> dict:
         with self._lock:
+            self._reload_if_changed()
             snap = self._snapshot()
             for card in snap["cards"]:
                 if card["id"] == card_id:
@@ -244,6 +263,7 @@ class LabStore:
     def gate_ready(self, gate_id: str, *, revision: str, checks: list | None = None,
                    notes: str = "", actor: str = "opencode") -> dict:
         with self._lock:
+            self._reload_if_changed()
             gate = self._gate_def(gate_id)
             if gate.get("technical"):
                 raise LabError("GATE_TECHNICAL", "Un gate técnico no se activa desde el catálogo")
@@ -286,6 +306,7 @@ class LabStore:
         if outcome not in ("passed", "failed"):
             raise LabError("OUTCOME_INVALID", "El resultado debe ser passed o failed", 400)
         with self._lock:
+            self._reload_if_changed()
             card = self._card_def(card_id)
             snap = self._snapshot()
             if snap["current_gate"] != card["gate"]:
@@ -323,6 +344,7 @@ class LabStore:
         if decision not in ("accepted", "rejected"):
             raise LabError("DECISION_INVALID", "La decisión debe ser accepted o rejected", 400)
         with self._lock:
+            self._reload_if_changed()
             card = self._card_def(card_id)
             snap = self._snapshot()
             if snap["current_gate"] != card["gate"]:
@@ -367,6 +389,7 @@ class LabStore:
 
     def invalidate_card(self, card_id: str, *, reason: str = "") -> dict:
         with self._lock:
+            self._reload_if_changed()
             self._card_def(card_id)
             row = {"at": _now_iso(), "reason": str(reason or "")}
             self._state["invalidations"][card_id] = row["at"]
@@ -375,6 +398,7 @@ class LabStore:
 
     def reset(self) -> None:
         with self._lock:
+            self._reload_if_changed()
             self._state = self._empty()
             self._save()
 
