@@ -120,6 +120,10 @@ if [ "$DEPLOY_STALE" = "1" ] && [ -z "$CHANGED" ] && [ "$MARKER_VALID" = "1" ]; 
 fi
 CHANGED_NONEMPTY=0; [ -n "$CHANGED" ] && CHANGED_NONEMPTY=1
 FORCE_ALL="$(rf_deploy_force_all_needed "$MARKER_SHA" "$NEW" "$CHANGED_NONEMPTY" "$MARKER_VALID")"
+# V4.7 B06: todo despliegue de un SHA nuevo reinicia TODOS los servicios
+# activos gestionados (respetando standby) para que ningun proceso siga con
+# codigo obsoleto; el smoke exige arranque >= marcador en todos ellos.
+if [ "$DEPLOY_STALE" = "1" ]; then FORCE_ALL=1; fi
 if [ "$OLD" = "$NEW" ]; then
     echo "[ojos] sin cambios de código ($NEW)."
 else
