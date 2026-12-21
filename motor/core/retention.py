@@ -157,18 +157,26 @@ def cleanup_files(
     suffixes: tuple[str, ...] = (),
     dry_run: bool = False,
     now: float | None = None,
+    max_files: int = 0,
+    time_budget_s: float = 0.0,
 ) -> dict:
     """Elimina ficheros antiguos y no referenciados bajo ``root``.
 
     Pensado para clips de evidencia (`.mp4` + sidecars). No toca directorios ni
     ficheros más nuevos que ``max_age_s``; si ``is_referenced`` devuelve True, se
     conserva.
+
+    ``max_files`` (>0) y ``time_budget_s`` (>0) acotan el coste de una pasada
+    (los candidatos se borran del más antiguo al más nuevo). ``truncated`` indica
+    que quedó trabajo para la siguiente pasada.
     """
     now = time.time() if now is None else float(now)
     removed: list[str] = []
     freed = 0
     if not os.path.isdir(root):
-        return {"removed": removed, "bytes_freed": 0, "count": 0, "dry_run": dry_run}
+        return {"removed": removed, "bytes_freed": 0, "count": 0,
+                "dry_run": dry_run, "truncated": False}
+    candidates: list[tuple[float, str, int]] = []
     for base, _dirs, files in os.walk(root):
         for name in files:
             if suffixes and not name.endswith(tuple(suffixes)):
@@ -180,20 +188,33 @@ def cleanup_files(
                 continue
             if now - st.st_mtime < max_age_s:
                 continue
-            if is_referenced is not None and is_referenced(p):
-                continue
-            if dry_run:
-                removed.append(p)
-                freed += int(st.st_size)
-                continue
-            try:
-                os.remove(p)
-                removed.append(p)
-                freed += int(st.st_size)
-            except OSError:
-                continue
+            candidates.append((float(st.st_mtime), p, int(st.st_size)))
+    candidates.sort(key=lambda c: c[0])
+    started = time.monotonic()
+    truncated = False
+    limit = int(max_files) if max_files and max_files > 0 else 0
+    budget = float(time_budget_s) if time_budget_s and time_budget_s > 0 else 0.0
+    for idx, (_mtime, p, size) in enumerate(candidates):
+        if limit and len(removed) >= limit:
+            truncated = idx < len(candidates)
+            break
+        if budget and (time.monotonic() - started) >= budget:
+            truncated = idx < len(candidates)
+            break
+        if is_referenced is not None and is_referenced(p):
+            continue
+        if dry_run:
+            removed.append(p)
+            freed += size
+            continue
+        try:
+            os.remove(p)
+            removed.append(p)
+            freed += size
+        except OSError:
+            continue
     return {"removed": removed, "bytes_freed": freed, "count": len(removed),
-            "dry_run": dry_run}
+            "dry_run": dry_run, "truncated": truncated}
 
 
 def disk_usage_pct(path: str) -> float:

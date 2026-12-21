@@ -88,15 +88,34 @@ class ClipWriter:
         *,
         encoder: Callable[[ClipJob, str], bool] | None = None,
         max_queue: int = 32,
-        retention_days: float = 7.0,
+        retention_days: float = 4.0,
         clock: Callable[[], float] = time.time,
         frames_dump: int = 0,
         frames_quality: int = 80,
+        cleanup_max_files: int | None = None,
+        cleanup_time_budget_s: float | None = None,
     ):
         self.root = str(root)
         self.encoder = encoder or _default_encoder
         self.max_queue = max(1, int(max_queue))
         self.retention_s = float(retention_days) * 86400.0
+        # D1 (V4.3): pasada de retención acotada (lotes) para no bloquear el
+        # hilo de limpieza ni retener el GIL sobre decenas de miles de clips.
+        if cleanup_max_files is None:
+            try:
+                cleanup_max_files = int(os.environ.get(
+                    "RF_CLIP_CLEANUP_MAX_FILES", "5000"))
+            except ValueError:
+                cleanup_max_files = 5000
+        if cleanup_time_budget_s is None:
+            try:
+                cleanup_time_budget_s = float(os.environ.get(
+                    "RF_CLIP_CLEANUP_MAX_S", "30"))
+            except ValueError:
+                cleanup_time_budget_s = 30.0
+        self.cleanup_max_files = max(0, int(cleanup_max_files))
+        self.cleanup_time_budget_s = max(0.0, float(cleanup_time_budget_s))
+        self.last_cleanup_truncated = False
         self.clock = clock
         # `frames_dump` > 0 guarda hasta N fotogramas repartidos del clip como
         # JPEG en `<root>/<local>/<cam>/<clip_id>/`. Sin esto el sidecar solo
@@ -227,7 +246,10 @@ class ClipWriter:
         res = cleanup_files(
             self.root, max_age_s=self.retention_s, is_referenced=is_referenced,
             suffixes=(".mp4",), now=now,
+            max_files=self.cleanup_max_files,
+            time_budget_s=self.cleanup_time_budget_s,
         )
+        self.last_cleanup_truncated = bool(res.get("truncated"))
         for p in res["removed"]:
             side = p + ".json"
             try:
@@ -291,6 +313,9 @@ class ClipWriter:
             "failed": self.failed,
             "dropped": self.dropped,
             "retention_days": round(self.retention_s / 86400.0, 2),
+            "cleanup_max_files": self.cleanup_max_files,
+            "cleanup_time_budget_s": self.cleanup_time_budget_s,
+            "cleanup_truncated": bool(self.last_cleanup_truncated),
             "frames_dump": self.frames_dump,
             "frames_written": self.frames_written,
         }
