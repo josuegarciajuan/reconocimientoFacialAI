@@ -2,8 +2,8 @@
   "schema": "josvision.estado/1",
   "proyecto": "reconocimientoFacial / JosVision",
   "esperado": {
-    "fases": 15,
-    "subfases": 56
+    "fases": 16,
+    "subfases": 69
   },
   "lab00_cerrado": true,
   "revision_base": "7d4563f39c021e0ceff45101e2eeb839f41a9d3f",
@@ -239,6 +239,26 @@
         "VAL01.2",
         "VAL01.3",
         "VAL01.4"
+      ]
+    },
+    {
+      "id": "RT",
+      "titulo": "JosVision Realtime Engine (RT-00 a RT-12)",
+      "ficha": "fases/RT.md",
+      "subfases": [
+        "RT-00",
+        "RT-01",
+        "RT-02",
+        "RT-03",
+        "RT-04",
+        "RT-05",
+        "RT-06",
+        "RT-07",
+        "RT-08",
+        "RT-09",
+        "RT-10",
+        "RT-11",
+        "RT-12"
       ]
     }
   ],
@@ -1286,6 +1306,275 @@
       "ficha": "fases/VAL01.md#val014",
       "evidencia": [],
       "origen": null
+    },
+    {
+      "id": "RT-00",
+      "fase": "RT",
+      "titulo": "Auditoría, diagnóstico y línea base",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [],
+      "requisitos": [
+        "JV-07",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt00",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt00-baseline.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-01",
+      "fase": "RT",
+      "titulo": "Adaptadores universales de entrada",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-00"
+      ],
+      "requisitos": [
+        "JV-01",
+        "JV-04",
+        "JV-09"
+      ],
+      "ficha": "fases/RT.md#rt01",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt01-sources.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-02",
+      "fase": "RT",
+      "titulo": "Captura continua de baja latencia",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-01"
+      ],
+      "requisitos": [
+        "JV-03",
+        "JV-06",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt02",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt02-capture.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-03",
+      "fase": "RT",
+      "titulo": "Memoria temporal y gestión de fotogramas",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-02"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-09"
+      ],
+      "ficha": "fases/RT.md#rt03",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt03-temporal.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-04",
+      "fase": "RT",
+      "titulo": "Inferencia autónoma en servidor",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-02"
+      ],
+      "requisitos": [
+        "JV-04",
+        "JV-08",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt04",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt04-inference.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-05",
+      "fase": "RT",
+      "titulo": "Sincronización estricta imagen-percepción",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-04"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-07",
+        "JV-08"
+      ],
+      "ficha": "fases/RT.md#rt05",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt05-synchronization.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-06",
+      "fase": "RT",
+      "titulo": "Transporte persistente de baja latencia",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-03",
+        "RT-05"
+      ],
+      "requisitos": [
+        "JV-03",
+        "JV-06",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt06",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt06-transport.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-07",
+      "fase": "RT",
+      "titulo": "Planificador multicámara",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-05",
+        "RT-06"
+      ],
+      "requisitos": [
+        "JV-03",
+        "JV-06",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt07",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt07-multicamera.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-08",
+      "fase": "RT",
+      "titulo": "Perfiles de percepción",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-07"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-08",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt08",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt08-profiles.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-09",
+      "fase": "RT",
+      "titulo": "Medición temporal y latencia real",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-00"
+      ],
+      "requisitos": [
+        "JV-05",
+        "JV-07"
+      ],
+      "ficha": "fases/RT.md#rt09",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt09-latency.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-10",
+      "fase": "RT",
+      "titulo": "Rediseño de LAT-01",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-05",
+        "RT-08",
+        "RT-09"
+      ],
+      "requisitos": [
+        "JV-06",
+        "JV-07",
+        "JV-08",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt10",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt10-labui.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-11",
+      "fase": "RT",
+      "titulo": "Regresión, rendimiento y estabilidad",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-00",
+        "RT-01",
+        "RT-02",
+        "RT-03",
+        "RT-04",
+        "RT-05",
+        "RT-06",
+        "RT-07",
+        "RT-08",
+        "RT-09",
+        "RT-10"
+      ],
+      "requisitos": [
+        "JV-01",
+        "JV-02",
+        "JV-07"
+      ],
+      "ficha": "fases/RT.md#rt11",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt11-regression.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
+    },
+    {
+      "id": "RT-12",
+      "fase": "RT",
+      "titulo": "Despliegue, compatibilidad y verificación",
+      "estado": "implementado_sin_verificar",
+      "depende_de": [
+        "RT-11"
+      ],
+      "requisitos": [
+        "JV-08",
+        "JV-10"
+      ],
+      "ficha": "fases/RT.md#rt12",
+      "evidencia": [
+        "docs/josvision/evidencia/realtime/rt12-deployment.json"
+      ],
+      "origen": null,
+      "verificacion": "sintetica_y_codec_real"
     }
   ],
   "requisitos": [
@@ -1889,5 +2178,33 @@
         "live-real"
       ]
     }
+  },
+  "realtime_rt": {
+    "schema": "josvision.rt-state/1",
+    "fases": "RT-00 a RT-12",
+    "paquete": "packages/josvision-runtime",
+    "informe": "docs/josvision/realtime/INFORME-AUDITORIA.md",
+    "matriz": "docs/josvision/realtime/matriz-pruebas.md",
+    "evidencia": "docs/josvision/evidencia/realtime/realtime-summary.json",
+    "estados": {
+      "RT-00": "PASS_SYNTHETIC",
+      "RT-01": "PASS_PARCIAL",
+      "RT-02": "PASS_PARCIAL",
+      "RT-03": "PASS_UNIT",
+      "RT-04": "PASS_REAL_MODEL_PARCIAL",
+      "RT-05": "PASS_BROWSER_E2E",
+      "RT-06": "PASS_LOCAL",
+      "RT-07": "PASS_SIMULATED",
+      "RT-08": "PASS_UNIT",
+      "RT-09": "PASS_UNIT_FISICA_PENDIENTE",
+      "RT-10": "PASS_SERVIDOR_UI",
+      "RT-11": "PASS_PARCIAL",
+      "RT-12": "PENDIENTE_WORKFLOW"
+    },
+    "latencia_fisica": "SIN MEDIR",
+    "lat01": "NO APROBADA",
+    "per_04": "BLOQUEADA",
+    "per_05": "BLOQUEADA",
+    "nota": "implementado_sin_verificar: no se marca 'verificado' ninguna fase fisica pendiente"
   }
 }

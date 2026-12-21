@@ -295,3 +295,19 @@ nice -n 19 python3 -m josvision_lab lab05-synthetic   # coreografía, forma/ampl
 Pendientes de operador (no inventar): umbral de quietud (LAB03.2), umbral de cámara movida y
 6 puntos de suelo (LAB04.2), retraso audio→vídeo real (LAB04.3), 30 rondas y dos
 participantes (LAB04.4/LAB05).
+
+
+## LAT-01 rediseñada (RT-10) — cómo probar cuando llegue el momento
+
+La tarjeta LAT-01 de `/rf/lab` mantiene el gate GL (única tarjeta) y ejecuta el banco
+con canvas atómico (imagen y esqueleto del mismo fotograma). Muestra: fuente, FPS
+recibidos/analizados/mostrados, saltos del consumidor, `mismatches`, backend y modelo,
+latencia conocida por tramos con **latencia física «SIN MEDIR»**, veredicto con umbrales
+perceptibles y diagnósticos confirmados/sospechados. Botón «Exportar informe»: JSON sin
+imágenes ni credenciales.
+
+Reglas de aprobación (validadas en servidor): cámara real; sesión de runtime del servidor
+(requiere `JOSVISION_LABUI_REALTIME=1` y proveedor real); ≥20 muestras; revisión vigente;
+sin diagnósticos bloqueantes; perfil satisfecho; **latencia física medida**. Un resultado
+negativo se puede registrar siempre. Detalle completo en
+[realtime/INFORME-AUDITORIA.md](realtime/INFORME-AUDITORIA.md) (sección 13).

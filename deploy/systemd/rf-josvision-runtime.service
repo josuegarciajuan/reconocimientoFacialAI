@@ -1,0 +1,26 @@
+[Unit]
+Description=JosVision Realtime Engine (motor de percepcion autonomo, opcional y aislado)
+Documentation=file:///root/reconocimientoFacial/docs/josvision/realtime/despliegue.md
+After=network.target
+# NO forma parte del motor facial ni del despliegue por defecto.
+# Unidad OPCIONAL: solo se instala/activa con deploy/runtime/install.sh --enable
+# y requiere un entorno Python propio de JosVision (ver despliegue.md).
+
+[Service]
+Type=simple
+WorkingDirectory=/root/reconocimientoFacial
+Environment=PYTHONPATH=/root/reconocimientoFacial/packages/josvision-runtime/src
+Environment=JOSVISION_RUNTIME_REVISION_FILE=/var/lib/josvision-runtime/loaded-revision.json
+ExecStart=/usr/bin/python3 -m josvision_runtime.server --host 127.0.0.1 --port 8795 --channel lab:engine
+Restart=on-failure
+RestartSec=5
+User=root
+# Limites de recurso (acotados por defecto; ajustar solo con medicion).
+CPUQuota=200%
+MemoryMax=1G
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

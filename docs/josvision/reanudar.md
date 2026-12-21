@@ -21,3 +21,12 @@ Siguiente subfase no iniciada: **LAB06.1** (bloqueada hasta verificar lo anterio
 (`estado.json → lab02`, `evidencia/lab02-*.json`); solo falta la verificación física
 (cámara de laboratorio, voluntario y segunda cámara para la latencia). Reproducir el
 software con `python3 -m josvision_lab lab02-synthetic`.
+
+
+## Reanudar el trabajo en tiempo real (RT-00…RT-12)
+
+- Punto de entrada: [realtime/INFORME-AUDITORIA.md](realtime/INFORME-AUDITORIA.md).
+- Comprobación rápida tras cualquier cambio: `python3 labs/josvision/verify_realtime.py --quick --out /tmp/opencode/<dir>`.
+- Siguiente bloqueo real: latencia física y timestamps de origen del bridge
+  ([realtime/pendientes.md](realtime/pendientes.md)). No se aprueba LAT-01 ni se avanza G2
+  hasta la prueba física posterior a la auditoría.

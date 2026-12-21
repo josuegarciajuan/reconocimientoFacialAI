@@ -1,0 +1,68 @@
+{
+  "command": "pytest core/lab + node checks + check_plan + verify_lab00",
+  "date": "2026-12-21T21:51:28Z",
+  "evidence_level": "UNIT_TEST",
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "limitations": "Regresiones ejecutadas en el worktree; verify_lab00 completo queda en modo --full.",
+  "metrics": {
+    "stability": {
+      "analyzed_fps": 26.061,
+      "reconcile_ok": true,
+      "rss_growth_mb": 1.55,
+      "seconds": 60.0
+    },
+    "tests": {
+      "check_bench_js": {
+        "cmd": "node /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/labs/josvision/tools/check_bench_js.js",
+        "passed": true
+      },
+      "check_bench_parity": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests/test_arm_parity.py",
+        "passed": true
+      },
+      "check_plan": {
+        "cmd": "/usr/bin/python3 /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/labs/josvision/tools/check_plan.py",
+        "passed": true
+      },
+      "core_tests": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+        "passed": true
+      },
+      "lab_tests": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+        "passed": true
+      },
+      "node_check_mjpeg": {
+        "cmd": "node --check /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/live/mjpeg-stream.js",
+        "passed": true
+      },
+      "runtime_tests": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+        "passed": true
+      },
+      "verify_lab00": {
+        "cmd": "/usr/bin/python3 /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/labs/josvision/verify_lab00.py --out /tmp/opencode/jv-rt-final2/lab00-verify",
+        "passed": true
+      }
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-evidence/1",
+  "versions": {
+    "PIL": "11.3.0",
+    "av": "17.1.0",
+    "cv2": "4.13.0",
+    "ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg develop",
+    "mediapipe": "absent",
+    "node": "v20.5.1",
+    "numpy": "2.2.6",
+    "onnxruntime": "1.23.2",
+    "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+    "psutil": "7.2.2",
+    "pytest": "9.1.1",
+    "python": "3.10.12"
+  }
+}

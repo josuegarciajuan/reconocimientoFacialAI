@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "josvision-runtime"
+version = "0.1.0"
+description = "Runtime de percepcion visual en tiempo real de JosVision (captura, memoria temporal, inferencia, sincronizacion y transporte). Nucleo solo con biblioteca estandar; codecs, modelos y sensores son extras opcionales."
+requires-python = ">=3.10"
+dependencies = []
+license = { text = "Proprietary" }
+classifiers = ["Private :: Do Not Upload"]
+
+[project.optional-dependencies]
+# Decodificacion real de video (archivo / RTSP / MJPEG) y generacion de patrones sinteticos.
+codec = ["av>=12", "numpy>=1.26", "pillow>=10", "opencv-python-headless>=4.9"]
+# Proveedor de pose ONNX (RTMPose; pesos pendientes de la puerta 1).
+pose-onnx = ["onnxruntime>=1.16", "numpy>=1.26", "opencv-python-headless>=4.9"]
+# Proveedor de pose MediaPipe Pose Landmarker en servidor (modelo ya autorizado en el repo).
+pose-mediapipe = ["mediapipe>=0.10", "numpy>=1.26"]
+# Recursos del proceso (CPU/RAM) en el informe de diagnostico.
+probe = ["psutil>=5.9"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+josvision_runtime = ["py.typed", "profiles/*.json"]

@@ -265,7 +265,13 @@ def main() -> int:
         # (colas, cachés, caras, exports) no pertenecen al alcance de un cambio de código.
         wt = run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"]).stdout.splitlines()
         files += [l[3:] for l in wt]
-        allowed = ("packages/josvision/", "labs/josvision/", "docs/josvision/", "docs/adr/", "docs/specs/51-", "README.md", "docs/specs/01-requisitos.md", ".gitignore")
+        allowed = ("packages/josvision/", "packages/josvision-runtime/", "labs/josvision/",
+                   "docs/josvision/", "docs/adr/", "docs/specs/51-", "README.md",
+                   "docs/specs/01-requisitos.md", ".gitignore",
+                   # RT-00..RT-12 (encargo de tiempo real): defectos en el modo ultimo
+                   # fotograma de rf-live y despliegue aislado del runtime/labui.
+                   "live/mjpeg-stream.js", "deploy/labui/", "deploy/runtime/",
+                   "deploy/systemd/rf-josvision-runtime.service")
         # Excepción puntual autorizada por el operador (2026-12-20): arreglo de --dry-run
         # y reinicios por diff en los scripts de despliegue. No ampliar sin autorización.
         authorized_deploy_fix = ("deploy/deploy_prod.sh", "deploy/ojos/deploy_all.sh", "deploy/ojos/deploy_ojos.sh")

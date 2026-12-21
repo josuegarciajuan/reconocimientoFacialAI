@@ -1,0 +1,99 @@
+{
+  "command": "pytest tests/test_scheduler.py + verify_realtime.py --bench",
+  "date": "2026-12-21T21:51:28Z",
+  "evidence_level": "SYNTHETIC_VIDEO",
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "limitations": "Capacidad medida con proveedor SIMULADO; con modelo real requiere medicion aparte.",
+  "metrics": {
+    "note": "capacidad con proveedor SIMULADO; no acredita capacidad con modelo real",
+    "provider": {
+      "delay_ms": 5,
+      "is_real": false,
+      "name": "simulated-pose"
+    },
+    "runs": [
+      {
+        "achieved_fps": [
+          28.069
+        ],
+        "cameras": 1,
+        "completed_per_camera": [
+          84
+        ],
+        "inference_p95_ms": 10.232,
+        "min_fps_met": [
+          true
+        ],
+        "pending_total": 0,
+        "saturation": false
+      },
+      {
+        "achieved_fps": [
+          28.931,
+          28.943,
+          28.902
+        ],
+        "cameras": 3,
+        "completed_per_camera": [
+          86,
+          86,
+          86
+        ],
+        "inference_p95_ms": 9.165,
+        "min_fps_met": [
+          true,
+          true,
+          true
+        ],
+        "pending_total": 0,
+        "saturation": false
+      },
+      {
+        "achieved_fps": [
+          28.778,
+          27.962,
+          28.36,
+          28.372,
+          28.361
+        ],
+        "cameras": 5,
+        "completed_per_camera": [
+          83,
+          82,
+          81,
+          82,
+          82
+        ],
+        "inference_p95_ms": 10.086,
+        "min_fps_met": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "pending_total": 0,
+        "saturation": false
+      }
+    ]
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-evidence/1",
+  "versions": {
+    "PIL": "11.3.0",
+    "av": "17.1.0",
+    "cv2": "4.13.0",
+    "ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg develop",
+    "mediapipe": "absent",
+    "node": "v20.5.1",
+    "numpy": "2.2.6",
+    "onnxruntime": "1.23.2",
+    "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+    "psutil": "7.2.2",
+    "pytest": "9.1.1",
+    "python": "3.10.12"
+  }
+}

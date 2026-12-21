@@ -1,0 +1,33 @@
+{
+  "command": "deploy/ojos/deploy_ojos.sh + tools/verify_loaded_revision.py",
+  "date": "2026-12-21T21:51:29Z",
+  "evidence_level": "DEPLOYED_SERVICE",
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "limitations": "La publicacion la realiza workflow_finish; la verificacion de revision cargada queda integrada en el despliegue y probada por tests unitarios.",
+  "metrics": {
+    "deploy_units": [
+      "rf-labui.service",
+      "rf-josvision-runtime.service (opcional)"
+    ],
+    "loaded_revision_check": "tests/test_realtime_lat01.py::test_verify_loaded_revision_tool_exit_codes"
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "NOT_RUN",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-evidence/1",
+  "versions": {
+    "PIL": "11.3.0",
+    "av": "17.1.0",
+    "cv2": "4.13.0",
+    "ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg develop",
+    "mediapipe": "absent",
+    "node": "v20.5.1",
+    "numpy": "2.2.6",
+    "onnxruntime": "1.23.2",
+    "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+    "psutil": "7.2.2",
+    "pytest": "9.1.1",
+    "python": "3.10.12"
+  }
+}

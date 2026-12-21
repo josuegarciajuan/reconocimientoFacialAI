@@ -36,7 +36,7 @@
 const http = require("http");
 const https = require("https");
 const { spawn } = require("child_process");
-const { createHmac, timingSafeEqual } = require("crypto");
+const { createHash, createHmac, timingSafeEqual } = require("crypto");
 
 const PORT = parseInt(process.env.LIVE_PORT || "8084", 10);
 const HOST = "127.0.0.1"; // solo local; Apache expone el flujo vía proxy
@@ -52,6 +52,10 @@ const LATEST_FPS = Math.max(1, parseInt(process.env.LIVE_LATEST_FPS || "25", 10)
 const LATEST_SCALE = process.env.LIVE_LATEST_SCALE || SCALE;
 const LATEST_QUALITY = process.env.LIVE_LATEST_QUALITY || "5";
 const LATEST_IDLE_MS = parseInt(process.env.LIVE_LATEST_IDLE_MS || "5000", 10);
+// Sondas del modo «ultimo fotograma» para camaras camaraip (bridge MJPEG/JPEG):
+// se lee la instantanea del bridge SIN lanzar ffmpeg ni recodificar (RT-00/19.5).
+const LATEST_POLL_MS = Math.max(20, parseInt(process.env.LIVE_LATEST_POLL_MS || "60", 10) || 60);
+const LATEST_POLL_TIMEOUT_MS = parseInt(process.env.LIVE_LATEST_POLL_TIMEOUT_MS || "1500", 10);
 const REFRESH_MS = parseInt(process.env.LIVE_REFRESH_MS || "10000", 10);
 const IDLE_MS = parseInt(process.env.LIVE_IDLE_MS || "5000", 10);
 const TOKEN_WINDOW_S = 300; // validez del token: 5 min (2 ventanas por holgura)
@@ -60,7 +64,15 @@ const MAX_CLIENT_BACKLOG = 1024 * 1024; // backpressure por cliente
 
 const cameras = new Map(); // id -> fila de ws.php (camaras)
 const streams = new Map(); // id -> { proc, subs:Set<res>, buf, idle }
+const camaraipStores = new Map(); // "latest:<id>" -> sondeo de camaraip
+const streamGenerations = new Map(); // key -> generacion creciente
 let lastRefresh = null;
+
+function nextGeneration(key) {
+  const g = (streamGenerations.get(key) || 0) + 1;
+  streamGenerations.set(key, g);
+  return g;
+}
 
 function log(...args) {
   const ts = new Date().toISOString();
@@ -201,7 +213,8 @@ function fanout(st, frame) {
   // fotogramas intermedios se sustituyen aquí y nunca llegan a encolarse.
   const seq = st.sourceSeq + 1;
   st.sourceSeq = seq;
-  st.latest = { seq, at: now, frame };
+  st.seq = seq;
+  st.latest = { seq, at: now, frame, generation: st.generation || 1, same: false };
   if (st.waiters && st.waiters.size) {
     const waiters = [...st.waiters];
     st.waiters.clear();
@@ -281,7 +294,8 @@ function getStream(id, url, opts = {}) {
   ];
   const ff = spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "ignore"] });
   st = { proc: ff, subs: new Set(), buf: Buffer.alloc(0), idle: null,
-         latest: null, sourceSeq: 0, waiters: new Set(), latestMode };
+         latest: null, sourceSeq: 0, seq: 0, waiters: new Set(), latestMode,
+         generation: nextGeneration(id) };
   streams.set(id, st);
 
   ff.stdout.on("data", (chunk) => {
@@ -378,15 +392,158 @@ function handleLive(req, res) {
   req.on("close", cerrar);
 }
 
+/* ------------------------------------------------------------------ */
+/* Modo «último fotograma» para camaraip (sin ffmpeg ni recodificación) */
+/* ------------------------------------------------------------------ */
+
+/** URL de instantánea del bridge a partir de su URL MJPEG o latest.jpg. */
+function camaraipSnapshotUrl(url) {
+  try {
+    const u = new URL(url);
+    if (/^\/camaraip\/stream$/.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\/stream$/, "/latest.jpg");
+    }
+    return u.toString();
+  } catch (_) {
+    return null;
+  }
+}
+
+/** GET único con tiempo límite. Devuelve {status, headers, body, error}. */
+function fetchOnce(url, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      resolve(value);
+    };
+    const transport = /^https:/i.test(url) ? https : http;
+    let req;
+    try {
+      req = transport.get(
+        url,
+        { headers: { Accept: "image/jpeg", "Cache-Control": "no-store", Pragma: "no-cache" } },
+        (res) => {
+          const chunks = [];
+          let size = 0;
+          res.on("data", (c) => {
+            size += c.length;
+            if (size <= MAX_BUFFER) chunks.push(c);
+          });
+          res.on("end", () =>
+            finish({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) })
+          );
+          res.on("error", (e) => finish({ status: 0, error: e.message }));
+        }
+      );
+    } catch (e) {
+      finish({ status: 0, error: e.message });
+      return;
+    }
+    req.setTimeout(timeoutMs, () => {
+      try { req.destroy(); } catch (_) {}
+      finish({ status: 0, error: "timeout" });
+    });
+    req.on("error", (e) => finish({ status: 0, error: e.message }));
+  });
+}
+
+function camaraipStore(key, snapshotUrl) {
+  let st = camaraipStores.get(key);
+  if (st) {
+    if (snapshotUrl) st.snapshotUrl = snapshotUrl;
+    return st;
+  }
+  st = {
+    kind: "camaraip",
+    snapshotUrl,
+    latest: null,
+    seq: 0,
+    generation: nextGeneration(key),
+    waiters: new Set(),
+    timer: null,
+    idle: null,
+    stopped: false,
+    errors: 0,
+    same: 0,
+    identical: 0,
+    lastHash: null,
+    lastError: ""
+  };
+  camaraipStores.set(key, st);
+  return st;
+}
+
+function camaraipWake(st) {
+  const waiters = [...st.waiters];
+  st.waiters.clear();
+  for (const wake of waiters) {
+    try { wake(); } catch (_) {}
+  }
+}
+
+function camaraipStop(key) {
+  const st = camaraipStores.get(key);
+  if (!st) return;
+  st.stopped = true;
+  if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+  if (st.idle) { clearTimeout(st.idle); st.idle = null; }
+  camaraipStores.delete(key);
+  camaraipWake(st);
+}
+
+function camaraipSchedule(key, st) {
+  if (st.stopped || camaraipStores.get(key) !== st) return;
+  st.timer = setTimeout(() => {
+    camaraipPoll(key, st).catch((e) => log(`camaraip poll id=${key}: ${e.message}`));
+  }, LATEST_POLL_MS);
+}
+
+async function camaraipPoll(key, st) {
+  st.timer = null;
+  if (st.stopped || camaraipStores.get(key) !== st) return;
+  const out = await fetchOnce(st.snapshotUrl, LATEST_POLL_TIMEOUT_MS);
+  if (st.stopped || camaraipStores.get(key) !== st) return;
+  const body = out.body || Buffer.alloc(0);
+  const isJpeg = body.length >= 4 && body[0] === 0xff && body[1] === 0xd8;
+  if (out.status === 200 && isJpeg) {
+    if (st.errors > 0) {
+      // Tras un fallo la conexión se considera nueva generación (secuencia nueva).
+      st.generation = nextGeneration(key);
+    }
+    st.errors = 0;
+    const hash = createHash("sha256").update(body).digest("hex");
+    const same = hash === st.lastHash;
+    st.lastHash = hash;
+    st.same = same ? 1 : 0;
+    if (same) st.identical += 1;
+    st.seq += 1;
+    st.latest = { seq: st.seq, at: Date.now(), frame: body, generation: st.generation, same };
+    camaraipWake(st);
+  } else if (out.status !== 204 && out.status !== 304) {
+    st.errors += 1;
+    st.lastError = out.error || `http_${out.status}`;
+  }
+  camaraipSchedule(key, st);
+}
+
 /**
  * Modo «último fotograma»: entrega siempre el JPEG más reciente de la cámara.
  *
- * - `after=<seq>` permite al cliente pedir «el siguiente distinto de este»;
- *   la petición espera brevemente a que llegue uno nuevo (long-poll corto).
- * - Nunca se devuelve una cola: si el cliente o el navegador se retrasan, el
- *   siguiente GET recibe el fotograma actual y los intermedios quedan fuera.
- * - La respuesta lleva marca de secuencia y edad en servidor para que la UI
- *   pueda detectar acumulación sin depender del reloj del navegador.
+ * - `after=<seq>` pide «el siguiente distinto de este» (long-poll corto).
+ * - `gen=<generacion>`: si el cliente viene de otra generación (o su `after` es
+ *   mayor que la secuencia actual porque el proceso se reinició) se responde de
+ *   inmediato con el fotograma actual: NUNCA se queda esperando indefinidamente.
+ * - Nunca se devuelve una cola: si el cliente se retrasa, el siguiente GET
+ *   recibe el fotograma actual y los intermedios quedan fuera. `X-Frame-Skipped`
+ *   informa de cuántos fotogramas se saltó ESTE consumidor (antes se contaban
+ *   todos los producidos como «reemplazados», lo que era incorrecto).
+ * - `X-Frame-Generation` distingue generaciones (reinicio de captura).
+ * - `X-Frame-Same` indica bytes idénticos al anterior: puede ser una escena
+ *   legítimamente inmóvil; NO se declara congelación solo por píxeles iguales.
+ * - Camaraip se lee del bridge sin lanzar ffmpeg (antes se creaba un ffmpeg
+ *   innecesario para una fuente que ya entrega JPEG).
  */
 function handleLatest(req, res) {
   const u = new URL(req.url, `http://${HOST}:${PORT}`);
@@ -394,6 +551,8 @@ function handleLatest(req, res) {
   const tk = u.searchParams.get("token");
   const afterRaw = parseInt(u.searchParams.get("after") || "0", 10);
   const after = Number.isFinite(afterRaw) && afterRaw > 0 ? afterRaw : 0;
+  const genRaw = parseInt(u.searchParams.get("gen") || "0", 10);
+  const clientGen = Number.isFinite(genRaw) && genRaw > 0 ? genRaw : 0;
 
   if (!id) {
     res.writeHead(400, { "Content-Type": "text/plain" });
@@ -419,20 +578,34 @@ function handleLatest(req, res) {
   }
 
   const key = `latest:${id}`;
-  const st = getStream(key, url, { latest: true });
-  if (st.idle) {
-    clearTimeout(st.idle);
-    st.idle = null;
+  const isCamaraip = esCamaraip(url);
+  let st;
+  if (isCamaraip) {
+    st = camaraipStore(key, camaraipSnapshotUrl(url));
+    if (st.idle) { clearTimeout(st.idle); st.idle = null; }
+    if (!st.timer) camaraipSchedule(key, st);
+  } else {
+    st = getStream(key, url, { latest: true });
+    if (st.idle) { clearTimeout(st.idle); st.idle = null; }
   }
   const requestStartedAt = Date.now();
 
   let finished = false;
   let timer = null;
 
+  const current = () => {
+    if (isCamaraip) return camaraipStores.get(key) === st;
+    return streams.get(key) === st;
+  };
+
   const scheduleIdle = () => {
-    if (st.subs.size > 0 || streams.get(key) !== st) return;
+    if (st.waiters.size > 0) return;
+    if (!current()) return;
     if (st.idle) clearTimeout(st.idle);
-    st.idle = setTimeout(() => killStream(key), LATEST_IDLE_MS);
+    st.idle = setTimeout(() => {
+      if (isCamaraip) camaraipStop(key);
+      else killStream(key);
+    }, LATEST_IDLE_MS);
   };
 
   const cleanup = () => {
@@ -441,23 +614,30 @@ function handleLatest(req, res) {
     st.waiters.delete(wake);
   };
 
+  const currentSeq = () => (isCamaraip ? st.seq : st.sourceSeq);
+
   const send = (latest) => {
     if (finished) return;
     finished = true;
     cleanup();
     const age = Math.max(0, Date.now() - latest.at);
+    const seq = Number(currentSeq());
+    const gen = latest.generation || st.generation || 1;
+    const skipped = after ? Math.max(0, seq - after - 1) : 0;
     res.writeHead(200, {
       "Content-Type": "image/jpeg",
       "Content-Length": String(latest.frame.length),
       "Cache-Control": "no-store, no-cache, must-revalidate",
       Pragma: "no-cache",
       "X-Accel-Buffering": "no",
-      "X-Frame-Seq": String(latest.seq),
+      "X-Frame-Seq": String(seq),
+      "X-Frame-Generation": String(gen),
       "X-Frame-At": String(latest.at),
       "X-Frame-Age-Ms": String(age),
       "X-Wait-Ms": String(Math.max(0, Date.now() - requestStartedAt)),
-      "X-Frame-Replaced": String(Math.max(0, st.sourceSeq - 1)),
-      "X-Source-Seq": String(st.sourceSeq),
+      "X-Frame-Skipped": String(skipped),
+      "X-Frame-Same": latest.same ? "1" : "0",
+      "X-Source-Seq": String(seq),
     });
     res.end(latest.frame);
     scheduleIdle();
@@ -469,29 +649,50 @@ function handleLatest(req, res) {
       if (finished) return;
       finished = true;
       cleanup();
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(204, {
         "Cache-Control": "no-store",
         "X-Frame-Unchanged": "1",
+        "X-Frame-Generation": String(st.generation || 1),
       });
       res.end();
       scheduleIdle();
     }, 300);
   };
 
+  const wants = (latest) => {
+    if (!latest) return false;
+    const gen = latest.generation || st.generation || 1;
+    if (!after) return true;
+    if (clientGen && gen !== clientGen) return true; // cliente de otra generación
+    if (after > Number(currentSeq())) return true;   // secuencia reiniciada
+    return latest.seq > after;
+  };
+
   function wake() {
     if (finished) return;
-    if (streams.get(key) !== st) {
+    if (!current()) {
       armTimeout();
       return;
     }
     const latest = st.latest;
-    if (latest && (!after || latest.seq > after)) send(latest);
+    if (latest && wants(latest)) send(latest);
     else armTimeout();
   }
 
+  // Un cliente que aborta la petición no debe dejar waiters ni timers huérfanos.
+  const onAbort = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    scheduleIdle();
+  };
+  req.on("close", onAbort);
+  res.on("close", onAbort);
+
   st.waiters.add(wake);
   const first = st.latest;
-  if (first && (!after || first.seq > after)) send(first);
+  if (first && wants(first)) send(first);
   else armTimeout();
 }
 
@@ -513,13 +714,32 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     const detalle = {};
     for (const [id, st] of streams) {
-      detalle[id] = { espectadores: st.subs.size, idle: st.idle !== null };
+      detalle[id] = {
+        espectadores: st.subs.size,
+        idle: st.idle !== null,
+        waiters: st.waiters ? st.waiters.size : 0,
+        generation: st.generation || 1,
+        seq: st.sourceSeq,
+      };
+    }
+    const camaraip = {};
+    for (const [id, st] of camaraipStores) {
+      camaraip[id] = {
+        waiters: st.waiters.size,
+        generation: st.generation,
+        seq: st.seq,
+        errors: st.errors,
+        same: st.same,
+        identical: st.identical,
+        lastError: st.lastError,
+      };
     }
     res.end(
       JSON.stringify({
         ok: true,
         cameras: cameras.size,
         streams: streams.size,
+        camaraip,
         lastRefresh: lastRefresh ? lastRefresh.toISOString() : null,
         ids: [...cameras.keys()],
         detalle,

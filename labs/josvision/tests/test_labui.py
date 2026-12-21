@@ -10,6 +10,7 @@ import pytest
 from josvision_lab.labui.catalog import CARDS, GATES, cards_by_gate
 from josvision_lab.labui.server import LabUiServer
 from josvision_lab.labui.store import LabError, LabStore, default_state_path
+from josvision_lab.realtime import RuntimeRegistry
 
 
 def _get(url):
@@ -32,12 +33,46 @@ def _post_error(url, obj):
 
 
 def _store(tmp_path):
-    return LabStore(default_state_path(str(tmp_path)))
+    return LabStore(default_state_path(str(tmp_path)), runtime=RuntimeRegistry())
 
 
 def _accept_card(store, card_id, note="ok"):
     attempt = store.record_attempt(card_id, outcome="passed", notes="observado")
     return store.decide(card_id, decision="accepted", note=note, attempt_id=attempt["id"])
+
+
+def _lat01_record(registry, revision="revL", **over):
+    """Sesion de runtime AUTORITATIVA (servidor) para los flujos de gate.
+
+    La aprobacion real de LAT-01 exige latencia fisica medida; aqui se simula
+    un registro valido porque esta prueba solo verifica el avance de gates.
+    """
+    cam = {"source": "rf", "instance": "laboral", "id": "1", "name": "Pasillo"}
+    record = {
+        "scope": "rf", "camera": cam, "source_kind": "mjpeg_http", "source_real": True,
+        "provider": {"name": "mediapipe-pose-server", "is_real": True},
+        "profile": {"id": "GENERAL_REALTIME", "version": "general-realtime/1"},
+        "revision": revision,
+        "metrics": {"samples": 40, "p50_ms": 45.0, "p95_ms": 80.0, "p99_ms": 110.0,
+                    "input_fps": 30.0, "analyzed_fps": 28.0, "visual_fps": 28.0,
+                    "quality": 0.8, "max_age_ms": 150.0, "max_gap_ms": 120.0,
+                    "identity_mismatches": 0, "expired_used": 0, "profile_satisfied": True},
+        "diagnostics": {"confirmed": [], "suspected": []},
+        "coverage_state": "OK", "timing_known": True,
+        "physical_latency": {"status": "measured", "p95_ms": 120.0},
+    }
+    record.update(over)
+    rec = registry.register(record)
+    return rec, cam
+
+
+def _accept_lat01(store, note="ok", revision="revL"):
+    rec, cam = _lat01_record(store.runtime, revision=revision)
+    attempt = store.record_attempt("LAT-01", outcome="passed", mode="camera", camera=cam,
+                                   notes="evidencia de sesion de runtime",
+                                   runtime_session_id=rec["session_id"])
+    assert attempt["validation"]["eligible"], attempt["validation"]
+    return store.decide("LAT-01", decision="accepted", note=note, attempt_id=attempt["id"])
 
 
 def test_catalog_inventory_and_gate_order():
@@ -142,7 +177,7 @@ def test_manual_gate_approval_and_global_block(tmp_path):
 
     # GL (latencia base) es obligatorio antes de brazos y gestos.
     st.gate_ready("GL", revision="revL", checks=["pytest"])
-    _accept_card(st, "LAT-01")
+    _accept_lat01(st)
     snap = st.status({})
     assert snap["current_gate"] == "G2"
     assert {g["id"]: g for g in snap["gates"]}["GL"]["status"] == "accepted"
@@ -188,7 +223,7 @@ def test_invalidation_reopens_gate_and_keeps_history(tmp_path):
         _accept_card(st, card_id)
     assert st.status({})["current_gate"] == "GL"
     st.gate_ready("GL", revision="revL", checks=["pytest"])
-    _accept_card(st, "LAT-01")
+    _accept_lat01(st)
     assert st.status({})["current_gate"] == "G2"
 
     st.invalidate_card("PER-02", reason="cambió el detector de postura")

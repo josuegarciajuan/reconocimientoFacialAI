@@ -1,6 +1,6 @@
 # JosVision · Plan de desarrollo
 
-Inventario canónico: [`estado.json`](estado.json) (15 fases, 56 subfases). Este documento explica el orden; las fichas están en [`fases/`](fases/).
+Inventario canónico: [`estado.json`](estado.json) (16 fases, 69 subfases: 15 de percepción/aplicaciones + la fase RT del motor en tiempo real). Este documento explica el orden; las fichas están en [`fases/`](fases/).
 Estados: `planificado` · `en_curso` · `bloqueado` · `implementado_sin_verificar` · `verificado`.
 
 ## 1. Camino mínimo a las primeras cosas
@@ -107,6 +107,31 @@ El **estado** vive solo en [`estado.json`](estado.json) (una sola fuente; no se 
 | VAL01.2 · Sustitución real de fuente y proveedor | VAL01.1, LAB01.5 | JV-04 | [ficha](fases/VAL01.md#val012) |
 | VAL01.3 · Capacidad realmente nueva | VAL01.2 | JV-02, JV-10 | [ficha](fases/VAL01.md#val013) |
 | VAL01.4 · Dictamen por perfil | VAL01.3 | JV-06, JV-07 | [ficha](fases/VAL01.md#val014) |
+
+## 5.bis Fase RT · JosVision Realtime Engine (RT-00 a RT-12)
+
+Fase transversal de infraestructura de tiempo real (ficha [fases/RT.md](fases/RT.md),
+informe [realtime/INFORME-AUDITORIA.md](realtime/INFORME-AUDITORIA.md)). No cambia las
+subfases LAB/VAL; las dota de un motor autónomo reutilizable.
+
+| Subfase | Depende de | JV | Ficha |
+|---|---|---|---|
+| RT-00 · Auditoría, diagnóstico y línea base | — | JV-07, JV-10 | [ficha](fases/RT.md#rt00) |
+| RT-01 · Adaptadores universales de entrada | RT-00 | JV-01, JV-04, JV-09 | [ficha](fases/RT.md#rt01) |
+| RT-02 · Captura continua de baja latencia | RT-01 | JV-03, JV-06, JV-10 | [ficha](fases/RT.md#rt02) |
+| RT-03 · Memoria temporal y gestión de fotogramas | RT-02 | JV-05, JV-09 | [ficha](fases/RT.md#rt03) |
+| RT-04 · Inferencia autónoma en servidor | RT-02 | JV-04, JV-08, JV-10 | [ficha](fases/RT.md#rt04) |
+| RT-05 · Sincronización estricta imagen-percepción | RT-04 | JV-05, JV-07, JV-08 | [ficha](fases/RT.md#rt05) |
+| RT-06 · Transporte persistente de baja latencia | RT-03, RT-05 | JV-03, JV-06, JV-10 | [ficha](fases/RT.md#rt06) |
+| RT-07 · Planificador multicámara | RT-05, RT-06 | JV-03, JV-06, JV-10 | [ficha](fases/RT.md#rt07) |
+| RT-08 · Perfiles de percepción | RT-07 | JV-05, JV-08, JV-10 | [ficha](fases/RT.md#rt08) |
+| RT-09 · Medición temporal y latencia real | RT-00 | JV-05, JV-07 | [ficha](fases/RT.md#rt09) |
+| RT-10 · Rediseño de LAT-01 | RT-05, RT-08, RT-09 | JV-06, JV-07, JV-08, JV-10 | [ficha](fases/RT.md#rt10) |
+| RT-11 · Regresión, rendimiento y estabilidad | RT-00…RT-10 | JV-01, JV-02, JV-07 | [ficha](fases/RT.md#rt11) |
+| RT-12 · Despliegue, compatibilidad y verificación | RT-11 | JV-08, JV-10 | [ficha](fases/RT.md#rt12) |
+
+Ninguna subfase RT está en estado `verificado`: las físicas siguen pendientes
+([realtime/pendientes.md](realtime/pendientes.md)).
 
 ## 6. Relación con identificadores de origen
 

@@ -107,3 +107,19 @@ es de laboratorio (supone 4+ puntos coplanares); LAB05.3 mide contra pulsos espe
 pulso más cercano (con BPM fijo declarado).
 
 **Fallos / límites conocidos de LAB00:** el generador sintético usa un cuerpo rígido sin ruido (salvo escenarios con jitter); el analizador no maneja varias pistas simultáneas en un mismo informe; la ventana de memoria se acota por muestras y tiempo pero el escritor de consumidores del laboratorio sí acumula series (aceptable en sintético, no en directo); el reloj de la sesión solo avanza por muestras y `advance_clock`.
+
+
+## Matriz de pruebas RT (tiempo real)
+
+La validación del motor en tiempo real (RT-00 a RT-12) se rige por la matriz
+[realtime/matriz-pruebas.md](realtime/matriz-pruebas.md) y el
+[informe de auditoría](realtime/INFORME-AUDITORIA.md). Niveles de evidencia usados:
+
+`UNIT_TEST` · `SYNTHETIC_CLOCK` · `SYNTHETIC_VIDEO` · `REAL_CODEC` · `REAL_MODEL` ·
+`BROWSER_E2E` · `LOCAL_NETWORK_SIMULATION` · `DEPLOYED_SERVICE` · `PHYSICAL_CAMERA` ·
+`PHYSICAL_LATENCY`.
+
+Un PASS en un nivel sintético **no** equivale a PASS físico: la latencia física y la
+webcam real siguen `SIN MEDIR`/`BLOCKED`. La matriz JV-01…JV-10 sigue siendo la de este
+documento; la matriz RT es adicional y trazable a las pruebas de
+`verify_realtime.py`, `packages/josvision-runtime/tests` y `labs/josvision/tests`.

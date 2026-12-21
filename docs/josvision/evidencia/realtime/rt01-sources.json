@@ -1,0 +1,150 @@
+{
+  "command": "pytest packages/josvision-runtime/tests tests/test_sources.py",
+  "date": "2026-12-21T21:51:27Z",
+  "evidence_level": "REAL_CODEC",
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "limitations": "RTSP: decodificacion ffmpeg verificada con H.264 local; servidor RTSP real y webcam USB fisica no disponibles (BLOCKED por hardware).",
+  "metrics": {
+    "rates": [
+      {
+        "analyzed_fps": 5.005,
+        "declared_fps": 5,
+        "decoded_unique": 13,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 4.997,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "input_fps_below_min",
+          "perception_fps_below_min",
+          "coverage_not_ok:DEGRADED",
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 14.99,
+        "declared_fps": 15,
+        "decoded_unique": 34,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 14.988,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "input_fps_below_min",
+          "perception_fps_below_min",
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 26.102,
+        "declared_fps": 30,
+        "decoded_unique": 68,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 29.951,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 24.212,
+        "declared_fps": 30,
+        "decoded_unique": 67,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 28.627,
+        "reconcile_ok": true,
+        "resolution": [
+          640,
+          480
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 1.499,
+        "declared_fps": 1.5,
+        "decoded_unique": 4,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 1.502,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "input_fps_below_min",
+          "perception_fps_below_min",
+          "max_gap_ms_exceeds",
+          "coverage_not_ok:INSUFFICIENT_COVERAGE",
+          "source_timing_unknown"
+        ]
+      }
+    ],
+    "static_scene": {
+      "frames_same_payload": 20,
+      "frames_unique": 20,
+      "stalled": false,
+      "state": "stopped"
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-evidence/1",
+  "tests": {
+    "lab_tests": {
+      "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+      "passed": true
+    },
+    "runtime_tests": {
+      "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+      "passed": true
+    }
+  },
+  "versions": {
+    "PIL": "11.3.0",
+    "av": "17.1.0",
+    "cv2": "4.13.0",
+    "ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg develop",
+    "mediapipe": "absent",
+    "node": "v20.5.1",
+    "numpy": "2.2.6",
+    "onnxruntime": "1.23.2",
+    "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+    "psutil": "7.2.2",
+    "pytest": "9.1.1",
+    "python": "3.10.12"
+  }
+}

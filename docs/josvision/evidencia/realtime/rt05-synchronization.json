@@ -1,0 +1,51 @@
+{
+  "command": "pytest tests/test_sync_engine.py + tools/rt_browser_e2e.py",
+  "date": "2026-12-21T21:51:28Z",
+  "evidence_level": "BROWSER_E2E",
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "limitations": "10,000 fotogramas con cero desfases y E2E con oraculo de pixeles en Chromium headless; sin camara fisica.",
+  "metrics": {
+    "browser_e2e": {
+      "analyzed_fps": 1,
+      "analyzed_seq": 7,
+      "diagnostics": [
+        "SOURCE_FPS_TOO_LOW",
+        "SOURCE_TIMING_UNKNOWN",
+        "INFERENCE_TOO_SLOW",
+        "INFERENCE_TOO_SLOW",
+        "PROFILE_NOT_SATISFIED"
+      ],
+      "exported_card": "LAT-01",
+      "hud_has_state": true,
+      "hud_has_sync": true,
+      "input_fps": 0,
+      "oracle_decoded_seq": 7,
+      "overlay_present": true,
+      "overlay_width": 320,
+      "physical": "SIN MEDIR",
+      "presented_seq": 7,
+      "report_seq": 7,
+      "sync_ok_report": true,
+      "verdict_label": "Midiendo"
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-evidence/1",
+  "versions": {
+    "PIL": "11.3.0",
+    "av": "17.1.0",
+    "cv2": "4.13.0",
+    "ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg develop",
+    "mediapipe": "absent",
+    "node": "v20.5.1",
+    "numpy": "2.2.6",
+    "onnxruntime": "1.23.2",
+    "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+    "psutil": "7.2.2",
+    "pytest": "9.1.1",
+    "python": "3.10.12"
+  }
+}

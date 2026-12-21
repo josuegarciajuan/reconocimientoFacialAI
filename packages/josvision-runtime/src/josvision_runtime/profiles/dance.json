@@ -1,0 +1,45 @@
+{
+  "certifies_realtime": true,
+  "degradation_policy": [
+    "deduplicate_inference",
+    "reduce_optional_capabilities",
+    "reject_new_requests",
+    "declare_insufficient_capacity"
+  ],
+  "description": "Baile y coreografias: 30-60 FPS, p95 <= 80 ms y cobertura para gestos rapidos.",
+  "drop_policy": "latest_frame",
+  "hardware_requirements": {},
+  "history": {
+    "max_age_ms": 4000.0,
+    "max_gap_ms": 120.0,
+    "min_rate_hz": 20.0,
+    "min_samples": 3
+  },
+  "id": "DANCE",
+  "input_fps_min": 30.0,
+  "input_fps_target": 60.0,
+  "max_age_ms": 150.0,
+  "max_gap_ms": 120.0,
+  "max_ms": 300.0,
+  "max_p95_ms": 80.0,
+  "max_p99_ms": 120.0,
+  "min_quality": 0.5,
+  "optional_capabilities": [
+    "arms"
+  ],
+  "perception_fps_min": 20.0,
+  "perception_fps_target": 30.0,
+  "priority": 75,
+  "required_capabilities": [
+    "body.pose2d"
+  ],
+  "resolution_min": [
+    320,
+    240
+  ],
+  "resolution_target": [
+    640,
+    480
+  ],
+  "version": "dance/1"
+}

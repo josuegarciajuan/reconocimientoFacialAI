@@ -161,6 +161,18 @@
     return { scale: scale, scale_reason: scaleReason, left: left, right: right };
   }
 
+  /* Maquina de estados IDENTICA en semantica a packages/josvision/src/josvision/arms.py
+   * (regla canonica arms-1). Si se cambia aqui, actualizar tambien alli y pasar
+   * la prueba de paridad labs/josvision/tests/test_arm_parity.py.
+   *
+   * Claves de la equivalencia:
+   *  - La interrupcion por hueco se evalua con lastValid (ultima muestra UTILIZABLE),
+   *    que NO se pone a null en cada muestra no utilizable. Si se hiciera, nunca se
+   *    detectaria una interrupcion > 250 ms (defecto corregido en RT-00/19.9).
+   *  - Perder la muñeca NO equivale a bajar el brazo: el episodio se cierra con
+   *    signal_lost, nunca con released.
+   *  - Un gesto breve (<150 ms) no se confirma; el fin exige >= 200 ms compatible-bajo.
+   *  - Eventos bilaterales (arms.raised_both) como en arms.py _combine. */
   function createArmTracker(opts) {
     opts = opts || {};
     var cfg = {
@@ -170,31 +182,54 @@
     };
     var events = [];
     var state = { left: fresh(), right: fresh() };
+    var both = null;
 
     function fresh() {
-      return { phase: "idle", since: null, startAt: null, confirmed: false, lastValid: null };
+      return { phase: "idle", since: null, startAt: null, confirmed: false,
+               lastValid: null, knownBaseline: false, startObserved: true, endCandidate: null };
     }
 
-    function resetSide(a) {
+    function resetSide(a, known) {
       a.phase = "idle";
       a.since = null;
       a.startAt = null;
       a.confirmed = false;
+      a.knownBaseline = !!known;
+      a.startObserved = true;
+      a.endCandidate = null;
     }
 
-    function push(side, phase, at, start, reason) {
-      events.push({
-        type: "arm.raised", phase: phase, side: side, at: at,
-        start: start, reason: reason || null
-      });
-      if (events.length > 64) events.shift();
+    function push(ev) {
+      events.push(ev);
+      if (events.length > 128) events.shift();
     }
 
     function interrupt(side, now, reason) {
       var a = state[side];
-      if (a.confirmed) push(side, "closed", now, a.startAt, reason);
-      resetSide(a);
+      if (a.confirmed) {
+        push({ type: "arm.raised", phase: "closed", side: side, at: now, start: a.startAt,
+               end: null, reason: reason, lastObserved: a.lastValid,
+               startObserved: a.startObserved });
+      }
+      resetSide(a, false);
       a.lastValid = null;
+    }
+
+    function confirm(side, now) {
+      var a = state[side];
+      a.phase = "raised";
+      a.confirmed = true;
+      a.since = null;
+      push({ type: "arm.raised", phase: "confirmed", side: side, at: now, start: a.startAt,
+             end: null, reason: null, lastObserved: now, startObserved: a.startObserved });
+    }
+
+    function close(side, now, endAt) {
+      var a = state[side];
+      push({ type: "arm.raised", phase: "closed", side: side, at: now, start: a.startAt,
+             end: endAt, reason: "released", lastObserved: endAt,
+             startObserved: a.startObserved });
+      resetSide(a, true);
     }
 
     function step(side, cls, now) {
@@ -202,26 +237,53 @@
       if (a.phase === "idle") {
         if (cls === "raised") {
           a.phase = "rising"; a.since = now; a.startAt = now;
+          a.startObserved = a.knownBaseline;
+          if (now - a.since >= cfg.minRaiseMs) confirm(side, now);
+        } else {
+          a.knownBaseline = true;
         }
       } else if (a.phase === "rising") {
         if (cls === "raised") {
-          if (now - a.since >= cfg.minRaiseMs) {
-            a.phase = "raised"; a.confirmed = true;
-            push(side, "confirmed", now, a.startAt, null);
-          }
+          if (now - a.since >= cfg.minRaiseMs) confirm(side, now);
         } else {
-          resetSide(a); // gesto demasiado breve: no se confirma
+          resetSide(a, true);
         }
       } else if (a.phase === "raised") {
-        if (cls === "lowered") { a.phase = "lowering"; a.since = now; }
+        if (cls === "lowered") {
+          a.phase = "lowering"; a.since = now; a.endCandidate = now;
+          if (now - a.since >= cfg.minLowerMs) close(side, now, a.since);
+        }
       } else if (a.phase === "lowering") {
         if (cls === "lowered") {
-          if (now - a.since >= cfg.minLowerMs) {
-            push(side, "closed", now, a.startAt, "released");
-            resetSide(a);
-          }
+          if (now - a.since >= cfg.minLowerMs) close(side, now, a.since);
         } else {
-          a.phase = "raised"; a.since = null;
+          a.phase = "raised"; a.since = null; a.endCandidate = null;
+        }
+      }
+    }
+
+    function combine(now, closes) {
+      var L = state.left, R = state.right;
+      if (!both && L.confirmed && R.confirmed) {
+        var start = Math.max(L.startAt, R.startAt);
+        both = { start: start, startObserved: L.startObserved && R.startObserved };
+        push({ type: "arms.raised_both", phase: "confirmed", side: "both", at: now,
+               start: start, end: null, reason: null, lastObserved: now,
+               startObserved: both.startObserved });
+      } else if (both) {
+        var armCloses = (closes || []).filter(function (e) {
+          return e.type === "arm.raised" && e.phase === "closed";
+        });
+        if (armCloses.length) {
+          var first = armCloses.slice().sort(function (x, y) {
+            var xe = x.end == null ? Infinity : x.end;
+            var ye = y.end == null ? Infinity : y.end;
+            return xe - ye;
+          })[0];
+          push({ type: "arms.raised_both", phase: "closed", side: "both", at: now,
+                 start: both.start, end: first.end, reason: first.reason,
+                 lastObserved: first.lastObserved, startObserved: both.startObserved });
+          both = null;
         }
       }
     }
@@ -229,43 +291,74 @@
     function update(pose, now, uopts) {
       uopts = uopts || {};
       var before = events.length;
+      var closes = [];
       var scene = uopts.scene;
-      var metrics = { left: { usable: false, reason: "no_subject", cls: "unknown" },
-                      right: { usable: false, reason: "no_subject", cls: "unknown" } };
+      var metrics = { left: { usable: false, reason: "no_subject", cls: "unknown", h_rel: null },
+                      right: { usable: false, reason: "no_subject", cls: "unknown", h_rel: null } };
       if (!pose || (scene && scene.status !== "ok")) {
         var reason = scene && scene.reason === "no_subject" ? "subject_lost" : "signal_lost";
-        ["left", "right"].forEach(function (s) { interrupt(s, now, reason); });
+        ["left", "right"].forEach(function (s) {
+          var b = events.length;
+          interrupt(s, now, reason);
+          for (var i = b; i < events.length; i++) closes.push(events[i]);
+        });
       } else {
         metrics = armMetrics(pose, uopts);
         ["left", "right"].forEach(function (s) {
           var a = state[s];
           var sm = metrics[s];
+          /* hueco: demasiado tiempo sin muestra UTILIZABLE (no se anula lastValid) */
           if (a.lastValid !== null && now - a.lastValid > cfg.maxGapMs) {
+            var hb = events.length;
             interrupt(s, now, "signal_lost");
+            for (var i = hb; i < events.length; i++) closes.push(events[i]);
           }
           if (!sm.usable) {
-            if (a.phase === "rising") resetSide(a);
-            else if (a.phase === "lowering") { a.phase = "raised"; a.since = null; }
-            a.lastValid = null;
+            /* sin muñeca/escala: NO es "brazo bajado"; el episodio sigue a la espera
+             * hasta que vuelva la señal o venza el hueco. */
+            if (a.phase === "rising") resetSide(a, false);
+            else if (a.phase === "lowering") { a.phase = "raised"; a.since = null; a.endCandidate = null; }
+            else if (a.phase === "idle") a.knownBaseline = false;
             return;
           }
+          var sb = events.length;
           step(s, sm.cls, now);
+          for (var j = sb; j < events.length; j++) closes.push(events[j]);
           a.lastValid = now;
         });
       }
+      combine(now, closes);
       return {
         left: { phase: state.left.phase, confirmed: state.left.confirmed, metrics: metrics.left },
         right: { phase: state.right.phase, confirmed: state.right.confirmed, metrics: metrics.right },
         scale: metrics.scale, scale_reason: metrics.scale_reason,
+        bothOpen: !!both,
         events: events.slice(before),
         allEvents: events.slice(-12)
       };
     }
 
+    /* El reloj avanza sin muestras: cierra los episodios cuya senal se perdio. */
+    function tick(now) {
+      var before = events.length;
+      var closes = [];
+      ["left", "right"].forEach(function (s) {
+        var a = state[s];
+        if (a.lastValid !== null && now - a.lastValid > cfg.maxGapMs) {
+          var b = events.length;
+          interrupt(s, now, "signal_lost");
+          for (var i = b; i < events.length; i++) closes.push(events[i]);
+        }
+      });
+      combine(now, closes);
+      return { events: events.slice(before), allEvents: events.slice(-12) };
+    }
+
     return {
       update: update,
+      tick: tick,
       reset: function () {
-        state.left = fresh(); state.right = fresh(); events = [];
+        state.left = fresh(); state.right = fresh(); both = null; events = [];
       },
       events: function () { return events.slice(); }
     };
@@ -382,7 +475,11 @@
 
   /* Veredicto operativo del banco: el retraso visible debe quedar acotado y
    * no crecer con el tiempo. Con carga, se espera descartar fotogramas, no
-   * reproducirlos tarde. */
+   * reproducirlos tarde.
+   *
+   * RT-10: si se aporta `analyzedFps` y `minAnalyzedFps`, el veredicto exige
+   * tambien que la PERCEPCION (fotogramas analizados) alcance el minimo. Una
+   * imagen fluida con inferencia lenta NO es "Tiempo real". */
   function latencyVerdict(input) {
     input = input || {};
     var ages = input.ages || [];
@@ -398,19 +495,93 @@
     var growth = recent.length && earlier.length ? avg(recent) - avg(earlier) : 0;
     var accumulating = ages.length >= 10 && growth > 80;
     var high = s.n >= 20 && s.p95 > 100;
-    var ok = s.n >= 20 && !accumulating && !high;
+    var analyzed = typeof input.analyzedFps === "number" && isFinite(input.analyzedFps) ? input.analyzedFps : null;
+    var minAnalyzed = typeof input.minAnalyzedFps === "number" ? input.minAnalyzedFps : null;
+    var profileOk = null;
+    if (minAnalyzed !== null) profileOk = analyzed !== null && analyzed >= minAnalyzed;
+    var ok = s.n >= 20 && !accumulating && !high && (profileOk === null || profileOk === true);
+    var label = s.n < 20 ? "Midiendo"
+      : (accumulating ? "LATENCIA ACUMULÁNDOSE"
+        : (high ? "LATENCIA ALTA"
+          : (profileOk === false ? "PERFIL INCUMPLIDO" : "Tiempo real")));
     return {
       ok: ok,
       accumulating: accumulating,
       high: high,
       measuring: s.n < 20,
+      samples: s.n,
+      profileOk: profileOk,
+      analyzedFps: analyzed,
       p50: s.p50,
       p95: s.p95,
       max: s.max,
       growth: Math.round(growth),
-      label: s.n < 20 ? "Midiendo" : (accumulating ? "LATENCIA ACUMULÁNDOSE" : (high ? "LATENCIA ALTA" : "Tiempo real")),
+      label: label,
     };
   }
+
+  /* Diagnosticos en el cliente (misma nomenclatura que el runtime en servidor).
+   * Un diagnostico confirmado exige el dato que lo demuestra; si faltan muestras
+   * solo se declara "sospechado". Nunca se convierte 0 en "sin latencia". */
+  function diagnoseClient(input) {
+    input = input || {};
+    var src = input.source || {};
+    var proc = input.processing || {};
+    var lat = input.latency || {};
+    var prof = input.profile || {};
+    var sync = input.sync || {};
+    var out = [];
+    function add(code, confirmed, evidence) {
+      out.push({ code: code, confirmed: !!confirmed, evidence: evidence || {} });
+    }
+    if (typeof prof.minInputFps === "number" && typeof src.measuredFps === "number" &&
+        src.measuredFps < prof.minInputFps) {
+      add("SOURCE_FPS_TOO_LOW", true, { measuredFps: src.measuredFps, minInputFps: prof.minInputFps });
+    }
+    if (src.stalled) add("SOURCE_STALLED", true, { ageMs: src.lastFrameAgeMs });
+    if (src.timingKnown === false) add("SOURCE_TIMING_UNKNOWN", true, {});
+    if (prof.maxInputFps && typeof src.measuredFps === "number" && src.measuredFps > prof.maxInputFps) {
+      add("SOURCE_FPS_UNEXPECTED", false, { measuredFps: src.measuredFps });
+    }
+    if (typeof prof.minAnalyzedFps === "number" && typeof proc.analyzedFps === "number" &&
+        proc.analyzedFps < prof.minAnalyzedFps) {
+      add("INFERENCE_TOO_SLOW", true, { analyzedFps: proc.analyzedFps, minAnalyzedFps: prof.minAnalyzedFps });
+    }
+    if (typeof prof.maxInferenceMs === "number" && typeof proc.inferenceP95Ms === "number" &&
+        proc.inferenceP95Ms > prof.maxInferenceMs) {
+      add("INFERENCE_TOO_SLOW", true, { inferenceP95Ms: proc.inferenceP95Ms });
+    }
+    var lv = latencyVerdict({ ages: lat.ages || [], analyzedFps: proc.analyzedFps,
+                              minAnalyzedFps: prof.minAnalyzedFps });
+    if (lv.accumulating) add("LATENCY_ACCUMULATING", true, { growthMs: lv.growth });
+    else if (lv.high) add("LATENCY_TOO_HIGH", true, { p95: lv.p95 });
+    if (sync.presentedFrameSeq != null && sync.analyzedFrameSeq != null &&
+        sync.presentedFrameSeq !== sync.analyzedFrameSeq) {
+      add("FRAME_RESULT_MISMATCH", true, { presented: sync.presentedFrameSeq,
+                                           analyzed: sync.analyzedFrameSeq });
+    }
+    if (typeof input.coverageMinutes === "number" && input.coverageMinutes <= 0) {
+      add("TEMPORAL_COVERAGE_INSUFFICIENT", true, { coverageMinutes: input.coverageMinutes });
+    }
+    if (lv.measuring) {
+      add("PROFILE_NOT_SATISFIED", false, { reason: "insufficient_samples", samples: lv.samples });
+    } else if (lv.profileOk === false || lv.high || lv.accumulating) {
+      add("PROFILE_NOT_SATISFIED", true, { analyzedFps: lv.analyzedFps });
+    }
+    return out;
+  }
+
+  /* Perfil GENERAL_REALTIME tal como lo declara josvision_runtime (umbrales
+   * explicitos; cambiar alli y aqui a la vez). */
+  var GENERAL_REALTIME_PROFILE = {
+    id: "GENERAL_REALTIME",
+    version: "general-realtime/1",
+    minInputFps: 20,
+    minAnalyzedFps: 20,
+    maxP95Ms: 100,
+    maxP99Ms: 150,
+    maxInferenceMs: 100
+  };
 
   /* Normaliza la respuesta de /admin/api_camaras_lab.php. Descarta filas sin
    * id o con URL que no sea un stream MJPEG relativo del propio servidor:
@@ -458,6 +629,8 @@
     latestUrl: latestUrl,
     summarizeLatency: summarizeLatency,
     latencyVerdict: latencyVerdict,
+    diagnoseClient: diagnoseClient,
+    GENERAL_REALTIME_PROFILE: GENERAL_REALTIME_PROFILE,
     armMetrics: armMetrics,
     createArmTracker: createArmTracker,
     normalizeCameras: normalizeCameras

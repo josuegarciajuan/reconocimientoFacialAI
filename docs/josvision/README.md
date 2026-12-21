@@ -23,6 +23,7 @@ Detalle y valores esperados (T01: 1 150 / 15 000 / 31 200 ms) en [operacion.md](
 
 | Documento | Contenido |
 |---|---|
+| [realtime/](realtime/README.md) | **JosVision Realtime Engine (RT-00…RT-12)**: motor autónomo, sincronización, transporte, perfiles y [informe de auditoría](realtime/INFORME-AUDITORIA.md) |
 | [auditoria.md](auditoria.md) | Inventario verificado del motor facial, veredictos y la conclusión sobre el tiempo de origen |
 | [arquitectura.md](arquitectura.md) | Límites, diagramas, perfiles |
 | [contratos.md](contratos.md) | Tipos, unidades, relojes, errores, persistencia, ejemplos, recorrido de una muestra |
@@ -36,6 +37,7 @@ Detalle y valores esperados (T01: 1 150 / 15 000 / 31 200 ms) en [operacion.md](
 | [estado.json](estado.json) | **Registro canónico** (única fuente de estados) |
 | [modelos/rtmpose.md](modelos/rtmpose.md) | Ficha del proveedor de pose (licencia/sha256 pendientes de la puerta 1) |
 | [modelos/mediapipe-pose.md](modelos/mediapipe-pose.md) | Pose en el navegador para `/rf/lab` (MediaPipe Pose local, Apache-2.0, sha256 fijados) |
+| ADR RT | [0016](../adr/0016-josvision-runtime-autonomo-y-transporte.md) · [0017](../adr/0017-josvision-proveedor-pose-servidor.md) · [0018](../adr/0018-josvision-validacion-servidor-de-lat01.md) · [0019](../adr/0019-josvision-revision-cargada-y-camaraip-sin-ffmpeg.md) · [0020](../adr/0020-josvision-revision-de-adr-0013-0014-0015.md) |
 | ADR | [0005](../adr/0005-josvision-aislamiento-paquete-y-laboratorio.md) · [0006](../adr/0006-josvision-contratos-y-tiempos.md) · [0007](../adr/0007-josvision-politica-de-persistencia.md) · [0008](../adr/0008-josvision-transporte.md) · [0009](../adr/0009-josvision-perfiles-de-capacidad.md) · [0010](../adr/0010-josvision-proveedor-pose-fuera-del-nucleo.md) · [0011](../adr/0011-josvision-distribucion-por-buzones-en-el-laboratorio.md) · [0012](../adr/0012-josvision-ejecucion-en-vivo-backend-inyectable-y-hud-local.md) · [0013](../adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md) · [0014](../adr/0014-josvision-camaras-del-proyecto-en-el-banco-visual.md) · [0015](../adr/0015-josvision-ultimo-fotograma-y-latencia-base.md) |
 
 ## Fases
@@ -53,6 +55,7 @@ Detalle y valores esperados (T01: 1 150 / 15 000 / 31 200 ms) en [operacion.md](
 | LAB08 | Varias cámaras y espacio común (3) | [LAB08](fases/LAB08.md) |
 | MOV01–MOV03 | Rama móvil: cámara móvil, coche, dron (2+2+2) | [MOV01](fases/MOV01.md) · [MOV02](fases/MOV02.md) · [MOV03](fases/MOV03.md) |
 | EXT01–EXT02 | Memoria, consulta, descripción, predicción, acción nueva (2+3) | [EXT01](fases/EXT01.md) · [EXT02](fases/EXT02.md) |
+| RT | JosVision Realtime Engine: motor autónomo, RT-00…RT-12 | [RT](fases/RT.md) |
 | VAL01 | Prueba final de reutilización (4) | [VAL01](fases/VAL01.md) |
 
 ## Estado
@@ -71,6 +74,7 @@ LIVE_DEMO = IMPLEMENTADO_SIN_VERIFICAR (live-run + HUD local + registro; prueba 
 VISION_SOBRE_VIDEO_REAL = SIN_VALIDAR
 LATENCIA_FISICA = SIN_MEDIR
 INTEGRACION_EN_APLICACIONES_REALES = NO_REALIZADA
+RT_00_A_RT_12 = IMPLEMENTADO_SIN_VERIFICAR (latencia fisica SIN MEDIR; LAT-01 NO APROBADA; G2 bloqueado)
 SIGUIENTE_SUBFASE_RECOMENDADA = LAB06.1 (bloqueada: falta prueba fisica de M1 y LAB03-05)
 SIGUIENTE_SUBFASE_INICIADA = NO
 ALCANCE_EJECUTABLE_RESTANTE = M1-M5 con datos sinteticos; nada fisico verificado

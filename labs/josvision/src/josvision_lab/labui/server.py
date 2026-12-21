@@ -23,6 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .store import LabError, LabStore, default_state_path
 from .ui import HTML
+from ..realtime import RuntimeRegistry, RuntimeService
+from .. import versioning
 
 PREFIX = "/rf/lab"
 OUT_ROOT_DEFAULT = "/tmp/opencode/josvision-labui"
@@ -85,9 +87,19 @@ class LabApp:
 
     def __init__(self, ctx: dict):
         self.ctx = ctx
-        self.store = LabStore(default_state_path(ctx["out_root"]))
+        self.registry = RuntimeRegistry()
+        # Revision REALMENTE cargada al arrancar el proceso (no se relee por peticion).
+        self.loaded = versioning.capture_loaded(ctx.get("repo_root"))
+        self.realtime = RuntimeService(
+            self.registry, repo_root=ctx.get("repo_root"),
+            enabled=bool(ctx.get("realtime_enabled")),
+            mediapipe_model=ctx.get("mediapipe_model"),
+            revision=self.loaded.get("revision") or "",
+        )
+        self.store = LabStore(default_state_path(ctx["out_root"]), runtime=self.registry)
 
     def env(self) -> dict:
+        loaded_check = versioning.compare_loaded(self.loaded, self.ctx.get("repo_root"))
         return {
             "python": self.ctx.get("python") or sys.executable,
             "repo_root": self.ctx.get("repo_root"),
@@ -97,7 +109,10 @@ class LabApp:
             "profile": self.ctx.get("profile"),
             "out_root": self.ctx.get("out_root"),
             "revision": _git_revision(self.ctx.get("repo_root")),
+            "loaded": self.loaded,
+            "loaded_check": loaded_check,
             "url": self.ctx.get("url"),
+            "realtime": self.realtime.status(),
             "pose": {
                 "client": True,
                 "assets_ready": pose_assets_ready(),
@@ -179,6 +194,17 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send_asset(os.path.join(POSE_ASSETS_DIR, name), ctype)
             elif path == PREFIX + "/api/status":
                 self._json(200, app.status())
+            elif path == PREFIX + "/api/realtime/status":
+                self._json(200, {"ok": True, "loaded": app.loaded,
+                                 "realtime": app.realtime.status()})
+            elif path.startswith(PREFIX + "/api/realtime/sessions/"):
+                sid = path[len(PREFIX + "/api/realtime/sessions/"):].strip("/")
+                snap = app.realtime.snapshot(sid)
+                if snap is None:
+                    self._json(404, {"error": {"code": "SESSION_UNKNOWN",
+                                               "message": "sesión de runtime desconocida"}})
+                else:
+                    self._json(200, snap)
             elif path.startswith(PREFIX + "/api/cards/"):
                 card_id = path[len(PREFIX + "/api/cards/"):].strip("/")
                 if "/" in card_id or not card_id:
@@ -208,6 +234,21 @@ class _Handler(BaseHTTPRequestHandler):
                     notes=str(body.get("notes") or ""), actor=str(body.get("actor") or "opencode"),
                 )
                 self._json(200, {"ok": True, "ready": ready})
+            elif path == PREFIX + "/api/realtime/sessions":
+                try:
+                    info = app.realtime.start_session(
+                        camera=body.get("camera") if isinstance(body.get("camera"), dict) else {},
+                        source=body.get("source") if isinstance(body.get("source"), dict) else {},
+                        profile_id=str(body.get("profile") or "GENERAL_REALTIME"),
+                        provider_kind=str(body.get("provider") or "auto"),
+                    )
+                except PermissionError as exc:
+                    raise LabError("REALTIME_DISABLED", str(exc), 409)
+                except ValueError as exc:
+                    raise LabError("REALTIME_CONFIG_INVALID", str(exc), 400)
+                except (RuntimeError, LabError):
+                    raise
+                self._json(200, {"ok": True, "session": info})
             elif path.startswith(PREFIX + "/api/cards/") and path.endswith("/attempts"):
                 card_id = path[len(PREFIX + "/api/cards/"):-len("/attempts")].strip("/")
                 attempt = app.store.record_attempt(
@@ -217,6 +258,8 @@ class _Handler(BaseHTTPRequestHandler):
                     notes=str(body.get("notes") or ""),
                     mode=str(body.get("mode") or "browser"),
                     camera=body.get("camera") if isinstance(body.get("camera"), dict) else None,
+                    runtime_session_id=(str(body["runtime_session_id"])
+                                        if body.get("runtime_session_id") else None),
                 )
                 self._json(200, {"ok": True, "attempt": attempt})
             elif path.startswith(PREFIX + "/api/cards/") and path.endswith("/decision"):
@@ -238,6 +281,22 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._json(500, {"error": {"code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}"}})
 
+    def do_DELETE(self):
+        app = self.server.labui
+        path = self.path.split("?", 1)[0]
+        try:
+            if path.startswith(PREFIX + "/api/realtime/sessions/"):
+                sid = path[len(PREFIX + "/api/realtime/sessions/"):].strip("/")
+                if app.realtime.stop_session(sid):
+                    self._json(200, {"ok": True, "stopped": sid})
+                else:
+                    self._json(404, {"error": {"code": "SESSION_UNKNOWN",
+                                               "message": "sesión de runtime desconocida"}})
+            else:
+                self._json(404, {"error": {"code": "NOT_FOUND", "message": "ruta no encontrada"}})
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"error": {"code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}"}})
+
 
 class LabUiServer:
     """Servidor de la UI local. ``port=0`` usa puerto efímero (útil en pruebas)."""
@@ -245,9 +304,14 @@ class LabUiServer:
     def __init__(self, *, host: str = "127.0.0.1", port: int = 8790, model: str | None = None,
                  camera: str = "0", profile: str = "labs/josvision/profiles/lab01.json",
                  out_root: str = OUT_ROOT_DEFAULT, repo_root: str | None = None,
-                 duration_s: float = 10.0):
+                 duration_s: float = 10.0, realtime_enabled: bool | None = None,
+                 mediapipe_model: str | None = None):
         if host != "127.0.0.1":
             raise ValueError("la UI de laboratorio solo puede escuchar en 127.0.0.1")
+        if realtime_enabled is None:
+            realtime_enabled = os.environ.get("JOSVISION_LABUI_REALTIME", "") == "1"
+        if mediapipe_model is None:
+            mediapipe_model = os.environ.get("JOSVISION_MEDIAPIPE_MODEL") or None
         ctx = {
             "python": sys.executable,
             "repo_root": repo_root if repo_root is not None else find_repo_root(),
@@ -256,6 +320,8 @@ class LabUiServer:
             "camera": camera,
             "profile": profile,
             "duration_s": duration_s,
+            "realtime_enabled": bool(realtime_enabled),
+            "mediapipe_model": mediapipe_model,
         }
         self._httpd = ThreadingHTTPServer((host, int(port)), _Handler)
         self._httpd.daemon_threads = True
@@ -280,6 +346,10 @@ class LabUiServer:
 
     def stop(self):
         try:
+            try:
+                self.app.realtime.stop_all()
+            except Exception:  # noqa: BLE001
+                pass
             self._httpd.shutdown()
             self._httpd.server_close()
         finally:

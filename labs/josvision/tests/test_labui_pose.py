@@ -63,9 +63,13 @@ def test_live_latest_endpoint_and_low_latency_flags(tmp_path):
     text = open(src, encoding="utf-8").read()
     assert '"/live/latest"' in text and "handleLatest" in text
     assert "X-Frame-Seq" in text and "X-Frame-Age-Ms" in text and "X-Wait-Ms" in text
+    assert "X-Frame-Generation" in text and "X-Frame-Skipped" in text
     assert "after" in text and "st.latest =" in text
     assert "nobuffer" in text and "low_delay" in text
     assert "LIVE_LATEST_FPS" in text
+    # RT-00/19.5: las camaras camaraip no lanzan ffmpeg en modo ultimo fotograma
+    assert "camaraipSnapshotUrl" in text and "camaraipPoll" in text
+    assert "onAbort" in text  # limpieza de waiters al cancelar la peticion
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node no disponible")
@@ -94,17 +98,27 @@ def test_bench_and_ui_scripts_parse_with_node(tmp_path):
     assert "/rf/admin/api_camaras_lab.php" in blocks[0]
     assert "/ojos/admin/api_camaras_lab.php" in blocks[0]
     assert "sessionStorage" in blocks[0] and "josvision.benchCamera" in blocks[0]
-    assert 'id="cam"' in HTML
-    # El bucle de captura no llama a fetch: solo copia la imagen MJPEG a un canvas local.
+    # RT-10/19.7/19.8: la captura de camara es pumpLatest (un fotograma por respuesta);
+    # el antiguo bucle de tick con img/copyFrameToWork queda retirado y solo
+    # permanece la escena sintetica en tick.
     tick_body = blocks[0].split("function tick(now)")[1].split("function sceneText")[0]
-    assert "fetch(" not in tick_body and "detectForVideo(work" in tick_body
-    # El fotograma actual de un stream MJPEG se obtiene con createImageBitmap;
-    # img.complete no sirve (el stream nunca termina de cargar).
-    assert "createImageBitmap" in blocks[0] and "copyFrameToWork" in blocks[0]
-    assert "img.complete" not in tick_body and "naturalWidth>=2" in tick_body
-    # El canvas del esqueleto es un overlay transparente: no debe tapar la imagen MJPEG.
-    assert ".stage canvas{" in HTML and "background:transparent" in HTML
+    assert "fetch(" not in tick_body and "detectForVideo" not in tick_body
+    assert "syntheticFrame" in tick_body
+    assert "copyFrameToWork" not in blocks[0]
+    # La imagen mostrada y el esqueleto salen del MISMO bitmap (canvas atomico).
+    assert "createImageBitmap" in blocks[0]
+    assert "fc.getContext('2d',{alpha:false}).drawImage(bmp,0,0,w,h)" in blocks[0]
+    assert "work.getContext('2d',{alpha:false}).drawImage(bmp,0,0,w,h)" in blocks[0]
+    assert "id=\"camf\"" in HTML and 'id="cam"' not in HTML
+    assert ".stage .view canvas.frame{" in HTML and "background:#05090e" in HTML
     assert "pointer-events:none;z-index:1" in HTML
-    assert ".stage img{" in HTML and "background:#05090e" in HTML
+    # Informacion de LAT-01: sincronizacion, diagnostico, exportacion y "SIN MEDIR".
+    assert "diagnoseClient" in blocks[0] and "X-Frame-Generation" in blocks[0]
+    assert "X-Frame-Skipped" in blocks[0]
+    bench_js = open(os.path.join(LAB, "src", "josvision_lab", "labui", "bench.js"), encoding="utf-8").read()
+    assert "FRAME_RESULT_MISMATCH" in bench_js and "SOURCE_TIMING_UNKNOWN" in bench_js
+    assert "SIN MEDIR" in blocks[0] and "Exportar informe" in blocks[0]
+    assert "runtimeSessionId" in blocks[0] and "/api/realtime/sessions" in blocks[0]
     stop_body = blocks[0].split("function stopBench()")[1].split("function closeDrawer")[0]
     assert "clearRect" in stop_body
+    assert "camf" in stop_body and "DELETE" in stop_body

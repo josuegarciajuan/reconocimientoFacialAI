@@ -139,4 +139,68 @@ lost.update(raisedPose, 200, { scene: { status: 'ok' }, aspect: 16 / 9 });
 const lostNow = lost.update([], 420, { scene: { status: 'no_subject', reason: 'no_subject' } });
 ok('pérdida de señal cierra interrumpido', lostNow.events.some(e => e.phase === 'closed' && e.reason === 'subject_lost'));
 
+// --- RT-00/19.9: paridad con arms.py (canónico) -----------------------------
+// Una muestra no utilizable NO anula lastValid: el hueco > 250 ms cierra el episodio.
+const gap = B.createArmTracker();
+gap.update(raisedPose, 0, { scene: { status: 'ok' }, aspect: 16 / 9 });
+gap.update(raisedPose, 200, { scene: { status: 'ok' }, aspect: 16 / 9 });
+function hiddenWrist(pose) {
+  const copy = JSON.parse(JSON.stringify(pose));
+  copy[16] = { x: 0.5, y: 0.5, z: 0, visibility: 0.1, presence: 0.1 };
+  return copy;
+}
+const unusable1 = gap.update(hiddenWrist(raisedPose), 300, { scene: { status: 'ok' }, aspect: 16 / 9 });
+ok('sin muñeca no se cierra como released', !unusable1.events.some(e => e.phase === 'closed'));
+ok('sin muñeca no se declara brazo bajado', unusable1.right.metrics.usable === false);
+const unusable2 = gap.update(hiddenWrist(raisedPose), 500, { scene: { status: 'ok' }, aspect: 16 / 9 });
+ok('hueco > 250 ms cierra con signal_lost', unusable2.events.some(e => e.phase === 'closed' && e.side === 'right' && e.reason === 'signal_lost'));
+ok('el cierre por hueco no es released', !unusable2.events.some(e => e.reason === 'released'));
+const gap2 = B.createArmTracker();
+gap2.update(raisedPose, 0, { scene: { status: 'ok' }, aspect: 16 / 9 });
+gap2.update(raisedPose, 200, { scene: { status: 'ok' }, aspect: 16 / 9 });
+const gapTick = gap2.tick(600);
+ok('tick sin muestras cierra por signal_lost', gapTick.events.some(e => e.phase === 'closed' && e.reason === 'signal_lost'));
+
+// Eventos bilaterales
+const bothTracker = B.createArmTracker();
+const bothPose = (() => {
+  const p = JSON.parse(JSON.stringify(standPose));
+  p[13] = { x: 0.34, y: 0.22, z: 0, visibility: 0.95, presence: 0.95 };
+  p[15] = { x: 0.36, y: 0.07, z: 0, visibility: 0.95, presence: 0.95 };
+  p[14] = { x: 0.66, y: 0.22, z: 0, visibility: 0.95, presence: 0.95 };
+  p[16] = { x: 0.64, y: 0.07, z: 0, visibility: 0.95, presence: 0.95 };
+  return p;
+})();
+bothTracker.update(bothPose, 0, { scene: { status: 'ok' }, aspect: 16 / 9 });
+const bothConfirmed = bothTracker.update(bothPose, 200, { scene: { status: 'ok' }, aspect: 16 / 9 });
+ok('arms.raised_both confirmado', bothConfirmed.events.some(e => e.type === 'arms.raised_both' && e.phase === 'confirmed' && e.side === 'both'));
+ok('arms.raised_both abierto', bothConfirmed.bothOpen === true);
+const bothClosed = bothTracker.update(standPose, 300, { scene: { status: 'ok' }, aspect: 16 / 9 });
+const bothClosed2 = bothTracker.update(standPose, 550, { scene: { status: 'ok' }, aspect: 16 / 9 });
+const allBoth = bothClosed.events.concat(bothClosed2.events);
+ok('arms.raised_both cerrado', allBoth.some(e => e.type === 'arms.raised_both' && e.phase === 'closed'));
+
+// --- RT-10: veredicto de latencia con FPS analizados y diagnosticos ---------
+const slave = B.latencyVerdict({ ages: Array(20).fill(20) });
+ok('sin analyzedFps el veredicto previo se conserva', slave.ok === true && slave.profileOk === null);
+const slowInference = B.latencyVerdict({ ages: Array(20).fill(20), analyzedFps: 5, minAnalyzedFps: 20 });
+ok('vídeo fluido con inferencia lenta NO es tiempo real', slowInference.ok === false && slowInference.profileOk === false && slowInference.label === 'PERFIL INCUMPLIDO');
+const fastAnalysis = B.latencyVerdict({ ages: Array(20).fill(20), analyzedFps: 25, minAnalyzedFps: 20 });
+ok('percepción suficiente -> tiempo real', fastAnalysis.ok === true && fastAnalysis.label === 'Tiempo real');
+const diags = B.diagnoseClient({
+  source: { measuredFps: 1.5, timingKnown: false },
+  processing: { analyzedFps: 1.5, inferenceP95Ms: 300 },
+  latency: { ages: Array(20).fill(20) },
+  profile: B.GENERAL_REALTIME_PROFILE,
+  sync: { presentedFrameSeq: 10, analyzedFrameSeq: 9 }
+});
+const codes = diags.map(d => d.code);
+ok('diagnóstico fps bajo', codes.indexOf('SOURCE_FPS_TOO_LOW') >= 0);
+ok('diagnóstico reloj desconocido', codes.indexOf('SOURCE_TIMING_UNKNOWN') >= 0);
+ok('diagnóstico inferencia lenta', diags.some(d => d.code === 'INFERENCE_TOO_SLOW' && d.confirmed));
+ok('diagnóstico desfase imagen-resultado', codes.indexOf('FRAME_RESULT_MISMATCH') >= 0);
+ok('diagnóstico perfil incumplido', diags.some(d => d.code === 'PROFILE_NOT_SATISFIED' && d.confirmed));
+const measuringDiags = B.diagnoseClient({ source: {}, processing: {}, latency: { ages: [] }, profile: B.GENERAL_REALTIME_PROFILE });
+ok('sin muestras no confirma incumplimiento', measuringDiags.some(d => d.code === 'PROFILE_NOT_SATISFIED' && d.confirmed === false));
+
 console.log(JSON.stringify({ ok: true, checks: checks.length, file }));
