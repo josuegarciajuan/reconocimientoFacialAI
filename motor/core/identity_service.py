@@ -868,9 +868,18 @@ class AutonomousIdentityService:
         session_key: str | None = None,
     ) -> IdentityDecision:
         """Evalúa una observación con la config de SU cámara (docs/specs/31)."""
-        with self.usar_camara(camera_id):
-            return self._decide(
-                obs, local_id=local_id, camera_id=camera_id, session_key=session_key)
+        try:
+            with self.usar_camara(camera_id):
+                return self._decide(
+                    obs, local_id=local_id, camera_id=camera_id,
+                    session_key=session_key)
+        finally:
+            try:
+                tls = getattr(self, "_tls_scores", None)
+                if tls is not None:
+                    tls.cache = None
+            except Exception:  # noqa: BLE001
+                pass
 
     def _decide(
         self,
@@ -1845,6 +1854,31 @@ class AutonomousIdentityService:
             if s.person is None:
                 s.blocked = True
 
+    def prescore(self, obs: Observation, camera_id: str):
+        """Precálculo puro del coseno contra la galería (fuera del lock).
+
+        V4.3/T03.5: la similitud no muta estado. Se calcula aquí, con la
+        instantánea inmutable de FaceStore, y `_score` la reutiliza dentro del
+        candado solo si la versión de la galería no ha cambiado; si cambió,
+        recalcula exactamente como antes. Mismas entradas ⇒ mismas decisiones.
+        """
+        try:
+            with self.usar_camara(camera_id):
+                # Las caras que la puerta de calidad descarta sin más no
+                # puntúan contra la galería: no se precálculo nada por ellas.
+                if self.quality_reject(obs) is not None:
+                    return None
+                version = self.store.version()
+                result = self._score(obs)
+                tls = getattr(self, "_tls_scores", None)
+                if tls is None:
+                    tls = threading.local()
+                    self._tls_scores = tls
+                tls.cache = (obs, version, result)
+                return result
+        except Exception:  # noqa: BLE001 — el precálculo nunca rompe el flujo
+            return None
+
     def _score(self, obs: Observation):
         """Puntúa la observación contra la galería según `identity_score_mode`.
 
@@ -1857,6 +1891,17 @@ class AutonomousIdentityService:
         mode = str(getattr(cfg, "identity_score_mode", "centroid")
                    or "centroid").strip().lower()
         pose = obs.pose if bool(getattr(cfg, "identity_pose_aware", True)) else None
+        # V4.3/T03.5: reutilizar el precálculo hecho fuera del lock si la
+        # instantánea de galería no cambió desde entonces.
+        try:
+            tls = getattr(self, "_tls_scores", None)
+            cache = getattr(tls, "cache", None) if tls is not None else None
+            if cache is not None and cache[0] is obs:
+                tls.cache = None
+                if cache[1] == self.store.version():
+                    return cache[2]
+        except Exception:  # noqa: BLE001
+            pass
         if mode == "max":
             decision = self.engine.decide(DecisionInput(
                 embeddings=[obs.embedding],

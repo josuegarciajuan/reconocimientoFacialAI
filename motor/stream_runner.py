@@ -668,6 +668,7 @@ class StreamRunner:
             self.runtimes.append(self._build_runtime(spec))
 
         self.inference_worker = None
+        self.infer_process = None
         if mode == "authority" and inference:
             self._build_inference()
         self._inf_threads: list[threading.Thread] = []
@@ -1410,11 +1411,46 @@ class StreamRunner:
         def zones_save(cam: str, model) -> None:
             guardar_zonas(model, self.project_root, local, cam)
 
-        self.inference_worker = InferenceWorker(
+        # V4.3/T03: proceso de inferencia aislado (RF_INFER_PROCESS=1).
+        client = None
+        low_fn = high_fn = None
+        try:
+            if bool(_env_flag_int("RF_INFER_PROCESS", 0)):
+                from motor.core.inference_process import InferenceProcessClient
+
+                det_high = int(getattr(cfg, "det_size", 1280))
+                client = InferenceProcessClient(
+                    processes=_env_flag_int("RF_INFER_PROCESSES", 1),
+                    lanes_per_process=_env_flag_int("RF_INFER_LANES", 3),
+                    nice=_env_flag_int("RF_INFER_NICE", -5),
+                    det_low=int(self.det_size_low), det_high=det_high,
+                    preload=False)
+                self.infer_process = client
+                _min = 0.3
+                low_fn = lambda img, c=client, lo=int(self.det_size_low), m=_min:                     c.analyze(img, det_size=lo, min_score=m)
+                high_fn = lambda img, c=client, hi=det_high, m=_min:                     c.analyze(img, det_size=hi, min_score=m)
+                print(
+                    f"[stream] inferencia en proceso aislado: "
+                    f"{client.processes} proceso(s) x {client.lanes_per_process} "
+                    f"lanes, nice={client.nice}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 — sin proceso se sigue en-hilo
+            print(f"[stream] aviso: proceso de inferencia no disponible: {exc}",
+                  file=sys.stderr)
+            try:
+                if client is not None:
+                    client.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            client = None
+            self.infer_process = None
+            low_fn = high_fn = None
+        try:
+            self.inference_worker = InferenceWorker(
             broker=self.broker, supervisor=self.supervisor,
             buffer_for=self._buffer_for, release=self._release,
             store=store, cfg=cfg, cfg_for=cfg_for, sink=sink, identity=identity,
             generation=self.generation, local_id=local, review_root=PROYECTO,
+            analyze_low_fn=low_fn, analyze_high_fn=high_fn,
             det_size_low=(self.det_size_low, self.det_size_low),
             det_size_high=(int(getattr(cfg, "det_size", 1280)),
                            int(getattr(cfg, "det_size", 1280))),
@@ -1429,7 +1465,33 @@ class StreamRunner:
             resource_governor=self.resource_governor,
             resource_budget=getattr(self, "resource_budget", None),
             storage_protection=getattr(self, "storage_protection", None),
-        )
+            )
+        except Exception:
+            try:
+                if client is not None:
+                    client.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self.infer_process = None
+            raise
+        if client is not None:
+            w = self.inference_worker
+            w.analyze_fn_generic = lambda img, ds, ms, c=client: c.analyze(
+                img, det_size=int(ds), min_score=float(ms))
+            w.reembed_fn = lambda img, kps, c=client: c.reembed(img, kps)
+
+            def _ae_embedding(im, c=client):
+                try:
+                    faces = c.analyze(im, det_size=640, min_score=0.2)
+                    if not faces:
+                        return None
+                    f = max(faces, key=lambda x: float(
+                        getattr(x, "det_score", 0.0) or 0.0))
+                    return getattr(f, "embedding", None)
+                except Exception:  # noqa: BLE001
+                    return None
+
+            w.ae_embedding_fn = _ae_embedding
         # Candidatos sin identidad de la ejecución anterior: sobreviven al
         # reinicio del servicio (antes se perdían y el pase no se publicaba).
         try:
@@ -1452,6 +1514,20 @@ class StreamRunner:
         único y en serie evita además dos inicializaciones concurrentes.
         """
         if not self.prewarm:
+            return
+        client = getattr(self, "infer_process", None)
+        if client is not None:
+            try:
+                high = int(getattr(cfg, "det_size", 0) or 0)
+                sizes = [int(self.det_size_low)]
+                if high and high != self.det_size_low:
+                    sizes.append(high)
+                if not client.warmup(sizes):
+                    print("[stream] aviso: precalentado del proceso de "
+                          "inferencia falló", file=sys.stderr)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[stream] aviso: precalentado de modelo falló: {exc}",
+                      file=sys.stderr)
             return
         try:
             import numpy as np
@@ -1889,6 +1965,12 @@ class StreamRunner:
                 w = getattr(self, "inference_worker", None)
                 if w is not None and hasattr(w, "release_temp_resources"):
                     w.release_temp_resources()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ip = getattr(self, "infer_process", None)
+                if ip is not None:
+                    ip.stop()
             except Exception:  # noqa: BLE001
                 pass
             try:
@@ -2341,6 +2423,8 @@ class StreamRunner:
             "crossings": self._crossings_status(),
             "clips": (self.clip_writer.stats() if self.clip_writer else None),
             "inference": self._inference_status(),
+            "inference_process": (self.infer_process.snapshot()
+                                  if self.infer_process is not None else None),
             "lifecycle": {"stop_reason": self.stop_reason or None},
             # F2: estado de las zonas de caras por cámara (no rompe la clave
             # `inference`; es información adicional para medir la fase).
