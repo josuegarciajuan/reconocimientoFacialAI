@@ -281,6 +281,15 @@ define("CONFIG_CRUCE_IDENTIDAD_MIN_CONFIDENCE", env_or("RF_CROSSING_IDENTITY_MIN
 define("CONFIG_CRUCE_IDENTIDAD_RECONCILE_DAYS", env_or("RF_CROSSING_IDENTITY_RECONCILE_DAYS", "30"));   // días que se revisan en cada pasada
 
 /*
+ * Cruce continuo por persona + línea -> libs/cruces_personas.php, libs/cruces_continuo.php
+ * La misma persona cruzando/oscilando la misma línea en menos de X s es UNA
+ * presencia: se conserva un cruce principal y el resto son continuación sin foto.
+ */
+define("CONFIG_CRUCE_CONTINUO_S", env_or("RF_CRUCE_CONTINUO_S", "120"));            // ventana de presencia continua en una línea (s)
+define("CONFIG_CRUCE_MAX_FOTOS", env_or("RF_CRUCE_MAX_FOTOS", "1"));                // fotos conservadas por presencia continua (0 = sin límite)
+define("CONFIG_CRUCE_CONTINUO_BACKUP_DIR", env_or("RF_CRUCE_CONTINUO_BACKUP_DIR", "/root/onx-backups/cruces-continuos")); // destino de fotos archivadas
+
+/*
  * alarmas ("La Almenara") -> libs/alarmas.php y guarda_movimientosV3.py
  * Cooldown: no se crean dos alarmas del mismo local en menos de X segundos (el
  * movimiento continuado refresca la ventana de asedio y puede escalar a "asedio").
