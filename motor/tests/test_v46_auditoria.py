@@ -304,10 +304,20 @@ def test_A05_F04_temporal_solo_par_no_demuestra(tmp_path):
         "event_id": "e1", "ts": 100.0, "frame_id": "f", "frame_bytes": 10,
         "frame_retrievable": True, "clock_domain": "desconocido"})
     assert st3 == "unknown"
-    # Demostrado con trazabilidad completa.
+    # V4.7 B02: auto-declaracion sin fuente real NO demuestra.
+    st4a, _ = w._hq_temporal_state(cand, {
+        "event_id": "e1", "ts": 100.0, "frame_id": "f", "frame_bytes": 10,
+        "frame_sha256": "abc", "frame_retrievable": True,
+        "clock_domain": "captura"})
+    assert st4a == "unknown"
+    # Demostrado con trazabilidad REAL (resolver recupera el fotograma).
+    w.frame_resolver = lambda local, cam, fid, fidx: {
+        "ok": True, "sha256": "abc", "size": 10, "ts": 100.0,
+        "clock_domain": "captura"}
     st4, _ = w._hq_temporal_state(cand, {
         "event_id": "e1", "ts": 100.0, "frame_id": "f", "frame_bytes": 10,
-        "frame_retrievable": True, "clock_domain": "captura"})
+        "frame_sha256": "abc", "frame_retrievable": True,
+        "clock_domain": "captura"})
     assert st4 == "demonstrated"
     # Timestamp repetido/incompatible se rechaza.
     st5, _ = w._hq_temporal_state(cand, {
@@ -353,6 +363,10 @@ def test_A06_F05_worker_aporta_metadatos_completos(tmp_path, monkeypatch):
     cfg.stream_torso_enabled = False
     cfg.best_photo_v3 = False
     w = _real_worker(cfg, tmp_path, identity=_SpyProxy(inner))
+    # V4.7 B02: fuente real de correspondencia temporal.
+    w.frame_resolver = lambda local, cam, fid, fidx: {
+        "ok": True, "sha256": "abc", "size": 1000, "ts": 100.0,
+        "clock_domain": "captura"}
     import motor.stream_inference_worker as siw
     face = SimpleNamespace(embedding=v, bbox=(100, 100, 300, 300),
                            det_score=0.99, pose=None)
@@ -364,7 +378,7 @@ def test_A06_F05_worker_aporta_metadatos_completos(tmp_path, monkeypatch):
                           hq_context={})
     ctx = {
         "event_id": "e1", "session_key": "1:15:7", "ts": 100.0,
-        "frame_id": "orig-1", "frame_bytes": 1000,
+        "frame_id": "orig-1", "frame_bytes": 1000, "frame_sha256": "abc",
         "frame_retrievable": True, "clock_domain": "captura",
         "hq_active": True, "camera_id": "15",
     }
@@ -886,7 +900,10 @@ esac
         "purity_quarantine_veto=1 merge_impure_dst_guard=1 "
         "merge_side_moving=1 hq_identity_assist=1 "
         "hq_assist_require_hq_offer=1 hq_assist_require_same_track=1 "
-        "hq_assist_shadow=0 merge_singleton_same_cam=0")
+        "hq_assist_shadow=0 merge_singleton_same_cam=0 "
+        "multiscale_detect=1 ae_enabled=1 ae=1 ae_shadow=0 retro_buffer=1 "
+        "rescue=1 rescue_fusion=1 keep_low_quality=1 "
+        "preserve_native_resolution=1 best_photo_v3=1")
     mmetrics = json.dumps({"age_s": 10.0, "establecimientos": 1, "ok_est": 1})
     (binp / "sshpass").write_text('#!/bin/sh\nshift 2\nexec ssh "$@"\n',
                                    encoding="utf-8")
@@ -1066,6 +1083,10 @@ def test_A13_worker_on_sin_identidad_pasa_roi_normalizada(tmp_path, monkeypatch)
     from motor.local_publication_sink import PublicationSink
     sink = PublicationSink(str(tmp_path / "sink.jsonl"), lambda d: None, "g1")
     w = _real_worker(cfg, tmp_path, sink=sink, identity=_Id())
+    # V4.7 B02: fuente real de recuperacion del fotograma original.
+    w.frame_resolver = lambda local, cam, fid, fidx: {
+        "ok": True, "sha256": "c1hash", "size": 1000, "ts": 100.0,
+        "clock_domain": "captura"}
     def on_sin(cam, roi=None, context=None):
         seen["roi"] = roi
         seen["ctx"] = context
@@ -1092,4 +1113,6 @@ def test_A13_worker_on_sin_identidad_pasa_roi_normalizada(tmp_path, monkeypatch)
     ctx = seen.get("ctx") or {}
     assert ctx.get("frame_id") == "c1"
     assert ctx.get("frame_bytes", 0) > 0
+    assert ctx.get("frame_sha256") == "c1hash"
+    assert ctx.get("frame_retrievable") is True
     assert ctx.get("clock_domain") == "captura"
