@@ -6,8 +6,11 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/root/reconocimientoFacial
-Environment=PYTHONPATH=/root/reconocimientoFacial/packages/josvision/src:/root/reconocimientoFacial/labs/josvision/src
+Environment=PYTHONPATH=/root/reconocimientoFacial/packages/josvision/src:/root/reconocimientoFacial/packages/josvision-runtime/src:/root/reconocimientoFacial/labs/josvision/src
 Environment=PYTHONUNBUFFERED=1
+# Runtime de laboratorio DESACTIVADO por defecto (activacion controlada, RT-12).
+# Para habilitarlo: JOSVISION_LABUI_REALTIME=1 en un drop-in revisado.
+Environment=JOSVISION_LABUI_REALTIME=0
 # --out-root persistente: el estado del catálogo (gates, intentos, aprobaciones)
 # no se pierde con un reinicio (no usar /tmp).
 ExecStart=/usr/bin/python3 -m josvision_lab labui --host 127.0.0.1 --port 8790 --out-root /var/lib/josvision-labui

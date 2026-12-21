@@ -170,10 +170,25 @@ fi
 # UI de laboratorio JosVision (/rf/lab -> 127.0.0.1:8790): unit propia,
 # aislada del motor. Se instala/reinicia si cambia el laboratorio o si la unit
 # aún no existe; no entra en la lista de servicios del motor.
-if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/labui/|labs/josvision/|packages/josvision/)' \
+if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/labui/|labs/josvision/|packages/josvision/|packages/josvision-runtime/)' \
         || [ ! -f /etc/systemd/system/rf-labui.service ]; then
     echo "[ojos] laboratorio JosVision -> instalando/reiniciando rf-labui"
     bash "$DIR/deploy/labui/install.sh"
+fi
+
+# RT-12: no basta con que la unit este "active" ni con que Git este al dia.
+# Se compara el codigo que el proceso dice haber CARGADO al arrancar con el
+# checkout actual; si sirve una revision anterior, el despliegue falla.
+if systemctl is-active --quiet rf-labui.service 2>/dev/null; then
+    if ! python3 "$DIR/labs/josvision/tools/verify_loaded_revision.py" \
+            --url "http://127.0.0.1:8790/rf/lab/api/status" \
+            --repo-root "$DIR" > /tmp/rf-labui-revision.json 2>&1; then
+        echo "[ojos] ERROR: rf-labui sirve codigo de una revision anterior al checkout" >&2
+        cat /tmp/rf-labui-revision.json >&2 || true
+        echo "[ojos] pista: bash $DIR/deploy/labui/install.sh  (reinicia la unit y vuelve a desplegar)" >&2
+        exit 5
+    fi
+    echo "[ojos] rf-labui: revision cargada verificada ($(cat /tmp/rf-labui-revision.json | head -c 200))"
 fi
 
 # Correcciones manuales de identidad: wrapper + regla sudoers para www-data
