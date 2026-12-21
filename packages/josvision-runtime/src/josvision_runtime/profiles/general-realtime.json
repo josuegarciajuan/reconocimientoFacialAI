@@ -1,0 +1,48 @@
+{
+  "certifies_realtime": true,
+  "degradation_policy": [
+    "deduplicate_inference",
+    "avoid_preprocess_repeat",
+    "use_available_hardware",
+    "adapt_input_within_profile",
+    "reduce_optional_capabilities",
+    "reject_new_requests",
+    "declare_insufficient_capacity"
+  ],
+  "description": "Percepcion visual general en tiempo real.",
+  "drop_policy": "latest_frame",
+  "hardware_requirements": {},
+  "history": {
+    "max_age_ms": 2000.0,
+    "max_gap_ms": 250.0,
+    "min_rate_hz": 10.0,
+    "min_samples": 2
+  },
+  "id": "GENERAL_REALTIME",
+  "input_fps_min": 20.0,
+  "input_fps_target": 30.0,
+  "max_age_ms": 300.0,
+  "max_gap_ms": 250.0,
+  "max_ms": 400.0,
+  "max_p95_ms": 100.0,
+  "max_p99_ms": 150.0,
+  "min_quality": 0.5,
+  "optional_capabilities": [
+    "arms"
+  ],
+  "perception_fps_min": 20.0,
+  "perception_fps_target": 30.0,
+  "priority": 50,
+  "required_capabilities": [
+    "body.pose2d"
+  ],
+  "resolution_min": [
+    320,
+    240
+  ],
+  "resolution_target": [
+    640,
+    480
+  ],
+  "version": "general-realtime/1"
+}

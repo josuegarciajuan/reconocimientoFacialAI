@@ -1,0 +1,43 @@
+{
+  "certifies_realtime": false,
+  "degradation_policy": [
+    "deduplicate_inference",
+    "reduce_optional_capabilities",
+    "reject_new_requests",
+    "declare_insufficient_capacity"
+  ],
+  "description": "Plataforma movil: presupuesto configurable segun caso de uso. No certifica seguridad.",
+  "drop_policy": "latest_frame",
+  "hardware_requirements": {},
+  "history": {
+    "max_age_ms": 3000.0,
+    "max_gap_ms": 800.0,
+    "min_rate_hz": 4.0,
+    "min_samples": 2
+  },
+  "id": "MOBILE_PERCEPTION",
+  "input_fps_min": 10.0,
+  "input_fps_target": 30.0,
+  "max_age_ms": 800.0,
+  "max_gap_ms": 800.0,
+  "max_ms": 1000.0,
+  "max_p95_ms": 250.0,
+  "max_p99_ms": 400.0,
+  "min_quality": 0.3,
+  "optional_capabilities": [],
+  "perception_fps_min": 5.0,
+  "perception_fps_target": 15.0,
+  "priority": 30,
+  "required_capabilities": [
+    "body.pose2d"
+  ],
+  "resolution_min": [
+    160,
+    120
+  ],
+  "resolution_target": [
+    640,
+    360
+  ],
+  "version": "mobile-perception/1"
+}

@@ -1,0 +1,44 @@
+{
+  "certifies_realtime": true,
+  "degradation_policy": [
+    "deduplicate_inference",
+    "reject_new_requests",
+    "declare_insufficient_capacity"
+  ],
+  "description": "Interacciones persona-objeto: 25-30 FPS, p95 <= 100 ms.",
+  "drop_policy": "latest_frame",
+  "hardware_requirements": {},
+  "history": {
+    "max_age_ms": 6000.0,
+    "max_gap_ms": 200.0,
+    "min_rate_hz": 15.0,
+    "min_samples": 3
+  },
+  "id": "OBJECT_INTERACTION",
+  "input_fps_min": 25.0,
+  "input_fps_target": 30.0,
+  "max_age_ms": 300.0,
+  "max_gap_ms": 200.0,
+  "max_ms": 400.0,
+  "max_p95_ms": 100.0,
+  "max_p99_ms": 150.0,
+  "min_quality": 0.5,
+  "optional_capabilities": [
+    "objects"
+  ],
+  "perception_fps_min": 25.0,
+  "perception_fps_target": 30.0,
+  "priority": 60,
+  "required_capabilities": [
+    "body.pose2d"
+  ],
+  "resolution_min": [
+    640,
+    360
+  ],
+  "resolution_target": [
+    640,
+    480
+  ],
+  "version": "object-interaction/1"
+}
