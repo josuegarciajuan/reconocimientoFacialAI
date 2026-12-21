@@ -90,6 +90,25 @@ def test_merge_side_moving_usa_lado_que_se_mueve(tmp_path):
     assert cn._merge_face_quality_ok(str(tmp_path), 1, "T", "D", cfg) is True
 
 
+def test_merge_side_moving_sin_ledger_no_bloquea(tmp_path):
+    """Instancia sin ledger (pipeline clásico): el lado móvil no es
+    determinable; NO debe retener todas las fusiones (regresión ojos)."""
+    import motor.consolidar_nacidos as cn
+    cfg = Config()
+    cfg.consolidate_min_face_side = 40.0
+    cfg.merge_side_moving = True
+    # Sin fichero de evidencia: se aplica el criterio histórico y no bloquea.
+    assert cn._has_evidence_ledger(str(tmp_path), 1) is False
+    assert cn._merge_face_quality_ok(str(tmp_path), 1, "S", "D", cfg) is True
+    # Con ledger, manda el lado de la observación que se mueve.
+    _write_evidence(str(tmp_path), 1, {
+        "S": [_emb_row(_unit([1, 0, 0, 0]), side=20.0)],
+        "D": [_emb_row(_unit([1, 0, 0, 0]), side=80.0)],
+    })
+    assert cn._has_evidence_ledger(str(tmp_path), 1) is True
+    assert cn._merge_face_quality_ok(str(tmp_path), 1, "S", "D", cfg) is False
+
+
 def test_strong_neighbor_and_impure_dst_guard(tmp_path):
     import motor.consolidar_nacidos as cn
     v = _unit([1, 0, 0, 0])
