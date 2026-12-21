@@ -50,7 +50,7 @@ Environment=RF_MOTION_SEGURIDAD_S=0
 # con política única: solo regiones pendientes con indicios, recorte nativo por
 # evento antes de ampliar, sin repetir búsqueda equivalente y sujeta al
 # governor (prioridad extra; en CRÍTICO se deniega). Mismo valor en ambos locales.
-Environment=RF_MULTISCALE_DETECT=1
+Environment=RF_MULTISCALE_DETECT=0
 Environment=RF_MULTISCALE_MAX_JOBS_EVENT=0
 # V3/F8 (activación): estados de evidencia V3 y conservación de baja calidad.
 Environment=RF_EVIDENCE_STATES_V3=1
