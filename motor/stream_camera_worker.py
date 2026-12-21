@@ -112,6 +112,7 @@ class CameraWorker:
         governor=None,
         fallback_url: str | None = None,
         motion_rescale_ref: tuple[int, int] | None = None,
+        on_stream_resolved: Callable | None = None,
     ):
         self.local_id = int(local_id)
         self.camera_id = str(camera_id)
@@ -130,6 +131,11 @@ class CameraWorker:
         self.fallback_active = False
         self._fallback_checked = not bool(self.fallback_url)
         self.stream_motion_note = ""
+        # V4.3/T05: resultado de la escalera de substream resuelto en captura.
+        self.stream_effective: dict = {}
+        self.hq_url: str | None = None
+        self._resolved_id = None
+        self.on_stream_resolved = on_stream_resolved
         try:
             self.substream_fallback_s = max(
                 1.0, float(os.environ.get("RF_SUBSTREAM_FALLBACK_S") or 15.0))
@@ -281,6 +287,7 @@ class CameraWorker:
         self.capture_dropped = 0
         self.capture_lag_s = 0.0
         self.capture = None
+        self.last_frame = None
         # Snapshot completo de métricas del capturador (tasas, motivos de
         # reconexión, percentiles, tiempos...). Lo expone el runner en status().
         self.capture_stats: dict = {}
@@ -324,6 +331,61 @@ class CameraWorker:
         return "normal"
 
     # -- procesamiento -------------------------------------------------
+
+    def _sync_stream_resolved(self, capture) -> None:
+        """Adopta la URL/efecto resueltos por la escalera del capturador (T05)."""
+        fn = getattr(capture, "resolved_info", None)
+        if not callable(fn):
+            return
+        try:
+            info = fn()
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(info, dict):
+            return
+        rid = (info.get("label"), info.get("width"), info.get("height"),
+               info.get("note"), info.get("main_width"))
+        if rid == self._resolved_id:
+            return
+        self._resolved_id = rid
+        a_url = info.get("analysis_url")
+        if a_url:
+            try:
+                self.url = str(a_url)
+            except Exception:  # noqa: BLE001
+                pass
+        self.hq_url = str(info.get("main_url") or "")
+        label = str(info.get("label") or "")
+        note = str(info.get("note") or "")
+        if info.get("kind") == "main":
+            self.fallback_url = ""
+        if note:
+            self.stream_motion_note = (
+                f"{label}:{note}" if label else note)[:200]
+        elif label and label != "principal":
+            self.stream_motion_note = f"{label} ({info.get('width')}x{info.get('height')})"
+        else:
+            self.stream_motion_note = ""
+        self.stream_effective = {
+            "label": label, "kind": info.get("kind"),
+            "profile": info.get("profile") or {},
+            "width": int(info.get("width") or 0),
+            "height": int(info.get("height") or 0),
+            "note": note[:200],
+            "main_label": info.get("main_label"),
+            "main_width": info.get("main_width"),
+            "main_height": info.get("main_height"),
+            "main_verified": bool(info.get("main_verified")),
+            "resolved_at": time.time(),
+        }
+        # La escalera ya revalida por fallos; no duplicar el fallback ciego.
+        self._fallback_checked = True
+        cb = getattr(self, "on_stream_resolved", None)
+        if callable(cb):
+            try:
+                cb(self.camera_id, dict(self.stream_effective))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _note_capture_health(self, stats_like, ts: float) -> None:
         """V4.2/Q03.5: activa la supresión de movimiento tras error/reconexión.
@@ -370,6 +432,8 @@ class CameraWorker:
         """
         ts = self.clock() if ts is None else float(ts)
         self.last_frame_ts = ts
+        if frame is not None:
+            self.last_frame = frame
         remote = motion_info if isinstance(motion_info, dict) else None
         if remote is not None and remote.get("suppressed"):
             self.frames += 1
@@ -938,6 +1002,7 @@ class CameraWorker:
                 self._note_capture_health(capture, ts)
                 # Retraso real captura->proceso (debe ser ~0 sin acumulación).
                 self.capture_lag_s = round(max(0.0, self.clock() - ts), 3)
+                self._sync_stream_resolved(capture)
                 meta = None
                 take = getattr(capture, "take_frame_meta", None)
                 if callable(take):

@@ -44,6 +44,8 @@ systemctl daemon-reload
 # motor; solo captura miniaturas) para que las previews estén frescas aunque
 # nadie abra la página. Se instala aunque el motor esté en standby.
 systemctl enable --now rf-snapshots.timer 2>/dev/null || true
+# V4.3/T06: aplicar de inmediato la nueva periodicidad (respaldo cada 5 min)
+systemctl try-restart rf-snapshots.timer 2>/dev/null || true
 # Reproceso periódico de evidencias sin identificar (spec 50): franja de bajo
 # tráfico, acotado por --limite. Se activa siempre que se instale.
 systemctl enable --now rf-sin-rostro.timer 2>/dev/null || true

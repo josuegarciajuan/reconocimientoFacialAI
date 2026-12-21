@@ -30,10 +30,143 @@ import time
 
 _SUBTYPE_RE = re.compile(r"([?&]subtype=)\d+")
 _STREAMTYPE_RE = re.compile(r"([?&]?streamType=)(sub|main)", re.IGNORECASE)
+# Hikvision ISAPI: /Streaming/Channels/<canal><stream 2 dígitos> (101=canal 1
+# principal, 102=canal 1 substream).
+_HIK_RE = re.compile(r"(/streaming/channels/)(\d+)", re.IGNORECASE)
+
+
+def _hik_parts(url: str):
+    """(prefijo, canal, stream) si la URL es de Hikvision; si no, None."""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return None
+    m = _HIK_RE.search(parts.path or "")
+    if not m or len(m.group(2)) < 3:
+        return None
+    token = m.group(2)
+    stream = token[-2:]
+    channel = token[:-2] or "1"
+    return parts, m.start(0), m.start(2), token, channel, stream
+
+
+def _hik_url(url: str, stream: str | None = None,
+             channel: str | None = None) -> str | None:
+    info = _hik_parts(url)
+    if info is None:
+        return None
+    parts, start0, start2, token, channel0, stream0 = info
+    ch = str(channel if channel is not None else channel0)
+    st = str(stream if stream is not None else stream0)
+    newtoken = f"{ch}{int(st):02d}"
+    path = parts.path[:start2] + newtoken + parts.path[start2 + len(token):]
+    return parts._replace(path=path).geturl()
+
+
+def candidate_ladder(url: str) -> list[dict]:
+    """Escalera global de URLs de análisis (V4.3/T05), igual para las 42.
+
+    Orden: (a) Dahua subtype=1, (b) Dahua subtype=2,
+    (c) Hikvision /Streaming/Channels/<canal>02, (d) principal.
+    Cada entrada: {"label", "kind": "sub"|"main", "url"}. Sin listas de
+    cámaras: solo depende de la forma de la URL.
+    """
+    u = str(url or "")
+    if not u:
+        return []
+    from urllib.parse import parse_qs, urlsplit
+
+    try:
+        q = parse_qs(urlsplit(u).query)
+    except ValueError:
+        q = {}
+    out: list[dict] = []
+
+    def _add(label: str, kind: str, cand: str | None):
+        if not cand:
+            return
+        if any(x["url"] == cand for x in out):
+            return
+        out.append({"label": label, "kind": kind, "url": cand})
+
+    canal = (q.get("channel") or [""])[0]
+    if not canal:
+        m = re.search(r"chID=(\d+)", urlsplit(u).path or "", re.IGNORECASE)
+        if m:
+            canal = m.group(1)
+    if not canal:
+        info = _hik_parts(u)
+        if info:
+            canal = info[4]
+    canal = canal or "1"
+    if _SUBTYPE_RE.search(u):
+        _add("dahua_sub1", "sub", _SUBTYPE_RE.sub(r"\g<1>1", u))
+        _add("dahua_sub2", "sub", _SUBTYPE_RE.sub(r"\g<1>2", u))
+        _add("hik_sub", "sub", _hik_url_from_host(u, canal, "02"))
+        _add("principal", "main", u)
+    elif _STREAMTYPE_RE.search(u):
+        _add("dahua_sub1", "sub", _STREAMTYPE_RE.sub(r"\g<1>sub", u))
+        _add("hik_sub", "sub", _hik_url_from_host(u, canal, "02"))
+        _add("principal", "main", _STREAMTYPE_RE.sub(r"\g<1>main", u))
+    elif _hik_parts(u) is not None:
+        _add("hik_sub", "sub", _hik_url(u, "02"))
+        _add("principal", "main", _hik_url(u, "01"))
+    else:
+        _add("principal", "main", u)
+    return out
+
+
+def _hik_url_from_host(url: str, canal: str, stream: str) -> str | None:
+    """Construye /Streaming/Channels/<canal><stream> sobre el mismo host/creds."""
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return None
+    if not parts.scheme or not parts.netloc:
+        return None
+    canal = str(canal or "1")
+    path = f"/Streaming/Channels/{canal}{int(stream):02d}"
+    return parts._replace(path=path, query="").geturl()
+
+
+def url_profile(url: str) -> dict:
+    """Perfil efectivo legible (sin host ni credenciales) de una URL RTSP."""
+    from urllib.parse import parse_qs, urlsplit
+
+    u = str(url or "")
+    if not u:
+        return {"channel": "", "subtype": "", "route": "sin_url"}
+    try:
+        parts = urlsplit(u)
+        q = parse_qs(parts.query)
+    except ValueError:
+        parts, q = None, {}
+    info = _hik_parts(u)
+    if info is not None:
+        _p, _s0, _s2, _tok, ch, st = info
+        return {"channel": str(ch), "subtype": str(int(st)),
+                "route": "hikvision"}
+    if "subtype" in q:
+        return {"channel": str((q.get("channel") or [""])[0]),
+                "subtype": str((q.get("subtype") or [""])[0]),
+                "route": "dahua"}
+    if "streamType" in q or re.search(r"chID=", (parts.path if parts else ""),
+                                      re.IGNORECASE):
+        m = re.search(r"chID=(\d+)", parts.path if parts else "",
+                      re.IGNORECASE)
+        st = (q.get("streamType") or [""])[0]
+        return {"channel": (m.group(1) if m else ""),
+                "subtype": "1" if st.lower() == "sub" else "0",
+                "route": "dahua_chid"}
+    return {"channel": "", "subtype": "", "route": "desconocida"}
 
 
 def main_url(url: str) -> str:
-    """URL RTSP del stream principal (subtype=0 o streamType=main)."""
+    """URL RTSP del stream principal (subtype=0, streamType=main o Hik 01)."""
     u = str(url or "")
     if not u:
         return ""
@@ -41,6 +174,9 @@ def main_url(url: str) -> str:
         return _SUBTYPE_RE.sub(r"\g<1>0", u)
     if _STREAMTYPE_RE.search(u):
         return _STREAMTYPE_RE.sub(r"\g<1>main", u)
+    hik = _hik_url(u, "01")
+    if hik is not None:
+        return hik
     return u + ("&" if "?" in u else "?") + "subtype=0"
 
 
@@ -70,7 +206,12 @@ def is_main(url: str) -> bool:
     if m:
         return m.group(1) == "0"
     m2 = re.search(r"streamType=(sub|main)", u, re.IGNORECASE)
-    return bool(m2 and m2.group(1).lower() == "main")
+    if m2:
+        return m2.group(1).lower() == "main"
+    info = _hik_parts(u)
+    if info is not None:
+        return info[5] == "01"
+    return False
 
 
 def motion_substream_enabled() -> bool:
