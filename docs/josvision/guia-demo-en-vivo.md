@@ -66,6 +66,21 @@ algoritmo. Cada tarjeta enseña qué debe verse, qué hacer, casos negativos y e
 `planificada`, `bloqueada`, `lista_para_probar`, `en_revision`, `superada`, `fallida` u
 `obsoleta`.
 
+**Banco de pose en el navegador (G1).** Las tarjetas `source="camera"` ejecutan MediaPipe Pose
+en el navegador con la copia local `labs/josvision/src/josvision_lab/labui-assets/` (sin CDN): **Iniciar cámara**
+y **Esqueleto sintético** (bucle de 7 s sin cámara: de pie, brazo derecho, brazo izquierdo, sin
+persona, dos personas, cuerpo cortado, baja confianza). El vídeo **no** se sube al servidor.
+En pantalla: `ESTADO: OK` o `SUSPENDIDO (<motivo>)` (`no_subject`, `multiple_persons`,
+`low_quality`, `body_cut`), FPS y edad del dato; PER-01 «Personas detectadas», PER-02 «Puntos
+fiables X/17» (los dudosos, q < 0,5, se dibujan gris hueco) y PER-03 rótulos `IZQ`/`DER`
+anatómicos sobre la imagen en espejo. Ver [ADR-0013](../adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md)
+y [modelos/mediapipe-pose.md](modelos/mediapipe-pose.md). Es evidencia de interfaz y postura
+observable, **no** de precisión de RTMPose (puerta 1 sigue pendiente).
+
+En `liveyourdre2` la UI corre como unit systemd `rf-labui` (`deploy/labui/`, solo
+`127.0.0.1:8790`, estado persistente en `/var/lib/josvision-labui`); `deploy_ojos.sh` la
+instala/reinicia cuando cambia el laboratorio y no toca el motor.
+
 - Las pruebas técnicas (pytest, `verify_lab00.py`, build, regresión) **no** se lanzan desde
   `/rf/lab`: las ejecuta OpenCode tras cada cambio.
 - Cuando OpenCode termina y verifica un lote, habilita el gate actual con

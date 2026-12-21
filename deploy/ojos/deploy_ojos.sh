@@ -75,6 +75,9 @@ if [ "$DRY_RUN" = 1 ]; then
         else
             echo "[ojos] PHP-FPM/Apache: sin recarga (sin cambios web)"
         fi
+        if printf '%s\n' "$CHANGED_DRY" | grep -qE '^(deploy/labui/|labs/josvision/|packages/josvision/)'; then
+            echo "[ojos] se instalaría/reiniciaría rf-labui (/rf/lab, solo 127.0.0.1:8790)"
+        fi
     else
         echo "[ojos] servicios que se reiniciarían:$SVC_DRY"
     fi
@@ -122,6 +125,15 @@ fi
 if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/systemd/|deploy/install_services\.sh$)'; then
     echo "[ojos] units/instalador cambiados -> instalando systemd"
     bash "$DIR/deploy/install_services.sh" >/dev/null
+fi
+
+# UI de laboratorio JosVision (/rf/lab -> 127.0.0.1:8790): unit propia,
+# aislada del motor. Se instala/reinicia si cambia el laboratorio o si la unit
+# aún no existe; no entra en la lista de servicios del motor.
+if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/labui/|labs/josvision/|packages/josvision/)' \
+        || [ ! -f /etc/systemd/system/rf-labui.service ]; then
+    echo "[ojos] laboratorio JosVision -> instalando/reiniciando rf-labui"
+    bash "$DIR/deploy/labui/install.sh"
 fi
 
 # Correcciones manuales de identidad: wrapper + regla sudoers para www-data

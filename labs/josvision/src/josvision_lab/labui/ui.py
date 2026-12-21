@@ -48,7 +48,11 @@ h3.section{font-size:13px;color:#b8c9dc;margin:26px 0 10px;text-transform:upperc
 .observable{padding:11px 13px;border-radius:10px;background:#0d2637;border:1px solid #1a5274;color:#c8efff}.instruction{margin:0;padding-left:20px}.instruction li{margin:5px 0}.negative li{color:#e2b9b9}
 .stage{border:1px solid #293d54;border-radius:13px;overflow:hidden;background:#070c12;position:relative;min-height:255px;display:grid;place-items:center}
 .stage video,.stage canvas{width:100%;max-height:420px;display:block;background:#05090e}.stage video.mirror{transform:scaleX(-1)}.stage-placeholder{text-align:center;padding:30px;color:var(--mut)}.stage-placeholder .big{font-size:36px;margin-bottom:8px}
-.stage-badge{position:absolute;left:10px;top:10px;background:rgba(5,10,16,.75);border:1px solid #2b4560;padding:4px 8px;border-radius:99px;font-size:11px;color:#bfe8ff}.stage-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.stage-badge{position:absolute;left:10px;top:10px;background:rgba(5,10,16,.75);border:1px solid #2b4560;padding:4px 8px;border-radius:99px;font-size:11px;color:#bfe8ff;z-index:2}.stage-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.stage .view{position:relative;width:100%;display:none;background:#05090e}.stage .view video{width:100%;height:auto;display:block;transform:scaleX(-1)}
+.stage .view canvas{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
+.bench-hud{margin-top:8px;padding:9px 12px;border:1px solid #293d54;border-radius:9px;background:#0d1621}.bench-hud b{color:#a5f3fc}.bench-hud.susp b{color:#fcd34d}
+.bench-big{font-size:16px;font-weight:700;margin:6px 0}.bench-line{margin:4px 0}
 .btn{background:#173b56;color:#e8f6ff;border:1px solid #27668f;border-radius:8px;padding:8px 12px}.btn:hover{background:#1b4768}.btn.ok{background:#14532d;border-color:#22824b}.btn.bad{background:#5a1717;border-color:#9b2c2c}.btn.ghost{background:#101b29;border-color:#2b3e55}.btn.warn{background:#5b3b08;border-color:#a66a0a}
 .notice{padding:11px 13px;border-radius:9px;border:1px solid var(--line);background:#111b28;margin:10px 0;color:#bed0e2}.notice.bad{border-color:#7f1d1d;background:#291111;color:#fecaca}.notice.warn{border-color:#7c5915;background:#261e0d;color:#fde3a7}.notice.ok{border-color:#1c6b41;background:#0d2519;color:#b9f6cf}
 .choice{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.choice label{display:flex;gap:7px;align-items:center;border:1px solid var(--line);border-radius:8px;padding:8px 11px;cursor:pointer;background:#101a27}.choice input{accent-color:#38bdf8}
@@ -77,11 +81,14 @@ textarea{width:100%;min-height:76px;background:#09111b;color:var(--txt);border:1
   <div class="drawer-head"><div><div class="card-id" id="d-id"></div><h2 id="d-title"></h2><div class="muted small" id="d-sub"></div></div><button class="x" id="d-close">Cerrar ✕</button></div>
   <div class="drawer-body" id="d-body"></div>
 </aside>
+<script src="/rf/lab/assets/bench.js"></script>
 <script>
 const LABEL={planificada:'Planificada',bloqueada:'Bloqueada',lista_para_probar:'Lista para probar',en_revision:'En revisión',superada:'Superada',fallida:'Fallida',obsoleta:'Obsoleta'};
 const GLABEL={pending:'Pendiente',ready:'Listo para probar',waiting_approval:'En revisión',accepted:'Superado',failed:'Detenido'};
 const CATS={entrada:'Entrada y calidad',personas:'Personas y movimiento',espacio:'Varias personas y espacio',objetos:'Objetos y acciones',entorno:'Entorno y comprensión',camaras:'Cámaras y puntos de vista',experiencias:'Experiencias',moviles:'Plataformas móviles'};
-let S=null,selectedCategory='todas',selectedFilter='todas',draftOutcome='passed',stream=null,currentCard=null;
+let S=null,selectedCategory='todas',selectedFilter='todas',draftOutcome='passed',currentCard=null;
+let poseLandmarker=null,poseLoading=null;
+const bench={mode:null,stream:null,raf:0,t0:0,fps:[],last:0,frames:0,lastOut:''};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const dt=s=>s?new Date(s).toLocaleString():'—';
@@ -143,15 +150,129 @@ function renderCatalog(){
   }).join('')+'</div>').join('');
   document.querySelectorAll('[data-card]').forEach(el=>el.onclick=()=>openCard(el.dataset.card));
 }
-function stopStream(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}}
-function closeDrawer(){stopStream();$('drawer').classList.remove('on');$('scrim').classList.remove('on');currentCard=null;if(location.hash)history.replaceState(null,'',location.pathname+location.search);}
+function stopBench(){if(bench.raf)cancelAnimationFrame(bench.raf);bench.raf=0;bench.mode=null;if(bench.stream){bench.stream.getTracks().forEach(t=>t.stop());bench.stream=null;}bench.lastOut='';}
+function closeDrawer(){stopBench();$('drawer').classList.remove('on');$('scrim').classList.remove('on');currentCard=null;if(location.hash)history.replaceState(null,'',location.pathname+location.search);}
+function setBadge(t){const b=$('badge');if(b)b.textContent=t;}
+function showView(on){const ph=$('ph'),v=$('vid'),view=$('view');if(ph)ph.style.display=on?'none':'block';if(view){view.style.display=on?'block':'none';if(on)view.style.aspectRatio='';}if(v)v.style.display='block';}
+async function loadPose(){
+  if(poseLandmarker)return poseLandmarker;
+  if(poseLoading)return poseLoading;
+  poseLoading=(async()=>{
+    const mod=await import('/rf/lab/assets/pose/vision_bundle.mjs');
+    const vision=await mod.FilesetResolver.forVisionTasks('/rf/lab/assets/pose');
+    const mk=d=>mod.PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:'/rf/lab/assets/pose/pose_landmarker_lite.task',delegate:d},runningMode:'VIDEO',numPoses:2,minPoseDetectionConfidence:0.5,minPosePresenceConfidence:0.5,minTrackingConfidence:0.5});
+    try{poseLandmarker=await mk('GPU');}catch(e1){poseLandmarker=await mk('CPU');}
+    return poseLandmarker;
+  })();
+  try{return await poseLoading;}finally{poseLoading=null;}
+}
+function showBenchError(e){const out=$('bench-out');if(out)out.innerHTML='<div class="notice bad">'+esc(e.message||String(e))+'</div>';}
+async function startCamera(){
+  try{
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('Este navegador no permite cámara en este contexto (se requiere HTTPS o localhost)');
+    stopBench();setBadge('Cargando modelo de pose…');
+    const out=$('bench-out');if(out)out.innerHTML='<div class="muted small">Cargando el modelo local de pose de este servidor (solo la primera vez)…</div>';
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}},audio:false});
+    if(!$('ovl')){stream.getTracks().forEach(t=>t.stop());return;}
+    showView(true);
+    const v=$('vid');v.srcObject=stream;await v.play().catch(()=>{});
+    await loadPose();
+    if(!$('ovl')){stream.getTracks().forEach(t=>t.stop());return;}
+    bench.stream=stream;bench.mode='camera';bench.fps=[];bench.last=0;bench.frames=0;bench.lastOut='';
+    const c=$('ovl');c.width=v.videoWidth||1280;c.height=v.videoHeight||720;
+    setBadge('Pose en el navegador (modelo local)');
+    bench.raf=requestAnimationFrame(tick);
+  }catch(e){stopBench();setBadge('No se pudo abrir: '+(e.message||e));showBenchError(e);}
+}
+function startSynthetic(){
+  if(!window.JVBench){setBadge('No se pudo cargar bench.js');return;}
+  stopBench();
+  const ph=$('ph'),v=$('vid'),view=$('view'),c=$('ovl');
+  if(ph)ph.style.display='none';if(view){view.style.display='block';view.style.aspectRatio='16 / 9';}if(v)v.style.display='none';
+  c.width=640;c.height=360;
+  bench.mode='synthetic';bench.t0=performance.now();bench.fps=[];bench.last=0;bench.lastOut='';
+  setBadge('Escena sintética (sin cámara)');
+  bench.raf=requestAnimationFrame(tick);
+}
+function tick(now){
+  if(bench.mode==='camera'){
+    const v=$('vid');
+    if(v&&poseLandmarker&&v.readyState>=2&&v.videoWidth){
+      const c=$('ovl');if(c&&c.width!==v.videoWidth){c.width=v.videoWidth;c.height=v.videoHeight;}
+      let res=null;try{res=poseLandmarker.detectForVideo(v,now);}catch(e){}
+      if(res){const prev=bench.last;bench.last=now;bench.fps.push(now);bench.frames++;renderBench(res.landmarks||[],now,false,'',prev?now-prev:0);}
+    }
+  }else if(bench.mode==='synthetic'&&window.JVBench){
+    const f=JVBench.syntheticFrame((now-bench.t0)/1000);
+    const prev=bench.last;bench.last=now;bench.fps.push(now);bench.frames++;
+    renderBench(f.poses,now,true,f.note,prev?now-prev:0);
+  }
+  if(bench.mode)bench.raf=requestAnimationFrame(tick);
+}
+function sceneText(s){
+  if(s.status==='ok')return 'Escena válida: una persona completa y fiable.';
+  if(s.reason==='no_subject')return 'No se ve a ninguna persona (no_subject): no se evalúa.';
+  if(s.reason==='multiple_persons')return 'Hay '+s.persons+' personas: la escena no es válida (multiple_persons).';
+  if(s.reason==='body_cut')return 'Cuerpo cortado o punto en el borde del encuadre (body_cut): aléjate o recoloca la cámara para que quepa el cuerpo completo.';
+  if(s.reason==='low_quality')return 'Puntos de poca confianza (low_quality): mejora la luz o el encuadre.';
+  return '';
+}
+function drawLabel(ctx,text,x,y,color,W){
+  ctx.save();ctx.translate(Math.min(Math.max(x,36),W-36),y);ctx.scale(-1,1);
+  ctx.textAlign='center';ctx.textBaseline='bottom';ctx.lineWidth=4;ctx.strokeStyle='rgba(5,10,16,.9)';
+  ctx.strokeText(text,0,0);ctx.fillStyle=color;ctx.fillText(text,0,0);ctx.restore();
+}
+function drawPose(ctx,pose,W,H,cardId,B){
+  if(!Array.isArray(pose))return;
+  const q=B.MIN_VISIBILITY,ok=p=>B.reliable(p,q);
+  ctx.lineWidth=Math.max(2,W/300);
+  B.SKELETON.forEach(e=>{
+    const a=pose[e[0]],b=pose[e[1]];if(!a||!b||!ok(a)||!ok(b))return;
+    ctx.strokeStyle='#38bdf8';ctx.globalAlpha=.9;ctx.beginPath();ctx.moveTo(a.x*W,a.y*H);ctx.lineTo(b.x*W,b.y*H);ctx.stroke();ctx.globalAlpha=1;
+  });
+  B.CORE.forEach(i=>{
+    const p=pose[i];if(!p)return;const x=p.x*W,y=p.y*H;
+    ctx.beginPath();ctx.arc(x,y,Math.max(3,W/170),0,Math.PI*2);
+    if(ok(p)){const s=B.sideOf(i);ctx.fillStyle=s==='left'?'#22c55e':(s==='right'?'#f59e0b':'#38bdf8');ctx.fill();}
+    else{ctx.strokeStyle='#94a3b8';ctx.lineWidth=2;ctx.setLineDash([4,4]);ctx.stroke();ctx.setLineDash([]);}
+  });
+  if(cardId==='PER-03'){
+    ctx.font='bold '+Math.max(12,Math.round(W/55))+'px system-ui';
+    [11,12,15,16].forEach(i=>{
+      const p=pose[i];if(!p||!ok(p))return;
+      const lab=B.sideLabel(i);if(!lab)return;
+      const color=B.sideOf(i)==='left'?'#86efac':'#fcd34d';
+      drawLabel(ctx,lab,p.x*W,p.y*H-Math.max(8,H/60),color,W);
+    });
+  }
+}
+function renderBench(poses,now,synthetic,note,ageMs){
+  const c=$('ovl');if(!c)return;const B=window.JVBench;if(!B)return;
+  const ctx=c.getContext('2d'),W=c.width,H=c.height;
+  ctx.clearRect(0,0,W,H);
+  if(synthetic){ctx.fillStyle='#071019';ctx.fillRect(0,0,W,H);}
+  const scene=B.classifyScene(poses);
+  poses.forEach(p=>drawPose(ctx,p,W,H,currentCard?currentCard.id:'',B));
+  bench.fps=bench.fps.filter(x=>now-x<1000);
+  const fps=bench.fps.length;
+  const rc=poses.length?B.reliableCount(poses[0]):{reliable:0,total:B.CORE.length};
+  const id=currentCard?currentCard.id:'';
+  let h='';
+  if(synthetic&&note)h+='<div class="bench-line">Escena sintética: '+esc(note)+'</div>';
+  h+='<div class="bench-hud'+(scene.status==='ok'?'':' susp')+'"><b>ESTADO: '+(scene.status==='ok'?'OK':'SUSPENDIDO ('+scene.reason+')')+'</b><div class="bench-line">'+esc(sceneText(scene))+'</div></div>';
+  if(id==='PER-01')h+='<div class="bench-big">Personas detectadas: '+scene.persons+(scene.reason==='multiple_persons'?' → escena NO válida':(scene.persons===0?' → no hay persona':' → una persona'))+'</div>';
+  if(id==='PER-02')h+='<div class="bench-line">Puntos fiables: '+rc.reliable+'/'+rc.total+' · los dudosos (q &lt; 0,5) se dibujan gris hueco y no se inventan.</div>';
+  if(id==='PER-03')h+='<div class="bench-line">IZQ (verde) / DER (naranja) = lado anatómico de la persona. En espejo tu brazo izquierdo se ve a la derecha de la pantalla y su rótulo sigue siendo IZQ.</div>';
+  h+='<div class="bench-line muted small">FPS: '+fps+' · edad del dato: '+Math.max(0,Math.round(ageMs||0))+' ms · puntos visibles: '+rc.reliable+'/'+rc.total+'</div>';
+  if(h!==bench.lastOut){const out=$('bench-out');if(out)out.innerHTML=h;bench.lastOut=h;}
+}
 function renderAttempts(card){
   const atts=(S.attempts||[]).filter(a=>a.card_id===card.id).slice(0,8);
   if(!atts.length)return '<div class="muted small">Todavía no hay intentos registrados para esta tarjeta.</div>';
   return atts.map(a=>'<div class="attempt"><div class="row"><b>'+esc(a.outcome==='passed'?'Resultado esperado observado':'Resultado NO observado')+'</b><span class="spacer"></span><span class="muted small">'+esc(dt(a.created_at))+'</span></div>'+(a.notes?'<div class="small">'+esc(a.notes)+'</div>':'')+'<div class="muted small mono">'+esc(a.revision.slice(0,12)||'sin revisión')+' · '+esc(a.id)+'</div></div>').join('');
 }
 function stageFor(card){
-  if(card.source==='camera')return '<div class="stage" id="stage"><div class="stage-placeholder"><div class="big">📷</div><b>Cámara del navegador</b><div class="small">La imagen se procesa en tu navegador; no se sube al servidor. Si estás en https://josue.ink/rf/lab el navegador puede pedir permiso de cámara.</div></div><span class="stage-badge" id="badge">Cámara detenida</span></div><div class="stage-actions"><button class="btn" id="cam-start">▶ Iniciar cámara</button><button class="btn ghost" id="cam-stop">■ Detener</button></div>';
+  if(card.source==='camera')return '<div class="stage" id="stage"><div class="stage-placeholder" id="ph"><div class="big">📷</div><b>Banco de pose en el navegador</b><div class="small">El modelo de pose (MediaPipe Pose, copia local del servidor) se ejecuta en tu navegador y dibuja el esqueleto sobre la imagen. El vídeo no se sube al servidor. En https://josue.ink/rf/lab el navegador pedirá permiso de cámara. También puedes ejecutar una escena sintética sin cámara.</div></div><div class="view" id="view"><video id="vid" autoplay playsinline muted></video><canvas id="ovl"></canvas></div><span class="stage-badge" id="badge">Cámara detenida</span></div><div class="stage-actions"><button class="btn" id="cam-start">▶ Iniciar cámara</button><button class="btn ghost" id="cam-stop">■ Detener</button><button class="btn ghost" id="syn-start">✨ Esqueleto sintético</button></div><div id="bench-out"></div>';
   if(card.source==='video')return '<div class="stage"><div class="stage-placeholder"><div class="big">🎞️</div><b>Escena de vídeo</b><div class="small">Banco de vídeo previsto para esta capacidad. Reproduce una toma de laboratorio o guía una toma en directo desde esta misma tarjeta cuando el gate se habilite.</div></div></div>';
   return '<div class="stage"><div class="stage-placeholder"><div class="big">✨</div><b>Escena interactiva / simulación</b><div class="small">El banco de esta capacidad se conectará aquí con la escena, los controles y el resultado en vivo correspondientes. La prueba siempre conservará instrucciones, casos negativos y evidencia.</div></div></div>';
 }
@@ -169,7 +290,7 @@ function decisionArea(card){
   return '<div class="notice">Esta tarjeta aún no está habilitada. Se activará cuando OpenCode termine y verifique el gate <b>'+esc(card.gate)+'</b>.</div>';
 }
 function openCard(id){
-  const card=S.cards.find(c=>c.id===id);if(!card)return;currentCard=card;
+  const card=S.cards.find(c=>c.id===id);if(!card)return;currentCard=card;stopBench();
   $('d-id').textContent=card.id+' · '+card.category_title+' · '+card.gate;
   $('d-title').textContent=card.title;
   $('d-sub').innerHTML='<span class="state '+card.status+'">'+LABEL[card.status]+'</span>'+(card.blocking?' · tarjeta bloqueante':'');
@@ -182,13 +303,9 @@ function openCard(id){
   h+='<div class="divider"></div><h3>Intentos recientes</h3>'+renderAttempts(card);
   $('d-body').innerHTML=h;
   $('drawer').classList.add('on');$('scrim').classList.add('on');
-  const cs=$('cam-start');if(cs)cs.onclick=async()=>{
-    try{if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('Este navegador no permite cámara en este contexto (se requiere HTTPS o localhost)');
-      stopStream();stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
-      const st=$('stage');st.innerHTML='<video autoplay playsinline muted class="mirror"></video><span class="stage-badge" id="badge">Cámara en directo</span>';st.querySelector('video').srcObject=stream;
-    }catch(e){const b=$('badge');if(b)b.textContent='No se pudo abrir: '+e.message;}
-  };
-  const ct=$('cam-stop');if(ct)ct.onclick=()=>{stopStream();const st=$('stage');if(st)st.innerHTML='<div class="stage-placeholder"><div class="big">📷</div><b>Cámara detenida</b></div><span class="stage-badge">Cámara detenida</span>';};
+  const cs=$('cam-start');if(cs)cs.onclick=()=>startCamera();
+  const ct=$('cam-stop');if(ct)ct.onclick=()=>{stopBench();showView(false);const out=$('bench-out');if(out)out.innerHTML='';setBadge('Cámara detenida');};
+  const sy=$('syn-start');if(sy)sy.onclick=()=>startSynthetic();
   const ra=$('record-attempt');if(ra)ra.onclick=async()=>{
     const out=document.querySelector('input[name="outcome"]:checked').value;const note=$('attempt-note').value;
     try{await api('/api/cards/'+encodeURIComponent(card.id)+'/attempts',{method:'POST',body:JSON.stringify({outcome:out,notes:note,mode:card.source})});await refresh();openCard(card.id);}catch(e){alert(e.message);}

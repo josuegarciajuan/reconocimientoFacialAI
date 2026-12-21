@@ -1,0 +1,20 @@
+[Unit]
+Description=JosVision lab visual (/rf/lab, solo 127.0.0.1:8790)
+Documentation=file:///root/reconocimientoFacial/docs/josvision/guia-demo-en-vivo.md
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/reconocimientoFacial
+Environment=PYTHONPATH=/root/reconocimientoFacial/packages/josvision/src:/root/reconocimientoFacial/labs/josvision/src
+Environment=PYTHONUNBUFFERED=1
+# --out-root persistente: el estado del catálogo (gates, intentos, aprobaciones)
+# no se pierde con un reinicio (no usar /tmp).
+ExecStart=/usr/bin/python3 -m josvision_lab labui --host 127.0.0.1 --port 8790 --out-root /var/lib/josvision-labui
+Restart=always
+RestartSec=5
+User=root
+Nice=19
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+{
+  "schema": "josvision.evidencia/1",
+  "subfase": "LABUI-G1",
+  "nivel_evidencia": "demostracion_sintetica_y_camara_navegador",
+  "adr": "docs/adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md",
+  "ficha": "docs/josvision/modelos/mediapipe-pose.md",
+  "que": "Banco de pose en el navegador para /rf/lab: MediaPipe Pose (tasks-vision 1.5.0, pose_landmarker_lite) alojado en el servidor; reglas puras en bench.js; escena sintetica sin camara.",
+  "assets": {
+    "carpeta": "labs/josvision/src/josvision_lab/labui-assets/",
+    "manifest": "manifest.json (schema josvision.labui-assets/1)",
+    "sha256_verificado": true,
+    "bytes_totales": 20077465
+  },
+  "checks": {
+    "labs/josvision/tests": "157 passed",
+    "labs/josvision/tests/test_labui_pose.py": "4 PASS (manifest/sha256, node bench, node --check, assets)",
+    "labs/josvision/tests/test_labui.py": "assets por lista cerrada; ruta invalida 404; env.pose.assets_ready",
+    "labs/josvision/tools/check_bench_js.js": "27 comprobaciones node PASS",
+    "check_plan.py": "ok true (15 fases / 56 subfases / 10 requisitos)",
+    "verify_lab00.py": "PASS 12/12 (build, install, import, static, demo, replay, counts, ext, report, tests, plan, regress)"
+  },
+  "reglas_escena": {
+    "fiable": "visibility >= 0.5",
+    "no_subject": "sin pose detectada",
+    "multiple_persons": "mas de una pose (numPoses=2)",
+    "low_quality": "sin puntos fiables o calidad media < 0.5",
+    "body_cut": "alto visible < 30 % del alto o punto visible a <= 2 % del borde"
+  },
+  "sintetico_7s": ["de_pie_ok", "brazo_derecho_ok", "brazo_izquierdo_ok", "no_subject", "multiple_persons", "body_cut", "low_quality"],
+  "tarjetas_habilitadas": ["PER-01", "PER-02", "PER-03"],
+  "gate": "G1",
+  "limites": [
+    "Evidencia de interfaz y de postura observable; NO valida la precision de RTMPose (puerta 1 PENDIENTE) ni mide latencia fisica.",
+    "VISION_SOBRE_VIDEO_REAL = SIN_VALIDAR; LATENCIA_FISICA = SIN_MEDIR.",
+    "La revision visual humana de /rf/lab es del operador (no realizada por esta ejecucion)."
+  ],
+  "prueba_manual": "Abrir https://josue.ink/rf/lab (tras el patron de panel-gate), tarjetas PER-01/02/03 -> Iniciar camara o Esqueleto sintetico -> Registrar intento -> Aprobar/Rechazar."
+}

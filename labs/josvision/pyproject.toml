@@ -16,3 +16,9 @@ pose = ["onnxruntime>=1.16", "numpy>=1.26", "opencv-python-headless>=4.9"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# Banco visual /rf/lab: reglas puras (bench.js) y copia local de MediaPipe Pose
+# (labui-assets/, Apache-2.0). Van dentro de la rueda para que la instalación
+# limpia sirva la misma UI que el checkout.
+[tool.setuptools.package-data]
+josvision_lab = ["labui/bench.js", "labui-assets/*"]

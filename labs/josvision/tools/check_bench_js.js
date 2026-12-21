@@ -1,0 +1,73 @@
+// Pruebas en node de las reglas puras del banco de pose (/rf/lab/assets/bench.js).
+// Uso: node check_bench_js.js [ruta/bench.js]   -> JSON {ok, checks} o {ok:false,error}
+const path = require('path');
+const file = process.argv[2] || path.join(__dirname, '..', 'src', 'josvision_lab', 'labui', 'bench.js');
+const B = require(path.resolve(file));
+
+const checks = [];
+function ok(name, cond) {
+  if (!cond) {
+    console.log(JSON.stringify({ ok: false, error: name, checks: checks.length }));
+    process.exit(1);
+  }
+  checks.push(name);
+}
+
+// --- lados anatómicos -------------------------------------------------------
+ok('left_wrist es left', B.JOINTS.left_wrist === 15 && B.sideOf(15) === 'left');
+ok('right_wrist es right', B.JOINTS.right_wrist === 16 && B.sideOf(16) === 'right');
+ok('nose es center', B.sideOf(B.JOINTS.nose) === 'center');
+ok('etiquetas IZQ/DER', B.sideLabel(11) === 'IZQ' && B.sideLabel(12) === 'DER' && B.sideLabel(0) === '');
+ok('17 articulaciones del cuerpo', B.CORE.length === 17);
+
+// --- escena sintética por fases (bucle de 7 s) ------------------------------
+function sceneAt(t) { return B.classifyScene(B.syntheticFrame(t).poses); }
+ok('t=0.5 de pie -> ok', sceneAt(0.5).status === 'ok' && sceneAt(0.5).persons === 1);
+ok('t=1.5 brazo derecho -> ok', sceneAt(1.5).status === 'ok');
+ok('t=2.5 brazo izquierdo -> ok', sceneAt(2.5).status === 'ok');
+ok('t=3.5 nadie -> no_subject', sceneAt(3.5).status === 'no_subject' && sceneAt(3.5).reason === 'no_subject');
+ok('t=4.5 dos personas -> multiple_persons', sceneAt(4.5).reason === 'multiple_persons' && sceneAt(4.5).persons === 2);
+ok('t=5.5 cuerpo pequeño -> body_cut', sceneAt(5.5).reason === 'body_cut');
+ok('t=6.5 baja confianza -> low_quality', sceneAt(6.5).reason === 'low_quality');
+ok('bucle: t=7.5 vuelve a ok', sceneAt(7.5).status === 'ok');
+
+// Brazo derecho levantado: la muñeca DERECHA (16) sube por encima del hombro DERECHO (12);
+// la muñeca IZQUIERDA (15) no se mueve. El lado es anatómico, no de pantalla.
+const right = B.syntheticFrame(1.5).poses[0];
+const stand = B.syntheticFrame(0.5).poses[0];
+ok('brazo derecho: wrist 16 sube', right[16].y < right[12].y && right[16].y < stand[16].y);
+ok('brazo derecho: wrist 15 quieta', right[15].y === stand[15].y);
+const left = B.syntheticFrame(2.5).poses[0];
+ok('brazo izquierdo: wrist 15 sube', left[15].y < left[11].y && left[15].y < stand[15].y);
+ok('brazo izquierdo: wrist 16 quieta', left[16].y === stand[16].y);
+
+// --- casos construidos a mano ----------------------------------------------
+function blank() { const p = []; for (let i = 0; i < 33; i++) p.push({ x: 0.5, y: 0.5, z: 0, visibility: 0.9, presence: 0.9 }); return p; }
+ok('sin poses -> no_subject', B.classifyScene([]).reason === 'no_subject');
+ok('sin lista -> no_subject', B.classifyScene(null).reason === 'no_subject');
+
+const base = B.syntheticFrame(0.5).poses[0];
+const edge = JSON.parse(JSON.stringify(base));
+edge[28].y = 0.995;
+ok('punto en el borde -> body_cut', B.classifyScene([edge]).reason === 'body_cut');
+
+const cut = JSON.parse(JSON.stringify(base));
+Object.keys(cut).forEach(i => { cut[i].y = 0.4 + (cut[i].y - 0.12) * 0.1; });
+ok('cuerpo < 30 % -> body_cut', B.classifyScene([cut]).reason === 'body_cut');
+
+const blurry = JSON.parse(JSON.stringify(base));
+Object.keys(blurry).forEach(i => { blurry[i].visibility = 0.2; });
+ok('visibilidad media < 0.5 -> low_quality', B.classifyScene([blurry]).reason === 'low_quality');
+
+const hidden = JSON.parse(JSON.stringify(base));
+Object.keys(hidden).forEach(i => { hidden[i].visibility = 0; });
+ok('persona sin puntos fiables -> low_quality', B.classifyScene([hidden]).reason === 'low_quality');
+
+ok('dos poses -> multiple_persons', B.classifyScene([base, base]).reason === 'multiple_persons');
+ok('relieve q=0.5: 0.4 no fiable, 0.5 fiable', B.reliable({ visibility: 0.4 }) === false && B.reliable({ visibility: 0.5 }) === true);
+const rc = B.reliableCount(base);
+ok('reliableCount 17/17 en escena válida', rc.reliable === 17 && rc.total === 17);
+const rcBad = B.reliableCount(blurry);
+ok('reliableCount 0/17 en baja confianza', rcBad.reliable === 0);
+
+console.log(JSON.stringify({ ok: true, checks: checks.length, file }));
