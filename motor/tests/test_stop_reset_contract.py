@@ -67,6 +67,14 @@ def test_reset_keeps_live_and_does_not_restart_in_no_start() -> None:
     assert "systemctl enable --now \"${LIVE_SERVICE}\"" in text
 
 
+def test_reset_authority_solo_si_rf_stream_esta_operativo() -> None:
+    """ojos hereda authority pero rf-stream está deshabilitado (MJPEG)."""
+    text = (DEPLOY / "reset_datos.sh").read_text(encoding="utf-8")
+    assert "STREAM_AUTHORITY=0" in text
+    assert "systemctl is-enabled --quiet rf-stream" in text
+    assert 'if [[ "${STREAM_AUTHORITY}" == "1" ]]; then' in text
+
+
 def test_cancel_is_project_scoped() -> None:
     text = (DEPLOY / "taildeck_cancel.py").read_text(encoding="utf-8")
     assert 'j.get("project") == project' in text
