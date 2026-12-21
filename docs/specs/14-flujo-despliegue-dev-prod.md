@@ -182,3 +182,26 @@ bash deploy/deploy_all.sh           # laboral (mail) + ojos
 - Panel: `https://josue.ink/ojos/admin/` (pool PHP-FPM `ojos`).
 - SuperServer: proyecto `ojos` (spool/retornos/modo propios).
 - Detalle: `docs/specs/20-instancia-ojos.md`.
+
+## Acceso por `https://josue.ink/rf/` y exenciones del patrón (2026-12-21)
+
+El panel de producción se reexpone en `https://josue.ink/rf/` (y su alias
+`https://noulab.duckdns.org/rf/`) a través de `panel-gate` (`127.0.0.1:8099`) →
+`panels-internal.conf` (`127.0.0.1:8085`) → producción `:8090`.
+
+- Antes `panel-gate` pedía **el patrón universal** a todo `/rf`, y después aparecía el
+  login propio del panel: dos puertas.
+- Ahora `panel-gate` admite **proyectos exentos** en `/root/panel-gate/exempt.json`:
+
+  ```json
+  { "exempt": [ { "prefix": "/rf", "except": ["/rf/lab"], "note": "reconocimientoFacial" } ] }
+  ```
+
+  - `/rf` está exento: lo autentica el login propio del panel (`RF_AUTH_MODE=password`,
+    valor por defecto). No recibe la cabecera de confianza `X-Panel-Gate`.
+  - `/rf/lab` (UI de laboratorio de JosVision) **sigue** tras el patrón vía `except`.
+  - Comparación normalizada por segmento (`/rf/../ojos/` no se cuela); `/__gate`
+    nunca es exento.
+  - El fichero se relee al cambiar su mtime; añadir otro exento no requiere reiniciar.
+  - Código: `/root/panel-gate/lib/exempt.js`; pruebas: `node bin/test-exempt.js`.
+  - Añadir un proyecto exento solo si tiene **su propio login**.

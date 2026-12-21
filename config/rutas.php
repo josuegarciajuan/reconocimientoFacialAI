@@ -117,6 +117,8 @@ switch($server){
 define("RF_INSTANCE", env_or("RF_INSTANCE", "laboral"));
 // Autenticación: `password` (login propio, laboral) o `gate` (solo el patrón
 // universal de panel-gate, ojos). El valor por defecto no altera laboral.
+// En `https://josue.ink/rf/` la instancia laboral está exenta del patrón en
+// panel-gate (`/root/panel-gate/exempt.json`): autentica solo este login.
 define("RF_AUTH_MODE", env_or("RF_AUTH_MODE", "password"));
 define("RF_BASE_PATH", rtrim(env_or("RF_BASE_PATH", "/reconocimientoFacial/"), "/") . "/");
 define("RF_SUPERSERVER_PROJECT", env_or("RF_SUPERSERVER_PROJECT", "reconocimientoFacial"));
