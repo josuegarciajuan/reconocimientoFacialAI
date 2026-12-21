@@ -13,6 +13,9 @@ instancia**. El interruptor es único y compartido por PHP y Python:
   por defecto `0`) y helper `videos_habilitados()`.
 - `motor/stream_runner.py`: si `RF_VIDEOS_ENABLED=0` no se instancia
   `ClipWriter`; no se crea `motor/stream_clips/` ni se codifica ningún clip.
+- `detector.php` (pipeline clásico, ojos): con el interruptor apagado no lanza
+  `archiva_video.py`; el clip se analiza y `procesa_video.py` lo borra al
+  terminar, sin copia en `motor/videos_archivo` ni fila nueva en `videos`.
 - Panel: con el interruptor apagado se ocultan la sección “Vídeos de
   movimiento” de la ficha de persona, la métrica de vídeos, la columna/acción
   de vídeo en Accesos/Líneas/Alarmas, los botones de vídeo de Rutas, el listado

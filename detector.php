@@ -233,7 +233,11 @@ while (true) {
                 // el vídeo se re-archivaría en cada pasada mientras el origen siga en disco.
                 $destino_mp4 = RUTA_PROYECTO . "motor/videos_archivo/" . $local_id . "/" . $cam_id . "/"
                     . preg_replace('/\.(avi|mp4)$/i', '.mp4', $video);
-                if (!file_exists($destino_mp4)) {
+                // RF_VIDEOS_ENABLED=0: no archivar ni registrar vídeos en BD.
+                // El clip se analiza y procesa_video lo borra al terminar; no
+                // queda copia en motor/videos_archivo ni fila en `videos`.
+                $videos_habilitados = defined("CONFIG_VIDEOS_HABILITADOS") && CONFIG_VIDEOS_HABILITADOS === true;
+                if ($videos_habilitados && !file_exists($destino_mp4)) {
                     $marker_arch = RUTA_PROYECTO . "aux/archiva_" . $video . ".txt";
                     if (file_exists($marker_arch)) {
                         // marker huérfano: proceso muerto y marker viejo -> limpiar para reintentar
