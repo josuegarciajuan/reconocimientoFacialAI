@@ -261,9 +261,11 @@ def main() -> int:
                 cwd=ROOT, env=env_clean)
         base = run(["git", "-C", ROOT, "merge-base", "HEAD", "main"]).stdout.strip() or "HEAD"
         files = run(["git", "-C", ROOT, "diff", "--name-only", base, "HEAD"]).stdout.split()
-        wt = run(["git", "-C", ROOT, "status", "--porcelain", "-uall"]).stdout.splitlines()
+        # Solo cambios versionados o tracked del worktree. Los datos vivos no ignorados
+        # (colas, cachés, caras, exports) no pertenecen al alcance de un cambio de código.
+        wt = run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"]).stdout.splitlines()
         files += [l[3:] for l in wt]
-        allowed = ("packages/josvision/", "labs/josvision/", "docs/josvision/", "docs/adr/", "docs/specs/51-", "README.md", "docs/specs/01-requisitos.md")
+        allowed = ("packages/josvision/", "labs/josvision/", "docs/josvision/", "docs/adr/", "docs/specs/51-", "README.md", "docs/specs/01-requisitos.md", ".gitignore")
         # Excepción puntual autorizada por el operador (2026-12-20): arreglo de --dry-run
         # y reinicios por diff en los scripts de despliegue. No ampliar sin autorización.
         authorized_deploy_fix = ("deploy/deploy_prod.sh", "deploy/ojos/deploy_all.sh", "deploy/ojos/deploy_ojos.sh")

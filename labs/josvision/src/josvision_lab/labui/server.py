@@ -1,178 +1,84 @@
-"""Servidor local de la UI de laboratorio en ``/rf/lab`` (solo 127.0.0.1, sin dependencias).
+"""Servidor local de la UI de laboratorio en ``/rf/lab`` (solo 127.0.0.1).
 
 Rutas:
-  GET  /rf/lab                 página de la UI (HTML autocontenido)
-  GET  /rf/lab/api/status      definición de comprobaciones, trabajos y entorno
-  POST /rf/lab/api/run         {"check": "<id>"} lanza una comprobación en segundo plano
-  GET  /rf/lab/api/job/<id>    estado/resultado de un trabajo
+  GET  /rf/lab                         catálogo A + banco visual C
+  GET  /rf/lab/api/status              catálogo, gates, estados, intentos y entorno
+  GET  /rf/lab/api/cards/<id>          detalle de una tarjeta
+  POST /rf/lab/api/gates/<id>/ready    OpenCode habilita el gate actual tras verificar
+  POST /rf/lab/api/cards/<id>/attempts registra un intento visual
+  POST /rf/lab/api/cards/<id>/decision aprobación o rechazo manuales
+  POST /rf/lab/api/cards/<id>/invalidate invalida una aprobación por cambio relevante
 
-No sirve archivos del repositorio ni abre puertos fuera de loopback.
+No sirve archivos del repositorio ni ejecuta pytest/verificadores. Las pruebas técnicas
+se ejecutan desde OpenCode; esta UI enseña y registra resultados observables.
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
-import time
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .checks import (CHECKS, OUT_ROOT_DEFAULT, check_defs_public, find_repo_root)
+from .store import LabError, LabStore, default_state_path
+from .ui import HTML
 
 PREFIX = "/rf/lab"
+OUT_ROOT_DEFAULT = "/tmp/opencode/josvision-labui"
+MAX_BODY = 1_048_576
 
 
-class JobManager:
+def find_repo_root() -> str | None:
+    env = os.environ.get("JOSVISION_REPO_ROOT")
+    if env and os.path.isfile(os.path.join(env, "labs", "josvision", "verify_lab00.py")):
+        return os.path.abspath(env)
+    cur = os.path.abspath(os.path.dirname(__file__))
+    for _ in range(8):
+        if os.path.isfile(os.path.join(cur, "labs", "josvision", "verify_lab00.py")):
+            return cur
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return None
+
+
+def _git_revision(repo_root: str | None) -> str:
+    if not repo_root:
+        return ""
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class LabApp:
+    """Capa de aplicación sin HTTP, reutilizable desde pruebas."""
+
     def __init__(self, ctx: dict):
         self.ctx = ctx
-        self.checks = {c["id"]: c for c in CHECKS}
-        self._lock = threading.Lock()
-        self._jobs: dict = {}
-        self._order: list = []
+        self.store = LabStore(default_state_path(ctx["out_root"]))
 
-    def start(self, check_id: str):
-        chk = self.checks.get(check_id)
-        if chk is None:
-            raise KeyError(check_id)
-        with self._lock:
-            for jid in self._order:
-                j = self._jobs[jid]
-                if j["check"] == check_id and j["status"] == "running":
-                    return dict(j)
-            jid = "job-" + uuid.uuid4().hex[:10]
-            job = {"id": jid, "check": check_id, "title": chk["title"],
-                   "status": "running", "started_unix": time.time(), "finished_unix": None,
-                   "summary": None, "log": ""}
-            self._jobs[jid] = job
-            self._order.append(jid)
-            threading.Thread(target=self._worker, args=(jid, chk), daemon=True,
-                             name=f"jv-job-{check_id}").start()
-            return dict(job)
+    def env(self) -> dict:
+        return {
+            "python": self.ctx.get("python") or sys.executable,
+            "repo_root": self.ctx.get("repo_root"),
+            "model": self.ctx.get("model"),
+            "model_ready": bool(self.ctx.get("model")),
+            "camera": self.ctx.get("camera"),
+            "profile": self.ctx.get("profile"),
+            "out_root": self.ctx.get("out_root"),
+            "revision": _git_revision(self.ctx.get("repo_root")),
+            "url": self.ctx.get("url"),
+        }
 
-    def _worker(self, jid: str, chk: dict):
-        try:
-            res = chk["run"](self.ctx)
-            status = res.get("status", "failed")
-            summary = res.get("summary")
-            log = res.get("log", "")
-        except Exception as exc:  # noqa: BLE001
-            status, summary, log = "failed", {"error": f"{type(exc).__name__}: {exc}"}, ""
-        with self._lock:
-            j = self._jobs[jid]
-            j.update(status=status, summary=summary, log=log, finished_unix=time.time())
-
-    def get(self, jid: str):
-        with self._lock:
-            j = self._jobs.get(jid)
-            return dict(j) if j else None
-
-    def jobs(self):
-        with self._lock:
-            return [dict(self._jobs[jid]) for jid in reversed(self._order)][:50]
-
-    def latest_by_check(self):
-        out = {}
-        with self._lock:
-            for jid in reversed(self._order):
-                j = self._jobs[jid]
-                out.setdefault(j["check"], dict(j))
-        return out
-
-    def running(self):
-        with self._lock:
-            return any(self._jobs[j]["status"] == "running" for j in self._jobs)
-
-
-HTML = """<!doctype html><html lang="es"><head><meta charset="utf-8">
-<title>JosVision · Laboratorio</title>
-<style>
-:root{color-scheme:dark}
-body{font:14px system-ui,sans-serif;background:#0f1318;color:#e6e6e6;margin:18px}
-h1{font-size:20px;margin:0 0 4px}.mut{color:#8a949e}.badge{background:#2b6cb0;color:#fff;padding:2px 8px;border-radius:4px;font-weight:600;font-size:12px}
-.card{background:#161c22;border:1px solid #26303a;border-radius:8px;padding:12px 14px;margin:10px 0}
-.card h3{margin:0 0 4px;font-size:15px}
-button{background:#2b6cb0;color:#fff;border:0;border-radius:5px;padding:6px 12px;cursor:pointer;font-size:13px}
-button:disabled{background:#39424c;cursor:not-allowed}
-.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-.st{padding:2px 8px;border-radius:4px;font-weight:700;font-size:12px}
-.passed{background:#155724;color:#8ff0a4}.failed{background:#7a1f1f;color:#ffb3b3}
-.skipped{background:#5c4a12;color:#ffe08a}.running{background:#1f4d7a;color:#b3d9ff}
-pre{background:#0d1117;border:1px solid #26303a;border-radius:6px;padding:8px;overflow:auto;max-height:280px;font-size:12px;margin:8px 0 0}
-details{margin-top:6px} summary{cursor:pointer;color:#9fb3c8}
-.top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
-.env{font-size:12px;color:#9fb3c8}
-</style></head><body>
-<div class="top">
-  <div><h1>JosVision · Laboratorio <span class="badge">solo 127.0.0.1 · /rf/lab</span></h1>
-  <div class="mut">Ejecuta las comprobaciones de software (sintéticas) y muestra si se superan. Nada físico se declara verificado con datos sintéticos.</div></div>
-  <div><button id="runall">▶ Ejecutar todo</button></div>
-</div>
-<div class="env" id="env"></div>
-<div id="checks"></div>
-<div class="card"><h3>Resultados recientes</h3><div id="jobs" class="mut">—</div></div>
-<script>
-const LABEL={passed:'PASA',failed:'FALLA',skipped:'OMITIDA',running:'EN CURSO'};
-let state=null;
-function el(id){return document.getElementById(id);}
-function esc(s){return String(s==null?'':s).replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});}
-function fmtTime(u){return u?new Date(u*1000).toLocaleTimeString():'—';}
-function render(){
-  if(!state)return;
-  const latest={};(state.jobs||[]).forEach(function(j){if(!latest[j.check])latest[j.check]=j;});
-  el('env').textContent='python: '+state.env.python+' · repo: '+(state.env.repo_root||'no detectado')+
-    ' · modelo: '+(state.env.model||'no configurado (puerta 1 PENDIENTE: modo sintético)')+
-    ' · cámara: '+state.env.camera+' · salidas: '+state.env.out_root;
-  let h='';
-  state.checks.forEach(function(c){
-    const j=latest[c.id];
-    const st=j?j.status:'';
-    const disabled=(j&&j.status==='running')||(!c.needs_model? false : !state.env.model);
-    h+='<div class="card"><div class="row"><div><h3>'+esc(c.title)+' <span class="mut" style="font-weight:400">· '+esc(c.id)+'</span></h3>'+
-       '<div class="mut">'+esc(c.description)+'</div></div>'+
-       '<div style="display:flex;gap:8px;align-items:center">'+
-       (st?'<span class="st '+st+'">'+LABEL[st]+'</span>':'<span class="mut">sin ejecutar</span>')+
-       '<button data-check="'+esc(c.id)+'" '+(disabled?'disabled':'')+'>Ejecutar</button></div></div>';
-    if(j&&j.summary) h+='<pre>'+esc(JSON.stringify(j.summary,null,2))+'</pre>';
-    if(j&&j.log) h+='<details><summary>salida ('+esc(j.status)+', '+fmtTime(j.finished_unix||j.started_unix)+')</summary><pre>'+esc(j.log)+'</pre></details>';
-    h+='</div>';
-  });
-  el('checks').innerHTML=h;
-  document.querySelectorAll('button[data-check]').forEach(function(b){
-    b.onclick=function(){run(b.getAttribute('data-check'));};
-  });
-  const jobs=(state.jobs||[]);
-  el('jobs').innerHTML=jobs.length?jobs.slice(0,25).map(function(j){
-    return '<div>'+esc(fmtTime(j.started_unix))+' · '+esc(j.title)+' → <span class="st '+j.status+'">'+LABEL[j.status]+'</span></div>';
-  }).join(''):'—';
-}
-async function refresh(){
-  try{const r=await fetch('/rf/lab/api/status',{cache:'no-store'});state=await r.json();render();}catch(e){
-    el('env').textContent='sin conexión con el servidor de laboratorio: '+e;
-  }
-  setTimeout(refresh, (state&&(state.jobs||[]).some(function(j){return j.status==='running';}))?700:2500);
-}
-async function run(id){
-  await fetch('/rf/lab/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({check:id})});
-  refreshSoon();
-}
-async function runAll(){
-  const btn=el('runall');btn.disabled=true;
-  for(const c of state.checks){
-    if(c.needs_model&&!state.env.model) continue;
-    await fetch('/rf/lab/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({check:c.id})});
-    // esperar a que termine antes de lanzar la siguiente (secuencial)
-    for(let k=0;k<3600;k++){
-      const r=await fetch('/rf/lab/api/status',{cache:'no-store'});const s=await r.json();state=s;render();
-      if(!s.jobs.some(function(j){return j.check===c.id&&j.status==='running';})) break;
-      await new Promise(function(res){setTimeout(res,500);});
-    }
-  }
-  btn.disabled=false;refreshSoon();
-}
-let t=null;function refreshSoon(){if(t)clearTimeout(t);t=setTimeout(refresh,150);}
-refresh();
-</script></body></html>"""
+    def status(self) -> dict:
+        return self.store.status(self.env())
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -191,50 +97,90 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"),
                    "application/json; charset=utf-8")
 
-    def do_GET(self):
-        srv = self.server.labui
-        path = self.path.split("?", 1)[0]
-        if path in (PREFIX, PREFIX + "/"):
-            self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
-        elif path == PREFIX + "/api/status":
-            self._json(200, {"checks": check_defs_public(), "jobs": srv.jobs.jobs(),
-                             "env": {"python": sys.executable,
-                                     "repo_root": srv.ctx.get("repo_root"),
-                                     "model": srv.ctx.get("model"),
-                                     "camera": srv.ctx.get("camera"),
-                                     "profile": srv.ctx.get("profile"),
-                                     "out_root": srv.ctx.get("out_root"),
-                                     "url": srv.url}})
-        elif path.startswith(PREFIX + "/api/job/"):
-            jid = path[len(PREFIX + "/api/job/"):]
-            job = srv.jobs.get(jid)
-            if job is None:
-                self._json(404, {"error": "trabajo no encontrado"})
-            else:
-                self._json(200, job)
-        else:
-            self._send(404, b"not found", "text/plain; charset=utf-8")
+    def _error(self, exc: LabError):
+        self._json(exc.status, {"error": {"code": exc.code, "message": exc.message}})
 
-    def do_POST(self):
-        srv = self.server.labui
-        path = self.path.split("?", 1)[0]
-        if path != PREFIX + "/api/run":
-            self._json(404, {"error": "ruta no encontrada"})
-            return
+    def _read_body(self) -> dict:
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(n) if n > 0 else b"{}"
-            body = json.loads(raw.decode("utf-8") or "{}")
-        except Exception:  # noqa: BLE001
-            self._json(400, {"error": "cuerpo JSON inválido"})
-            return
-        check_id = body.get("check")
+        except ValueError:
+            raise LabError("BODY_INVALID", "Content-Length inválido", 400)
+        if n < 0 or n > MAX_BODY:
+            raise LabError("BODY_TOO_LARGE", "Cuerpo JSON demasiado grande", 413)
+        raw = self.rfile.read(n) if n else b"{}"
         try:
-            job = srv.jobs.start(str(check_id))
-        except KeyError:
-            self._json(404, {"error": f"comprobación desconocida: {check_id}"})
-            return
-        self._json(200, {"job": job})
+            obj = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise LabError("BODY_INVALID", "Cuerpo JSON inválido", 400)
+        if not isinstance(obj, dict):
+            raise LabError("BODY_INVALID", "Se esperaba un objeto JSON", 400)
+        return obj
+
+    def do_GET(self):
+        app = self.server.labui
+        path = self.path.split("?", 1)[0]
+        try:
+            if path in (PREFIX, PREFIX + "/"):
+                self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == PREFIX + "/api/status":
+                self._json(200, app.status())
+            elif path.startswith(PREFIX + "/api/cards/"):
+                card_id = path[len(PREFIX + "/api/cards/"):].strip("/")
+                if "/" in card_id or not card_id:
+                    self._json(404, {"error": {"code": "NOT_FOUND", "message": "ruta no encontrada"}})
+                else:
+                    self._json(200, app.store.card(card_id))
+            else:
+                self._send(404, b"not found", "text/plain; charset=utf-8")
+        except LabError as exc:
+            self._error(exc)
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"error": {"code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}"}})
+
+    def do_POST(self):
+        app = self.server.labui
+        path = self.path.split("?", 1)[0]
+        try:
+            body = self._read_body()
+            if path.startswith(PREFIX + "/api/gates/") and path.endswith("/ready"):
+                gate_id = path[len(PREFIX + "/api/gates/"):-len("/ready")].strip("/")
+                revision = str(body.get("revision") or app.env()["revision"])
+                checks = body.get("checks") or []
+                if not isinstance(checks, list):
+                    raise LabError("CHECKS_INVALID", "checks debe ser una lista", 400)
+                ready = app.store.gate_ready(
+                    gate_id, revision=revision, checks=checks,
+                    notes=str(body.get("notes") or ""), actor=str(body.get("actor") or "opencode"),
+                )
+                self._json(200, {"ok": True, "ready": ready})
+            elif path.startswith(PREFIX + "/api/cards/") and path.endswith("/attempts"):
+                card_id = path[len(PREFIX + "/api/cards/"):-len("/attempts")].strip("/")
+                attempt = app.store.record_attempt(
+                    card_id, outcome=str(body.get("outcome") or ""),
+                    summary=str(body.get("summary") or ""),
+                    evidence=body.get("evidence") if isinstance(body.get("evidence"), list) else [],
+                    notes=str(body.get("notes") or ""),
+                    mode=str(body.get("mode") or "browser"),
+                )
+                self._json(200, {"ok": True, "attempt": attempt})
+            elif path.startswith(PREFIX + "/api/cards/") and path.endswith("/decision"):
+                card_id = path[len(PREFIX + "/api/cards/"):-len("/decision")].strip("/")
+                decision = app.store.decide(
+                    card_id, decision=str(body.get("decision") or ""),
+                    note=str(body.get("note") or ""),
+                    attempt_id=body.get("attempt_id") or None,
+                )
+                self._json(200, {"ok": True, "decision": decision})
+            elif path.startswith(PREFIX + "/api/cards/") and path.endswith("/invalidate"):
+                card_id = path[len(PREFIX + "/api/cards/"):-len("/invalidate")].strip("/")
+                row = app.store.invalidate_card(card_id, reason=str(body.get("reason") or ""))
+                self._json(200, {"ok": True, "invalidation": row})
+            else:
+                self._json(404, {"error": {"code": "NOT_FOUND", "message": "ruta no encontrada"}})
+        except LabError as exc:
+            self._error(exc)
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"error": {"code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}"}})
 
 
 class LabUiServer:
@@ -246,7 +192,7 @@ class LabUiServer:
                  duration_s: float = 10.0):
         if host != "127.0.0.1":
             raise ValueError("la UI de laboratorio solo puede escuchar en 127.0.0.1")
-        self.ctx = {
+        ctx = {
             "python": sys.executable,
             "repo_root": repo_root if repo_root is not None else find_repo_root(),
             "out_root": out_root,
@@ -255,13 +201,16 @@ class LabUiServer:
             "profile": profile,
             "duration_s": duration_s,
         }
-        self.jobs = JobManager(self.ctx)
         self._httpd = ThreadingHTTPServer((host, int(port)), _Handler)
         self._httpd.daemon_threads = True
-        self._httpd.labui = self
         self.host = self._httpd.server_address[0]
         self.port = self._httpd.server_address[1]
         self.url = f"http://{self.host}:{self.port}{PREFIX}"
+        ctx["url"] = self.url
+        self.ctx = ctx
+        self.app = LabApp(ctx)
+        self.store = self.app.store
+        self._httpd.labui = self.app
         self._thread = None
 
     def start(self):

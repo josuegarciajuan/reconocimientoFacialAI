@@ -141,3 +141,10 @@ motor/stream_published/
 
 # Caché runtime del diagnóstico F13 (F13API §6)
 motor/diagnostics/
+
+# Datos vivos del motor facial: nunca forman parte de un cambio de código.
+motor/audit_queue/
+motor/dedup/
+motor/portraits/
+face_enc_v2
+ev1.json

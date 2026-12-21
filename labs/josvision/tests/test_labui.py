@@ -1,13 +1,15 @@
-"""UI local de laboratorio (/rf/lab): rutas, ejecución de comprobaciones y estados."""
+"""Catálogo y banco visual de /rf/lab: gates, intentos, aprobación manual y bloqueo global."""
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 
 import pytest
 
-from josvision_lab.labui.checks import CHECKS, check_defs_public, check_live_real
+from josvision_lab.labui.catalog import CARDS, GATES, cards_by_gate
 from josvision_lab.labui.server import LabUiServer
+from josvision_lab.labui.store import LabError, LabStore, default_state_path
 
 
 def _get(url):
@@ -23,62 +25,199 @@ def _post(url, obj):
         return r.status, json.loads(r.read().decode("utf-8"))
 
 
+def _post_error(url, obj):
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        _post(url, obj)
+    return exc.value.code, json.loads(exc.value.read().decode("utf-8"))["error"]["code"]
+
+
+def _store(tmp_path):
+    return LabStore(default_state_path(str(tmp_path)))
+
+
+def _accept_card(store, card_id, note="ok"):
+    attempt = store.record_attempt(card_id, outcome="passed", notes="observado")
+    return store.decide(card_id, decision="accepted", note=note, attempt_id=attempt["id"])
+
+
+def test_catalog_inventory_and_gate_order():
+    assert len(CARDS) == 42
+    assert len({c["id"] for c in CARDS}) == 42
+    assert [g["id"] for g in GATES] == [f"G{i}" for i in range(17)]
+    assert len(cards_by_gate("G1")) == 3
+    assert len(cards_by_gate("G6")) == 7
+    assert len(cards_by_gate("G9")) == 8
+    assert len(cards_by_gate("G15")) == 3
+    assert {c["gate"] for c in CARDS} <= {g["id"] for g in GATES if not g.get("technical")}
+    assert all(c["blocking"] for c in CARDS)
+
+
 def test_labui_rejects_non_loopback_host():
     with pytest.raises(ValueError):
         LabUiServer(host="0.0.0.0", port=0)
 
 
-def test_labui_page_status_and_run_check(tmp_path):
+def test_labui_page_is_visual_catalog_not_technical_runner(tmp_path):
     srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=None)
     srv.start()
     try:
-        assert srv.host == "127.0.0.1" and srv.url.endswith("/rf/lab")
         code, page = _get(srv.url)
         assert code == 200
-        assert "JosVision · Laboratorio" in page and "/rf/lab/api/status" in page
-        assert "/rf/lab/api/run" in page
-        assert "src=\"http" not in page and "href=\"http" not in page
-        code, status = _get(srv.url + "/api/status")
+        assert "JosVision · Catálogo de capacidades" in page
+        assert "api('/api/status')" in page
+        assert 'src="http' not in page and 'href="http' not in page
+        assert "/api/run" not in page and "Ejecutar todo" not in page
+
+        code, raw = _get(srv.url + "/api/status")
+        st = json.loads(raw)
         assert code == 200
-        st = json.loads(status)
-        ids = [c["id"] for c in st["checks"]]
-        for expected in ("live-synthetic", "live-replay", "lab02-synthetic", "lab03-synthetic",
-                         "lab04-synthetic", "lab05-synthetic", "tests", "verify-lab00", "live-real"):
-            assert expected in ids
+        assert st["catalog_counts"] == {"cards": 42, "gates": 15}
+        assert len(st["cards"]) == 42
+        assert st["current_gate"] == "G1"
+        assert st["global_blocked"] is False
+        gate = {g["id"]: g for g in st["gates"]}
+        assert gate["G0"]["status"] == "accepted" and gate["G0"]["technical"] is True
+        assert gate["G1"]["status"] == "pending"
+        assert gate["G2"]["status"] == "pending"
+        g1_cards = [c for c in st["cards"] if c["gate"] == "G1"]
+        assert {c["status"] for c in g1_cards} == {"planificada"}
+        assert all(c["status"] == "bloqueada" for c in st["cards"] if c["gate"] == "G2")
         assert st["env"]["url"].endswith("/rf/lab")
-        assert st["jobs"] == []
-        # lanzar una comprobación ligera y esperar resultado
-        code, resp = _post(srv.url + "/api/run", {"check": "lab05-synthetic"})
-        assert code == 200 and resp["job"]["status"] in ("running", "passed")
-        jid = resp["job"]["id"]
-        job = None
-        for _ in range(120):
-            _, raw = _get(srv.url + "/api/job/" + jid)
-            job = json.loads(raw)
-            if job["status"] != "running":
-                break
-            time.sleep(0.25)
-        assert job is not None and job["status"] == "passed", job
-        assert job["summary"]["choreo"]["valid"] is True
-        assert "late_300ms_mean_us" in job["summary"]["rhythm"]
-        # el estado refleja el último trabajo y su resumen
-        _, raw = _get(srv.url + "/api/status")
-        st2 = json.loads(raw)
-        assert any(j["id"] == jid and j["status"] == "passed" for j in st2["jobs"])
-        # comprobación desconocida -> 404
-        with pytest.raises(urllib.error.HTTPError) as exc:
-            _post(srv.url + "/api/run", {"check": "no-existe"})
-        assert exc.value.code == 404
+        assert st["attempts"] == []
+        assert {g["id"]: g for g in st["gates"]}["G1"]["checks"] == []
+        assert not any(x in page for x in ("lab05-synthetic", "verify-lab00", "pytest"))
     finally:
         srv.stop()
 
 
-def test_labui_real_check_skipped_without_model_and_defs_public():
-    defs = check_defs_public()
-    assert len(defs) == len(CHECKS)
-    real = [d for d in defs if d["id"] == "live-real"][0]
-    assert real["needs_model"] is True
-    out = check_live_real({"model": None})
-    assert out["status"] == "skipped" and "puerta 1" in out["summary"]["reason"].lower()
-    out2 = check_live_real({"model": "/no/existe.onnx"})
-    assert out2["status"] == "failed"
+def test_manual_gate_approval_and_global_block(tmp_path):
+    st = _store(tmp_path)
+    # Antes de habilitar G1 no se puede registrar un intento.
+    with pytest.raises(LabError) as exc:
+        st.record_attempt("PER-01", outcome="passed")
+    assert exc.value.code == "GATE_NOT_READY"
+
+    ready = st.gate_ready("G1", revision="rev1", checks=["pytest", "verify_lab00"])
+    with pytest.raises(LabError) as exc:
+        st.gate_ready("G1", revision="rev1")
+    assert exc.value.code == "GATE_ALREADY_READY"
+    snap = st.status({})
+    assert snap["current_gate"] == "G1"
+    assert {c["id"]: c["status"] for c in snap["cards"]
+            if c["gate"] == "G1"} == {"PER-01": "lista_para_probar",
+                                      "PER-02": "lista_para_probar",
+                                      "PER-03": "lista_para_probar"}
+    assert ready["ready_id"].startswith("rdy-")
+
+    # Un intento pasa a revisión, pero no aprueba la tarjeta.
+    a1 = st.record_attempt("PER-01", outcome="passed", notes="lo he visto")
+    snap = st.status({})
+    card = next(c for c in snap["cards"] if c["id"] == "PER-01")
+    assert card["status"] == "en_revision"
+    # La decisión no puede ejercerse desde una tarjeta bloqueada.
+    with pytest.raises(LabError) as exc:
+        st.record_attempt("PER-04", outcome="passed")
+    assert exc.value.code == "CARD_BLOCKED"
+
+    st.decide("PER-01", decision="accepted", note="ok", attempt_id=a1["id"])
+    snap = st.status({})
+    gate = {g["id"]: g for g in snap["gates"]}["G1"]
+    assert gate["status"] == "waiting_approval"
+    assert snap["current_gate"] == "G1"
+
+    _accept_card(st, "PER-02")
+    _accept_card(st, "PER-03")
+    snap = st.status({})
+    assert snap["current_gate"] == "G2"
+    assert {g["id"]: g for g in snap["gates"]}["G1"]["status"] == "accepted"
+    assert all(c["status"] == "planificada" for c in snap["cards"] if c["gate"] == "G2")
+
+    # G2: un rechazo detiene globalmente incluso lo que vendría después.
+    st.gate_ready("G2", revision="rev2", checks=["pytest"])
+    a = st.record_attempt("PER-04", outcome="failed", notes="no levantó el brazo")
+    st.decide("PER-04", decision="rejected", note="no cumple", attempt_id=a["id"])
+    snap = st.status({})
+    assert snap["global_blocked"] is True and snap["failure"]["card_id"] == "PER-04"
+    assert {g["id"]: g for g in snap["gates"]}["G2"]["status"] == "failed"
+    with pytest.raises(LabError) as exc:
+        st.record_attempt("PER-05", outcome="passed")
+    assert exc.value.code == "DEVELOPMENT_BLOCKED"
+    with pytest.raises(LabError) as exc:
+        st.gate_ready("G3", revision="rev3")
+    assert exc.value.code == "GATE_NOT_CURRENT"
+    with pytest.raises(LabError) as exc:
+        st.gate_ready("G2", revision="rev2")
+    assert exc.value.code == "REVISION_UNCHANGED"
+
+    # Corregir y volver a preparar el gate con una revisión nueva reabre la prueba.
+    old_ready = {g["id"]: g for g in st.status({})["gates"]}["G2"]["ready_id"]
+    ready2 = st.gate_ready("G2", revision="rev2b", checks=["pytest"])
+    snap = st.status({})
+    assert snap["global_blocked"] is False and snap["current_gate"] == "G2"
+    assert {c["id"]: c["status"] for c in snap["cards"]
+            if c["gate"] == "G2"} == {"PER-04": "lista_para_probar",
+                                      "PER-05": "lista_para_probar"}
+    assert ready2["ready_id"] != old_ready
+
+    # El intento antiguo no es válido para la revisión nueva.
+    with pytest.raises(LabError) as exc:
+        st.decide("PER-04", decision="accepted", note="viejo", attempt_id=a["id"])
+    assert exc.value.code == "ATTEMPT_REQUIRED"
+
+
+def test_invalidation_reopens_gate_and_keeps_history(tmp_path):
+    st = _store(tmp_path)
+    st.gate_ready("G1", revision="rev1", checks=["pytest"])
+    for card_id in ("PER-01", "PER-02", "PER-03"):
+        _accept_card(st, card_id)
+    assert st.status({})["current_gate"] == "G2"
+
+    st.invalidate_card("PER-02", reason="cambió el detector de postura")
+    snap = st.status({})
+    card = next(c for c in snap["cards"] if c["id"] == "PER-02")
+    assert card["status"] == "obsoleta"
+    assert snap["current_gate"] == "G1"
+    assert {g["id"]: g for g in snap["gates"]}["G1"]["status"] == "waiting_approval"
+    assert len(st.status({})["decisions"]) == 3
+
+    # Hay que repetir el intento y volver a aprobar manualmente.
+    _accept_card(st, "PER-02", note="repetida tras cambio")
+    assert st.status({})["current_gate"] == "G2"
+
+    # La persistencia sobrevive a una nueva instancia.
+    st2 = LabStore(default_state_path(str(tmp_path)))
+    assert st2.status({})["current_gate"] == "G2"
+    assert os.path.isfile(default_state_path(str(tmp_path)))
+
+
+def test_http_api_ready_attempt_decision_and_errors(tmp_path):
+    srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=None)
+    srv.start()
+    try:
+        code, resp = _post(srv.url + "/api/gates/G1/ready",
+                           {"revision": "abc123", "checks": ["pytest -q", "verify_lab00.py PASS"]})
+        assert code == 200 and resp["ok"] and resp["ready"]["gate_id"] == "G1"
+        _, raw = _get(srv.url + "/api/status")
+        st = json.loads(raw)
+        assert st["current_gate"] == "G1"
+        assert {c["id"]: c["status"] for c in st["cards"] if c["gate"] == "G1"}["PER-01"] == "lista_para_probar"
+
+        code, resp = _post(srv.url + "/api/cards/PER-01/attempts",
+                           {"outcome": "passed", "notes": "visto en cámara", "mode": "camera"})
+        assert code == 200 and resp["attempt"]["card_id"] == "PER-01"
+        code, resp = _post(srv.url + "/api/cards/PER-01/decision",
+                           {"decision": "accepted", "note": "confirmado"})
+        assert code == 200 and resp["decision"]["decision"] == "accepted"
+        _, raw = _get(srv.url + "/api/cards/PER-01")
+        assert json.loads(raw)["status"] == "superada"
+
+        # Gate posterior no preparado y decisión sin intento -> error JSON estable.
+        code, err = _post_error(srv.url + "/api/gates/G2/ready", {"revision": "abc"})
+        assert code == 409 and err == "GATE_NOT_CURRENT"
+        code, err = _post_error(srv.url + "/api/cards/PER-02/decision", {"decision": "accepted"})
+        assert code == 409 and err == "ATTEMPT_REQUIRED"
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _post(srv.url + "/api/cards/NO-EXISTE/attempts", {"outcome": "passed"})
+        assert exc.value.code == 404
+    finally:
+        srv.stop()

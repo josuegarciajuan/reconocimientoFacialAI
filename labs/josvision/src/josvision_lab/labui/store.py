@@ -1,0 +1,386 @@
+"""Persistencia del catálogo visual, gates, intentos y decisiones humanas.
+
+El estado vive fuera de Git (por defecto bajo ``out_root``). Las aprobaciones
+siempre son manuales; marcar un gate como preparado no aprueba sus tarjetas.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+
+from .catalog import CARDS, GATES, card_map, cards_by_gate, public_card, public_gates
+
+SCHEMA = "josvision.lab-state/1"
+STATE_FILENAME = "lab-state.json"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+class LabError(Exception):
+    """Error de dominio con código estable para la API."""
+
+    def __init__(self, code: str, message: str, status: int = 409):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+class LabStore:
+    def __init__(self, state_path: str):
+        self.state_path = os.path.abspath(state_path)
+        self._lock = threading.RLock()
+        self._state = self._load()
+
+    # ------------------------------------------------------------------ carga
+    def _empty(self) -> dict:
+        return {
+            "schema": SCHEMA,
+            "created_at": _now_iso(),
+            "gates": {},
+            "attempts": [],
+            "decisions": [],
+            "invalidations": {},
+        }
+
+    def _load(self) -> dict:
+        if not os.path.exists(self.state_path):
+            return self._empty()
+        try:
+            with open(self.state_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise LabError("STATE_INVALID", f"No se puede leer el estado del laboratorio: {exc}", 500)
+        if data.get("schema") != SCHEMA:
+            raise LabError("STATE_SCHEMA", "Versión de estado del laboratorio no soportada", 500)
+        for key in ("gates", "attempts", "decisions", "invalidations"):
+            data.setdefault(key, {} if key in ("gates", "invalidations") else [])
+        return data
+
+    def _save(self) -> None:
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        tmp = f"{self.state_path}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self._state, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp, self.state_path)
+
+    # ------------------------------------------------------------ utilidades
+    @staticmethod
+    def _gate_order() -> list[str]:
+        return [g["id"] for g in GATES]
+
+    @staticmethod
+    def _gate_def(gate_id: str) -> dict:
+        for gate in GATES:
+            if gate["id"] == gate_id:
+                return gate
+        raise LabError("GATE_UNKNOWN", f"Gate desconocido: {gate_id}", 404)
+
+    @staticmethod
+    def _card_def(card_id: str) -> dict:
+        card = card_map().get(card_id)
+        if card is None:
+            raise LabError("CARD_UNKNOWN", f"Tarjeta desconocida: {card_id}", 404)
+        return card
+
+    def _readiness(self, gate_id: str) -> dict | None:
+        return self._state["gates"].get(gate_id)
+
+    def _attempts_for(self, card_id: str, ready_id: str | None = None) -> list[dict]:
+        rows = [a for a in self._state["attempts"] if a["card_id"] == card_id]
+        if ready_id is not None:
+            rows = [a for a in rows if a.get("ready_id") == ready_id]
+        return rows
+
+    def _decision_for_attempt(self, attempt_id: str) -> dict | None:
+        rows = [d for d in self._state["decisions"] if d.get("attempt_id") == attempt_id]
+        return rows[-1] if rows else None
+
+    def _invalidated_at(self, card_id: str) -> str | None:
+        return self._state["invalidations"].get(card_id)
+
+    def _card_state_in_gate(self, card: dict, gate_ready: dict | None) -> tuple[str, dict | None, dict | None]:
+        """Devuelve estado, intento vigente y decisión vigente de una tarjeta."""
+        if gate_ready is None:
+            return "planificada", None, None
+        ready_id = gate_ready["ready_id"]
+        attempts = self._attempts_for(card["id"], ready_id)
+        attempt = attempts[-1] if attempts else None
+        if attempt is None:
+            return "lista_para_probar", None, None
+        decision = self._decision_for_attempt(attempt["id"])
+        if decision is None:
+            return "en_revision", attempt, None
+        inval = self._invalidated_at(card["id"])
+        if inval and inval > decision.get("created_at", ""):
+            return "obsoleta", attempt, decision
+        if decision["decision"] == "accepted":
+            return "superada", attempt, decision
+        return "fallida", attempt, decision
+
+    def _snapshot(self) -> dict:
+        """Calcula gates y tarjetas sin mutar el estado."""
+        gates_out = []
+        gate_status: dict[str, str] = {}
+        card_out: dict[str, dict] = {}
+        previous_accepted = True
+
+        for gate in GATES:
+            gid = gate["id"]
+            if gate.get("technical"):
+                status = "accepted" if previous_accepted else "pending"
+                gate_status[gid] = status
+                gates_out.append({"id": gid, "title": gate["title"], "technical": True,
+                                  "summary": gate["summary"], "blocking": True,
+                                  "status": status, "cards": [], "revision": None,
+                                  "ready_at": None, "checks": []})
+                continue
+
+            ready = self._readiness(gid)
+            cards = cards_by_gate(gid)
+            states = {}
+            for card in cards:
+                st, attempt, decision = self._card_state_in_gate(card, ready)
+                states[card["id"]] = st
+                card_out[card["id"]] = {
+                    **public_card(card),
+                    "status": st,
+                    "attempt": attempt,
+                    "decision": decision,
+                    "ready_id": ready["ready_id"] if ready else None,
+                }
+
+            if ready is None:
+                status = "pending"
+            else:
+                values = list(states.values())
+                if any(v == "fallida" for v in values):
+                    status = "failed"
+                elif values and all(v == "superada" for v in values):
+                    status = "accepted"
+                elif any(v in ("en_revision", "obsoleta") for v in values) or any(
+                        v == "superada" for v in values):
+                    status = "waiting_approval"
+                else:
+                    status = "ready"
+
+            gate_status[gid] = status
+            gates_out.append({
+                "id": gid, "title": gate["title"], "summary": gate["summary"],
+                "technical": False, "blocking": True, "status": status,
+                "cards": [c["id"] for c in cards],
+                "ready_id": ready.get("ready_id") if ready else None,
+                "revision": ready.get("revision") if ready else None,
+                "ready_at": ready.get("ready_at") if ready else None,
+                "checks": ready.get("checks", []) if ready else [],
+                "notes": ready.get("notes", "") if ready else "",
+            })
+            previous_accepted = previous_accepted and status == "accepted"
+
+        # La primera tarjeta de un gate posterior al actual queda visiblemente bloqueada.
+        current = next((g for g in gates_out
+                        if not g.get("technical") and g["status"] != "accepted"), None)
+        current_id = current["id"] if current else None
+        if current_id:
+            order = self._gate_order()
+            cur_idx = order.index(current_id)
+            for card in CARDS:
+                g_idx = order.index(card["gate"])
+                if g_idx > cur_idx and card_out[card["id"]]["status"] == "planificada":
+                    card_out[card["id"]]["status"] = "bloqueada"
+                elif g_idx < cur_idx and card_out[card["id"]]["status"] == "planificada":
+                    card_out[card["id"]]["status"] = "obsoleta"
+
+        ordered_cards = [card_out[c["id"]] for c in CARDS]
+        global_blocked = any(g["status"] == "failed" for g in gates_out)
+        failure = None
+        for card in ordered_cards:
+            if card["status"] == "fallida" and card["gate"] == current_id:
+                failure = {"card_id": card["id"], "title": card["title"],
+                           "note": (card.get("decision") or {}).get("note", "")}
+                break
+        return {
+            "schema": "josvision.lab-status/1",
+            "catalog_schema": "josvision.lab-catalog/1",
+            "cards": ordered_cards,
+            "gates": gates_out,
+            "current_gate": current_id,
+            "global_blocked": global_blocked,
+            "failure": failure,
+            "attempts": list(reversed(self._state["attempts"][-80:])),
+            "decisions": list(reversed(self._state["decisions"][-80:])),
+            "catalog_counts": {
+                "cards": len(CARDS),
+                "gates": len([g for g in GATES if not g.get("technical")]),
+            },
+            "definitions": {
+                "cards": [public_card(c) for c in CARDS],
+                "gates": public_gates(),
+            },
+        }
+
+    # ------------------------------------------------------------- consulta
+    def status(self, env: dict | None = None) -> dict:
+        with self._lock:
+            data = self._snapshot()
+            data["env"] = env or {}
+            return data
+
+    def card(self, card_id: str) -> dict:
+        with self._lock:
+            snap = self._snapshot()
+            for card in snap["cards"]:
+                if card["id"] == card_id:
+                    return card
+            raise LabError("CARD_UNKNOWN", f"Tarjeta desconocida: {card_id}", 404)
+
+    # ---------------------------------------------------------- mutaciones
+    def gate_ready(self, gate_id: str, *, revision: str, checks: list | None = None,
+                   notes: str = "", actor: str = "opencode") -> dict:
+        with self._lock:
+            gate = self._gate_def(gate_id)
+            if gate.get("technical"):
+                raise LabError("GATE_TECHNICAL", "Un gate técnico no se activa desde el catálogo")
+            snap = self._snapshot()
+            if snap["current_gate"] != gate_id:
+                raise LabError(
+                    "GATE_NOT_CURRENT",
+                    f"Solo puede prepararse el gate actual ({snap['current_gate']}); "
+                    f"recibido {gate_id}",
+                )
+            current = next(g for g in snap["gates"] if g["id"] == gate_id)
+            if current["status"] == "accepted":
+                raise LabError("GATE_ACCEPTED", "El gate ya está superado")
+            previous = self._readiness(gate_id)
+            if current["status"] == "failed":
+                if not revision:
+                    raise LabError("REVISION_REQUIRED", "Se requiere revisión tras un rechazo")
+                if previous and previous.get("revision") == revision:
+                    raise LabError("REVISION_UNCHANGED",
+                                   "Tras un rechazo debe existir una revisión nueva que probar")
+            elif current["status"] in ("ready", "waiting_approval"):
+                raise LabError("GATE_ALREADY_READY",
+                               "El gate ya está habilitado; completa o repite los intentos actuales")
+            ready = {
+                "gate_id": gate_id,
+                "ready_id": "rdy-" + uuid.uuid4().hex[:12],
+                "revision": str(revision or ""),
+                "checks": list(checks or []),
+                "notes": str(notes or ""),
+                "actor": str(actor or "opencode"),
+                "ready_at": _now_iso(),
+            }
+            self._state["gates"][gate_id] = ready
+            self._save()
+            return ready
+
+    def record_attempt(self, card_id: str, *, outcome: str, summary: str = "",
+                       evidence: list | None = None, notes: str = "",
+                       mode: str = "browser") -> dict:
+        if outcome not in ("passed", "failed"):
+            raise LabError("OUTCOME_INVALID", "El resultado debe ser passed o failed", 400)
+        with self._lock:
+            card = self._card_def(card_id)
+            snap = self._snapshot()
+            if snap["current_gate"] != card["gate"]:
+                raise LabError("CARD_BLOCKED", "La tarjeta pertenece a un gate que no está activo")
+            if snap["global_blocked"]:
+                raise LabError("DEVELOPMENT_BLOCKED",
+                               "Hay una tarjeta bloqueante rechazada; el desarrollo está detenido")
+            gate = next(g for g in snap["gates"] if g["id"] == card["gate"])
+            if gate["status"] not in ("ready", "waiting_approval"):
+                raise LabError("GATE_NOT_READY", "El gate todavía no está listo para probar")
+            current_card = next(c for c in snap["cards"] if c["id"] == card_id)
+            if current_card["status"] == "superada":
+                raise LabError("CARD_ALREADY_ACCEPTED", "La tarjeta ya está superada")
+            ready = self._readiness(card["gate"])
+            attempt = {
+                "id": "att-" + uuid.uuid4().hex[:12],
+                "card_id": card_id,
+                "gate_id": card["gate"],
+                "ready_id": ready["ready_id"],
+                "revision": ready["revision"],
+                "outcome": outcome,
+                "summary": str(summary or ""),
+                "evidence": list(evidence or []),
+                "notes": str(notes or ""),
+                "mode": str(mode or "browser"),
+                "created_at": _now_iso(),
+            }
+            self._state["attempts"].append(attempt)
+            self._state["attempts"] = self._state["attempts"][-500:]
+            self._save()
+            return attempt
+
+    def decide(self, card_id: str, *, decision: str, note: str = "",
+               attempt_id: str | None = None) -> dict:
+        if decision not in ("accepted", "rejected"):
+            raise LabError("DECISION_INVALID", "La decisión debe ser accepted o rejected", 400)
+        with self._lock:
+            card = self._card_def(card_id)
+            snap = self._snapshot()
+            if snap["current_gate"] != card["gate"]:
+                raise LabError("CARD_BLOCKED", "La tarjeta pertenece a un gate que no está activo")
+            if snap["global_blocked"] and decision == "accepted":
+                raise LabError("DEVELOPMENT_BLOCKED",
+                               "Hay una tarjeta bloqueante rechazada; el desarrollo está detenido")
+            gate = next(g for g in snap["gates"] if g["id"] == card["gate"])
+            if gate["status"] not in ("ready", "waiting_approval"):
+                raise LabError("GATE_NOT_READY", "No hay un intento vigente que decidir")
+            ready = self._readiness(card["gate"])
+            attempts = self._attempts_for(card_id, ready["ready_id"])
+            if not attempts:
+                raise LabError("ATTEMPT_REQUIRED", "Primero debe existir un intento registrado")
+            attempt = None
+            if attempt_id:
+                attempt = next((a for a in attempts if a["id"] == attempt_id), None)
+                if attempt is None:
+                    raise LabError("ATTEMPT_UNKNOWN", "El intento no pertenece a la revisión vigente")
+                if attempts[-1]["id"] != attempt["id"]:
+                    raise LabError("ATTEMPT_NOT_LATEST", "Solo puede decidirse sobre el último intento")
+            else:
+                attempt = attempts[-1]
+            if self._decision_for_attempt(attempt["id"]) is not None:
+                raise LabError("DECISION_EXISTS", "Ese intento ya tiene una decisión humana")
+            row = {
+                "id": "dec-" + uuid.uuid4().hex[:12],
+                "card_id": card_id,
+                "gate_id": card["gate"],
+                "attempt_id": attempt["id"],
+                "ready_id": ready["ready_id"],
+                "revision": ready["revision"],
+                "decision": decision,
+                "note": str(note or ""),
+                "actor": "operator",
+                "created_at": _now_iso(),
+            }
+            self._state["decisions"].append(row)
+            self._state["decisions"] = self._state["decisions"][-500:]
+            self._save()
+            return row
+
+    def invalidate_card(self, card_id: str, *, reason: str = "") -> dict:
+        with self._lock:
+            self._card_def(card_id)
+            row = {"at": _now_iso(), "reason": str(reason or "")}
+            self._state["invalidations"][card_id] = row["at"]
+            self._save()
+            return {"card_id": card_id, **row}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._state = self._empty()
+            self._save()
+
+
+def default_state_path(out_root: str) -> str:
+    return os.path.join(out_root, STATE_FILENAME)
+
+
+__all__ = ["LabStore", "LabError", "default_state_path", "SCHEMA", "STATE_FILENAME"]

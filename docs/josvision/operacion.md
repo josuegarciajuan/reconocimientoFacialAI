@@ -144,14 +144,29 @@ nice -n 19 python3 -m josvision_lab labui --port 8790
 # opcional con cámara real (puerta 1): añadir --model <pesos.onnx> --camera 0 --profile labs/josvision/profiles/lab01.json
 ```
 
-La página muestra una tarjeta por comprobación con botón **Ejecutar** (y **Ejecutar todo**):
-`live-synthetic`, `live-replay`, `lab02-synthetic`, `lab03-synthetic`, `lab04-synthetic`,
-`lab05-synthetic`, `tests` (pytest), `verify-lab00` y `live-real` (solo si se arrancó con
-`--model`; si no, queda omitida con nota «puerta 1 PENDIENTE»). Cada tarjeta muestra
-**PASA/FALLA/OMITIDA**, el resumen JSON y la salida; las salidas de laboratorio van a
-`/tmp/opencode/josvision-labui/` (o `--out-root`). Rutas API: `GET /rf/lab/api/status`,
-`POST /rf/lab/api/run` con `{"check":"<id>"}`, `GET /rf/lab/api/job/<id>`. El servidor solo
-acepta `--host 127.0.0.1` y no sirve ficheros del repositorio ni toca el motor o servicios.
+La página es un **catálogo de 42 capacidades observables** con un **banco de prueba visual**
+(A+C). Los gates G1–G16 siguen el orden del plan; las tarjetas se activan por lotes cuando
+OpenCode termina y verifica cada parte del algoritmo. `/rf/lab` ya no lanza pytest ni
+`verify_lab00.py`: esas comprobaciones técnicas se ejecutan desde OpenCode.
+
+Flujo de un lote:
+
+```bash
+# 1) OpenCode verifica (pytest, verify_lab00.py, regresión) y habilita el gate actual
+python3 -m josvision_lab labui-state --out-root /tmp/opencode/josvision-labui \
+    ready --gate G1 --revision <commit> --check "pytest -q labs/josvision/tests" \
+    --check "verify_lab00.py PASS"
+# 2) El operador prueba cada tarjeta en /rf/lab, registra el intento y aprueba/rechaza.
+# 3) Un rechazo bloquea globalmente el desarrollo; corregir y volver a preparar el gate
+#    con una revisión nueva. Una aprobación invalidada pasa a "obsoleta":
+python3 -m josvision_lab labui-state invalidate --card PER-02 --reason "cambió el detector"
+```
+
+Estado persistente: `<out-root>/lab-state.json`. Rutas API: `GET /rf/lab/api/status`,
+`GET /rf/lab/api/cards/<id>`, `POST /rf/lab/api/gates/<id>/ready`,
+`POST /rf/lab/api/cards/<id>/attempts`, `POST /rf/lab/api/cards/<id>/decision`,
+`POST /rf/lab/api/cards/<id>/invalidate`. El servidor solo acepta `--host 127.0.0.1` y no
+sirve ficheros del repositorio ni toca el motor o servicios.
 
 Valores esperados de `live-run --synthetic`: `samples ≈ 466`, `effective_fps = 30.0`,
 `inference_calls == samples`, `calls_per_emitted_frame = 1.0`; episodios derecha (~1 s),

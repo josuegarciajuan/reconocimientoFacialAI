@@ -1,0 +1,200 @@
+"""HTML autocontenido del catálogo y banco visual de /rf/lab."""
+from __future__ import annotations
+
+HTML = r"""<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JosVision · Catálogo de capacidades</title>
+<style>
+:root{color-scheme:dark;--bg:#080d14;--panel:#0f1722;--panel2:#131e2c;--line:#233247;--txt:#e7eef7;--mut:#8fa2b8;--acc:#38bdf8;--acc2:#818cf8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--viol:#a78bfa}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(1100px 600px at 15% -10%,#10233b 0,transparent 60%),var(--bg);color:var(--txt);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+button,textarea,select{font:inherit}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.45}
+.top{display:flex;gap:18px;align-items:center;justify-content:space-between;padding:18px 24px;border-bottom:1px solid var(--line);background:rgba(8,13,20,.86);backdrop-filter:blur(8px);position:sticky;top:0;z-index:20}
+.brand{display:flex;gap:12px;align-items:center}.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#0ea5e9,#6366f1);display:grid;place-items:center;font-weight:800;letter-spacing:-1px;box-shadow:0 0 26px rgba(56,189,248,.25)}
+h1{font-size:19px;margin:0}.sub{color:var(--mut);font-size:12px}.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:99px;border:1px solid var(--line);font-size:11px;font-weight:700;letter-spacing:.02em}
+.topstats{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.wrap{display:grid;grid-template-columns:245px minmax(0,1fr);min-height:calc(100vh - 79px)}
+aside{border-right:1px solid var(--line);padding:18px 14px;background:rgba(15,23,34,.62);position:sticky;top:79px;height:calc(100vh - 79px);overflow:auto}
+.side-title{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--mut);margin:16px 8px 8px}
+.navitem{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;margin:2px 0;color:#c7d5e5;cursor:pointer;border:1px solid transparent}.navitem:hover{background:#152131}.navitem.on{background:#10283d;border-color:#1c4c6e;color:#e9f7ff}
+.count{color:var(--mut);font-size:12px}.side-note{font-size:12px;color:var(--mut);margin:16px 8px;padding-top:12px;border-top:1px solid var(--line)}
+main{padding:22px 24px 60px;min-width:0}
+.gatebar{display:flex;gap:8px;overflow:auto;padding:4px 2px 18px}.gchip{min-width:82px;border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:var(--panel);flex:0 0 auto}.gchip b{display:block;font-size:12px}.gchip small{color:var(--mut);font-size:10px}.gchip.accepted{border-color:#17633a;background:#0c2118}.gchip.ready{border-color:#1e5f86;background:#0d2435}.gchip.waiting_approval{border-color:#7a5410;background:#261d0a}.gchip.failed{border-color:#7f1d1d;background:#2a1010}.gchip.current{box-shadow:0 0 0 2px rgba(56,189,248,.25)}
+.banner{border:1px solid var(--line);background:linear-gradient(125deg,#101b2a,#0c1420);border-radius:14px;padding:16px 18px;margin-bottom:18px;display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.banner h2{margin:0 0 3px;font-size:17px}.banner p{margin:0;color:var(--mut);max-width:760px}.banner.failed{border-color:#7f1d1d;background:linear-gradient(125deg,#2a1212,#1c0e0e)}.banner.ready{border-color:#1b5e83}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}.filter{border:1px solid var(--line);background:var(--panel);color:#cbd8e8;padding:6px 10px;border-radius:99px;font-size:12px}.filter.on{background:#14324a;border-color:#2671a0;color:#e9f7ff}
+h3.section{font-size:13px;color:#b8c9dc;margin:26px 0 10px;text-transform:uppercase;letter-spacing:.08em}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:11px}
+.card{background:linear-gradient(160deg,#111c29,#0d151f);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer;transition:.14s;position:relative;overflow:hidden;min-height:142px}
+.card:hover{border-color:#315273;transform:translateY(-1px)}.card.available{border-color:#1d6a96;box-shadow:inset 3px 0 0 var(--acc)}.card.accepted{border-color:#17633a}.card.failed{border-color:#7f1d1d;box-shadow:inset 3px 0 0 var(--bad)}.card.blocked{opacity:.58}.card.future{opacity:.8}
+.card-top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}.card-id{font:700 11px ui-monospace,monospace;color:#7ea4c9}.card h4{margin:5px 0 6px;font-size:14px}.card p{margin:0;color:var(--mut);font-size:12px}
+.state{font-size:10px;font-weight:800;border-radius:99px;padding:2px 7px;white-space:nowrap;background:#1b2838;color:#a9bdd2}
+.state.lista_para_probar{background:#0c3552;color:#8ddcff}.state.en_revision{background:#3a2b0b;color:#fbd38d}.state.superada{background:#0f3a22;color:#86efac}.state.fallida{background:#421616;color:#fca5a5}.state.obsoleta{background:#332052;color:#d8b4fe}
+.card-meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;color:#74889d;font-size:10px}.dot{width:6px;height:6px;border-radius:50%;background:#3b4e63;display:inline-block;margin-right:4px}
+.drawer-scrim{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:40;display:none}.drawer-scrim.on{display:block}
+.drawer{position:fixed;z-index:50;right:0;top:0;bottom:0;width:min(760px,96vw);background:#0b121c;border-left:1px solid #2a3b51;box-shadow:-25px 0 70px rgba(0,0,0,.5);transform:translateX(105%);transition:.2s;display:flex;flex-direction:column}.drawer.on{transform:none}
+.drawer-head{padding:18px 20px;border-bottom:1px solid var(--line);display:flex;gap:12px;justify-content:space-between;align-items:flex-start}.drawer-body{padding:18px 20px 30px;overflow:auto;flex:1}
+.x{background:#172334;color:#dbe8f5;border:1px solid var(--line);border-radius:8px;padding:6px 10px}.drawer h2{margin:2px 0 4px;font-size:19px}.drawer h3{font-size:13px;margin:18px 0 8px;color:#bcd0e5;text-transform:uppercase;letter-spacing:.06em}
+.observable{padding:11px 13px;border-radius:10px;background:#0d2637;border:1px solid #1a5274;color:#c8efff}.instruction{margin:0;padding-left:20px}.instruction li{margin:5px 0}.negative li{color:#e2b9b9}
+.stage{border:1px solid #293d54;border-radius:13px;overflow:hidden;background:#070c12;position:relative;min-height:255px;display:grid;place-items:center}
+.stage video,.stage canvas{width:100%;max-height:420px;display:block;background:#05090e}.stage video.mirror{transform:scaleX(-1)}.stage-placeholder{text-align:center;padding:30px;color:var(--mut)}.stage-placeholder .big{font-size:36px;margin-bottom:8px}
+.stage-badge{position:absolute;left:10px;top:10px;background:rgba(5,10,16,.75);border:1px solid #2b4560;padding:4px 8px;border-radius:99px;font-size:11px;color:#bfe8ff}.stage-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.btn{background:#173b56;color:#e8f6ff;border:1px solid #27668f;border-radius:8px;padding:8px 12px}.btn:hover{background:#1b4768}.btn.ok{background:#14532d;border-color:#22824b}.btn.bad{background:#5a1717;border-color:#9b2c2c}.btn.ghost{background:#101b29;border-color:#2b3e55}.btn.warn{background:#5b3b08;border-color:#a66a0a}
+.notice{padding:11px 13px;border-radius:9px;border:1px solid var(--line);background:#111b28;margin:10px 0;color:#bed0e2}.notice.bad{border-color:#7f1d1d;background:#291111;color:#fecaca}.notice.warn{border-color:#7c5915;background:#261e0d;color:#fde3a7}.notice.ok{border-color:#1c6b41;background:#0d2519;color:#b9f6cf}
+.choice{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.choice label{display:flex;gap:7px;align-items:center;border:1px solid var(--line);border-radius:8px;padding:8px 11px;cursor:pointer;background:#101a27}.choice input{accent-color:#38bdf8}
+textarea{width:100%;min-height:76px;background:#09111b;color:var(--txt);border:1px solid #2a3d54;border-radius:9px;padding:9px 11px;resize:vertical}
+.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.spacer{flex:1}.muted{color:var(--mut)}.small{font-size:12px}.mono{font:12px ui-monospace,monospace}.attempt{border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin:7px 0;background:#0d1621}.attempt b{font-size:12px}.divider{height:1px;background:var(--line);margin:20px 0}
+@media(max-width:850px){.wrap{grid-template-columns:1fr}aside{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);display:flex;gap:4px;overflow:auto;padding:10px}aside .side-title,aside .side-note{display:none}.navitem{white-space:nowrap}.top{position:static}.topstats{display:none}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><div class="logo">JV</div><div><h1>JosVision · Catálogo de capacidades</h1><div class="sub">Laboratorio visual · aprueba lo que observas, no lo que dice un test</div></div></div>
+  <div class="topstats" id="topstats"></div>
+</header>
+<div class="wrap">
+  <aside><div class="side-title">Categorías</div><div id="nav"></div><div class="side-note" id="sidenote"></div></aside>
+  <main>
+    <div class="gatebar" id="gates"></div>
+    <div id="banner"></div>
+    <div class="toolbar" id="filters"></div>
+    <div id="catalog"><div class="muted">Cargando catálogo…</div></div>
+  </main>
+</div>
+<div class="drawer-scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-modal="true" role="dialog">
+  <div class="drawer-head"><div><div class="card-id" id="d-id"></div><h2 id="d-title"></h2><div class="muted small" id="d-sub"></div></div><button class="x" id="d-close">Cerrar ✕</button></div>
+  <div class="drawer-body" id="d-body"></div>
+</aside>
+<script>
+const LABEL={planificada:'Planificada',bloqueada:'Bloqueada',lista_para_probar:'Lista para probar',en_revision:'En revisión',superada:'Superada',fallida:'Fallida',obsoleta:'Obsoleta'};
+const GLABEL={pending:'Pendiente',ready:'Listo para probar',waiting_approval:'En revisión',accepted:'Superado',failed:'Detenido'};
+const CATS={entrada:'Entrada y calidad',personas:'Personas y movimiento',espacio:'Varias personas y espacio',objetos:'Objetos y acciones',entorno:'Entorno y comprensión',camaras:'Cámaras y puntos de vista',experiencias:'Experiencias',moviles:'Plataformas móviles'};
+let S=null,selectedCategory='todas',selectedFilter='todas',draftOutcome='passed',stream=null,currentCard=null;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const dt=s=>s?new Date(s).toLocaleString():'—';
+function api(path,opts){return fetch('/rf/lab'+path,Object.assign({cache:'no-store',headers:{'Content-Type':'application/json'}},opts||{})).then(async r=>{const d=await r.json().catch(()=>({error:{message:'Respuesta no válida'}}));if(!r.ok){const e=d.error||{};throw new Error(e.message||('HTTP '+r.status));}return d;});}
+function available(c){return ['lista_para_probar','en_revision','obsoleta'].includes(c.status)&&!S.global_blocked;}
+function renderTop(){
+  const counts={};S.cards.forEach(c=>counts[c.status]=(counts[c.status]||0)+1);
+  $('topstats').innerHTML='<span class="pill">'+S.catalog_counts.cards+' capacidades</span><span class="pill">'+S.catalog_counts.gates+' gates</span>'+
+    '<span class="pill" style="border-color:#1c6b41;color:#9aefb9">'+(counts.superada||0)+' superadas</span>'+
+    '<span class="pill" style="border-color:#1e5f86;color:#a9e2ff">'+(counts.lista_para_probar||0)+' listas</span>';
+  $('sidenote').innerHTML='<b>Regla de avance</b><br>Un gate solo se supera cuando todas sus tarjetas bloqueantes tienen aprobación manual. Un rechazo detiene todo el desarrollo posterior.';
+}
+function renderNav(){
+  let h='<div class="navitem '+(selectedCategory==='todas'?'on':'')+'" data-cat="todas"><span>Todas</span><span class="count">'+S.cards.length+'</span></div>';
+  Object.keys(CATS).forEach(k=>{const n=S.cards.filter(c=>c.category===k).length;h+='<div class="navitem '+(selectedCategory===k?'on':'')+'" data-cat="'+k+'"><span>'+esc(CATS[k])+'</span><span class="count">'+n+'</span></div>';});
+  $('nav').innerHTML=h;document.querySelectorAll('[data-cat]').forEach(n=>n.onclick=()=>{selectedCategory=n.dataset.cat;renderNav();renderCatalog();});
+}
+function renderGates(){
+  $('gates').innerHTML=S.gates.map(g=>{
+    const cur=g.id===S.current_gate?' current':'';
+    const sub=g.technical?'técnico':(g.cards.length+' tarjeta'+(g.cards.length===1?'':'s'));
+    return '<div class="gchip '+g.status+cur+'" title="'+esc(g.summary)+'"><b>'+g.id+'</b><small>'+esc(g.title)+'</small><small>'+GLABEL[g.status]+' · '+sub+'</small></div>';
+  }).join('');
+  const g=S.gates.find(x=>x.id===S.current_gate);
+  if(S.global_blocked&&S.failure){
+    $('banner').innerHTML='<div class="banner failed"><div><h2>Desarrollo detenido por '+esc(S.failure.card_id)+'</h2><p><b>'+esc(S.failure.title)+'</b> fue rechazada. Corrige la funcionalidad, vuelve a ejecutar las verificaciones en OpenCode y prepara de nuevo el gate.</p><p>'+esc(S.failure.note||'')+'</p></div><span class="state fallida">BLOQUEADO</span></div>';
+  }else if(!g){
+    $('banner').innerHTML='<div class="banner"><div><h2>Catálogo completo</h2><p>Todas las tarjetas bloqueantes han sido superadas.</p></div></div>';
+  }else if(g.status==='accepted'){
+    $('banner').innerHTML='<div class="banner ready"><div><h2>'+g.id+' superado</h2><p>'+esc(g.summary)+'</p></div></div>';
+  }else if(g.status==='pending'){
+    $('banner').innerHTML='<div class="banner"><div><h2>'+g.id+' · '+esc(g.title)+'</h2><p>'+esc(g.summary)+'</p><p>Esta parte del algoritmo todavía no está habilitada. OpenCode debe implementarla, ejecutar sus verificaciones técnicas y marcar el gate como listo.</p></div><span class="pill">Pendiente de desarrollo</span></div>';
+  }else{
+    const done=S.cards.filter(c=>c.gate===g.id&&c.status==='superada').length;
+    $('banner').innerHTML='<div class="banner ready"><div><h2>'+g.id+' · '+esc(g.title)+'</h2><p>'+esc(g.summary)+'</p><p>Revisión técnica: <span class="mono">'+esc((g.revision||'').slice(0,12)||'sin revisión')+'</span> · '+g.checks.length+' comprobaciones técnicas · '+done+'/'+g.cards.length+' aprobadas manualmente.</p></div><span class="pill" style="border-color:#7a5410;color:#fbd38d">'+(g.status==='waiting_approval'?'Decisión pendiente':'Listo para probar')+'</span></div>';
+  }
+}
+function renderFilters(){
+  const filters=[['todas','Todas'],['disponibles','Disponibles'],['bloqueantes','Del gate actual'],['superadas','Superadas'],['fallidas','Fallidas'],['obsoletas','Obsoletas']];
+  $('filters').innerHTML=filters.map(f=>'<button class="filter '+(selectedFilter===f[0]?'on':'')+'" data-f="'+f[0]+'">'+f[1]+'</button>').join('');
+  document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{selectedFilter=b.dataset.f;renderFilters();renderCatalog();});
+}
+function passFilter(c){
+  if(selectedCategory!=='todas'&&c.category!==selectedCategory)return false;
+  if(selectedFilter==='disponibles'&&!available(c))return false;
+  if(selectedFilter==='bloqueantes'&&c.gate!==S.current_gate)return false;
+  if(selectedFilter==='superadas'&&c.status!=='superada')return false;
+  if(selectedFilter==='fallidas'&&c.status!=='fallida')return false;
+  if(selectedFilter==='obsoletas'&&c.status!=='obsoleta')return false;
+  return true;
+}
+function cardClass(c){return c.status==='superada'?'accepted':c.status==='fallida'?'failed':available(c)?'available':(c.status==='bloqueada'?'blocked':'future');}
+function renderCatalog(){
+  const cards=S.cards.filter(passFilter);
+  if(!cards.length){$('catalog').innerHTML='<div class="notice">No hay tarjetas con estos filtros.</div>';return;}
+  const groups=[];S.gates.forEach(g=>{if(g.technical)return;const cs=cards.filter(c=>c.gate===g.id);if(cs.length)groups.push([g,cs]);});
+  $('catalog').innerHTML=groups.map(([g,cs])=>'<h3 class="section">'+g.id+' · '+esc(g.title)+' <span class="muted" style="text-transform:none;font-weight:400">— '+GLABEL[g.status]+'</span></h3><div class="grid">'+cs.map(c=>{
+    return '<article class="card '+cardClass(c)+'" data-card="'+c.id+'"><div class="card-top"><span class="card-id">'+c.id+'</span><span class="state '+c.status+'">'+LABEL[c.status]+'</span></div><h4>'+esc(c.title)+'</h4><p>'+esc(c.description)+'</p><div class="card-meta"><span>'+esc(c.category_title)+'</span><span>·</span><span>'+c.gate+'</span>'+(c.blocking?'<span>· bloqueante</span>':'')+'</div></article>';
+  }).join('')+'</div>').join('');
+  document.querySelectorAll('[data-card]').forEach(el=>el.onclick=()=>openCard(el.dataset.card));
+}
+function stopStream(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}}
+function closeDrawer(){stopStream();$('drawer').classList.remove('on');$('scrim').classList.remove('on');currentCard=null;if(location.hash)history.replaceState(null,'',location.pathname+location.search);}
+function renderAttempts(card){
+  const atts=(S.attempts||[]).filter(a=>a.card_id===card.id).slice(0,8);
+  if(!atts.length)return '<div class="muted small">Todavía no hay intentos registrados para esta tarjeta.</div>';
+  return atts.map(a=>'<div class="attempt"><div class="row"><b>'+esc(a.outcome==='passed'?'Resultado esperado observado':'Resultado NO observado')+'</b><span class="spacer"></span><span class="muted small">'+esc(dt(a.created_at))+'</span></div>'+(a.notes?'<div class="small">'+esc(a.notes)+'</div>':'')+'<div class="muted small mono">'+esc(a.revision.slice(0,12)||'sin revisión')+' · '+esc(a.id)+'</div></div>').join('');
+}
+function stageFor(card){
+  if(card.source==='camera')return '<div class="stage" id="stage"><div class="stage-placeholder"><div class="big">📷</div><b>Cámara del navegador</b><div class="small">La imagen se procesa en tu navegador; no se sube al servidor. Si estás en https://josue.ink/rf/lab el navegador puede pedir permiso de cámara.</div></div><span class="stage-badge" id="badge">Cámara detenida</span></div><div class="stage-actions"><button class="btn" id="cam-start">▶ Iniciar cámara</button><button class="btn ghost" id="cam-stop">■ Detener</button></div>';
+  if(card.source==='video')return '<div class="stage"><div class="stage-placeholder"><div class="big">🎞️</div><b>Escena de vídeo</b><div class="small">Banco de vídeo previsto para esta capacidad. Reproduce una toma de laboratorio o guía una toma en directo desde esta misma tarjeta cuando el gate se habilite.</div></div></div>';
+  return '<div class="stage"><div class="stage-placeholder"><div class="big">✨</div><b>Escena interactiva / simulación</b><div class="small">El banco de esta capacidad se conectará aquí con la escena, los controles y el resultado en vivo correspondientes. La prueba siempre conservará instrucciones, casos negativos y evidencia.</div></div></div>';
+}
+function decisionArea(card){
+  if(card.status==='superada'){
+    const d=card.decision||{};return '<div class="notice ok"><b>Aprobación manual vigente</b><br>'+esc(dt(d.created_at))+' · '+esc(d.note||'Sin observaciones')+'</div>';
+  }
+  if(S.global_blocked)return '<div class="notice bad">El desarrollo está detenido globalmente por el rechazo de '+esc((S.failure||{}).card_id||'una tarjeta')+'. Corrige y vuelve a preparar el gate desde OpenCode.</div>';
+  if(card.status==='en_revision'){
+    return '<div class="divider"></div><h3>Decisión humana</h3><div class="notice warn">Hay un intento pendiente. Aprueba solo si has observado con tus propios ojos el resultado esperado y los casos negativos.</div><textarea id="decision-note" placeholder="Observaciones de la prueba (opcional pero recomendable)"></textarea><div class="choice" style="margin-top:10px"><button class="btn ok" id="approve">✓ Aprobar tarjeta</button><button class="btn bad" id="reject">✕ Rechazar tarjeta</button></div>';
+  }
+  if(card.status==='lista_para_probar'||card.status==='obsoleta'){
+    return '<div class="divider"></div><h3>Registrar el intento</h3><div class="choice"><label><input type="radio" name="outcome" value="passed" checked> He observado el resultado esperado</label><label><input type="radio" name="outcome" value="failed"> No se ha cumplido</label></div><textarea id="attempt-note" placeholder="Describe lo que has visto, cámara/entorno y cualquier incidencia"></textarea><div style="margin-top:10px"><button class="btn" id="record-attempt">Registrar intento</button></div><div class="muted small" style="margin-top:8px">Después del intento podrás aprobar o rechazar la tarjeta. Aprobar es siempre una decisión humana.</div>';
+  }
+  return '<div class="notice">Esta tarjeta aún no está habilitada. Se activará cuando OpenCode termine y verifique el gate <b>'+esc(card.gate)+'</b>.</div>';
+}
+function openCard(id){
+  const card=S.cards.find(c=>c.id===id);if(!card)return;currentCard=card;
+  $('d-id').textContent=card.id+' · '+card.category_title+' · '+card.gate;
+  $('d-title').textContent=card.title;
+  $('d-sub').innerHTML='<span class="state '+card.status+'">'+LABEL[card.status]+'</span>'+(card.blocking?' · tarjeta bloqueante':'');
+  const canTest=available(card)||card.status==='superada';
+  let h='<div class="observable"><b>Qué debe verse:</b> '+esc(card.observable)+'</div>';
+  h+='<h3>Qué hacer</h3><ol class="instruction">'+card.steps.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol>';
+  h+='<h3>Casos negativos</h3><ul class="instruction negative">'+card.negative.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ul>';
+  h+='<h3>Banco de prueba visual</h3>'+(canTest?stageFor(card):'<div class="notice">Disponible cuando el gate esté listo para probar.</div>');
+  h+=decisionArea(card);
+  h+='<div class="divider"></div><h3>Intentos recientes</h3>'+renderAttempts(card);
+  $('d-body').innerHTML=h;
+  $('drawer').classList.add('on');$('scrim').classList.add('on');
+  const cs=$('cam-start');if(cs)cs.onclick=async()=>{
+    try{if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('Este navegador no permite cámara en este contexto (se requiere HTTPS o localhost)');
+      stopStream();stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
+      const st=$('stage');st.innerHTML='<video autoplay playsinline muted class="mirror"></video><span class="stage-badge" id="badge">Cámara en directo</span>';st.querySelector('video').srcObject=stream;
+    }catch(e){const b=$('badge');if(b)b.textContent='No se pudo abrir: '+e.message;}
+  };
+  const ct=$('cam-stop');if(ct)ct.onclick=()=>{stopStream();const st=$('stage');if(st)st.innerHTML='<div class="stage-placeholder"><div class="big">📷</div><b>Cámara detenida</b></div><span class="stage-badge">Cámara detenida</span>';};
+  const ra=$('record-attempt');if(ra)ra.onclick=async()=>{
+    const out=document.querySelector('input[name="outcome"]:checked').value;const note=$('attempt-note').value;
+    try{await api('/api/cards/'+encodeURIComponent(card.id)+'/attempts',{method:'POST',body:JSON.stringify({outcome:out,notes:note,mode:card.source})});await refresh();openCard(card.id);}catch(e){alert(e.message);}
+  };
+  const ap=$('approve');if(ap)ap.onclick=async()=>{try{await api('/api/cards/'+encodeURIComponent(card.id)+'/decision',{method:'POST',body:JSON.stringify({decision:'accepted',note:($('decision-note').value||'')})});await refresh();$('drawer').classList.remove('on');$('scrim').classList.remove('on');}catch(e){alert(e.message);}};
+  const rj=$('reject');if(rj)rj.onclick=async()=>{if(!confirm('Rechazar esta tarjeta detendrá todo el desarrollo posterior hasta corregirla. ¿Continuar?'))return;try{await api('/api/cards/'+encodeURIComponent(card.id)+'/decision',{method:'POST',body:JSON.stringify({decision:'rejected',note:($('decision-note').value||'')})});await refresh();$('drawer').classList.remove('on');$('scrim').classList.remove('on');}catch(e){alert(e.message);}};
+}
+async function refresh(){
+  try{S=await api('/api/status');renderTop();renderNav();renderGates();renderFilters();renderCatalog();
+    const open=$('drawer').classList.contains('on')&&currentCard;if(open)openCard(currentCard.id);
+  }catch(e){$('catalog').innerHTML='<div class="notice bad">No se pudo cargar el laboratorio: '+esc(e.message)+'</div>';}
+}
+$('d-close').onclick=closeDrawer;$('scrim').onclick=closeDrawer;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer();});
+refresh();setInterval(()=>{if(!document.hidden&&!$('drawer').classList.contains('on'))refresh();},4000);
+</script>
+</body>
+</html>"""
