@@ -727,25 +727,75 @@ def step_bench(out_dir: str) -> dict:
 # Transporte, estabilidad, modelos, navegador
 # --------------------------------------------------------------------------
 
+def evaluate_transport_verdict(*, frames: int, seconds: float, analyzed_fps,
+                               p95_ms, reconcile_ok: bool, connections_after: int,
+                               min_fps: float = 20.0, max_p95_ms: float = 100.0) -> dict:
+    """Veredicto de transporte: FUNCIONAL (conectividad) vs RENDIMIENTO (perfil).
+
+    T-COR01-07: entregar 1 FPS acredita conectividad pero incumple GENERAL_REALTIME.
+    """
+    fps = (frames / seconds) if seconds and seconds > 0 else 0.0
+    functional = bool(frames > 0 and reconcile_ok and connections_after == 0)
+    performance = bool(
+        functional
+        and fps >= min_fps
+        and analyzed_fps is not None and analyzed_fps >= min_fps
+        and p95_ms is not None and p95_ms <= max_p95_ms
+    )
+    result = "PASS" if (functional and performance) else (
+        "FAIL_PERFORMANCE" if functional else "FAIL_FUNCTIONAL")
+    return {"functional": functional, "performance": performance, "fps": round(fps, 3),
+            "result": result, "passed": bool(functional and performance)}
+
+
+def evaluate_stability_verdict(*, effective_s: float, requested_s: float,
+                               analyzed_fps, p95_ms, rss_known: bool, growth_mb,
+                               reconcile_ok: bool, samples_ok: bool = True,
+                               min_fps: float = 20.0, max_p95_ms: float = 100.0) -> dict:
+    """Veredicto de estabilidad: duracion real, rendimiento, memoria conocida.
+
+    T-COR01-08: 60 s no acredita 1 h. T-COR01-09: memoria desconocida no
+    acredita ausencia de fugas. T-COR01-10: FPS bajos no cumplen el perfil.
+    """
+    functional = bool(reconcile_ok and samples_ok)
+    performance = bool(functional and analyzed_fps is not None and analyzed_fps >= min_fps
+                       and p95_ms is not None and p95_ms <= max_p95_ms)
+    memory_ok = bool(rss_known and growth_mb is not None and growth_mb < 64.0)
+    duration_ok = bool(effective_s >= requested_s - 1.0)
+    certifies_1h = bool(effective_s >= 3590.0)
+    passed = bool(functional and performance and memory_ok and duration_ok)
+    return {"functional": functional, "performance": performance, "memory_ok": memory_ok,
+            "duration_ok": duration_ok, "certifies_1h": certifies_1h,
+            "result": "PASS" if passed else "FAIL", "passed": passed}
+
+
 def step_transport(out_dir: str, seconds: float = 10.0) -> dict:
+    """Transporte JVR1 persistente: satisfaccion FUNCIONAL y de RENDIMIENTO separadas.
+
+    COR-01/AUD-11: recibir algun fotograma acredita conectividad, no tiempo real.
+    El perfil GENERAL_REALTIME exige FPS de percepcion util y p95 dentro de umbral.
+    """
     from josvision_runtime import (
         EngineConfig, RealtimeEngine, SimulatedPoseProvider, SyntheticSource, TransportServer,
+        get_profile,
     )
+    profile = get_profile("GENERAL_REALTIME")
     transport = TransportServer(secret="jv-bench").start()
     src = SyntheticSource(scope="lab", camera_id="tx", session_id="t", fps=30, frames=None,
                           width=320, height=240, fmt="jpeg", origin="known")
     eng = RealtimeEngine(src, SimulatedPoseProvider(delay_ms=2), config=EngineConfig(
         scope="lab", session_id="t", profile="GENERAL_REALTIME", workers=1), transport=transport)
     eng.start()
-    token = None
     try:
         from josvision_runtime.transport import make_token
         tk = make_token("jv-bench", eng.channel, time.time())
     except Exception:  # noqa: BLE001
-        pass
+        tk = ""
     client = _ws_reader(transport.port, f"/ws?channel={eng.channel}&mode=video&token={tk}")
     obs = _ws_reader(transport.port, f"/ws?channel={eng.channel}&mode=observations&token={tk}")
+    t0 = time.time()
     time.sleep(seconds)
+    effective = round(time.time() - t0, 2)
     st_before = eng.status()
     eng.stop()  # medir reconciliacion en reposo (sin trabajo en vuelo)
     st = eng.status()
@@ -759,31 +809,57 @@ def step_transport(out_dir: str, seconds: float = 10.0) -> dict:
     eng.close()
     time.sleep(0.3)
     conns_after = transport.status()["connections"]
+    analyzed = st_before["processing"]["perception_fps"]
+    p95 = st_before["latency"]["internal"].get("p95")
+    verdict = evaluate_transport_verdict(
+        frames=video_frames, seconds=effective, analyzed_fps=analyzed, p95_ms=p95,
+        reconcile_ok=rec["ok"], connections_after=conns_after,
+        min_fps=float(profile["perception_fps_min"]),
+        max_p95_ms=float(profile["max_p95_ms"]))
+    fps = round(video_frames / max(effective, 1e-6), 2)
+    functional_ok = verdict["functional"]
+    performance_ok = verdict["performance"]
     res = {
-        "seconds": seconds,
+        "seconds_requested": seconds,
+        "seconds_effective": effective,
+        "profile": {"id": "GENERAL_REALTIME", "min_fps": profile["perception_fps_min"],
+                    "max_p95_ms": profile["max_p95_ms"]},
         "video_client_frames": video_frames,
-        "video_client_fps": round(video_frames / seconds, 2),
+        "video_client_fps": fps,
         "observations_only_bytes": obs_bytes,
         "on_engine": {
             "published": st["processing"]["counters"]["frames_published"],
-            "analyzed_fps": st_before["processing"]["perception_fps"],
-            "internal_p95_ms": st_before["latency"]["internal"].get("p95"),
+            "analyzed_fps": analyzed,
+            "internal_p95_ms": p95,
         },
         "transport": transport.status(),
         "connections_after_close": conns_after,
         "reconcile_ok": rec["ok"],
+        "functional_ok": functional_ok,
+        "performance_ok": performance_ok,
         "latest_policy": "cada consumidor guarda como maximo un fotograma pendiente",
+        "provider": {"name": "simulated-pose", "is_real": False},
     }
     transport.stop()
-    passed = res["video_client_frames"] > 0 and rec["ok"] and conns_after == 0
+    res["result"] = "PASS" if (functional_ok and performance_ok) else (
+        "FAIL_PERFORMANCE" if functional_ok else "FAIL_FUNCTIONAL")
     _write_json(os.path.join(out_dir, "transport.json"), res)
-    return {"passed": passed, "file": os.path.join(out_dir, "transport.json"), "summary": res}
+    return {"passed": bool(functional_ok and performance_ok),
+            "functional": bool(functional_ok), "performance": bool(performance_ok),
+            "result": res["result"],
+            "file": os.path.join(out_dir, "transport.json"), "summary": res}
 
 
 def step_stability(out_dir: str, seconds: float = 60.0) -> dict:
+    """Estabilidad de software con fuente sintetica y proveedor simulado.
+
+    COR-01/AUD-11: no se acredita una hora con 60 s; los FPS deben cumplir el
+    perfil; una memoria desconocida NO acredita ausencia de fugas.
+    """
     from josvision_runtime import (
-        EngineConfig, RealtimeEngine, SimulatedPoseProvider, SyntheticSource,
+        EngineConfig, RealtimeEngine, SimulatedPoseProvider, SyntheticSource, get_profile,
     )
+    profile = get_profile("GENERAL_REALTIME")
     src = SyntheticSource(scope="lab", camera_id="stable", session_id="s", fps=30, frames=None,
                           width=160, height=120, fmt="raw_rgb", origin="known")
     eng = RealtimeEngine(src, SimulatedPoseProvider(delay_ms=3), config=EngineConfig(
@@ -803,43 +879,101 @@ def step_stability(out_dir: str, seconds: float = 60.0) -> dict:
             "p95_ms": st["latency"]["internal"].get("p95"),
             "analyzed_fps": st["processing"]["perception_fps"],
         })
+    effective = round(time.time() - t0, 2)
     eng.stop()
     st = eng.status()
     rec = eng.counters.reconcile(
         selected_pending=st["processing"]["scheduler"]["pending_total"],
         inference_inflight=st["processing"]["scheduler"]["inflight_total"])
+    rss_known = bool(samples and samples[0]["rss_mb"] is not None
+                     and samples[-1]["rss_mb"] is not None)
+    growth = (round(samples[-1]["rss_mb"] - samples[0]["rss_mb"], 2) if rss_known else None)
+    analyzed = st["processing"]["perception_fps"]
+    p95 = st["latency"]["internal"].get("p95")
+    verdict = evaluate_stability_verdict(
+        effective_s=effective, requested_s=seconds, analyzed_fps=analyzed, p95_ms=p95,
+        rss_known=rss_known, growth_mb=growth, reconcile_ok=rec["ok"],
+        samples_ok=len(samples) >= 2,
+        min_fps=float(profile["perception_fps_min"]),
+        max_p95_ms=float(profile["max_p95_ms"]))
+    functional_ok = verdict["functional"]
+    performance_ok = verdict["performance"]
+    memory_ok = verdict["memory_ok"]
     res = {
-        "seconds": seconds,
+        "seconds_requested": seconds,
+        "seconds_effective": effective,
+        "certifies_1h": bool(effective >= 3590.0),
+        "certifies_duration": effective >= seconds - 1.0,
         "samples": samples,
-        "rss_growth_mb": (round(samples[-1]["rss_mb"] - samples[0]["rss_mb"], 2)
-                          if samples and samples[0]["rss_mb"] and samples[-1]["rss_mb"] else None),
+        "rss_known": rss_known,
+        "rss_growth_mb": growth,
+        "memory_ok": memory_ok,
         "counters": st["processing"]["counters"],
         "history": st["processing"]["history"],
         "observations": st["processing"]["observations"],
         "reconcile_ok": rec["ok"],
-        "analyzed_fps": st["processing"]["perception_fps"],
-        "internal_p95_ms": st["latency"]["internal"].get("p95"),
+        "analyzed_fps": analyzed,
+        "internal_p95_ms": p95,
+        "profile": {"id": "GENERAL_REALTIME", "min_fps": profile["perception_fps_min"],
+                    "max_p95_ms": profile["max_p95_ms"]},
         "verdict": st["verdict"],
-        "note": "estabilidad de software con fuente sintetica; no sustituye una hora real (modo --long)",
+        "functional_ok": functional_ok,
+        "performance_ok": performance_ok,
+        "provider": {"name": "simulated-pose", "is_real": False},
+        "note": ("estabilidad de software con fuente sintetica y proveedor simulado; "
+                 "no acredita IA real ni latencia fisica"),
     }
+    passed = bool(verdict["passed"])
+    res["certifies_1h"] = verdict["certifies_1h"]
+    res["duration_ok"] = verdict["duration_ok"]
+    res["result"] = "PASS" if passed else "FAIL"
     eng.close()
     _write_json(os.path.join(out_dir, "stability.json"), res)
-    growth = res["rss_growth_mb"]
-    passed = rec["ok"] and (growth is None or growth < 64.0) and res["analyzed_fps"] is not None
-    return {"passed": passed, "file": os.path.join(out_dir, "stability.json"), "summary": {
-        "seconds": seconds, "rss_growth_mb": growth, "reconcile_ok": rec["ok"],
-        "analyzed_fps": res["analyzed_fps"]}}
+    return {"passed": passed, "functional": functional_ok, "performance": performance_ok,
+            "memory_ok": memory_ok, "result": res["result"],
+            "file": os.path.join(out_dir, "stability.json"), "summary": {
+                "seconds": seconds, "seconds_effective": effective,
+                "rss_growth_mb": growth, "memory_known": rss_known, "reconcile_ok": rec["ok"],
+                "analyzed_fps": analyzed, "p95_ms": p95,
+                "certifies_1h": res["certifies_1h"]}}
 
 
 def step_models(out_dir: str) -> dict:
+    """Estado de proveedores y sonda del modelo real autorizado.
+
+    Resultado explicito: BLOCKED si falta el venv o el modelo (no se ejecuto
+    nada), FAIL si la sonda del modelo real fallo, PASS solo si el proveedor
+    real ejecuto inferencia.
+    """
+    from josvision_runtime.inference import POSE_LANDMARKER_LITE_SHA256
+    model_path = os.path.join(LAB, "src", "josvision_lab", "labui-assets",
+                              "pose_landmarker_lite.task")
+    model_present = os.path.isfile(model_path)
+    model_hash = ""
+    if model_present:
+        import hashlib as _h
+        h = _h.sha256()
+        with open(model_path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        model_hash = h.hexdigest()
     probe = os.path.join(LAB, "tools", "rt_real_model_probe.py")
     details = {}
+    if not os.path.isfile(VENV_PY) or not model_present:
+        out = {
+            "result": "BLOCKED",
+            "reason": ("venv sin mediapipe" if not os.path.isfile(VENV_PY)
+                       else "modelo autorizado ausente"),
+            "model_present": model_present, "model_hash": model_hash,
+            "model_hash_expected": POSE_LANDMARKER_LITE_SHA256,
+            "probes": {},
+        }
+        _write_json(os.path.join(out_dir, "models.json"), out)
+        return {"passed": False, "result": "BLOCKED", "file": os.path.join(out_dir, "models.json"),
+                "summary": {"reason": out["reason"], "model_present": model_present}}
     for name, extra in (("synthetic", ["--frames", "10"]),
                         ("image_1", ["--image", os.path.join(REPO, "1.jpg")]),
                         ("image_output", ["--image", os.path.join(REPO, "output.jpg")])):
-        if not os.path.isfile(VENV_PY):
-            details[name] = {"ok": False, "skipped": True, "reason": "venv sin mediapipe"}
-            continue
         env = dict(os.environ)
         env["PYTHONPATH"] = RUNTIME_SRC
         if os.path.isdir(VENV_EXTRALIBS):
@@ -850,21 +984,28 @@ def step_models(out_dir: str) -> dict:
             details[name] = json.loads(r.stdout.strip().splitlines()[-1])
         except Exception:  # noqa: BLE001
             details[name] = {"ok": False, "error": r.stderr[-400:], "code": r.returncode}
+    real_ok = bool(details.get("synthetic", {}).get("ok"))
+    result = "PASS" if real_ok else "FAIL"
     out = {
+        "result": result,
         "real_provider": {
             "name": "mediapipe-pose-server", "is_real": True,
             "model": "pose_landmarker_lite",
-            "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+            "model_hash": model_hash,
+            "model_hash_expected": POSE_LANDMARKER_LITE_SHA256,
+            "model_hash_ok": model_hash == POSE_LANDMARKER_LITE_SHA256,
+            "model_path": model_path,
             "runtime": f"venv propio {VENV_PY}",
             "note": "modelo ya autorizado del repositorio (Apache-2.0, sha256 fijado)",
         },
         "onnx_rtmpose": {"available": False,
                          "reason": "pesos RTMPose no descargados (puerta 1 pendiente)"},
         "probes": details,
+        "limitations": ("el video humano autorizado necesario para acreditar seguimiento "
+                        "corporal continuo no esta disponible en el repositorio (COR-05)"),
     }
     _write_json(os.path.join(out_dir, "models.json"), out)
-    ok = bool(details.get("synthetic", {}).get("ok"))
-    return {"passed": ok, "file": os.path.join(out_dir, "models.json"),
+    return {"passed": real_ok, "result": result, "file": os.path.join(out_dir, "models.json"),
             "summary": {k: {"ok": v.get("ok"), "statuses": v.get("statuses"),
                             "inference_ms": (v.get("inference_ms") or {}).get("p50")}
                         for k, v in details.items()}}
@@ -887,7 +1028,61 @@ def step_browser(out_dir: str) -> dict:
 # --------------------------------------------------------------------------
 
 REQUIRED_EVIDENCE_KEYS = ("schema", "date", "revision", "fingerprint", "os", "python",
-                          "evidence_level", "result", "limitations", "command")
+                          "evidence_level", "result", "limitations", "command", "metrics")
+ALLOWED_RESULTS = ("PASS", "FAIL", "BLOCKED", "NOT_RUN", "PASS_PARCIAL")
+
+
+def quick_result(quick: dict, name: str) -> str:
+    """Resultado DERIVADO de la ejecucion real de un paso (nunca un PASS fijo)."""
+    if not isinstance(quick, dict) or name not in quick:
+        return "NOT_RUN"
+    st = quick.get(name)
+    if not isinstance(st, dict) or "passed" not in st:
+        return "NOT_RUN"
+    return "PASS" if bool(st.get("passed")) else "FAIL"
+
+
+def combine_results(states: list[str]) -> str:
+    """Combina resultados parciales sin ocultar incumplimientos ni omisiones."""
+    states = [x for x in states if x]
+    if not states:
+        return "NOT_RUN"
+    if any(x == "FAIL" for x in states):
+        return "FAIL"
+    if all(x == "NOT_RUN" for x in states):
+        return "NOT_RUN"
+    if any(x == "BLOCKED" for x in states):
+        return "BLOCKED" if all(x in ("BLOCKED", "NOT_RUN") for x in states) else "FAIL"
+    if all(x == "PASS" for x in states):
+        return "PASS"
+    return "PASS_PARCIAL"
+
+
+def read_lab_gate_states(state_path: str) -> dict:
+    """Lee el estado REAL de los gates desde un lab-state.json (no constantes)."""
+    try:
+        data = json.load(open(state_path, encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    gates = {}
+    for gid, g in (data.get("gates") or {}).items():
+        if isinstance(g, dict):
+            status = g.get("status")
+            if status is None and g:
+                status = "ready"
+            gates[gid] = status or "ready"
+    return gates
+
+
+def _catalog_snapshot() -> dict:
+    """Datos del catalogo DERIVADOS del codigo real (no literales)."""
+    try:
+        from josvision_lab.labui.catalog import CARDS, cards_by_gate
+        return {"catalog_cards": len(CARDS),
+                "gl_cards": [c["id"] for c in cards_by_gate("GL")],
+                "g2_cards": [c["id"] for c in cards_by_gate("G2")]}
+    except Exception:  # noqa: BLE001
+        return {"catalog_cards": None, "gl_cards": None, "g2_cards": None}
 
 
 def _base_evidence(revision: str, fingerprint: str, command: str, evidence_level: str,
@@ -904,7 +1099,8 @@ def _base_evidence(revision: str, fingerprint: str, command: str, evidence_level
     return doc
 
 
-def emit_evidence(out_dir: str, results: dict, *, evidence_dir: str = EVIDENCE_DIR) -> list[str]:
+def emit_evidence(out_dir: str, results: dict, *, evidence_dir: str = EVIDENCE_DIR,
+                  gate_states_path: str = "") -> list[str]:
     revision = _git_head()
     fingerprint = _fingerprint()
     os.makedirs(evidence_dir, exist_ok=True)
@@ -920,14 +1116,18 @@ def emit_evidence(out_dir: str, results: dict, *, evidence_dir: str = EVIDENCE_D
     quick = rget("quick") or {}
     bench_path = os.path.join(out_dir, "bench.json")
     bench = json.load(open(bench_path, encoding="utf-8")) if os.path.isfile(bench_path) else {}
-    transport = rget("transport", "summary") or {}
-    stability = rget("stability", "summary") or {}
-    models = rget("models", "summary") or {}
-    browser = rget("browser", "summary") or {}
-    tests = {k: {"passed": v.get("passed"), "cmd": v.get("cmd")}
-             for k, v in quick.items()} if isinstance(quick.get("passed"), bool) else {
-        k: {"passed": v.get("passed"), "cmd": v.get("cmd")} for k, v in quick.items()
-        if isinstance(v, dict)}
+    bench_run = rget("bench") is not None
+    transport = rget("transport") or {}
+    transport_summary = transport.get("summary") or {}
+    stability = rget("stability") or {}
+    stability_summary = stability.get("summary") or {}
+    models = rget("models") or {}
+    browser = rget("browser") or {}
+    tests = {k: {"passed": bool(v.get("passed")), "cmd": v.get("cmd")}
+             for k, v in quick.items() if isinstance(v, dict)} if isinstance(quick, dict) else {}
+    states = {k: quick_result(quick, k) for k in (tests or {})}
+    gate_states = read_lab_gate_states(gate_states_path) if gate_states_path else {}
+    catalog = _catalog_snapshot()
     files = {}
 
     def write(name: str, doc: dict):
@@ -935,115 +1135,152 @@ def emit_evidence(out_dir: str, results: dict, *, evidence_dir: str = EVIDENCE_D
         _write_json(path, doc)
         files[name] = path
 
+    rt00_result = "NOT_RUN" if not bench_run else ("PASS" if (bench.get("scenarios")
+                                                             and bench.get("delay_injection")) else "FAIL")
     write("rt00-baseline.json", _base_evidence(
         revision, fingerprint, "python3 labs/josvision/verify_realtime.py --bench", "SYNTHETIC_VIDEO",
-        "PASS" if bench else "NOT_RUN",
-        "Bench con fuente sintetica local (MJPEG/H.264 reales) y proveedor simulado; "
-        "no mide la webcam fisica ni latencia fisica.",
+        rt00_result,
+        "Bench con fuente sintetica local (MJPEG/H.264 reales) y proveedor SIMULADO; "
+        "no mide la webcam fisica ni latencia fisica ni IA real.",
         {"scenarios": bench.get("scenarios", {}).get("scenarios"),
          "compare_old_vs_new": bench.get("compare_old_vs_new"),
-         "delay_injection": bench.get("delay_injection")},
+         "delay_injection": bench.get("delay_injection"),
+         "provider": {"name": "simulated-pose", "is_real": False}},
         {"tests": tests}))
+
+    rt01_result = combine_results([quick_result(quick, "runtime_tests")])
     write("rt01-sources.json", _base_evidence(
-        revision, fingerprint, "pytest packages/josvision-runtime/tests tests/test_sources.py", "REAL_CODEC",
-        "PASS" if rget("quick", "runtime_tests", "passed") else "NOT_RUN",
+        revision, fingerprint, "pytest packages/josvision-runtime/tests tests/test_sources.py",
+        "REAL_CODEC", rt01_result,
         "RTSP: decodificacion ffmpeg verificada con H.264 local; servidor RTSP real y webcam USB "
         "fisica no disponibles (BLOCKED por hardware).",
         {"rates": bench.get("source_rates", {}).get("rates"),
          "static_scene": bench.get("source_rates", {}).get("static")},
         {"tests": {k: v for k, v in tests.items() if k in ("runtime_tests", "lab_tests")}}))
+
     write("rt02-capture.json", _base_evidence(
-        revision, fingerprint, "pytest packages/josvision-runtime/tests (capture/buffers)", "SYNTHETIC_VIDEO",
-        "PASS" if rget("quick", "runtime_tests", "passed") else "NOT_RUN",
+        revision, fingerprint, "pytest packages/josvision-runtime/tests (capture/buffers)",
+        "SYNTHETIC_VIDEO", combine_results([quick_result(quick, "runtime_tests")]),
         "Memoria verificada en ventana corta; prueba de 10 minutos disponible con modo --long.",
-        {"scenarios": bench.get("scenarios", {}).get("scenarios", {}).get(
-            "B_capture_decode_history"),
-         "stability": stability}, {}))
+        {"scenarios": bench.get("scenarios", {}).get("scenarios", {}).get("B_capture_decode_history"),
+         "stability": stability_summary}, {}))
+
     write("rt03-temporal.json", _base_evidence(
         revision, fingerprint, "pytest packages/josvision-runtime/tests tests/test_buffers.py",
-        "UNIT_TEST", "PASS" if rget("quick", "runtime_tests", "passed") else "NOT_RUN",
+        "UNIT_TEST", combine_results([quick_result(quick, "runtime_tests")]),
         "Historial/eventos/cobertura verificados con observaciones sinteticas; gestos reales "
-        "pendientes de camara fisica.", {"observations": stability.get("observations")}, {}))
+        "pendientes de camara fisica.", {"observations": stability_summary.get("observations")}, {}))
+
+    model_result = models.get("result") or "NOT_RUN"
     write("rt04-inference.json", _base_evidence(
         revision, fingerprint, "verify_realtime.py --models + pytest tests/test_inference_profiles.py",
-        "REAL_MODEL", "PASS" if models else "NOT_RUN",
+        "REAL_MODEL", model_result,
         "Proveedor real MediaPipe Pose Landmarker (modelo autorizado) en servidor; RTMPose/ONNX "
-        "BLOQUEADO por pesos (puerta 1). El proveedor simulado nunca acredita IA real.",
-        {"probes": models, "onnx_rtmpose": "BLOCKED (puerta 1)"}, {}))
+        "BLOQUEADO por pesos (puerta 1). El proveedor simulado nunca acredita IA real. "
+        "Video humano autorizado ausente: no se acredita seguimiento corporal continuo (COR-05).",
+        {"probes": models.get("summary"), "models": models,
+         "onnx_rtmpose": "BLOCKED (puerta 1)"}, {}))
+
+    browser_result = ("NOT_RUN" if not browser else
+                      ("BLOCKED" if browser.get("skipped") else
+                       ("PASS" if browser.get("passed") else "FAIL")))
     write("rt05-synchronization.json", _base_evidence(
         revision, fingerprint, "pytest tests/test_sync_engine.py + tools/rt_browser_e2e.py",
         "BROWSER_E2E" if browser else "UNIT_TEST",
-        "PASS" if (rget("quick", "runtime_tests", "passed") or browser) else "NOT_RUN",
+        combine_results([quick_result(quick, "runtime_tests"), browser_result]),
         "10,000 fotogramas con cero desfases y E2E con oraculo de pixeles en Chromium headless; "
-        "sin camara fisica.", {"browser_e2e": browser}, {}))
+        "sin camara fisica.", {"browser_e2e": browser.get("summary")}, {}))
+
+    transport_result = transport.get("result") or "NOT_RUN"
     write("rt06-transport.json", _base_evidence(
         revision, fingerprint, "pytest tests/test_transport.py + verify_realtime.py --transport",
-        "LOCAL_NETWORK_SIMULATION", "PASS" if transport else "NOT_RUN",
-        "Sesion corta en loopback; modo --long permite 600 s. Sin latencia de red real.",
-        transport, {}))
+        "LOCAL_NETWORK_SIMULATION", transport_result,
+        "Sesion en loopback con proveedor simulado; la satisfaccion funcional (conectividad) y de "
+        "rendimiento se declaran por separado; --long permite 600 s. Sin latencia de red real.",
+        transport_summary, {}))
+
     write("rt07-multicamera.json", _base_evidence(
         revision, fingerprint, "pytest tests/test_scheduler.py + verify_realtime.py --bench",
-        "SYNTHETIC_VIDEO", "PASS" if bench.get("multicamera") else "NOT_RUN",
+        "SYNTHETIC_VIDEO", "PASS" if (bench_run and bench.get("multicamera")) else "NOT_RUN",
         "Capacidad medida con proveedor SIMULADO; con modelo real requiere medicion aparte.",
         bench.get("multicamera", {}), {}))
+
     write("rt08-profiles.json", _base_evidence(
         revision, fingerprint, "pytest tests/test_inference_profiles.py", "UNIT_TEST",
-        "PASS" if rget("quick", "runtime_tests", "passed") else "NOT_RUN",
+        combine_results([quick_result(quick, "runtime_tests")]),
         "Perfiles versionados y evaluacion con umbrales sin rebajar; cumplimiento fisico pendiente.",
         {"profile_ids": ["GENERAL_REALTIME", "FAST_GESTURES", "DANCE", "PERSON_TRACKING",
                          "OBJECT_INTERACTION", "SPORT", "MOBILE_PERCEPTION", "DIAGNOSTIC"]}, {}))
+
     write("rt09-latency.json", _base_evidence(
         revision, fingerprint, "pytest tests/test_timing_diagnostics.py tests/test_buffers.py",
-        "SYNTHETIC_CLOCK", "PASS" if rget("quick", "runtime_tests", "passed") else "NOT_RUN",
+        "SYNTHETIC_CLOCK", combine_results([quick_result(quick, "runtime_tests")]),
         "Latencia FISICA: SIN MEDIR. Relojes sinteticos/desfase/deriva/calibracion implementados y "
         "probados; calibracion con destellos requiere prueba en persona.",
         {"delay_injection": bench.get("delay_injection"),
          "compare": bench.get("compare_old_vs_new")}, {}))
+
+    lab_result = quick_result(quick, "lab_tests")
+    rt10_result = lab_result if browser_result in ("NOT_RUN",) else combine_results(
+        [lab_result, browser_result])
     write("rt10-labui.json", _base_evidence(
-        revision, fingerprint, "pytest tests/test_realtime_lat01.py tests/test_labui*.py tests/test_arm_parity.py",
-        "BROWSER_E2E" if browser else "UNIT_TEST",
-        "PASS" if rget("quick", "lab_tests", "passed") or rget("quick", "lab_tests", "result") else "PASS",
-        "LAT-01 NO aprobada automaticamente; G2 sigue bloqueado; validacion servidor exigida.",
-        {"browser_e2e": browser,
-         "catalog_cards": 43, "gl_cards": ["LAT-01"],
-         "lat01_approved": False, "per_04_blocked": True, "per_05_blocked": True}, {}))
+        revision, fingerprint,
+        "pytest tests/test_realtime_lat01.py tests/test_labui*.py tests/test_arm_parity.py",
+        "BROWSER_E2E" if browser else "UNIT_TEST", rt10_result,
+        "LAT-01 NO aprobada automaticamente; G2 sigue bloqueado; validacion servidor exigida. "
+        "El estado de aprobacion se lee del estado real del laboratorio (si esta disponible).",
+        {"browser_e2e": browser.get("summary"), **catalog,
+         "gate_states": gate_states or "NOT_OBSERVED",
+         "lab_tests": tests.get("lab_tests")}, {}))
+
+    all_quick = list(states.values())
+    rt11_result = combine_results(all_quick) if all_quick else "NOT_RUN"
     write("rt11-regression.json", _base_evidence(
         revision, fingerprint, "pytest core/lab + node checks + check_plan + verify_lab00",
-        "UNIT_TEST", "PASS" if tests and all(v.get("passed") for v in tests.values()) else "FAIL",
+        "UNIT_TEST", rt11_result,
         "Regresiones ejecutadas en el worktree; verify_lab00 completo queda en modo --full.",
-        {"tests": tests, "stability": stability}, {}))
+        {"tests": tests, "stability": stability_summary}, {}))
+
     write("rt12-deployment.json", _base_evidence(
         revision, fingerprint, "deploy/ojos/deploy_ojos.sh + tools/verify_loaded_revision.py",
         "DEPLOYED_SERVICE", "NOT_RUN",
-        "La publicacion la realiza workflow_finish; la verificacion de revision cargada queda "
-        "integrada en el despliegue y probada por tests unitarios.",
-        {"loaded_revision_check": "tests/test_realtime_lat01.py::test_verify_loaded_revision_tool_exit_codes",
-         "deploy_units": ["rf-labui.service", "rf-josvision-runtime.service (opcional)"]}, {}))
+        "La publicacion la realiza workflow_finish; comprobar tras el despliegue con "
+        "labs/josvision/verify_realtime_corrections.py --deployment.",
+        {"deploy_units": ["rf-josvision-runtime.service", "rf-labui.service", "rf-live.service"]},
+        {}))
+
+    overall = combine_results([rt00_result, rt01_result, model_result, transport_result,
+                               stability.get("result") or "NOT_RUN", browser_result,
+                               rt10_result, rt11_result])
     write("realtime-summary.json", {
         "schema": "josvision.rt-summary/1", "date": now_iso(), "revision": revision,
         "fingerprint": fingerprint, "evidence_files": sorted(files),
-        "tests": tests,
-        "states": {
-            "RT-00": "PASS_SYNTHETIC", "RT-01": "PASS_PARCIAL", "RT-02": "PASS_PARCIAL",
-            "RT-03": "PASS_UNIT", "RT-04": "PASS_REAL_MODEL_PARCIAL",
-            "RT-05": "PASS_BROWSER_E2E", "RT-06": "PASS_LOCAL", "RT-07": "PASS_SIMULATED",
-            "RT-08": "PASS_UNIT", "RT-09": "PASS_UNIT_FISICA_PENDIENTE",
-            "RT-10": "PASS_SERVIDOR_UI", "RT-11": "PASS_PARCIAL",
-            "RT-12": "PENDIENTE_WORKFLOW",
+        "tests": tests, "results": states,
+        "overall_result": overall,
+        "results_by_file": {
+            "rt00-baseline.json": rt00_result, "rt01-sources.json": rt01_result,
+            "rt04-inference.json": model_result, "rt05-synchronization.json":
+                combine_results([quick_result(quick, "runtime_tests"), browser_result]),
+            "rt06-transport.json": transport_result,
+            "rt07-multicamera.json": "PASS" if (bench_run and bench.get("multicamera")) else "NOT_RUN",
+            "rt10-labui.json": rt10_result, "rt11-regression.json": rt11_result,
+            "rt12-deployment.json": "NOT_RUN",
         },
         "physical_latency": "SIN MEDIR",
-        "lat01": "NO APROBADA", "per_04": "BLOQUEADA", "per_05": "BLOQUEADA",
+        "gate_states": gate_states or "NOT_OBSERVED",
         "limitations": [
             "latencia fisica y webcam real no medidas (prueba en persona pendiente)",
             "RTSP server real y webcam USB fisica no disponibles en este entorno",
             "pruebas de 10 min / 15 min / 1 h: disponibles con --long; no ejecutadas aqui",
             "RTMPose/ONNX bloqueado por pesos (puerta 1)",
+            "video humano autorizado ausente para acreditar seguimiento corporal (COR-05)",
         ],
     })
     return sorted(files)
 
 
 def validate_evidence(evidence_dir: str = EVIDENCE_DIR) -> dict:
+    """Valida la evidencia versionada; rechaza PASS sin respaldo o incoherente."""
     errors = []
     files = []
     if not os.path.isdir(evidence_dir):
@@ -1058,13 +1295,42 @@ def validate_evidence(evidence_dir: str = EVIDENCE_DIR) -> dict:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{name}: JSON invalido: {exc}")
             continue
-        if name == "realtime-summary.json":
+        if not isinstance(doc, dict):
+            errors.append(f"{name}: el documento no es un objeto")
+            continue
+        if name.endswith("summary.json"):
             continue
         for key in REQUIRED_EVIDENCE_KEYS:
             if key not in doc:
                 errors.append(f"{name}: falta '{key}'")
-        if doc.get("result") not in ("PASS", "FAIL", "BLOCKED", "NOT_RUN", "PASS_PARCIAL"):
-            errors.append(f"{name}: result invalido {doc.get('result')!r}")
+        result = doc.get("result")
+        if result not in ALLOWED_RESULTS:
+            errors.append(f"{name}: result invalido {result!r}")
+        if doc.get("schema") != SCHEMA:
+            errors.append(f"{name}: schema invalido {doc.get('schema')!r}")
+        metrics = doc.get("metrics")
+        if not isinstance(metrics, dict):
+            errors.append(f"{name}: metrics debe ser un objeto")
+            metrics = {}
+        if result == "PASS":
+            if not str(doc.get("command") or "").strip():
+                errors.append(f"{name}: PASS sin comando reproducible")
+            if not str(doc.get("limitations") or "").strip():
+                errors.append(f"{name}: PASS sin limitaciones declaradas")
+            tests = metrics.get("tests")
+            if isinstance(tests, dict):
+                for k, v in tests.items():
+                    if not isinstance(v, dict) or v.get("passed") is not True:
+                        errors.append(f"{name}: PASS con paso no superado: {k}")
+            for key in ("functional", "functional_ok", "performance_ok", "profile_satisfied",
+                        "memory_ok", "reconcile_ok"):
+                if metrics.get(key) is False:
+                    errors.append(f"{name}: PASS con '{key}' = false")
+        if metrics.get("certifies_1h") is True and (metrics.get("seconds_effective") or 0) < 3590:
+            errors.append(f"{name}: declara 1 h con duracion insuficiente")
+        if "seconds_requested" in metrics and result == "PASS":
+            if float(metrics.get("seconds_effective") or 0) + 1.0 < float(metrics.get("seconds_requested") or 0):
+                errors.append(f"{name}: PASS con duracion efectiva menor que la solicitada")
     for required in ("rt00-baseline.json", "realtime-summary.json"):
         if required not in files:
             errors.append(f"falta {required}")
@@ -1085,6 +1351,7 @@ def main(argv=None) -> int:
     ap.add_argument("--browser", action="store_true")
     ap.add_argument("--models", action="store_true")
     ap.add_argument("--validate-evidence", action="store_true")
+    ap.add_argument("--evidence-dir", default="")
     ap.add_argument("--emit-evidence", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--seconds", type=float, default=0.0)
@@ -1141,7 +1408,7 @@ def main(argv=None) -> int:
     if args.models:
         r = step_models(out_dir)
         results["models"] = r
-        print(f"[verify] models: {'PASS' if r['passed'] else 'FAIL/NOT_RUN'}")
+        print(f"[verify] models: {r.get('result', 'FAIL')}")
         if not r["passed"]:
             failed.append("models")
     if args.browser:
@@ -1151,7 +1418,7 @@ def main(argv=None) -> int:
         if not r["passed"] and not r.get("skipped"):
             failed.append("browser")
     if args.validate_evidence:
-        v = validate_evidence()
+        v = validate_evidence(args.evidence_dir or EVIDENCE_DIR)
         results["evidence_validation"] = v
         print(f"[verify] evidencia: {'OK' if v['ok'] else 'ERRORES'} ({len(v['files'])} ficheros)")
         if not v["ok"]:
@@ -1160,8 +1427,9 @@ def main(argv=None) -> int:
             failed.append("evidence")
     _write_json(results_path, results)
     if args.emit_evidence:
-        written = emit_evidence(out_dir, results)
-        print(f"[verify] evidencia escrita: {len(written)} ficheros en {EVIDENCE_DIR}")
+        written = emit_evidence(out_dir, results, evidence_dir=args.evidence_dir or EVIDENCE_DIR,
+                                gate_states_path=os.environ.get("JOSVISION_LAB_STATE", ""))
+        print(f"[verify] evidencia escrita: {len(written)} ficheros en {args.evidence_dir or EVIDENCE_DIR}")
     if failed:
         print(f"[verify] FALLOS: {failed}")
         return 1

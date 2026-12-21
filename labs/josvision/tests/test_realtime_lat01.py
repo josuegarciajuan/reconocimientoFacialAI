@@ -19,8 +19,21 @@ from josvision_lab.labui.catalog import CARDS, cards_by_gate  # noqa: E402
 from josvision_lab.labui.server import LabUiServer  # noqa: E402
 from josvision_lab.labui.store import LabError, LabStore, default_state_path  # noqa: E402
 from josvision_lab.realtime import (  # noqa: E402
-    RuntimeRegistry, RuntimeService, validate_lat01_attempt,
+    RuntimeRegistry, RuntimeService, make_physical_calibration, validate_lat01_attempt,
 )
+
+def _profile():
+    try:
+        from josvision_runtime.profiles import get_profile, profile_summary
+        return profile_summary(get_profile("GENERAL_REALTIME"))
+    except Exception:  # noqa: BLE001
+        return {"id": "GENERAL_REALTIME", "version": "general-realtime/1",
+                "input_fps_min": 20.0, "perception_fps_min": 20.0,
+                "max_p95_ms": 100.0, "max_p99_ms": 150.0, "max_age_ms": 300.0,
+                "max_gap_ms": 250.0, "min_quality": 0.5, "certifies_realtime": True}
+
+
+PROFILE = _profile()
 
 CAM = {"source": "rf", "instance": "laboral", "id": "1", "name": "Pasillo"}
 
@@ -45,18 +58,32 @@ def _post_error(url, obj):
 
 
 def _record(**over):
+    revision = over.get("revision", "revL")
+    camera = over.get("camera", dict(CAM))
+    profile = over.pop("profile", dict(PROFILE))
+    metrics_in = over.pop("metrics", None)
+    metrics = {"samples": 60, "p50_ms": 45.0, "p95_ms": 80.0, "p99_ms": 110.0,
+               "input_fps": 30.0, "analyzed_fps": 28.0, "visual_fps": 28.0,
+               "quality": 0.8, "max_age_ms": 150.0, "max_gap_ms": 120.0,
+               "identity_mismatches": 0, "expired_used": 0, "profile_satisfied": True,
+               "duration_s": 30.0, "presented_frames": 60, "distributed_frames": 60}
+    if isinstance(metrics_in, dict):
+        metrics.update(metrics_in)
+    phys = over.pop("physical_latency", None)
+    if phys is None:
+        phys = make_physical_calibration(
+            camera={k: camera.get(k, "") for k in ("source", "instance", "id")},
+            profile=profile, revision=revision, p50_ms=45.0, p95_ms=75.0, p99_ms=90.0,
+            samples=60, uncertainty_ms=5.0)
     record = {
-        "scope": "rf", "camera": dict(CAM), "source_kind": "mjpeg_http", "source_real": True,
+        "scope": "rf", "camera": camera, "source_kind": "mjpeg_http", "source_real": True,
         "provider": {"name": "mediapipe-pose-server", "is_real": True},
-        "profile": {"id": "GENERAL_REALTIME", "version": "general-realtime/1"},
-        "revision": "revL",
-        "metrics": {"samples": 60, "p50_ms": 45.0, "p95_ms": 80.0, "p99_ms": 110.0,
-                    "input_fps": 30.0, "analyzed_fps": 28.0, "visual_fps": 28.0,
-                    "quality": 0.8, "max_age_ms": 150.0, "max_gap_ms": 120.0,
-                    "identity_mismatches": 0, "expired_used": 0, "profile_satisfied": True},
+        "profile": profile, "revision": revision,
+        "metrics": metrics,
         "diagnostics": {"confirmed": [], "suspected": []},
         "coverage_state": "OK", "timing_known": True,
-        "physical_latency": {"status": "measured", "p95_ms": 120.0},
+        "duration_s": 30.0,
+        "physical_latency": phys,
     }
     record.update(over)
     return record
@@ -297,7 +324,8 @@ def test_labui_synthetic_session_attempt_is_recorded_ineligible_and_acceptance_b
             _post(srv.url + f"/api/cards/{cid}/decision", {"decision": "accepted"})
         _post(srv.url + "/api/gates/GL/ready", {"revision": "rev1", "checks": ["t"]})
         _, resp = _post(srv.url + "/api/realtime/sessions", {
-            "camera": CAM, "source": {"kind": "synthetic", "fps": 30}, "profile": "DIAGNOSTIC"})
+            "camera": CAM, "source": {"kind": "synthetic", "fps": 30, "diagnostic": True},
+            "profile": "DIAGNOSTIC", "provider": "simulated"})
         sid = resp["session"]["session_id"]
         import time
         time.sleep(0.4)
