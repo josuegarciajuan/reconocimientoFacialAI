@@ -884,6 +884,7 @@ class InferenceWorker:
         # indefinida (si el plazo vence o no hay petición admitida, decide la
         # política normal).
         self._hq_pending: collections.OrderedDict = collections.OrderedDict()
+        self._hq_pending_lock = threading.RLock()
         # Metadatos por persona para la admisión (pose/silueta del encoding).
         self._pose_cache: dict[str, str] = {}
         self._sil_cache: dict[str, object] = {}
@@ -1058,6 +1059,8 @@ class InferenceWorker:
                 setattr(self, _n, 0)
         if not hasattr(self, "_hq_pending"):
             self._hq_pending = collections.OrderedDict()
+        if not hasattr(self, "_hq_pending_lock"):
+            self._hq_pending_lock = threading.RLock()
         # V4/S07: camino opcional (C) y candados de publicación/media.
         if not hasattr(self, "_optional_worker"):
             self._optional_worker = None
@@ -5482,6 +5485,13 @@ class InferenceWorker:
             return hits[0]
         return None
 
+    def _hq_get_lock(self):
+        lk = getattr(self, "_hq_pending_lock", None)
+        if lk is None:
+            lk = threading.RLock()
+            self._hq_pending_lock = lk
+        return lk
+
     def _hq_prune_pending(self, now: float | None = None) -> None:
         """Elimina plazos HQ vencidos y acota el mapa (sin esperas indefinidas)."""
         try:
@@ -5489,10 +5499,11 @@ class InferenceWorker:
             pend = getattr(self, "_hq_pending", None)
             if pend is None:
                 return
-            for k in [k for k, dl in list(pend.items()) if dl <= now]:
-                pend.pop(k, None)
-            while len(pend) > 512:
-                pend.popitem(last=False)
+            with self._hq_get_lock():
+                for k in [k for k, dl in list(pend.items()) if dl <= now]:
+                    pend.pop(k, None)
+                while len(pend) > 512:
+                    pend.popitem(last=False)
         except Exception:  # noqa: BLE001
             pass
 
@@ -5516,7 +5527,8 @@ class InferenceWorker:
                 if pend is None:
                     pend = collections.OrderedDict()
                     self._hq_pending = pend
-                pend[str(session_key)] = now + wait_s
+                with self._hq_get_lock():
+                    pend[str(session_key)] = now + wait_s
                 self._hq_prune_pending(now)
         except Exception:  # noqa: BLE001
             pass
@@ -5539,7 +5551,9 @@ class InferenceWorker:
                 return False
             now = time.monotonic()
             self._hq_prune_pending(now)
-            dl = getattr(self, "_hq_pending", {}).get(str(session_key))
+            pend = getattr(self, "_hq_pending", {})
+            with self._hq_get_lock():
+                dl = pend.get(str(session_key))
             return dl is not None and now < float(dl)
         except Exception:  # noqa: BLE001
             return False
