@@ -70,7 +70,7 @@ def _worker_f9(monkeypatch=None):
               "best_photo_released_bytes"):
         setattr(w, c, 0)
     w.crop = lambda img, face: np.asarray(img).copy()
-    w._hq_pending = {}
+    w._hq_media_pending = {}
     w._hq_frames = {}
     w._evidence_policy = None
     w.identity = types.SimpleNamespace(close=lambda key: None)

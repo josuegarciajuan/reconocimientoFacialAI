@@ -422,6 +422,30 @@ def _strong_vecs_from_rows(rows: list[dict], cfg: Config) -> list[np.ndarray]:
     return out
 
 
+def _independent_support_vecs(vecs, cos_dup: float = 0.999) -> list:
+    """V4.5 F05/D05: deduplica vectores casi identicos (apoyos repetidos).
+
+    Dos filas con el mismo embedding (coseno >= cos_dup) cuentan como UNA
+    observacion independiente; no pueden sumar dos coincidencias.
+    """
+    out: list = []
+    try:
+        for v in vecs or []:
+            dup = False
+            for u in out:
+                try:
+                    if float(np.dot(v, u)) >= float(cos_dup):
+                        dup = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            if not dup:
+                out.append(v)
+    except Exception:  # noqa: BLE001
+        return list(vecs or [])
+    return out
+
+
 def _store_person_centroid(store, cod: str):
     """Centroide L2-normalizado de las plantillas de `cod` en la galería."""
     try:
@@ -452,6 +476,13 @@ def _strong_neighbor_evidence(store: FaceStore, ruta: str, local_id: str,
         src_v = _strong_vecs_from_rows(src_rows, cfg)
         dst_v = _strong_vecs_from_rows(dst_rows, cfg)
         if not src_v or len(dst_v) < 2:
+            return False
+        # V4.5 F05/D05: dos observaciones REPETIDAS del origen (vectores casi
+        # identicos) NO son dos apoyos independientes. Se deduplican antes de
+        # contar coincidencias; de lo contrario una sola observacion duplicada
+        # contra un unico destino compatible bastaba para dar "vecino fuerte".
+        src_v = _independent_support_vecs(src_v)
+        if not src_v:
             return False
         thr = float(getattr(cfg, "merge_impure_neighbor_cos", 0.55))
         best = 0.0

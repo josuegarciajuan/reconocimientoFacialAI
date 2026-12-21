@@ -125,7 +125,7 @@ def _worker_f9(sink=None, generation="g1"):
     w.sink = sink
     w._tracks = {}
     w._next_tid = 0
-    w._hq_pending = {}
+    w._hq_media_pending = {}
     w._hq_frames = {}
     w._evidence_policy = None
     w._pose_cache = {}
@@ -468,7 +468,7 @@ def test_s10_borrosa_a_nitida_y_cierre_sin_hq_guarda_ganadora_en_disco(tmp_path)
                         _obs("ev:1:0", side=100, sharp=130, ts=1001.0),
                         crop_payload=crop_sharp, frame_bytes=frame_sharp,
                         global_quality=0.80)
-    assert w._hq_pending == {}
+    assert w._hq_media_pending == {}
     w._finalize_best_photo_track("1:17:1")
     # La ganadora se persistió actualizando la MISMA foto (misma foto_id).
     assert w.best_photo_selected >= 1

@@ -938,12 +938,16 @@ class InferenceWorker:
         self.hq_assist_confirmed = 0
         self.hq_assist_rejected = 0
         self.birth_deferred_hq = 0
-        # V4.4 U03.03: peticiones HQ realmente admitidas y su plazo (reloj
-        # monotónico) para diferir el nacimiento. Acotado; nunca espera
-        # indefinida (si el plazo vence o no hay petición admitida, decide la
-        # política normal).
-        self._hq_pending: collections.OrderedDict = collections.OrderedDict()
-        self._hq_pending_lock = threading.RLock()
+        # V4.4 U03.03 / V4.5 F02.01: peticiones HQ realmente admitidas y su
+        # plazo (reloj monotónico) para diferir el nacimiento. Registro
+        # INDEPENDIENTE del de publicación de fotos HQ (ver
+        # `_hq_media_pending`): antes ambos contratos compartían `_hq_pending`
+        # y se pisaban. Acotado; nunca espera indefinida.
+        self._hq_identity_pending: collections.OrderedDict = (
+            collections.OrderedDict())
+        self._hq_identity_lock = threading.RLock()
+        # Contadores terminales de la espera de identidad (V4.5 F02.02).
+        self._hq_identity_terminal: dict[str, int] = {}
         # Metadatos por persona para la admisión (pose/silueta del encoding).
         self._pose_cache: dict[str, str] = {}
         self._sil_cache: dict[str, object] = {}
@@ -1045,7 +1049,10 @@ class InferenceWorker:
         self.optional_extra_denied = 0
         self._extra_event_state: dict = {}
         self._extra_event_lock = threading.Lock()
-        self._hq_pending: dict[str, dict] = {}
+        # V4.5 F02.01: registro de PUBLICACIÓN de fotos HQ (foto_id -> rec).
+        # Distinto de `_hq_identity_pending` (espera de identidad).
+        self._hq_media_pending: dict[str, dict] = {}
+        self._hq_media_lock = threading.RLock()
         self.hq_queued = 0
         # V4/S09: consumo real, inferencia, comparación y mejora de evidencia
         # retro HQ; se compara la calidad contra la mejor evidencia publicada
@@ -1116,10 +1123,12 @@ class InferenceWorker:
                    "hq_assist_rejected", "birth_deferred_hq"):
             if not hasattr(self, _n):
                 setattr(self, _n, 0)
-        if not hasattr(self, "_hq_pending"):
-            self._hq_pending = collections.OrderedDict()
-        if not hasattr(self, "_hq_pending_lock"):
-            self._hq_pending_lock = threading.RLock()
+        if not hasattr(self, "_hq_identity_pending"):
+            self._hq_identity_pending = collections.OrderedDict()
+        if not hasattr(self, "_hq_identity_lock"):
+            self._hq_identity_lock = threading.RLock()
+        if not hasattr(self, "_hq_identity_terminal"):
+            self._hq_identity_terminal = {}
         # V4/S07: camino opcional (C) y candados de publicación/media.
         if not hasattr(self, "_optional_worker"):
             self._optional_worker = None
@@ -1202,8 +1211,10 @@ class InferenceWorker:
             self.objects_suppressed = 0
         if not hasattr(self, "_hq_frames"):
             self._hq_frames = {}
-        if not hasattr(self, "_hq_pending"):
-            self._hq_pending = {}
+        if not hasattr(self, "_hq_media_pending"):
+            self._hq_media_pending = {}
+        if not hasattr(self, "_hq_media_lock"):
+            self._hq_media_lock = threading.RLock()
         if not hasattr(self, "hq_queued"):
             self.hq_queued = 0
         for _c in ("retro_consumed", "retro_inferred", "retro_faces",
@@ -1808,7 +1819,7 @@ class InferenceWorker:
                 # Actualiza la evidencia HQ pendiente (misma foto_id/out path,
                 # sin crear un avistamiento nuevo) si existe un job abierto.
                 try:
-                    pending_hq = [r for r in (self._hq_pending or {}).values()
+                    pending_hq = [r for r in (self._hq_media_pending or {}).values()
                                   if r.get("session_key") == str(session_key)]
                     meta = dict(res.best_photo.metadata or {})
                     if pending_hq and getattr(res.best_photo, "payload", None) is not None:
@@ -2960,6 +2971,12 @@ class InferenceWorker:
 
     def process_once(self) -> int:
         self._ensure_runtime_attrs()
+        # V4.5 F02.03: mantenimiento de esperas HQ aunque no llegue trafico
+        # (el vencimiento produce resultado terminal sin esperar a otro frame).
+        try:
+            self._hq_prune_pending()
+        except Exception:  # noqa: BLE001
+            pass
         pop_meta = getattr(self.broker, "pop_with_meta", None)
         if pop_meta is not None:
             candidate, queue_wait_s = pop_meta()
@@ -3319,7 +3336,7 @@ class InferenceWorker:
                                  frame_age + latency, started)
                     # V4/S07: el volcado de jobs HQ (escritura JSON) es
                     # opcional y no bloquea la primera inferencia siguiente.
-                    if getattr(self, "_hq_pending", None):
+                    if getattr(self, "_hq_media_pending", None):
                         self._submit_optional(
                             "media_optional", {"flush_hq": True},
                             priority=PRIORIDADES_OPCIONAL["media_optional"],
@@ -5268,15 +5285,27 @@ class InferenceWorker:
             key = str(ctx.get("session_key") or "")
             if not key:
                 return
-            self._hq_pending[str(foto_id)] = {
-                "local_id": ctx.get("local_id") or 1,
-                "camera_id": str(ctx.get("camera_id") or ""),
-                "ts": ctx.get("ts"),
-                "session_key": key,
-                "person": str(person),
-                "foto_id": str(foto_id),
-                "created": time.time(),
-            }
+            if getattr(self, "_hq_media_pending", None) is None:
+                self._hq_media_pending = {}
+            with self._hq_media_get_lock():
+                if len(self._hq_media_pending) >= 512:
+                    # Acotado: descarta la publicación más antigua.
+                    try:
+                        oldest = min(
+                            self._hq_media_pending.items(),
+                            key=lambda kv: kv[1].get("created", 0.0))[0]
+                        self._hq_media_pending.pop(oldest, None)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._hq_media_pending[str(foto_id)] = {
+                    "local_id": ctx.get("local_id") or 1,
+                    "camera_id": str(ctx.get("camera_id") or ""),
+                    "ts": ctx.get("ts"),
+                    "session_key": key,
+                    "person": str(person),
+                    "foto_id": str(foto_id),
+                    "created": time.time(),
+                }
         except Exception:  # noqa: BLE001
             pass
 
@@ -5333,28 +5362,47 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001 — HQ es diferible; nunca rompe el stream
             return False
 
+    def _hq_media_get_lock(self):
+        lk = getattr(self, "_hq_media_lock", None)
+        if lk is None:
+            lk = threading.RLock()
+            self._hq_media_lock = lk
+        return lk
+
     def _flush_stream_hq(self, force: bool = False) -> None:
-        """Vuelca las publicaciones HQ cuando hay frames suficientes o vencen."""
+        """Vuelca las publicaciones HQ cuando hay frames suficientes o vencen.
+
+        V4.5 F02.01: usa SOLO el registro de publicación `_hq_media_pending`
+        (foto_id -> rec), nunca el de espera de identidad.
+        """
         try:
-            if not self._hq_pending:
+            if not getattr(self, "_hq_media_pending", None):
                 return
+            if getattr(self, "_hq_media_pending", None) is None:
+                self._hq_media_pending = {}
             now = time.time()
             flush_s = float(getattr(self.cfg, "stream_hq_flush_s", 2.0) or 2.0)
-            for fid, rec in list(self._hq_pending.items()):
+            with self._hq_media_get_lock():
+                items = list(self._hq_media_pending.items())
+            for fid, rec in items:
                 frames = self._hq_frames.get(rec.get("session_key") or "") or []
                 age = now - float(rec.get("created") or now)
                 if not frames:
                     if age >= flush_s or force:
-                        self._hq_pending.pop(fid, None)
+                        with self._hq_media_get_lock():
+                            self._hq_media_pending.pop(fid, None)
                     continue
                 if not force and len(frames) < 2 and age < flush_s:
                     continue
                 self._write_stream_hq_job(rec, list(frames))
-                self._hq_pending.pop(fid, None)
+                with self._hq_media_get_lock():
+                    self._hq_media_pending.pop(fid, None)
             # Liberar cachés de pistas que ya no tienen publicaciones pendientes.
+            with self._hq_media_get_lock():
+                pending_keys = {r.get("session_key")
+                                for r in self._hq_media_pending.values()}
             for key in list(self._hq_frames):
-                if not any(r.get("session_key") == key
-                           for r in self._hq_pending.values()):
+                if key not in pending_keys:
                     self._hq_frames.pop(key, None)
         except Exception:  # noqa: BLE001
             pass
@@ -5543,8 +5591,11 @@ class InferenceWorker:
         if not faces:
             return None
         if len(faces) == 1:
+            # V4.5 F04/D04: una sola deteccion NO convierte una geometria
+            # desconocida (r is None) en correspondencia valida. Solo se
+            # acepta si la region mapeada se demuestra (r is True).
             r = self._hq_face_region_hit(faces[0], hq_ctx, img)
-            return None if r is False else 0
+            return 0 if r is True else None
         hits = []
         for i, f in enumerate(faces):
             if self._hq_face_region_hit(f, hq_ctx, img) is True:
@@ -5554,26 +5605,57 @@ class InferenceWorker:
         return None
 
     def _hq_get_lock(self):
-        lk = getattr(self, "_hq_pending_lock", None)
+        lk = getattr(self, "_hq_identity_lock", None)
         if lk is None:
             lk = threading.RLock()
-            self._hq_pending_lock = lk
+            self._hq_identity_lock = lk
         return lk
 
+    def _hq_terminal_note(self, terminal: str) -> None:
+        """Cuenta una resolucion TERMINAL de la espera de identidad HQ."""
+        try:
+            term = getattr(self, "_hq_identity_terminal", None)
+            if term is None:
+                term = self._hq_identity_terminal = {}
+            term[terminal] = int(term.get(terminal, 0)) + 1
+        except Exception:  # noqa: BLE001
+            pass
+
     def _hq_prune_pending(self, now: float | None = None) -> None:
-        """Elimina plazos HQ vencidos y acota el mapa (sin esperas indefinidas)."""
+        """Resuelve de forma TERMINAL las esperas de identidad vencidas.
+
+        V4.5 F02.02/F02.03/D06: retirar la entrada NO es suficiente; cada
+        vencimiento deja un resultado terminal contabilizado (``expired``).
+        La entrada guarda su estado en una maquina sencilla:
+        WAITING -> EXPIRED | RESOLVED | CANCELLED.
+        """
         try:
             now = time.monotonic() if now is None else float(now)
-            pend = getattr(self, "_hq_pending", None)
+            pend = getattr(self, "_hq_identity_pending", None)
             if pend is None:
                 return
             with self._hq_get_lock():
-                for k in [k for k, dl in list(pend.items()) if dl <= now]:
+                for k in [k for k, rec in list(pend.items())
+                          if self._hq_deadline(rec) <= now]:
                     pend.pop(k, None)
+                    self._hq_terminal_note("expired")
                 while len(pend) > 512:
                     pend.popitem(last=False)
         except Exception:  # noqa: BLE001
             pass
+
+    @staticmethod
+    def _hq_deadline(rec) -> float:
+        """Plazo monotónico de una entrada de espera (acepta formato viejo)."""
+        if isinstance(rec, dict):
+            try:
+                return float(rec.get("deadline"))
+            except (TypeError, ValueError):
+                return 0.0
+        try:
+            return float(rec)
+        except (TypeError, ValueError):
+            return 0.0
 
     def _hq_note_request(self, session_key: str, obs, admitted) -> None:
         """Registra una petición HQ ADMITIDA para diferir el nacimiento.
@@ -5581,6 +5663,8 @@ class InferenceWorker:
         V4.4 U03.03: solo se aplaza por una solicitud realmente admitida
         (``started``/``active``), nunca por una rechazada (governor/pausa/
         presupuesto). El plazo usa reloj monotónico.
+        V4.5 F02.02: una solicitud repetida NO prolonga indefinidamente la
+        espera (el plazo se acota a `created + hq_assist_max_age_s`).
         """
         try:
             cfg = self.cfg
@@ -5591,13 +5675,52 @@ class InferenceWorker:
                 return
             if isinstance(admitted, str) and admitted in ("started", "active"):
                 now = time.monotonic()
-                pend = getattr(self, "_hq_pending", None)
+                pend = getattr(self, "_hq_identity_pending", None)
                 if pend is None:
                     pend = collections.OrderedDict()
-                    self._hq_pending = pend
+                    self._hq_identity_pending = pend
+                max_age = float(getattr(cfg, "hq_assist_max_age_s", 0.0) or 0.0)
                 with self._hq_get_lock():
-                    pend[str(session_key)] = now + wait_s
+                    prev = pend.get(str(session_key))
+                    created = now
+                    if isinstance(prev, dict):
+                        created = float(prev.get("created", now))
+                    deadline = now + wait_s
+                    if max_age > 0:
+                        deadline = min(deadline, created + max_age)
+                    pend[str(session_key)] = {
+                        "created": created,
+                        "deadline": deadline,
+                        "state": "WAITING",
+                    }
                 self._hq_prune_pending(now)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hq_resolve_pending(self, session_key: str, terminal: str) -> None:
+        """Cierra de forma terminal una espera de identidad HQ."""
+        try:
+            pend = getattr(self, "_hq_identity_pending", None)
+            if not pend:
+                return
+            with self._hq_get_lock():
+                rec = pend.pop(str(session_key), None)
+            if rec is not None:
+                self._hq_terminal_note(terminal)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hq_cancel_all(self, terminal: str = "cancelled") -> None:
+        """Cancela TODAS las esperas (desactivar flag, cierre, parada)."""
+        try:
+            pend = getattr(self, "_hq_identity_pending", None)
+            if not pend:
+                return
+            with self._hq_get_lock():
+                n = len(pend)
+                pend.clear()
+            for _ in range(n):
+                self._hq_terminal_note(terminal)
         except Exception:  # noqa: BLE001
             pass
 
@@ -5606,9 +5729,12 @@ class InferenceWorker:
         try:
             cfg = self.cfg
             if not bool(getattr(cfg, "hq_identity_assist", False)):
+                # V4.5 F02.02: desactivar el flag cancela las esperas vivas.
+                self._hq_cancel_all("cancelled")
                 return False
             wait_s = float(getattr(cfg, "hq_assist_wait_birth_s", 0.0) or 0.0)
             if wait_s <= 0:
+                self._hq_cancel_all("cancelled")
                 return False
             side = float(getattr(obs, "face_side", 0.0) or 0.0)
             min_side = float(getattr(cfg, "hq_assist_min_analysis_side",
@@ -5616,13 +5742,14 @@ class InferenceWorker:
             if side >= min_side:
                 return False
             if not bool(getattr(cfg, "hq_capture_enabled", True)):
+                self._hq_cancel_all("cancelled")
                 return False
             now = time.monotonic()
             self._hq_prune_pending(now)
-            pend = getattr(self, "_hq_pending", {})
+            pend = getattr(self, "_hq_identity_pending", {})
             with self._hq_get_lock():
-                dl = pend.get(str(session_key))
-            return dl is not None and now < float(dl)
+                rec = pend.get(str(session_key))
+            return rec is not None and now < self._hq_deadline(rec)
         except Exception:  # noqa: BLE001
             return False
 
@@ -5643,6 +5770,40 @@ class InferenceWorker:
             return True
         except Exception:  # noqa: BLE001
             return False
+
+    def _hq_temporal_state(self, candidate, hq_ctx):
+        """V4.5 F04/D07: correspondencia temporal DEMOSTRABLE del pase HQ.
+
+        Devuelve ``(estado, motivo)`` con estado en
+        ``demonstrated`` / ``unknown`` / ``incompatible``. Usa
+        ``temporal_correspondence.correspond_frames`` (antes solo se probaba
+        aislado, sin consumo productivo). Un resultado desconocido NO se
+        convierte en demostrado; solo la incompatibilidad explicita rechaza.
+        """
+        try:
+            from motor.core.temporal_correspondence import correspond_frames
+            if not isinstance(hq_ctx, dict):
+                return ("unknown", "sin_contexto")
+            src_ts = hq_ctx.get("ts")
+            if src_ts is None:
+                src_ts = hq_ctx.get("trigger_ts")
+            dst_ts = getattr(candidate, "frame_ts", None)
+            if src_ts is None or dst_ts is None:
+                return ("unknown", "sin_timestamps")
+            tol = float(getattr(self.cfg, "hq_assist_max_age_s", 10.0) or 10.0)
+            res = correspond_frames(
+                [float(src_ts)], [float(dst_ts)], max_dt=tol,
+                src_ids=[str(getattr(candidate, "event_id", "") or "")],
+                dst_ids=[str(getattr(candidate, "frame_idx", "") or "")])
+            r = res[0] if res else {}
+            if r.get("demonstrable"):
+                return ("demonstrated", "ok")
+            reason = str(r.get("reason") or "desconocida")
+            if reason == "sin_correspondencia_en_tolerancia":
+                return ("incompatible", reason)
+            return ("unknown", reason)
+        except Exception:  # noqa: BLE001
+            return ("unknown", "error")
 
     def _handle(self, candidate, img, face, idx: int,
                 hq_confirm: dict | None = None) -> None:
@@ -5747,12 +5908,17 @@ class InferenceWorker:
             bbox=list(bbox or []),
             frame_w=_frame_size(img)[0],
             frame_h=_frame_size(img)[1],
+            event_id=str(getattr(candidate, "event_id", "") or ""),
+            generation=str(getattr(self, "generation", "") or ""),
         )
         camera_id = str(candidate.camera_id)
         frame_idx = int(candidate.frame_idx)
         session_key = None
         person = None
         decision = None
+        # V4.5 F03/D02: clave de idempotencia HQ cuya confirmacion durable se
+        # cierra al aplicar la decision con el escritor.
+        hq_idem_key = None
         profile_only = False
         # V4/S13: F10 ya NO se evalúa en la primera inferencia (B). El
         # diagnóstico y las variantes conservadoras se ejecutan exclusivamente
@@ -5883,22 +6049,39 @@ class InferenceWorker:
                     return
                 idem = (f"{getattr(candidate, 'event_id', '')}:{frame_idx}:"
                         f"{session_key}")
+                hq_idem_key = idem
+                # V4.5 F04/D07: correspondencia temporal DEMOSTRABLE.
+                temporal_state, temporal_reason = self._hq_temporal_state(
+                    candidate, hq_confirm)
+                tc = getattr(self, "_hq_temporal_counts", None)
+                if tc is None:
+                    tc = self._hq_temporal_counts = {}
+                tc[temporal_state] = int(tc.get(temporal_state, 0)) + 1
+                if temporal_state == "incompatible":
+                    self.hq_assist_rejected = int(
+                        getattr(self, "hq_assist_rejected", 0)) + 1
+                    return
                 res = self.identity.confirm_with_hq(
                     obs, session_key=session_key,
                     event_id=str(getattr(candidate, "event_id", "") or ""),
                     local_id=int(candidate.local_id), camera_id=camera_id,
+                    meta={"temporal": temporal_state,
+                          "temporal_reason": temporal_reason},
                     idempotency_key=idem)
                 status_hq = str(res.get("status") or "rejected")
+                if status_hq == "confirmed":
+                    # V4.5 F02.02: la espera de identidad queda RESUELTA.
+                    self._hq_resolve_pending(session_key, "resolved")
                 if status_hq != "confirmed":
                     self.hq_assist_rejected = int(
                         getattr(self, "hq_assist_rejected", 0)) + 1
                     return
                 dec = res.get("decision")
-                self.hq_assist_confirmed = int(
-                    getattr(self, "hq_assist_confirmed", 0)) + 1
                 if dec is None:
                     # Sesión ya confirmada/durable en la galería; no se publica
                     # de nuevo (sin doble publicación ni evidencia duplicada).
+                    self.hq_assist_confirmed = int(
+                        getattr(self, "hq_assist_confirmed", 0)) + 1
                     return
                 decision = dec
                 person = getattr(dec, "person", None)
@@ -6021,6 +6204,7 @@ class InferenceWorker:
                     frame_idx=frame_idx, ts=ts, geometry=geo_b,
                     size_bytes=len(crop or b"") + len(frame_ev or b""))
             pub_ctx = {
+                "hq_idem_key": hq_idem_key,
                 "crop": crop, "frame": frame_ev, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
                 "ts": ts, "bbox": bbox, "frame_idx": frame_idx,
@@ -6462,7 +6646,62 @@ class InferenceWorker:
                         self._publish_best_photo_update(sk)
                     except Exception:  # noqa: BLE001
                         pass
+            # V4.5 F03/D02: cerrar la confirmación HQ SOLO tras el escritor.
+            # Si no se aplicó (error/duplicado/retención), se libera la clave
+            # para permitir el reintento sin contar exito ficticio.
+            idem = ctx.get("hq_idem_key")
+            if idem:
+                try:
+                    rel = getattr(self.identity, "release_hq_confirmation",
+                                  None)
+                    if callable(rel):
+                        rel_out = rel(str(idem),
+                                      applied=(status == "applied"),
+                                      reason=str(status))
+                        # V4.5 F03/D02: solo se cuenta confirmacion cuando el
+                        # escritor aplico (o ya estaba aplicada) el resultado.
+                        if (status == "applied"
+                                and isinstance(rel_out, dict)
+                                and rel_out.get("state") in ("applied",
+                                                              "duplicate")):
+                            self.hq_assist_confirmed = int(
+                                getattr(self, "hq_assist_confirmed", 0)) + 1
+                except Exception:  # noqa: BLE001
+                    pass
+            if status == "applied":
+                # V4.5 F06/D07: verificar por LECTURA que la evidencia final
+                # quedó en disco y coincide con el foto_id publicado.
+                try:
+                    self._verify_evidence_readback(ctx)
+                except Exception:  # noqa: BLE001
+                    pass
             return status
+
+    def _verify_evidence_readback(self, ctx: dict) -> None:
+        """V4.5 F06/D07: lectura real de la evidencia final tras aplicar.
+
+        Nunca inventa el resultado: si el archivo no está o no coincide, se
+        registra el fallo de lectura (contador) sin afirmar persistencia.
+        """
+        try:
+            from motor.core import evidence_readback as er
+            root = self.review_root or PROYECTO
+            local = ctx.get("local_id")
+            cam = ctx.get("camera_id")
+            foto_id = ctx.get("_foto_id")
+            if foto_id is None or local is None or cam is None:
+                return
+            sc = ctx.get("_sidecar_path")
+            res = er.readback_evidence(str(root), local, cam, foto_id,
+                                       sidecar_path=sc)
+            if res.get("ok"):
+                self.evidence_readback_ok = int(
+                    getattr(self, "evidence_readback_ok", 0)) + 1
+            else:
+                self.evidence_readback_fail = int(
+                    getattr(self, "evidence_readback_fail", 0)) + 1
+        except Exception:  # noqa: BLE001
+            pass
 
     def _apply_decision_locked(self, decision, ctx: dict) -> str:
         self._ensure_runtime_attrs()
@@ -6512,6 +6751,16 @@ class InferenceWorker:
             return "stale"
 
         foto_id = str(ctx.get("foto_id") or uuid.uuid4().hex[:10])
+        # V4.5 F06/D07: datos para la verificacion por lectura posterior.
+        ctx["_foto_id"] = foto_id
+        try:
+            _ev_dir = os.path.join(
+                self.review_root or PROYECTO, "motor", "photo_evidence",
+                str(ctx.get("local_id")), str(ctx.get("camera_id")))
+            _sc = os.path.join(_ev_dir, foto_id + ".jpg.json")
+            ctx["_sidecar_path"] = _sc if os.path.isfile(_sc) else None
+        except Exception:  # noqa: BLE001
+            ctx["_sidecar_path"] = None
         status = "error"
         # V3/F8: estado de evidencia independiente del estado de identidad y
         # política de conservación (1 principal + 3 alternativas + 1 derivado).
@@ -6995,6 +7244,10 @@ class InferenceWorker:
         utilizable se pierde por no haber confirmado a tiempo.
         """
         try:
+            self._hq_prune_pending()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             pending = self.identity.take_pending()
         except Exception:  # noqa: BLE001
             return
@@ -7393,7 +7646,8 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
         for attr in ("_tracks", "_pose_cache", "_sil_cache", "_torso_cache",
-                     "_object_cache", "_negativas", "_hq_pending",
+                     "_object_cache", "_negativas",
+                     "_hq_media_pending", "_hq_identity_pending",
                      "_zones_models", "_zones_pending", "_zones_last_save"):
             d = getattr(self, attr, None)
             if isinstance(d, dict):

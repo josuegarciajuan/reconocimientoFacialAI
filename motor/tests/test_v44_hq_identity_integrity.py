@@ -70,7 +70,7 @@ def _worker_stub(cfg):
     w = InferenceWorker.__new__(InferenceWorker)
     w._base_cfg = cfg
     w._tls = threading.local()
-    w._hq_pending = collections.OrderedDict()
+    w._hq_identity_pending = collections.OrderedDict()
     return w
 
 
@@ -265,7 +265,7 @@ def test_HQ08_timeout_sin_material_libera_espera(monkeypatch):
     fake["now"] = 1005.0
     assert w._hq_birth_defer_active("1:15:7",
                                     _obs([1, 0, 0, 0], side=20)) is False
-    assert "1:15:7" not in w._hq_pending
+    assert "1:15:7" not in w._hq_identity_pending
 
 
 def test_HQ09_reinicio_con_operaciones_pendientes():
@@ -344,7 +344,7 @@ def test_HQ14_espera_cero_no_difiere():
     w._hq_note_request("1:15:7", _obs([1, 0, 0, 0], side=20), "started")
     assert w._hq_birth_defer_active("1:15:7",
                                     _obs([1, 0, 0, 0], side=20)) is False
-    assert not w._hq_pending
+    assert not w._hq_identity_pending
 
 
 def test_HQ15_dos_plazos_distintos_vencen_distinto(monkeypatch):
@@ -622,7 +622,7 @@ def test_ID10_destino_sospechoso_evidencia_aislada(tmp_path):
 def _singleton_store():
     v = _unit([1, 0, 0, 0])
     return v, _MiniStore({"A": [v], "B": [v]})
-def test_ID11_contradiccion_entre_evidencias(tmp_path):
+def test_ID11_contradiccion_entre_evidencias(tmp_path, monkeypatch):
     import motor.consolidar_nacidos as cn
     v, store = _singleton_store()
     _write_evidence(str(tmp_path), 1, {
@@ -630,8 +630,7 @@ def test_ID11_contradiccion_entre_evidencias(tmp_path):
         "B": [_emb_row(v, side=25.0, cam="15")],
     })
     cfg = Config(); cfg.merge_singleton_same_cam = True
-    import motor.consolidar_nacidos as cn2
-    cn2._face_centroid = lambda *a, **k: v
+    monkeypatch.setattr(cn, "_face_centroid", lambda *a, **k: v)
     # Historial con coocurrencia demostrada (mismo fotograma) A y B.
     rows = [
         {"person": "A", "camera_id": "15", "event_id": "e1", "frame_idx": 1,
@@ -644,7 +643,7 @@ def test_ID11_contradiccion_entre_evidencias(tmp_path):
     assert ["A", "B"] not in pairs
 
 
-def test_ID12_dos_fichas_presentes_simultaneamente(tmp_path):
+def test_ID12_dos_fichas_presentes_simultaneamente(tmp_path, monkeypatch):
     # Igual que la coocurrencia dura: nunca se fusionan dos caras en el mismo
     # fotograma. Se comprueba que el bloqueo local (recalculado desde rows)
     # impide el par aunque `never_blocked` venga vacío.
@@ -654,7 +653,7 @@ def test_ID12_dos_fichas_presentes_simultaneamente(tmp_path):
         "A": [_emb_row(v, side=25.0, cam="15")],
         "B": [_emb_row(v, side=25.0, cam="15")],
     })
-    cn._face_centroid = lambda *a, **k: v
+    monkeypatch.setattr(cn, "_face_centroid", lambda *a, **k: v)
     cfg = Config(); cfg.merge_singleton_same_cam = True
     rows = [
         {"person": "A", "camera_id": "15", "event_id": "e9", "frame_idx": 7,
@@ -667,14 +666,14 @@ def test_ID12_dos_fichas_presentes_simultaneamente(tmp_path):
     assert pairs == []
 
 
-def test_ID13_bloqueo_manual(tmp_path):
+def test_ID13_bloqueo_manual(tmp_path, monkeypatch):
     import motor.consolidar_nacidos as cn
     v, store = _singleton_store()
     _write_evidence(str(tmp_path), 1, {
         "A": [_emb_row(v, side=25.0, cam="15")],
         "B": [_emb_row(v, side=25.0, cam="15")],
     })
-    cn._face_centroid = lambda *a, **k: v
+    monkeypatch.setattr(cn, "_face_centroid", lambda *a, **k: v)
     cfg = Config(); cfg.merge_singleton_same_cam = True
     rows = [{"ts": 1.0}]  # historial presente sin contradicciones
     never = {frozenset(("A", "B"))}  # bloqueo manual/externo
@@ -683,14 +682,14 @@ def test_ID13_bloqueo_manual(tmp_path):
     assert ["A", "B"] not in pairs
 
 
-def test_ID14_historial_de_pases_no_disponible(tmp_path):
+def test_ID14_historial_de_pases_no_disponible(tmp_path, monkeypatch):
     import motor.consolidar_nacidos as cn
     v, store = _singleton_store()
     _write_evidence(str(tmp_path), 1, {
         "A": [_emb_row(v, side=25.0, cam="15")],
         "B": [_emb_row(v, side=25.0, cam="15")],
     })
-    cn._face_centroid = lambda *a, **k: v
+    monkeypatch.setattr(cn, "_face_centroid", lambda *a, **k: v)
     cfg = Config(); cfg.merge_singleton_same_cam = True
     # Sin historial no se pueden verificar contradicciones -> retener.
     assert cn._singleton_same_camera_pairs(store, cfg, str(tmp_path), 1,
