@@ -155,3 +155,26 @@ def test_evidence_record_alimenta_la_consolidacion(tmp_path):
     assert side == pytest.approx(80.0)
     rows = cn._evidence_rows(str(tmp_path), "1", "P10")
     assert rows and rows[0]["pose"] == "frontal"
+
+
+def test_consolidacion_no_retiene_si_el_origen_no_tiene_fila(tmp_path):
+    """Con ledger activo, una identidad antigua sin filas propias no debe
+    bloquear la fusión si el par tiene tamaño suficiente en otra fila."""
+    import motor.consolidar_nacidos as cn
+    from motor.core.config import Config as _Cfg
+    cfg = _Cfg()
+    cfg.consolidate_min_face_side = 40.0
+    cfg.merge_side_moving = True
+    # Ledger con SOLO evidencia de la persona destino `B`.
+    path = tmp_path / "motor" / "identity_evidence" / "1.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        import json
+        fh.write(json.dumps({"schema": 1, "local_id": 1, "persons": {
+            "B": [{"ts": time.time(), "side": 80.0, "camera_id": "4",
+                   "pose": "frontal", "emb": ""}],
+        }}))
+    cn._EVIDENCE_CACHE.clear()
+    assert cn._merge_face_quality_ok(str(tmp_path), 1, "A", "B", cfg) is True
+    # Sin ningún tamaño conocido en el par: se retiene (no se asume calidad).
+    assert cn._merge_face_quality_ok(str(tmp_path), 1, "X", "Y", cfg) is False

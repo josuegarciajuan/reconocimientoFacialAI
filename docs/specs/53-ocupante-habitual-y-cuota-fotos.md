@@ -68,6 +68,11 @@ con lado, pose, scores y embedding. La consolidación (`_moving_evidence_side`)
 ya puede decidir el tamaño de la cara que motiva una fusión en instancias
 clásicas.
 
+Además, `consolidar_nacidos._merge_face_quality_ok`: si el origen `a` **no
+tiene ninguna fila** en el ledger (identidad anterior al ledger) se cae al
+criterio histórico del par en vez de retener siempre; si tiene filas pero
+ninguna con `ts` usable, se sigue reteniendo.
+
 ## Resultado esperado
 
 Persona todo el día en su puesto: **1 persona**, 1 estancia por presencia
