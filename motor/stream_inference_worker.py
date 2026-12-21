@@ -695,13 +695,18 @@ def file_publisher(root: str):
                     w = h = None
                     if isinstance(fs, (list, tuple)) and len(fs) >= 2:
                         h, w = int(fs[0]), int(fs[1])
-                    _write_sidecar(ev_sc, {
+                    sc_payload = {
                         "foto_id": foto_id,
                         "evidence_version": int(d.get("evidence_version") or 1),
-                        "width": w, "height": h,
                         "source": str(d.get("source") or ""),
                         "ts": d.get("ts"),
-                    })
+                    }
+                    # V4.7 B04: dimensiones reales; si no se conocen no se
+                    # escriben como null (un null explicito es incoherente).
+                    if w is not None and h is not None and w > 0 and h > 0:
+                        sc_payload["width"] = int(w)
+                        sc_payload["height"] = int(h)
+                    _write_sidecar(ev_sc, sc_payload)
                 except Exception:  # noqa: BLE001
                     pass
             else:
@@ -789,6 +794,10 @@ class InferenceWorker:
         self._cfg_for = cfg_for or (lambda _cam: self._base_cfg)
         self._tls = threading.local()
         self.sink = sink
+        # V4.7 B02: fuente REAL de correspondencia temporal (recupera el
+        # fotograma original por frame_id del buffer/retro). None = sin fuente
+        # => correspondencia `unknown` y la confirmacion HQ se rechaza.
+        self.frame_resolver = None
         # `review_store`/`review_root` quedan por compatibilidad con llamadores
         # antiguos, pero el camino del stream YA NO escribe una bandeja manual.
         self.review_store = review_store
@@ -1146,6 +1155,8 @@ class InferenceWorker:
     # -- una unidad -----------------------------------------------------
 
     def _ensure_runtime_attrs(self) -> None:
+        if not hasattr(self, "frame_resolver"):
+            self.frame_resolver = None
         """Completa los campos de frescura si la instancia no pasó por `__init__`.
 
         Algunos tests y llamadores antiguos construyen el worker a mano
@@ -1727,6 +1738,8 @@ class InferenceWorker:
                 "body_track_key": ctx_meta.get("body_track_key"),
                 "body_bbox": ctx_meta.get("body_bbox"),
                 "face_bbox": ctx_meta.get("face_bbox"),
+                "frame_shape": (ctx_meta.get("frame_shape")
+                                or rec.get("frame_shape")),
                 "sharpness": float(meta.get("sharpness_norm")
                                    or ctx_meta.get("sharpness") or 0.0),
                 "faceness": ctx_meta.get("faceness"),
@@ -5863,15 +5876,33 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             return False
 
-    def _hq_temporal_state(self, candidate, hq_ctx):
-        """V4.6 F04/A05: correspondencia temporal REAL del pase HQ.
+    def _resolve_original_frame(self, local_id, camera_id, frame_id, frame_idx):
+        """V4.7 B02: recupera el fotograma ORIGINAL de la fuente real.
 
-        Un par aislado de timestamps NO es correspondencia demostrable. Se
-        exige trazabilidad del fotograma original (frame_id, bytes consumidos,
-        dominio de reloj conocido) y que el instante del fotograma HQ caiga
-        dentro de la tolerancia. Si solo hay una imagen reciente sin esa
-        trazabilidad, el estado es ``unknown`` (y el consumidor RECHAZA la
-        confirmacion: ``unknown`` nunca se convierte en valido).
+        Devuelve dict con ok/sha256/size/ts/clock_domain o None. No es una
+        auto-declaración: la fuente (buffer/retro) debe poder devolver el
+        fotograma concreto; si no, la correspondencia es unknown.
+        """
+        fn = getattr(self, "frame_resolver", None)
+        if not callable(fn):
+            return None
+        try:
+            res = fn(int(local_id or 0), str(camera_id or ""),
+                     str(frame_id or ""), frame_idx)
+            return res if isinstance(res, dict) else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _hq_temporal_state(self, candidate, hq_ctx):
+        """V4.7 B02: correspondencia temporal REAL del pase HQ.
+
+        NO se acepta un par de timestamps ni metadatos auto-declarados
+        (``frame_retrievable=True`` por defecto). Se recupera el fotograma
+        ORIGINAL de la fuente real (buffer/retro) y se verifica su tamaño y
+        huella sha256, ademas de un dominio de reloj coherente y un instante
+        dentro de la tolerancia. Sin fuente o sin fotograma recuperable =>
+        ``unknown``; huella/tamano incoherentes => ``incompatible``. Ambos
+        RECHAZAN la confirmacion (nunca se convierten en valido).
         """
         try:
             if not isinstance(hq_ctx, dict):
@@ -5887,7 +5918,13 @@ class InferenceWorker:
                 dst_ts = float(dst_ts)
             except (TypeError, ValueError):
                 return ("unknown", "timestamps_invalidos")
-            tol = float(getattr(self.cfg, "hq_assist_max_age_s", 10.0) or 10.0)
+            try:
+                open_s = float(getattr(
+                    self.cfg, "hq_open_timeout_ms", 8000) or 0) / 1000.0
+            except (TypeError, ValueError):
+                open_s = 8.0
+            tol = float(getattr(self.cfg, "hq_assist_max_age_s", 10.0)
+                        or 10.0) + max(0.0, open_s)
             if abs(dst_ts - src_ts) > tol:
                 return ("incompatible", "sin_correspondencia_en_tolerancia")
             # Trazabilidad del fotograma del instante original.
@@ -5901,10 +5938,11 @@ class InferenceWorker:
                 return ("unknown", "sin_frame_id_origen")
             if frame_bytes <= 0:
                 return ("unknown", "sin_bytes_consumidos")
-            if not bool(hq_ctx.get("frame_retrievable")):
-                return ("unknown", "fotograma_original_no_recuperable")
             if clock_domain not in ("captura", "device", "wall", "camara"):
                 return ("unknown", "reloj_desconocido")
+            frame_sha = str(hq_ctx.get("frame_sha256") or "").strip()
+            if not frame_sha:
+                return ("unknown", "sin_huella_original")
             hq_frame_id = str(
                 getattr(candidate, "candidate_id", "") or "").strip()
             if not hq_frame_id:
@@ -5912,6 +5950,29 @@ class InferenceWorker:
             if str(getattr(candidate, "event_id", "") or "") != str(
                     hq_ctx.get("event_id") or ""):
                 return ("incompatible", "evento_hq_distinto")
+            # Fuente REAL de recuperacion del fotograma original.
+            frame_idx = hq_ctx.get("frame_idx")
+            if frame_idx is None:
+                frame_idx = getattr(candidate, "frame_idx", None)
+            res = self._resolve_original_frame(
+                getattr(candidate, "local_id", 0),
+                getattr(candidate, "camera_id", ""), frame_id, frame_idx)
+            if not res or not bool(res.get("ok")):
+                return ("unknown", "fotograma_original_no_recuperable")
+            r_sha = str(res.get("sha256") or "").strip()
+            try:
+                r_size = int(res.get("size") or 0)
+            except (TypeError, ValueError):
+                r_size = 0
+            if not r_sha or r_size <= 0:
+                return ("unknown", "fotograma_original_incompleto")
+            if r_sha != frame_sha or r_size != frame_bytes:
+                return ("incompatible", "huella_o_tamano_no_coincide")
+            r_clock = str(res.get("clock_domain") or "").strip().lower()
+            if r_clock and r_clock not in ("captura", "device", "wall", "camara"):
+                return ("unknown", "reloj_fuente_desconocido")
+            if not bool(hq_ctx.get("frame_retrievable", True)):
+                return ("unknown", "fotograma_original_no_recuperable")
             return ("demonstrated", "ok")
         except Exception:  # noqa: BLE001
             return ("unknown", "error")
@@ -6215,10 +6276,18 @@ class InferenceWorker:
                     return
                 dec = res.get("decision")
                 if dec is None:
-                    # Sesión ya confirmada/durable en la galería; no se publica
-                    # de nuevo (sin doble publicación ni evidencia duplicada).
+                    # V4.7 B05: sesión ya confirmada/durable sin mejora de
+                    # representante; NO se publica de nuevo y se RESUELVE la
+                    # clave de forma durable (no queda pending para siempre).
                     self.hq_assist_no_change = int(
                         getattr(self, "hq_assist_no_change", 0)) + 1
+                    try:
+                        rel = getattr(self.identity,
+                                      "release_hq_confirmation", None)
+                        if callable(rel):
+                            rel(str(idem), applied=True, reason="no_change")
+                    except Exception:  # noqa: BLE001
+                        pass
                     hq_idem_key = None
                     return
                 decision = dec
@@ -6732,22 +6801,42 @@ class InferenceWorker:
                         nbytes = int(ref_size[0]) * int(ref_size[1]) * 3
                     except (TypeError, ValueError):
                         nbytes = 0
+                # V4.7 B02: la trazabilidad NO se auto-declara. Se recupera el
+                # fotograma ORIGINAL de la fuente real (buffer/retro) y solo si
+                # se obtiene se marca recuperable con su huella y tamano reales.
+                hq_fid = str(getattr(candidate, "candidate_id", "")
+                             or f"{candidate.event_id}:{candidate.frame_idx}")
+                hq_fidx = int(getattr(candidate, "frame_idx", 0) or 0)
+                src_res = self._resolve_original_frame(
+                    getattr(candidate, "local_id", 0),
+                    getattr(candidate, "camera_id", ""), hq_fid, hq_fidx)
+                if src_res and src_res.get("ok"):
+                    src_sha = str(src_res.get("sha256") or "")
+                    try:
+                        src_size = int(src_res.get("size") or 0)
+                    except (TypeError, ValueError):
+                        src_size = 0
+                    src_clock = str(
+                        src_res.get("clock_domain") or "captura")
+                    src_ok = bool(src_sha and src_size > 0)
+                else:
+                    src_sha, src_size, src_clock, src_ok = "", 0, "", False
                 ctx_hq = {
                     "camera_id": str(getattr(candidate, "camera_id", "")),
                     "event_id": str(getattr(candidate, "event_id", "") or ""),
                     "session_key": str(session_key or ""),
-                    "frame_idx": int(getattr(candidate, "frame_idx", 0) or 0),
+                    "frame_idx": hq_fidx,
                     "ts": float(ts),
                     "bbox": (list(bbox) if bbox is not None else None),
                     "roi_norm": list(roi_norm) if roi_norm is not None else None,
                     "ref_size": ref_size,
-                    # V4.6 F04: trazabilidad del fotograma del instante
-                    # original (frame_id, bytes consumidos, dominio de reloj).
-                    "frame_id": str(getattr(candidate, "candidate_id", "")
-                                    or f"{candidate.event_id}:{candidate.frame_idx}"),
-                    "frame_bytes": int(nbytes),
-                    "frame_retrievable": True,
-                    "clock_domain": "captura",
+                    # V4.7 B02: trazabilidad REAL (huella/tamano recuperados
+                    # del fotograma original; nunca True por defecto).
+                    "frame_id": hq_fid,
+                    "frame_sha256": src_sha,
+                    "frame_bytes": int(src_size),
+                    "frame_retrievable": bool(src_ok),
+                    "clock_domain": src_clock,
                 }
                 admitted = None
                 try:
@@ -6861,8 +6950,26 @@ class InferenceWorker:
                 return
             ev_path = er.evidence_path(str(root), local, cam, foto_id)
             sc = ev_path + ".json"
-            res = er.readback_evidence(str(root), local, cam, foto_id,
-                                       sidecar_path=sc)
+            # V4.7 B04: verificar la foto final real (staging o ubicacion post-
+            # ingesta) con la huella/bytes/dimensiones de la foto seleccionada.
+            import hashlib as _hl
+            frame = ctx.get("frame") or b""
+            exp_sha = _hl.sha256(frame).hexdigest() if frame else None
+            exp_min = len(frame) if frame else 1
+            exp_dims = None
+            fs = ctx.get("frame_shape")
+            try:
+                if fs is not None and len(fs) >= 2:
+                    exp_dims = (int(fs[1]), int(fs[0]))
+            except (TypeError, ValueError):
+                exp_dims = None
+            res = er.readback_evidence(
+                str(root), local, cam, foto_id,
+                sidecar_path=sc if os.path.isfile(sc) else None,
+                expected_sha256=exp_sha,
+                expected_min_bytes=exp_min,
+                expected_dimensions=exp_dims,
+                require_sidecar=True)
             if res.get("ok"):
                 self.evidence_readback_ok = int(
                     getattr(self, "evidence_readback_ok", 0)) + 1
@@ -7055,6 +7162,9 @@ class InferenceWorker:
                 "body_track_key": ctx.get("body_track_key"),
                 "body_bbox": ctx.get("body_bbox"),
                 "face_bbox": ctx.get("face_bbox"),
+                # V4.7 B04: dimensiones reales del fotograma para el sidecar
+                # de evidencia (antes width/height quedaban null).
+                "frame_shape": ctx.get("frame_shape"),
                 # Métricas para el sidecar de avistamiento (spec 41).
                 "sharpness": ctx.get("sharpness"),
                 "faceness": ctx.get("faceness"),
@@ -7125,6 +7235,7 @@ class InferenceWorker:
                         "capture_ts": ctx.get("capture_ts", ctx.get("ts")),
                         "bbox": [float(v) for v in (ctx.get("bbox") or [])],
                         "frame": ctx.get("frame") or b"",
+                        "frame_shape": ctx.get("frame_shape"),
                         "version": int(ctx.get("evidence_version") or 1),
                         "photo_score": ctx.get("photo_score"),
                         "evidence_state": ev_state,
