@@ -90,7 +90,7 @@ Environment=RF_RESCUE_FUSION_MIN_CORR=0.25
 # V4/S09: recuperación retrospectiva HQ ACTIVA globalmente (política única
 # para las 42 cámaras de ambos locales; sin pilotos ni listas seleccionadas).
 # Lista vacía = inventario completo. Presupuestos conjuntos F2 explícitos.
-Environment=RF_F4_RETRO_BUFFER=1
+Environment=RF_F4_RETRO_BUFFER=0
 Environment=RF_F4_RETRO_CAMERAS=
 Environment=RF_F4_RETRO_CAMERAS_FORZAR=0
 Environment=RF_RESOURCE_BUFFER_MB=512
