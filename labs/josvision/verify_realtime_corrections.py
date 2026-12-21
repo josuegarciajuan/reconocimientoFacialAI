@@ -416,9 +416,26 @@ def mode_deployment(out_dir, manifest):
               "--url", "http://127.0.0.1:8790/rf/lab/api/status", "--repo-root", REPO],
              timeout=30)
     checks["loaded_revision_check"] = {"passed": r["passed"], "tail": r["tail"][-500:]}
+    # Marcador de revision cargada del runtime (escrito SOLO tras readiness OK)
+    marker_path = "/var/lib/josvision-runtime/loaded-revision.json"
+    disk_head = _git_head()
+    try:
+        marker = json.load(open(marker_path, encoding="utf-8"))
+        checks["runtime_loaded_marker"] = {
+            "path": marker_path,
+            "revision": marker.get("revision"),
+            "matches_disk": bool(marker.get("revision") and marker.get("revision") == disk_head),
+            "fingerprint": marker.get("fingerprint"),
+            "started_at_iso": marker.get("started_at_iso"),
+            "pid": marker.get("pid"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        checks["runtime_loaded_marker"] = {"error": f"{type(exc).__name__}: {exc}"}
+    marker_ok = bool((checks.get("runtime_loaded_marker") or {}).get("matches_disk"))
     ok = (all(v == "active" for v in services.values())
           and (checks["runtime_readyz"] or {}).get("ready") is True
-          and checks["loaded_revision_check"]["passed"])
+          and checks["loaded_revision_check"]["passed"]
+          and marker_ok)
     blocked = not ok
     doc = _base(_git_head(), manifest.get("fingerprint", ""),
                 "python3 labs/josvision/verify_realtime_corrections.py --deployment",

@@ -46,3 +46,23 @@ Comprobacion en vivo: `python3 labs/josvision/verify_realtime_corrections.py --d
 Antes del despliegue (evidencia `cor08-despliegue.json` de esta sesion): `BLOCKED`
 —`rf-josvision-runtime inactive`, `rf-labui` sirviendo fingerprint anterior—; el despliegue
 efectivo lo realiza `workflow_finish` y se comprueba despues.
+
+
+## Verificacion real tras el primer despliegue (commit 78ca001)
+
+Ejecutado desde el arbol principal el 2026-12-22 con
+`python3 labs/josvision/verify_realtime_corrections.py --deployment`:
+
+| Comprobacion | Resultado |
+|---|---|
+| `rf-live` / `rf-labui` / `rf-josvision-runtime` | active / active / active |
+| `GET 127.0.0.1:8795/readyz` | `ready=true`, `provider_real_available=true`, `model_loaded=true`, `model_hash_ok=true` (sha256 `59929e1d...`) |
+| `GET 127.0.0.1:8790/rf/lab/api/status` | `loaded=78ca00167e80...`, `stale=false`, `realtime.enabled=true`, `realtime.ready=true`, `provider_real_available=true` |
+| `verify_loaded_revision.py` | OK (revision cargada == disco) |
+| Marcador `/var/lib/josvision-runtime/loaded-revision.json` | revision `78ca00167e80...` == disco; escrito tras readiness |
+| Servicios del motor facial | sin reinicios por cambios en las unidades del runtime/labui |
+| Gate actual | `GL` en `ready`; `G1` accepted; `G2` pending (bloqueado) |
+
+Correccion menor posterior: el gestor del runtime anuncia como `revision` la capturada al
+arrancar (`revision_marker`) y no una lectura por peticion; se verifica de nuevo tras el
+siguiente despliegue junto con la renovacion tecnica de GL a la revision final.
