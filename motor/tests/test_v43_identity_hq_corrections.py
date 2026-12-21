@@ -109,6 +109,21 @@ def test_merge_side_moving_sin_ledger_no_bloquea(tmp_path):
     assert cn._merge_face_quality_ok(str(tmp_path), 1, "S", "D", cfg) is False
 
 
+def test_requeue_active_encola_confirmadas_y_no_fusionadas(tmp_path, monkeypatch):
+    import motor.consolidar_nacidos as cn
+    monkeypatch.setattr(
+        cn, "_person_estados",
+        lambda ruta: {"A": "confirmada", "B": "fusionada", "C": "tentativa"})
+    out = cn.requeue_active(str(tmp_path), "1")
+    assert sorted(out) == ["A", "C"]
+    entries = cn._read_queue(str(tmp_path), "1")
+    assert {e["cod"] for e in entries} == {"A", "C"}
+    # Idempotente: no duplica entradas ya presentes.
+    cn.requeue_active(str(tmp_path), "1")
+    entries = cn._read_queue(str(tmp_path), "1")
+    assert len(entries) == 2
+
+
 def test_strong_neighbor_and_impure_dst_guard(tmp_path):
     import motor.consolidar_nacidos as cn
     v = _unit([1, 0, 0, 0])
