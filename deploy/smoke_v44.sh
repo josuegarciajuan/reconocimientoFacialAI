@@ -142,9 +142,15 @@ if [ -n "$LOCAL_MARKER_SHA" ]; then
 fi
 
 # --- V4.6 F02: procesos arrancados DESPUES del despliegue (ojos) ------------
-proc_start_epoch() {  # $1=servicio
-    systemctl show -p ActiveEnterTimestamp --timestamp=unix --value "$1" 2>/dev/null \
-        | head -1 | tr -d '[:space:]' || true
+proc_start_epoch() {  # $1=servicio -> epoch (acepta numero o fecha systemd)
+    local raw ep
+    raw="$(systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null | head -1 || true)"
+    raw="$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$raw" in
+        ''|*[!0-9.]*) ep="$(date -d "$raw" +%s 2>/dev/null || true)" ;;
+        *) ep="$raw" ;;
+    esac
+    printf '%s' "$ep"
 }
 if [ -n "$LOCAL_MARKER_TS" ]; then
     CHECKS=$((CHECKS+1))
@@ -270,7 +276,8 @@ else
         fi
         if [ -n "$MAIL_MARKER_TS" ]; then
             for s in $MAIL_REQUIRED; do
-                ep="$("${SSH[@]}" "systemctl show -p ActiveEnterTimestamp --timestamp=unix --value '$s' 2>/dev/null || true" 2>/dev/null || true | tr -d '[:space:]')"
+                REMOTE_EP_CMD="raw=\$(systemctl show -p ActiveEnterTimestamp --value ${s} 2>/dev/null | head -1); raw=\$(printf '%s' \"\$raw\" | sed 's/^[[:space:]]*//;s/[[:space:]]*\$//'); case \"\$raw\" in ''|*[!0-9.]*) date -d \"\$raw\" +%s 2>/dev/null;; *) echo \"\$raw\";; esac"
+                ep="$("${SSH[@]}" "$REMOTE_EP_CMD" 2>/dev/null || true | tr -d '[:space:]')"
                 case "$ep" in
                     ''|*[!0-9.]*) fail "mail: no se pudo verificar el arranque de $s" ;;
                     *)
