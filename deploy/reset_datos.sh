@@ -706,6 +706,17 @@ log "FASE D: rearrancando servicios y timers..."
 # fallaba (rc=1, dos veces corregido a mano). Se consulta el `.env` y se dejan
 # apagados y deshabilitados.
 STREAM_MODE="$(grep -E "^RF_STREAM_MODE=" "${ENV_FILE}" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]')"
+# Solo hay autoridad real de stream si `rf-stream` está habilitado o activo.
+# En ojos el .env hereda RF_STREAM_MODE=authority pero rf-stream está
+# deshabilitado (sus cámaras son MJPEG y el stream solo admite RTSP); si aquí
+# se aplicara la regla de authority a ciegas, el reset dejaría apagado el
+# pipeline legacy de captura/clasificación que ojos sí necesita.
+STREAM_AUTHORITY=0
+if [[ "${STREAM_MODE}" == "authority" ]] && \
+   { systemctl is-enabled --quiet rf-stream 2>/dev/null || \
+     systemctl is-active --quiet rf-stream 2>/dev/null; }; then
+  STREAM_AUTHORITY=1
+fi
 # OJO: `rf-clasificador` NO es legacy: es el INGESTOR a BD
 # (clasificadorV2.php) que crea personas/estancias/fotos a partir de los crops
 # que publica rf-stream. Debe seguir activo. Los productores legacy que el
@@ -714,7 +725,7 @@ STREAM_MODE="$(grep -E "^RF_STREAM_MODE=" "${ENV_FILE}" 2>/dev/null | tail -1 | 
 LEGACY=(rf-capturador rf-detector rf-conciliador rf-vinculador \
         rf-alarmador rf-pipeline rf-panel-control rf-clasificador-serve)
 for svc in "${SERVICIOS[@]}"; do
-  if [[ "${STREAM_MODE}" == "authority" ]]; then
+  if [[ "${STREAM_AUTHORITY}" == "1" ]]; then
     skip=0
     for legacy in "${LEGACY[@]}"; do
       [[ "${svc}" == "${legacy}" ]] && skip=1 && break
