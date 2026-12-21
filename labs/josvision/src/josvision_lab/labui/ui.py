@@ -95,7 +95,7 @@ const CAMERA_SOURCES=[
 const CAMERA_STORAGE_KEY='josvision.benchCamera';
 let selectedCameraKey='';try{selectedCameraKey=sessionStorage.getItem(CAMERA_STORAGE_KEY)||'';}catch(e){}
 let cameraCatalog={sources:[],loadedAt:0};
-const bench={mode:null,img:null,work:null,raf:0,runId:0,frameTimer:0,gotFirst:false,camera:null,lastDetect:0,t0:0,fps:[],last:0,frames:0,lastOut:''};
+const bench={mode:null,img:null,work:null,raf:0,runId:0,frameTimer:0,gotFirst:false,copying:false,camera:null,lastDetect:0,mpTs:0,t0:0,fps:[],last:0,frames:0,lastOut:''};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const dt=s=>s?new Date(s).toLocaleString():'—';
@@ -208,7 +208,7 @@ function stopBench(){
   if(bench.frameTimer){clearTimeout(bench.frameTimer);bench.frameTimer=0;}
   if(bench.img){const img=bench.img;img.onload=null;img.onerror=null;try{img.src='';}catch(e){}bench.img=null;}
   const ov=$('ovl');if(ov){const ctx=ov.getContext('2d');if(ctx)ctx.clearRect(0,0,ov.width,ov.height);}
-  bench.mode=null;bench.camera=null;bench.work=null;bench.gotFirst=false;bench.lastDetect=0;bench.lastOut='';
+  bench.mode=null;bench.camera=null;bench.work=null;bench.gotFirst=false;bench.copying=false;bench.lastDetect=0;bench.mpTs=0;bench.lastOut='';
 }
 function closeDrawer(){stopBench();lastTest=null;$('drawer').classList.remove('on');$('scrim').classList.remove('on');currentCard=null;if(location.hash)history.replaceState(null,'',location.pathname+location.search);}
 function setBadge(t){const b=$('badge');if(b)b.textContent=t;}
@@ -242,7 +242,7 @@ async function startCamera(){
     const out=$('bench-out');if(out)out.innerHTML='<div class="muted small">Conectando con la cámara y cargando el modelo local de pose…</div>';
     const img=$('cam');if(!img)return;
     showView(true,false);
-    bench.mode='camera';bench.camera=cam;bench.img=img;bench.fps=[];bench.last=0;bench.frames=0;bench.lastOut='';bench.lastDetect=0;bench.gotFirst=false;
+    bench.mode='camera';bench.camera=cam;bench.img=img;bench.fps=[];bench.last=0;bench.frames=0;bench.lastOut='';bench.lastDetect=0;bench.mpTs=0;bench.gotFirst=false;bench.copying=false;
     img.onload=()=>{
       if(run!==bench.runId)return;
       bench.gotFirst=true;if(bench.frameTimer){clearTimeout(bench.frameTimer);bench.frameTimer=0;}
@@ -282,22 +282,44 @@ function startSynthetic(){
   setBadge('Escena sintética (sin cámara)');
   bench.raf=requestAnimationFrame(tick);
 }
+async function copyFrameToWork(img,work){
+  // Una <img> MJPEG puede quedar fija en el primer fotograma al pasarla por
+  // drawImage (comportamiento del navegador). createImageBitmap sí devuelve
+  // el fotograma actualizado; si el stream está entre fotogramas, se salta.
+  if(typeof createImageBitmap==='function'){
+    let bmp=null;try{bmp=await createImageBitmap(img);}catch(e){return null;}
+    try{
+      const w=bmp.width,h=bmp.height;
+      if(work.width!==w)work.width=w;if(work.height!==h)work.height=h;
+      work.getContext('2d',{alpha:false}).drawImage(bmp,0,0,w,h);
+      return {w,h};
+    }finally{if(bmp&&bmp.close)bmp.close();}
+  }
+  const w=img.naturalWidth,h=img.naturalHeight;
+  if(work.width!==w)work.width=w;if(work.height!==h)work.height=h;
+  work.getContext('2d',{alpha:false}).drawImage(img,0,0,w,h);
+  return {w,h};
+}
 function tick(now){
   if(bench.mode==='camera'){
     const img=bench.img,work=bench.work;
-    if(img&&work&&poseLandmarker&&img.naturalWidth>=2&&img.complete){
+    // naturalWidth (no complete: un stream MJPEG nunca termina de cargar).
+    if(img&&work&&poseLandmarker&&img.naturalWidth>=2){
       if(!bench.gotFirst){bench.gotFirst=true;if(bench.frameTimer){clearTimeout(bench.frameTimer);bench.frameTimer=0;}}
-      if(now-bench.lastDetect>=66){
-        const w=img.naturalWidth,h=img.naturalHeight;
-        if(work.width!==w)work.width=w;if(work.height!==h)work.height=h;
-        work.getContext('2d',{alpha:false}).drawImage(img,0,0,w,h);
-        const c=$('ovl');if(c){if(c.width!==w)c.width=w;if(c.height!==h)c.height=h;}
-        let res=null;try{res=poseLandmarker.detectForVideo(work,now);}catch(e){}
-        if(res){
-          const prev=bench.last;bench.last=now;bench.lastDetect=now;bench.fps.push(now);bench.frames++;
-          renderBench(res.landmarks||[],now,false,'',prev?now-prev:0);
-          if(bench.camera)setBadge(cameraBadge(bench.camera));
-        }
+      if(!bench.copying&&now-bench.lastDetect>=66){
+        bench.copying=true;bench.lastDetect=now;const run=bench.runId;
+        copyFrameToWork(img,work).then(async size=>{
+          if(run!==bench.runId||bench.mode!=='camera'||!size)return;
+          const c=$('ovl');if(c){if(c.width!==size.w)c.width=size.w;if(c.height!==size.h)c.height=size.h;}
+          const ts=Math.max(performance.now(),(bench.mpTs||0)+1);bench.mpTs=ts;
+          let res=null;try{res=poseLandmarker.detectForVideo(work,ts);}catch(e){}
+          if(run!==bench.runId||bench.mode!=='camera')return;
+          if(res){
+            const prev=bench.last;bench.last=ts;bench.fps.push(ts);bench.frames++;
+            renderBench(res.landmarks||[],ts,false,'',prev?ts-prev:0);
+            if(bench.camera)setBadge(cameraBadge(bench.camera));
+          }
+        }).catch(()=>{}).finally(()=>{if(run===bench.runId)bench.copying=false;});
       }
     }
   }else if(bench.mode==='synthetic'&&window.JVBench){

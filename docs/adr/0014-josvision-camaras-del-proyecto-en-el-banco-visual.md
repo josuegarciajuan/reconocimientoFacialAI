@@ -27,8 +27,9 @@ cámaras de cada instancia viven en su propia base de datos.
    `sessionStorage`, no en el servidor. Si una instancia falla (sin sesión, servidor caído),
    la otra sigue disponible y se muestra el diagnóstico de la que falla.
 3. Al pulsar **Iniciar prueba** se refresca el catálogo (token vigente), se abre la URL MJPEG
-   en un `<img>` del mismo origen y el bucle de captura copia el fotograma a un canvas local
-   a ~15 fps; MediaPipe Pose sigue ejecutándose íntegramente en el navegador. No hay
+   en un `<img>` del mismo origen y el bucle de captura obtiene el fotograma actual con
+   `createImageBitmap` (no `drawImage(img)`, que puede quedarse en el primer fotograma del
+   MJPEG) y lo copia a un canvas local; MediaPipe Pose sigue ejecutándose íntegramente en el navegador. No hay
    `getUserMedia`, no se suben ni se guardan fotogramas y no se lanza otro FFmpeg. Al detener,
    cambiar de cámara o cerrar la tarjeta se corta la fuente y se libera el stream.
 4. Las cámaras del proyecto no se muestran en espejo (la imagen es la que entrega el
