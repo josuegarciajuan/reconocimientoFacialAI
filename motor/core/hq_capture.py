@@ -425,9 +425,22 @@ class HQCaptureManager:
             if sess is not None:
                 sess.roi = roi_norm if roi_norm is not None else sess.roi
                 if isinstance(context, dict):
-                    # V4.4 U03.02: nueva petición lógica con su plazo; NO se
-                    # pisa el contexto de una petición anterior. Si coexisten
-                    # contextos de eventos distintos, queda ambiguo (None).
+                    # V4.8 C01: con trafico continuo los contextos de pases
+                    # distintos se acumulaban en la misma sesion caliente y
+                    # `active_context` devolvia None (context_ambiguous) para
+                    # TODOS los fotogramas => 0 evaluaciones HQ reales. Se
+                    # mantiene UN unico pase vigente (el mas reciente): el
+                    # fotograma HQ se asocia al ultimo pase y el anterior deja
+                    # de recibir confirmaciones (no se mezclan eventos).
+                    try:
+                        ev = str(context.get("event_id") or "")
+                        sk = str(context.get("session_key") or "")
+                        newkey = (ev, sk) if (ev or sk) else ("", "")
+                        if sess.contexts and newkey not in sess.contexts:
+                            sess.contexts.clear()
+                            self.stats["context_replaced"] += 1
+                    except Exception:  # noqa: BLE001
+                        pass
                     sess.add_context(context, now, ctx_ttl)
                 sess.deadline = max(sess.deadline, now + window + keep)
                 self.stats["refreshed"] += 1
