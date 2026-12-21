@@ -271,7 +271,12 @@ if [ "$FORCE_ALL" = 1 ]; then
 fi
 if [ -z "${SVC// /}" ]; then
     echo "[ojos] cambios sin impacto en daemons activos (solo web/docs/labs). Pull aplicado."
-    rf_marker_set "$ROLE" "$NEW" ""
+    # Nada se ha reiniciado: conserva el ts del último reinicio real. Si se
+    # pusiera `now`, el smoke exigiría procesos arrancados después del marcador
+    # y fallaría aunque los servicios siguieran sirviendo el código correcto.
+    PREV_TS="$(rf_marker_get "$ROLE" restart_ts || true)"
+    [ -n "$PREV_TS" ] || PREV_TS="$(rf_marker_get "$ROLE" ts || true)"
+    rf_marker_set "$ROLE" "$NEW" "" "$PREV_TS"
     exit 0
 fi
 
@@ -319,7 +324,9 @@ fi
 
 if [ -z "${SERVICES// /}" ]; then
     echo "[ojos] standby: no hay servicios activos que reiniciar."
-    rf_marker_set "$ROLE" "$NEW" ""
+    PREV_TS="$(rf_marker_get "$ROLE" restart_ts || true)"
+    [ -n "$PREV_TS" ] || PREV_TS="$(rf_marker_get "$ROLE" ts || true)"
+    rf_marker_set "$ROLE" "$NEW" "" "$PREV_TS"
     exit 0
 fi
 
