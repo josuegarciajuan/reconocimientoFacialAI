@@ -71,8 +71,10 @@ class SessionManager:
                  resolver: Optional[CameraResolver] = None,
                  revision_marker: Optional[dict] = None):
         self.model_path = model_path
-        self.revision = str(revision or "")
         self.revision_marker = revision_marker or {}
+        # La revision anunciada es la CARGADA al arrancar (capturada una vez), no
+        # una lectura dinamica de Git por peticion.
+        self.revision = str(revision or self.revision_marker.get("revision") or "")
         self.resolver = resolver or CameraResolver.from_env()
         shared_key = transport_secret if transport_secret is not None else (
             os.environ.get("JOSVISION_RUNTIME_TOKEN", "") or uuid.uuid4().hex)
