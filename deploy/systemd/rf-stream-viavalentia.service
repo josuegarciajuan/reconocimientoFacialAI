@@ -106,6 +106,16 @@ Environment=RF_CAPTURE_PROFILE_APPLY=0
 # ~1 fps/cámara. Tope 8 fps = 3× menos decodificación; 0 = sin límite.
 Environment=RF_STREAM_CAPTURE_MAX_FPS=8
 Environment=RF_STREAM_MOTION_SUBSTREAM=1
+# V4.3/T03: inferencia (detección + embedding) en proceso hijo aislado
+# con prioridad propia; el runner conserva identidad y publicación.
+Environment=RF_INFER_PROCESS=1
+Environment=RF_INFER_PROCESSES=1
+Environment=RF_INFER_LANES=3
+Environment=RF_INFER_NICE=-5
+Environment=RF_INFER_TIMEOUT_S=8
+Environment=RF_INFER_QUEUE_TIMEOUT_S=3
+Environment=RF_INFER_MAX_PENDING=12
+Environment=RF_INFER_SHM_MB=24
 # V4.3/D1: retención de clips de evidencia (.mp4 + sidecar + frames_dump)
 # a 4 días (antes 7), con pasada por lotes acotada (coste limitado).
 Environment=RF_CLIP_RETENTION_DAYS=4

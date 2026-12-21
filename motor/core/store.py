@@ -156,6 +156,15 @@ class FaceStore:
 
     # --- consultas (solo lectura) ---
 
+    def version(self) -> tuple:
+        """Versión barata de la instantánea en RAM (clave disco + identidad).
+
+        Dos llamadas devuelven lo mismo mientras la galería no cambie; cambia
+        cuando se escribe/recarga el diccionario (mtime/tamaño o nueva copia).
+        """
+        data = self._read_raw()
+        return (self._cache_key, id(data), len(data.get("persons", {})))
+
     def persons(self) -> list[str]:
         return list(self._read_raw()["persons"].keys())
 

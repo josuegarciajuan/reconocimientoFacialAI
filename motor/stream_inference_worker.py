@@ -1896,8 +1896,7 @@ class InferenceWorker:
 
         def _emb(im):
             try:
-                from motor.core.model import reembed_face
-                return reembed_face(im, arr)
+                return self._reembed_generic(im, arr)
             except Exception:  # noqa: BLE001
                 return None
         return _emb
@@ -5379,6 +5378,21 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
 
+    def _analyze_generic(self, img, det_size: int, min_score: float):
+        """Analiza con el proveedor configurado (proceso aislado si existe)."""
+        fn = getattr(self, "analyze_fn_generic", None)
+        if callable(fn):
+            return fn(img, int(det_size), float(min_score))
+        return _default_analyze(img, (int(det_size), int(det_size)), float(min_score))
+
+    def _reembed_generic(self, img, kps):
+        """Embedding ArcFace directo (proceso aislado si existe)."""
+        fn = getattr(self, "reembed_fn", None)
+        if callable(fn):
+            return fn(img, kps)
+        from motor.core.model import reembed_face
+        return reembed_face(img, kps)
+
     def _handle(self, candidate, img, face, idx: int) -> None:
         # A3: "embed" cubre la preparación de la observación (embedding ya
         # calculado por el detector + calidad/nitidez/pose de la cara).
@@ -5442,7 +5456,7 @@ class InferenceWorker:
                 _sym_img = (_sym.symmetry_crop(_crop)
                             if _crop is not None else None)
                 if _sym_img is not None:
-                    _faces = _default_analyze(
+                    _faces = self._analyze_generic(
                         _sym_img,
                         int(getattr(self.cfg, "crop_det_size", 640)), 0.3)
                     if _faces:
@@ -5514,6 +5528,28 @@ class InferenceWorker:
             obs = dataclasses.replace(
                 obs, torso=torso_desc, sil=sil_desc)
 
+        # V4.3/T03.5: lo que NO muta estado se calcula fuera del candado:
+        # * la puntuación de foto (calidad de imagen, pura),
+        # * el coseno contra la galería (instantánea inmutable de FaceStore,
+        #   versionada por mtime/tamaño; si cambia, decide recalcula dentro).
+        hq_on = bool(getattr(self.cfg, "stream_hq_enabled", True))
+        best_on = bool(self._f9_enabled())
+        photo_ps = None
+        if best_on:
+            try:
+                photo_ps, _pf, _pside = self._photo_score_for_face(
+                    img, face, bbox, obs,
+                    global_quality=float(
+                        getattr(candidate, "quality", 0.0) or 0.0))
+            except Exception:  # noqa: BLE001
+                photo_ps = None
+        try:
+            prescore = getattr(self.identity, "prescore", None)
+            if callable(prescore):
+                prescore(obs, camera_id)
+        except Exception:  # noqa: BLE001 — el precálculo nunca rompe la decisión
+            pass
+
         # A3 (2026-12-04): 3 hilos comparten este worker y el servicio de
         # identidad (sesiones/tracks) sin protección. Con dos frames de la
         # misma persona en paralelo se creaban DOS provisionales. La sección
@@ -5554,17 +5590,6 @@ class InferenceWorker:
             self._remember_rescue_material(
                 session_key, img, face, bbox,
                 event_id=str(getattr(candidate, "event_id", "") or ""))
-            hq_on = bool(getattr(self.cfg, "stream_hq_enabled", True))
-            best_on = bool(self._f9_enabled())
-            photo_ps = None
-            if best_on:
-                try:
-                    photo_ps, _pf, _pside = self._photo_score_for_face(
-                        img, face, bbox, obs,
-                        global_quality=float(
-                            getattr(candidate, "quality", 0.0) or 0.0))
-                except Exception:  # noqa: BLE001
-                    photo_ps = None
             if hq_on:
                 try:
                     geo = tuple(float(v) for v in (bbox or ()))
