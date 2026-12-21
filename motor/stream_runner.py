@@ -1995,6 +1995,15 @@ class StreamRunner:
                 # (el frame se acaba de recibir del gestor HQ). Permite la
                 # guarda RF_HQ_ASSIST_REQUIRE_HQ_OFFER.
                 hq_confirm["hq_active"] = True
+                # V4.8 C01: el recorte entregado corresponde al ROI normalizado
+                # (el gestor HQ recorta al ROI). Sin este dato la geometria no
+                # era demostrable y toda confirmacion se rechazaba.
+                if roi is not None:
+                    try:
+                        if len(roi) == 4:
+                            hq_confirm["crop_roi"] = [float(v) for v in roi]
+                    except (TypeError, ValueError):
+                        pass
                 # V4.6 A13: vigencia medida desde la PETICION (cubre la
                 # apertura del main), con fallback al ts del contexto.
                 ref = hq_confirm.get("request_wall", hq_confirm.get("ts"))
