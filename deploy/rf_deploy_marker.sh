@@ -29,15 +29,18 @@ rf_marker_get() {
 }
 
 rf_marker_set() {
-    local rol="$1" sha="$2" servicios="${3:-}" f dir ts tmp
+    local rol="$1" sha="$2" servicios="${3:-}" ts_arg="${4:-}" f dir ts tmp
     f="$(rf_marker_path "$rol")"
     dir="$(dirname "$f")"
     mkdir -p "$dir" 2>/dev/null || true
-    ts="$(date +%s)"
+    # V4.7 B06: ts = instante del reinicio (pre-reinicio si se pasa); el smoke
+    # compara el arranque de cada proceso contra el con tolerancia estrecha.
+    ts="${ts_arg:-$(date +%s)}"
     tmp="${f}.tmp.$$"
     {
         printf 'sha=%s\n' "$sha"
         printf 'ts=%s\n' "$ts"
+        printf 'restart_ts=%s\n' "$ts"
         printf 'ts_iso=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'services=%s\n' "$servicios"
     } > "$tmp"

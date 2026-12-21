@@ -456,6 +456,12 @@ def main() -> int:
     limit_threads()
 
     cfg = Config.from_env(args.ruta)
+    # V4.7 B06: publicar los flags efectivos del proceso real (ojos).
+    try:
+        from motor.core.runtime_flags import write_runtime_flags
+        write_runtime_flags(args.ruta, role="photo", config=cfg)
+    except Exception:  # noqa: BLE001
+        pass
     queue_root = os.path.join(args.ruta, "motor/photo_queue")
     print(f"[photo-worker] cola: {queue_root} | modelo HQ: {cfg.sr_model_photo} | "
           f"GFPGAN: {cfg.sr_face_enabled}", flush=True)

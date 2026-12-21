@@ -1237,24 +1237,49 @@ def _systemctl_activos(servicios) -> list[str]:
         return []
 
 
-def _start_epoch_min(servicios) -> float | None:
-    try:
-        r = subprocess.run(
-            ["systemctl", "show", "-p", "ActiveEnterTimestamp",
-             "--timestamp=unix", "--value", *servicios],
-            capture_output=True, text=True, timeout=5)
-        vals = []
-        for line in (r.stdout or "").strip().splitlines():
-            line = line.strip()
-            try:
-                v = float(line)
-                if v > 0:
-                    vals.append(v)
-            except ValueError:
-                continue
-        return min(vals) if vals else None
-    except (OSError, subprocess.SubprocessError):
+def _parse_systemd_timestamp(raw: str) -> float | None:
+    """Convierte ActiveEnterTimestamp (numero o texto systemd) a epoch UTC.
+
+    V4.7 B03: ``systemctl show --timestamp=unix`` NO es soportado en systemd
+    249 ("Invalid value: unix"), lo que hacia caer a ``time.time()`` y generaba
+    una generacion distinta cada minuto. Aqui se parsea ``ActiveEnterTimestamp``
+    (p. ej. ``Mon 2026-12-21 20:31:12 CET``) con ``date -d`` (sin flags no
+    soportados). Nunca lanza.
+    """
+    txt = str(raw or "").strip()
+    if not txt:
         return None
+    try:
+        v = float(txt)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        pass
+    try:
+        r = subprocess.run(["date", "-d", txt, "+%s"],
+                           capture_output=True, text=True, timeout=5)
+        out = (r.stdout or "").strip()
+        if out:
+            v = float(out)
+            return v if v > 0 else None
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _start_epoch_min(servicios) -> float | None:
+    vals: list[float] = []
+    try:
+        for s in servicios or ():
+            r = subprocess.run(
+                ["systemctl", "show", "-p", "ActiveEnterTimestamp",
+                 "--value", str(s)],
+                capture_output=True, text=True, timeout=5)
+            v = _parse_systemd_timestamp(getattr(r, "stdout", ""))
+            if v is not None:
+                vals.append(v)
+    except (OSError, subprocess.SubprocessError):
+        return min(vals) if vals else None
+    return min(vals) if vals else None
 
 
 def _git_sha(ruta: str) -> str:

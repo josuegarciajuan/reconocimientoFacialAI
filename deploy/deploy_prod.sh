@@ -340,6 +340,8 @@ if [ -z "$SVC" ]; then
 fi
 
 echo "[deploy] reiniciando:$SVC"
+# V4.7 B06: instante PRE-reinicio para que el smoke exija procesos >= este ts.
+RESTART_TS="$(date +%s)"
 systemctl restart $SVC
 sleep 3
 FAILSV=0
@@ -351,7 +353,7 @@ done
 if [ "$FAILSV" = 0 ]; then
     # V4.6 F02/F10: genera ya una muestra de monitorizacion con el SHA nuevo.
     systemctl start rf-v45-metrics.service 2>/dev/null || true
-    rf_marker_set "$ROLE" "$NEW" "$SVC"
+    rf_marker_set "$ROLE" "$NEW" "$SVC" "$RESTART_TS"
     echo "[deploy] OK — produccion actualizada y servicios en verde."
 else
     echo "[deploy] ALERTA: algun servicio no esta active (revisar journalctl)."

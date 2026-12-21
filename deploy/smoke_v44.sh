@@ -76,16 +76,21 @@ require_active() {  # $1=prefijo  $2..=servicios
 # Flags esperados (V4.6): integridad ON, asistencia HQ DIRECTA ON, sombra OFF,
 # fusion retroactiva de singletons OFF (prohibida por el propietario).
 EXPECTED_FLAGS="purity_quarantine_veto=1 merge_impure_dst_guard=1 merge_side_moving=1 hq_identity_assist=1 hq_assist_require_hq_offer=1 hq_assist_require_same_track=1 hq_assist_shadow=0 merge_singleton_same_cam=0"
+# V4.7 B07: componentes de captura de caras pequenas/lejanas/borrosas activos en
+# el pipeline de stream (ambos locales) sin listas por camara.
+EXPECTED_CAPTURE="multiscale_detect=1 ae_enabled=1 ae=1 ae_shadow=0 retro_buffer=1 rescue=1 rescue_fusion=1 keep_low_quality=1 preserve_native_resolution=1 best_photo_v3=1"
+# V4.7 B06: tolerancia estrecha (s) del arranque de procesos frente al marcador.
+PROC_TOL=5
 
-check_flags_expected() {  # $1=prefijo $2=salida "k=v ..." $3=obligatorio(0/1)
-    local pfx="$1" got="$2" oblig="${3:-0}" kv k v exp
+check_flags_expected() {  # $1=prefijo $2=salida "k=v ..." $3=obligatorio(0/1) $4=lista
+    local pfx="$1" got="$2" oblig="${3:-0}" list="${4:-$EXPECTED_FLAGS}" kv k v exp
     log "[smoke] $pfx flags_efectivos: ${got:-no_verificado}"
     if [ -z "$got" ]; then
         [ "$oblig" = "1" ] && fail "$pfx flags efectivos NO verificables en el proceso en marcha"
         return 0
     fi
     CHECKS=$((CHECKS+1))
-    for kv in $EXPECTED_FLAGS; do
+    for kv in $list; do
         k="${kv%%=*}"; exp="${kv#*=}"
         v="$(printf '%s\n' $got | sed -n "s/^${k}=//p" | head -1)"
         if [ -z "$v" ]; then
@@ -132,7 +137,8 @@ fi
 
 # --- V4.6 F02: marcador local de despliegue (ojos) --------------------------
 LOCAL_MARKER_SHA="$(marker_get_local ojos sha)"
-LOCAL_MARKER_TS="$(marker_get_local ojos ts)"
+LOCAL_MARKER_TS="$(marker_get_local ojos restart_ts)"
+[ -n "$LOCAL_MARKER_TS" ] || LOCAL_MARKER_TS="$(marker_get_local ojos ts)"
 if [ -n "$LOCAL_MARKER_SHA" ]; then
     log "[smoke] ojos marcador_despliegue=${LOCAL_MARKER_SHA:0:7} ts=${LOCAL_MARKER_TS:-?}"
     CHECKS=$((CHECKS+1))
@@ -159,7 +165,7 @@ if [ -n "$LOCAL_MARKER_TS" ]; then
         case "$ep" in
             ''|*[!0-9.]*) fail "ojos: no se pudo verificar el arranque de $s (codigo obsoleto?)" ;;
             *)
-                if [ "${ep%.*}" -lt "$((LOCAL_MARKER_TS - 300))" ]; then
+                if [ "${ep%.*}" -lt "$((LOCAL_MARKER_TS - PROC_TOL))" ]; then
                     fail "ojos: $s arranco antes del despliegue (${ep%.*} < ${LOCAL_MARKER_TS})"
                 fi
                 ;;
@@ -174,9 +180,33 @@ root = sys.argv[1]
 keys = ("purity_quarantine_veto","merge_impure_dst_guard","merge_side_moving",
         "hq_identity_assist","hq_assist_require_hq_offer",
         "hq_assist_require_same_track","hq_assist_shadow",
-        "merge_singleton_same_cam")
+        "merge_singleton_same_cam",
+        "multiscale_detect","ae_enabled","ae","ae_shadow","retro_buffer",
+        "rescue","rescue_fusion","keep_low_quality",
+        "preserve_native_resolution","best_photo_v3")
 vals = {}
 src = "none"
+mapping = {
+  "RF_PURITY_QUARANTINE_VETO": "purity_quarantine_veto",
+  "RF_MERGE_IMPURE_DST_GUARD": "merge_impure_dst_guard",
+  "RF_MERGE_SIDE_MOVING": "merge_side_moving",
+  "RF_HQ_IDENTITY_ASSIST": "hq_identity_assist",
+  "RF_HQ_ASSIST_REQUIRE_HQ_OFFER": "hq_assist_require_hq_offer",
+  "RF_HQ_ASSIST_REQUIRE_SAME_TRACK": "hq_assist_require_same_track",
+  "RF_HQ_ASSIST_SHADOW": "hq_assist_shadow",
+  "RF_MERGE_SINGLETON_SAME_CAM": "merge_singleton_same_cam",
+  "RF_MULTISCALE_DETECT": "multiscale_detect",
+  "RF_AE_ENABLED": "ae_enabled",
+  "RF_AE": "ae",
+  "RF_AE_SHADOW": "ae_shadow",
+  "RF_F4_RETRO_BUFFER": "retro_buffer",
+  "RF_RESCUE": "rescue",
+  "RF_RESCUE_FUSION": "rescue_fusion",
+  "RF_KEEP_LOW_QUALITY": "keep_low_quality",
+  "RF_PRESERVE_NATIVE_RESOLUTION": "preserve_native_resolution",
+  "RF_BEST_PHOTO_V3": "best_photo_v3",
+}
+# 1) effective_flags del proceso de stream (mail / stream_status*).
 try:
     sts = sorted(glob.glob(os.path.join(root, "motor", "logs", "stream_status*.json")),
                  key=os.path.getmtime)
@@ -184,35 +214,37 @@ try:
         with open(sts[-1], encoding="utf-8") as fh:
             st = json.load(fh)
         ef = st.get("effective_flags") or {}
-        mapping = {
-            "purity_quarantine_veto": "RF_PURITY_QUARANTINE_VETO",
-            "merge_impure_dst_guard": "RF_MERGE_IMPURE_DST_GUARD",
-            "merge_side_moving": "RF_MERGE_SIDE_MOVING",
-            "hq_identity_assist": "RF_HQ_IDENTITY_ASSIST",
-            "hq_assist_require_hq_offer": "RF_HQ_ASSIST_REQUIRE_HQ_OFFER",
-            "hq_assist_require_same_track": "RF_HQ_ASSIST_REQUIRE_SAME_TRACK",
-            "hq_assist_shadow": "RF_HQ_ASSIST_SHADOW",
-            "merge_singleton_same_cam": "RF_MERGE_SINGLETON_SAME_CAM",
-        }
-        if isinstance(ef, dict) and any(k in ef for k in mapping.values()):
-            for k, rk in mapping.items():
+        if isinstance(ef, dict) and isinstance(ef.get("rescue"), dict):
+            flat = {}
+            flat.update(ef)
+            flat.update(ef.get("rescue") or {})
+            ef = flat
+        if isinstance(ef, dict):
+            for rk, sk in mapping.items():
                 if rk in ef:
                     v = ef[rk]
                     if isinstance(v, dict):
                         v = v.get("value")
-                    vals[k] = int(bool(v))
+                    vals[sk] = int(bool(v))
             if vals:
                 src = "status"
 except Exception:
     pass
+# 2) flags efectivos del PROCESO REAL del pipeline clasico (ojos): runtime_flags.
 if not vals:
     try:
         sys.path.insert(0, root)
-        from motor.core.config import Config
-        c = Config.from_env(root)
-        for k in keys:
-            vals[k] = int(bool(getattr(c, k, False)))
-        src = "config"
+        from motor.core.runtime_flags import read_runtime_flags
+        rt = read_runtime_flags(root, alive_only=True)
+        fl = rt.get("flags") or {}
+        if isinstance(fl, dict):
+            for k in keys:
+                if k in fl:
+                    vals[k] = int(bool(fl[k]))
+            if "rescue" not in vals and "rescue_enabled" in fl:
+                vals["rescue"] = int(bool(fl["rescue_enabled"]))
+            if vals:
+                src = "runtime_flags"
     except Exception:
         pass
 if vals:
@@ -221,7 +253,7 @@ if vals:
 CFG_OJOS="$(cd "$DIR" && python3 -c "$CFG_PY" "$DIR" 2>/dev/null || true)"
 FLAGS_OBLIG_LOCAL=0
 if [ -n "$LOCAL_MARKER_SHA" ]; then FLAGS_OBLIG_LOCAL=1; fi
-check_flags_expected "ojos" "$CFG_OJOS" "$FLAGS_OBLIG_LOCAL"
+check_flags_expected "ojos" "$CFG_OJOS" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
 
 # --- mail (prod por SSH, rol laboral: pipeline stream) ----------------------
 SSH=()
@@ -267,7 +299,8 @@ else
     # Marcador de despliegue de laboral.
     MAIL_MARKER="$("${SSH[@]}" "cat '${RF_DEPLOY_MARKER_DIR:-/var/lib/rf-deploy}/laboral/last_deploy.txt' 2>/dev/null || true" 2>/dev/null || true)"
     MAIL_MARKER_SHA="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^sha=' | cut -d= -f2- || true)"
-    MAIL_MARKER_TS="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^ts=' | cut -d= -f2- || true)"
+    MAIL_MARKER_TS="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^restart_ts=' | cut -d= -f2- || true)"
+    [ -n "$MAIL_MARKER_TS" ] || MAIL_MARKER_TS="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^ts=' | cut -d= -f2- || true)"
     if [ -n "$MAIL_MARKER_SHA" ]; then
         log "[smoke] mail marcador_despliegue=${MAIL_MARKER_SHA:0:7} ts=${MAIL_MARKER_TS:-?}"
         CHECKS=$((CHECKS+1))
@@ -281,7 +314,7 @@ else
                 case "$ep" in
                     ''|*[!0-9.]*) fail "mail: no se pudo verificar el arranque de $s" ;;
                     *)
-                        if [ "${ep%.*}" -lt "$((MAIL_MARKER_TS - 300))" ]; then
+                        if [ "${ep%.*}" -lt "$((MAIL_MARKER_TS - PROC_TOL))" ]; then
                             fail "mail: $s arranco antes del despliegue (${ep%.*} < ${MAIL_MARKER_TS})"
                         fi
                         ;;
@@ -292,9 +325,9 @@ else
     # Flags efectivos en mail.
     CFG_MAIL="$("${SSH[@]}" "cd '$PROD_PATH' && python3 -c '$CFG_PY' '$PROD_PATH' 2>/dev/null || true" 2>/dev/null || true)"
     if [ -n "$MAIL_MARKER_SHA" ]; then
-        check_flags_expected "mail" "$CFG_MAIL" 1
+        check_flags_expected "mail" "$CFG_MAIL" 1 "$EXPECTED_FLAGS $EXPECTED_CAPTURE"
     else
-        check_flags_expected "mail" "$CFG_MAIL" 0
+        check_flags_expected "mail" "$CFG_MAIL" 0 "$EXPECTED_FLAGS $EXPECTED_CAPTURE"
     fi
 fi
 
