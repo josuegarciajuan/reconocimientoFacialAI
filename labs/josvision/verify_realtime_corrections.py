@@ -420,18 +420,29 @@ def mode_deployment(out_dir, manifest):
     marker_path = "/var/lib/josvision-runtime/loaded-revision.json"
     disk_head = _git_head()
     try:
+        from josvision_runtime.revision import RuntimeMarker
+        current = RuntimeMarker.capture(REPO, ["packages/josvision-runtime/src/josvision_runtime"],
+                                        component="josvision-runtime")
         marker = json.load(open(marker_path, encoding="utf-8"))
+        # El codigo CARGADO por el proceso es el del marcador: coincide con el del
+        # disco si su fingerprint de runtime es igual (aunque HEAD avance por docs).
+        fingerprint_match = bool(marker.get("fingerprint") and
+                                 marker.get("fingerprint") == current.fingerprint)
+        revision_match = bool(marker.get("revision") and marker.get("revision") == disk_head)
         checks["runtime_loaded_marker"] = {
             "path": marker_path,
             "revision": marker.get("revision"),
-            "matches_disk": bool(marker.get("revision") and marker.get("revision") == disk_head),
+            "revision_matches_disk": revision_match,
+            "fingerprint_matches_disk": fingerprint_match,
+            "disk_runtime_fingerprint": current.fingerprint,
             "fingerprint": marker.get("fingerprint"),
             "started_at_iso": marker.get("started_at_iso"),
             "pid": marker.get("pid"),
         }
     except Exception as exc:  # noqa: BLE001
         checks["runtime_loaded_marker"] = {"error": f"{type(exc).__name__}: {exc}"}
-    marker_ok = bool((checks.get("runtime_loaded_marker") or {}).get("matches_disk"))
+    loaded = checks.get("runtime_loaded_marker") or {}
+    marker_ok = bool(loaded.get("fingerprint_matches_disk") or loaded.get("revision_matches_disk"))
     ok = (all(v == "active" for v in services.values())
           and (checks["runtime_readyz"] or {}).get("ready") is True
           and checks["loaded_revision_check"]["passed"]
