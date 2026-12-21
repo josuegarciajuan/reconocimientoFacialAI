@@ -74,7 +74,7 @@ Environment=RF_AE_TEMPORAL_FUSION=0
 # locales, sin listas/cohortes): un consumidor por proceso, TTL, idempotencia
 # por evidencia/versión, reintentos limitados, pausa por governor y resultado
 # terminal verificable; el original se conserva como control.
-Environment=RF_RESCUE=1
+Environment=RF_RESCUE=0
 Environment=RF_RESCUE_MIN_FRAMES=1
 Environment=RF_RESCUE_MIN_COS=0.45
 Environment=RF_RESCUE_MIN_SCORE=0.60
