@@ -689,7 +689,7 @@ switch ($_GET["a"]) {
         break;
     }
 
-    case "20": // guardar todas las líneas de una cámara (JSON POST) — editor unificado
+    case "19": // guardar todas las líneas de una cámara (JSON POST) — editor unificado
         header("Content-Type: application/json; charset=utf-8");
         header("Cache-Control: no-store");
         $local_lin = (int)($_SESSION["local_id"] ?? 0);

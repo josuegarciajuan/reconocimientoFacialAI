@@ -1251,7 +1251,7 @@ function TrazadorGuardar() {
     if (btn) { btn.disabled = true; }
     if (est) { est.textContent = "Guardando…"; }
 
-    fetch("pages/config/acciones_ajax.php?a=20", {
+    fetch("pages/config/acciones_ajax.php?a=19", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
