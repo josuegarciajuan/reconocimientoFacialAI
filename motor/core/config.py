@@ -366,6 +366,9 @@ class Config:
     # V4.6 F06/A07: margen minimo frente al segundo candidato para confirmar
     # por HQ. Un empate o casi-empate con otra identidad es ambiguo -> rechazo.
     hq_assist_alt_margin: float = 0.05         # RF_HQ_ASSIST_ALT_MARGIN
+    # V4.6 F03/A09: tras N fallos reales de escritor, la confirmacion HQ pasa a
+    # estado TERMINAL explicito (sin publicacion ficticia ni memoria creciente).
+    hq_confirm_max_retries: int = 5            # RF_HQ_CONFIRM_MAX_RETRIES
     hq_window_s: float = 3.0                  # RF_HQ_WINDOW_S
     hq_fps: float = 4.0                       # RF_HQ_FPS
     hq_cooldown_s: float = 2.0                # RF_HQ_COOLDOWN_S
@@ -1325,6 +1328,8 @@ class Config:
             ruta, "RF_HQ_ASSIST_SHADOW", cfg.hq_assist_shadow)
         cfg.hq_assist_alt_margin = _env_pref_float(
             ruta, "RF_HQ_ASSIST_ALT_MARGIN", cfg.hq_assist_alt_margin)
+        cfg.hq_confirm_max_retries = _env_pref_int(
+            ruta, "RF_HQ_CONFIRM_MAX_RETRIES", cfg.hq_confirm_max_retries)
         cfg.retro_max_age_s = get_float(
             ruta, "RF_F4_RETRO_MAX_AGE_S", cfg.retro_max_age_s)
         cfg.retro_jpeg_q = get_int(
