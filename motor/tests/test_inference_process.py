@@ -25,8 +25,8 @@ def _client(**kw):
     kw.setdefault("stub", True)
     kw.setdefault("lanes_per_process", 2)
     kw.setdefault("processes", 1)
-    kw.setdefault("timeout_s", 8.0)
-    kw.setdefault("queue_timeout_s", 5.0)
+    kw.setdefault("timeout_s", 15.0)
+    kw.setdefault("queue_timeout_s", 15.0)
     kw.setdefault("nice", 0)
     kw.setdefault("shm_mb", 1)
     return InferenceProcessClient(**kw)
@@ -96,6 +96,14 @@ def test_child_crash_returns_terminal_error_and_restarts():
 def test_timeout_kills_lane_process_and_recovers():
     c = _client(stub_sleep=2.0, lanes_per_process=1, timeout_s=0.3)
     try:
+        # Espera a que el hijo esté listo (preload + hello) antes de medir.
+        end = time.time() + 15.0
+        while time.time() < end:
+            try:
+                c.ping(timeout_s=2.0)
+                break
+            except DetectorError:
+                time.sleep(0.1)
         t0 = time.time()
         with pytest.raises(DetectorError):
             c.analyze(_img(4), det_size=640, min_score=0.5)

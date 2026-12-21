@@ -289,8 +289,10 @@ def child_process_entry(cfg: dict, child_conns: list) -> None:
         analyze_impl, reembed_impl = _dying, _stub_reembed
     else:
         analyze_impl, reembed_impl = _load_impls(cfg)
-    # Precalentado de modelos (si se pidió) antes de aceptar trabajos.
-    if cfg.get("preload"):
+    # Precalentado de modelos ANTES de aceptar trabajos (default True): evita
+    # que el primer trabajo tras un reinicio del hijo agote el timeout mientras
+    # se cargan los modelos (bucle de reinicios observado con carga alta).
+    if cfg.get("preload", True):
         try:
             from motor.core.threads import ort_threads
             import numpy as np
@@ -302,6 +304,11 @@ def child_process_entry(cfg: dict, child_conns: list) -> None:
                     analyze_impl(blank, ds, 0.9)
         except Exception:  # noqa: BLE001
             pass
+    # Aviso de disponibilidad (el padre no envía trabajos hasta recibirlo).
+    try:
+        child_conns[0].send({"hello": True, "pid": os.getpid()})
+    except Exception:  # noqa: BLE001
+        pass
     lanes = []
     for i, conn in enumerate(child_conns):
         th = threading.Thread(target=_lane_loop,
@@ -349,6 +356,7 @@ class _ProcSlot:
         self.lanes_n = lanes_n
         self.proc = None
         self.lanes: list[_Lane] = []
+        self.ready = False
         self.started_at = 0.0
         self.restarts = 0
 
@@ -371,10 +379,27 @@ class _ProcSlot:
             except Exception:  # noqa: BLE001
                 pass
         self.proc = proc
+        self.ready = False
         self.started_at = time.time()
         self.lanes = []
         for j, conn in enumerate(parent_conns):
             self.lanes.append(_Lane(proc_idx=self.idx, lane_idx=j, conn=conn))
+
+    def check_ready(self) -> bool:
+        """Consume el ``hello`` del hijo y marca el proceso como disponible."""
+        if self.ready:
+            return True
+        try:
+            if not self.lanes:
+                return False
+            conn = self.lanes[0].conn
+            if conn.poll(0):
+                msg = conn.recv()
+                if isinstance(msg, dict) and msg.get("hello"):
+                    self.ready = True
+        except Exception:  # noqa: BLE001 — pipe roto: el supervisor reinicia
+            pass
+        return self.ready
 
     def alive(self) -> bool:
         try:
@@ -420,6 +445,7 @@ class _ProcSlot:
                 except Exception:  # noqa: BLE001
                     pass
         self.lanes = []
+        self.ready = False
 
 
 class InferenceProcessClient:
@@ -533,7 +559,15 @@ class InferenceProcessClient:
                 if self._stopping:
                     return
                 self._restart_slot(slot)
-            time.sleep(0.5)
+            ready_changed = False
+            for slot in slots:
+                if slot.alive() and not slot.ready:
+                    if slot.check_ready():
+                        ready_changed = True
+            if ready_changed:
+                with self._cond:
+                    self._cond.notify_all()
+            time.sleep(0.2)
 
     def _restart_slot(self, slot: _ProcSlot) -> None:
         now = self.clock()
@@ -603,9 +637,12 @@ class InferenceProcessClient:
     # -- petición -------------------------------------------------------
 
     def _request(self, op: str, img=None, payload: dict | None = None,
-                 timeout_s: float | None = None) -> dict:
+                 timeout_s: float | None = None,
+                 queue_timeout_s: float | None = None) -> dict:
         payload = dict(payload or {})
         timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        qtimeout = (self.queue_timeout_s if queue_timeout_s is None
+                    else float(queue_timeout_s))
         if img is not None:
             if _np is None:
                 raise DetectorError("numpy no disponible")
@@ -618,7 +655,7 @@ class InferenceProcessClient:
             arr = None
             nbytes = 0
             shape = []
-        acquire_deadline = time.monotonic() + self.queue_timeout_s
+        acquire_deadline = time.monotonic() + qtimeout
         lane = None
         with self._cond:
             self.requests += 1
@@ -626,6 +663,8 @@ class InferenceProcessClient:
                 if self._stopping:
                     raise DetectorError("cliente detenido")
                 for slot in self._slots:
+                    if not slot.ready:
+                        continue
                     for cand in slot.lanes:
                         if not cand.dead and not cand.busy and slot.alive():
                             cand.busy = True
@@ -773,9 +812,10 @@ class InferenceProcessClient:
 
     def warmup(self, sizes=None, timeout_s: float | None = None) -> bool:
         sizes = list(sizes or [640])
+        t = timeout_s if timeout_s is not None else 300.0
         try:
             self._request("warmup", payload={"sizes": [int(s) for s in sizes]},
-                          timeout_s=timeout_s if timeout_s is not None else 300.0)
+                          timeout_s=t, queue_timeout_s=t)
             return True
         except DetectorError:
             return False

@@ -113,8 +113,8 @@ Environment=RF_INFER_PROCESS=1
 Environment=RF_INFER_PROCESSES=1
 Environment=RF_INFER_LANES=3
 Environment=RF_INFER_NICE=-5
-Environment=RF_INFER_TIMEOUT_S=8
-Environment=RF_INFER_QUEUE_TIMEOUT_S=3
+Environment=RF_INFER_TIMEOUT_S=25
+Environment=RF_INFER_QUEUE_TIMEOUT_S=10
 Environment=RF_INFER_MAX_PENDING=12
 Environment=RF_INFER_SHM_MB=24
 # V4.3/D1: retención de clips de evidencia (.mp4 + sidecar + frames_dump)
