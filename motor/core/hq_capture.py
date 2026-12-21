@@ -273,10 +273,13 @@ class _Session:
     # separan: varias peticiones distintas coexistiendo => ambiguo => sin
     # confirmación.
     contexts: dict = dataclasses.field(default_factory=dict)
+    # V4.7 B01: distingue "nunca hubo contexto" de "habia contexto y cadució".
+    had_context: bool = False
 
     def add_context(self, context: dict, now: float, window: float) -> None:
         if not isinstance(context, dict):
             return
+        self.had_context = True
         ev = str(context.get("event_id") or "")
         sk = str(context.get("session_key") or "")
         key = (ev, sk) if (ev or sk) else ("", f"anon:{id(context)}")
@@ -401,8 +404,17 @@ class HQCaptureManager:
         # Antes expiraba a `window` (3 s) y el primer fotograma del main (a ~5 s)
         # llegaba sin contexto -> no producia ninguna evaluacion HQ real.
         open_s = max(0.0, float(self._cfg("hq_open_timeout_ms", 8000) or 0) / 1000.0)
-        ctx_ttl = max(window, open_s + window,
-                      float(self._cfg("hq_assist_max_age_s", 10.0) or 10.0))
+        # V4.7 B01: el contexto debe sobrevivir la apertura real del main
+        # (p95 ~11.3 s) y mantenerse mientras la sesion HQ siga caliente; no
+        # puede caducar a los 3-10 s. Se cubre apertura + ventana + keepalive.
+        ctx_ttl = max(
+            window,
+            open_s + window,
+            float(self._cfg("hq_assist_max_age_s", 10.0) or 10.0),
+            window + keep,
+            open_s + window + keep,
+            float(self._cfg("hq_assist_max_age_s", 10.0) or 10.0) + open_s,
+        )
         # Contrato de ROI: DEBE ser normalizado (0..1) en orden (x1,y1,x2,y2).
         # Un bbox en pixeles (valores > 1) recortaria mal el main; se rechaza.
         roi_norm = self._roi_valida(roi)
@@ -566,11 +578,14 @@ class HQCaptureManager:
                     else:
                         if len(sess.contexts) > 1:
                             self.stats["context_ambiguous"] += 1
-                        else:
+                        elif sess.had_context:
                             # V4.6 A13: habia contexto de pase pero caduco (o
                             # no es vigente): fotograma entregado sin contexto.
                             # Se contabiliza para distinguir esta causa.
                             self.stats["context_expired"] += 1
+                        else:
+                            # V4.7 B01: nunca hubo contexto (no es caducidad).
+                            self.stats["context_absent"] += 1
                         self.on_frame(cam, sess.local_id, float(ts or now),
                                       jpeg, sess.roi)
                 except Exception as exc:  # noqa: BLE001 — nunca romper la sesión

@@ -350,6 +350,22 @@ class CameraRuntime:
     crossing_tracker: CameraCrossingTracker | None = None
 
 
+def hq_frame_max_age_s(cfg) -> float:
+    """V4.7 B01: antiguedad maxima admitida de un contexto HQ desde la
+    PETICION. Debe cubrir la latencia real de apertura del stream principal
+    (hq_open_timeout_ms), no solo ``hq_assist_max_age_s``.
+    """
+    try:
+        base = float(getattr(cfg, "hq_assist_max_age_s", 10.0) or 10.0)
+    except (TypeError, ValueError):
+        base = 10.0
+    try:
+        open_s = float(getattr(cfg, "hq_open_timeout_ms", 8000) or 0) / 1000.0
+    except (TypeError, ValueError):
+        open_s = 8.0
+    return max(base, base + max(0.0, open_s))
+
+
 class StreamRunner:
     """Orquesta workers, broker y spool para todas las cámaras."""
 
@@ -1179,6 +1195,37 @@ class StreamRunner:
         rt = self._runtime_for(candidate.camera_id)
         return rt.buffer.get(candidate.frame_idx) if rt is not None else None
 
+    def _resolve_original_frame(self, local_id, camera_id, frame_id, frame_idx):
+        """V4.7 B02: recupera el fotograma ORIGINAL del buffer de su camara.
+
+        Fuente real para demostrar la correspondencia temporal del pase HQ: el
+        fotograma debe seguir presente en el anillo (p. ej. pinned/retro) y se
+        devuelve su huella sha256 y tamano para compararlos con el contexto.
+        """
+        try:
+            import hashlib
+            rt = self._runtime_for(str(camera_id))
+            if rt is None or frame_idx is None:
+                return {"ok": False}
+            buf = getattr(rt, "buffer", None)
+            if buf is None:
+                return {"ok": False}
+            fr = buf.get(int(frame_idx))
+            if fr is None:
+                return {"ok": False}
+            jpeg = getattr(fr, "jpeg", b"") or b""
+            if not jpeg:
+                return {"ok": False}
+            return {
+                "ok": True,
+                "sha256": hashlib.sha256(jpeg).hexdigest(),
+                "size": len(jpeg),
+                "ts": float(getattr(fr, "frame_ts", 0.0) or 0.0),
+                "clock_domain": "captura",
+            }
+        except Exception:  # noqa: BLE001
+            return {"ok": False}
+
     def _read_candidate_jpeg(self, candidate):
         """JPEG del candidato para la copia diferida (V4/S04).
 
@@ -1572,6 +1619,11 @@ class StreamRunner:
                 pass
             self.infer_process = None
             raise
+        # V4.7 B02: fuente real de correspondencia temporal para el worker.
+        try:
+            self.inference_worker.frame_resolver = self._resolve_original_frame
+        except Exception:  # noqa: BLE001
+            pass
         if client is not None:
             w = self.inference_worker
             w.analyze_fn_generic = lambda img, ds, ms, c=client: c.analyze(
@@ -1847,17 +1899,20 @@ class StreamRunner:
                 ref = hq_confirm.get("request_wall", hq_confirm.get("ts"))
                 if ref is not None:
                     try:
-                        if (time.time() - float(ref)) > float(
-                                getattr(cfg_hq, "hq_assist_max_age_s", 10.0)):
+                        # V4.7 B01: tolerancia = max_age + apertura del main.
+                        if (time.time() - float(ref)) > hq_frame_max_age_s(cfg_hq):
                             hq_confirm = None
                     except (TypeError, ValueError):
                         pass
         except Exception:  # noqa: BLE001
             hq_confirm = None
-        # V4.6 A13: con la asistencia HQ activa, un fotograma asociado a un
-        # pase cuyo contexto ya no es valido se DESCARTA (no se reutiliza como
-        # pase nuevo independiente ni para otra cara).
-        if assist_on and isinstance(context, dict) and context and hq_confirm is None:
+        # V4.6 A13 / V4.7 B01: con la asistencia HQ activa, un fotograma que no
+        # puede asociarse a un pase (sin contexto, vacio o caducado) se DESCARTA
+        # de forma explicita y contabilizada: nunca se reutiliza como pase nuevo
+        # ni se asigna a otra cara.
+        if assist_on and hq_confirm is None:
+            self._hq_orphan_discarded = int(
+                getattr(self, "_hq_orphan_discarded", 0)) + 1
             try:
                 unpin = getattr(rt.buffer, "unpin", None)
                 if callable(unpin):

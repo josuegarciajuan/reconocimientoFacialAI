@@ -369,6 +369,13 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    # V4.7 B06: publicar los flags efectivos del proceso real (ojos).
+    try:
+        from motor.core.runtime_flags import write_runtime_flags
+        write_runtime_flags(args.ruta, role="pipeline")
+    except Exception:  # noqa: BLE001
+        pass
+
     service = build_service(args.ruta, args)
 
     if args.status:

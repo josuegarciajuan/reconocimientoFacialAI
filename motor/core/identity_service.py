@@ -769,6 +769,11 @@ class AutonomousIdentityService:
             collections.OrderedDict())
         self._hq_confirm_pending: dict = {}
         self._hq_confirm_attempts: dict = {}
+        # V4.7 B05: tombstone durable de claves terminales (no pueden volver a
+        # confirmarse ni publicarse tras reinicio/reintento).
+        self._hq_confirm_terminal: collections.OrderedDict = (
+            collections.OrderedDict())
+        self.hq_confirm_no_change = 0
         self.hq_confirm_confirmed = 0
         self.hq_confirm_rejected = 0
         self.hq_confirm_failed = 0
@@ -803,6 +808,11 @@ class AutonomousIdentityService:
             if isinstance(pending, dict):
                 for k, info in list(pending.items())[-4096:]:
                     self._hq_confirm_attempts[str(k)] = dict(info or {})
+            # V4.7 B05: tombstones terminales durables.
+            terminal = data.get("terminal") if isinstance(data, dict) else None
+            if isinstance(terminal, dict):
+                for k, why in list(terminal.items())[-4096:]:
+                    self._hq_confirm_terminal[str(k)] = str(why or "terminal")
         except Exception:  # noqa: BLE001 — ledger corrupto no rompe el servicio
             return
 
@@ -821,6 +831,9 @@ class AutonomousIdentityService:
                 )[-4096:] if str(v) == "applied"},
                 "pending": {str(k): v for k, v in list(
                     (getattr(self, "_hq_confirm_pending", {}) or {}).items()
+                )[-4096:]},
+                "terminal": {str(k): v for k, v in list(
+                    (getattr(self, "_hq_confirm_terminal", {}) or {}).items()
                 )[-4096:]},
             }
             d = os.path.dirname(os.path.abspath(path))
@@ -2281,6 +2294,14 @@ class AutonomousIdentityService:
             if idem is None:
                 idem = collections.OrderedDict()
                 self._hq_confirm_seen = idem
+            # V4.7 B05: una clave en estado terminal (tombstone durable) no
+            # puede volver a confirmarse ni publicarse.
+            terminal = getattr(self, "_hq_confirm_terminal", None)
+            if idempotency_key and isinstance(terminal, dict) \
+                    and idempotency_key in terminal:
+                out["status"] = "terminal_error"
+                out["reason"] = str(terminal.get(idempotency_key) or "terminal")
+                return out
             if idempotency_key and idempotency_key in idem:
                 self.hq_confirm_duplicates = int(
                     getattr(self, "hq_confirm_duplicates", 0)) + 1
@@ -2441,6 +2462,30 @@ class AutonomousIdentityService:
         except Exception:  # noqa: BLE001 — no verificable -> ambiguo
             return "ranking_no_verificable"
 
+    def _hq_mark_terminal(self, idempotency_key: str, reason: str = "") -> None:
+        """V4.7 B05: persiste tombstone terminal durable y acotado."""
+        try:
+            if not idempotency_key:
+                return
+            term = getattr(self, "_hq_confirm_terminal", None)
+            if term is None:
+                term = collections.OrderedDict()
+                self._hq_confirm_terminal = term
+            term[str(idempotency_key)] = str(reason or "terminal")
+            while len(term) > 4096:
+                term.popitem(last=False)
+            idem = getattr(self, "_hq_confirm_seen", None)
+            if isinstance(idem, dict):
+                idem.pop(idempotency_key, None)
+            pend = getattr(self, "_hq_confirm_pending", None)
+            if isinstance(pend, dict):
+                pend.pop(idempotency_key, None)
+            attempts = getattr(self, "_hq_confirm_attempts", None)
+            if isinstance(attempts, dict):
+                attempts.pop(idempotency_key, None)
+        except Exception:  # noqa: BLE001
+            return
+
     def release_hq_confirmation(self, idempotency_key: str | None, *,
                                 applied: bool, reason: str = "") -> dict:
         """V4.5 F03/D02: cierra una confirmación HQ tras el escritor.
@@ -2478,6 +2523,7 @@ class AutonomousIdentityService:
                 if str(reason or "") in ("permanent_error", "permanente",
                                          "terminal_error"):
                     attempts.pop(idempotency_key, None)
+                    self._hq_mark_terminal(idempotency_key, reason)
                     self.hq_confirm_terminal_error = int(
                         getattr(self, "hq_confirm_terminal_error", 0)) + 1
                     self._hq_ledger_save()
@@ -2490,6 +2536,7 @@ class AutonomousIdentityService:
                     self.cfg, "hq_confirm_max_retries", 5) or 5)
                 if tries >= max_tries:
                     attempts.pop(idempotency_key, None)
+                    self._hq_mark_terminal(idempotency_key, reason)
                     self.hq_confirm_terminal_error = int(
                         getattr(self, "hq_confirm_terminal_error", 0)) + 1
                     self._hq_ledger_save()
@@ -2505,6 +2552,20 @@ class AutonomousIdentityService:
                 self._hq_ledger_save()
                 out.update({"ok": True, "state": "released",
                             "reason": reason, "tries": tries})
+                return out
+            # V4.7 B05: status=confirmed pero decision=None (no mejora de
+            # representante) -> resuelto durable sin publicar foto nueva, sin
+            # dejar la clave pending para siempre.
+            if str(reason or "") == "no_change":
+                idem[idempotency_key] = "applied"
+                while len(idem) > 4096:
+                    idem.popitem(last=False)
+                pend.pop(idempotency_key, None)
+                attempts.pop(idempotency_key, None)
+                self.hq_confirm_no_change = int(
+                    getattr(self, "hq_confirm_no_change", 0)) + 1
+                self._hq_ledger_save()
+                out.update({"ok": True, "state": "resolved_no_change"})
                 return out
             # Aplicado: confirmación durable.
             if idem.get(idempotency_key) == "applied":

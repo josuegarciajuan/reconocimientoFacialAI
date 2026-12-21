@@ -255,6 +255,8 @@ if [ -z "${SERVICES// /}" ]; then
 fi
 
 echo "[ojos] reiniciando servicios personales:$SERVICES"
+# V4.7 B06: instante PRE-reinicio para que el smoke exija procesos >= este ts.
+RESTART_TS="$(date +%s)"
 systemctl restart $SERVICES
 sleep 4
 FAILSV=0
@@ -269,5 +271,5 @@ if [ "$FAILSV" = 1 ]; then
 fi
 # V4.6 F02/F10: genera ya una muestra de monitorizacion con el SHA nuevo.
 systemctl start rf-v45-metrics.service 2>/dev/null || true
-rf_marker_set "$ROLE" "$NEW" "$SERVICES"
+rf_marker_set "$ROLE" "$NEW" "$SERVICES" "$RESTART_TS"
 echo "[ojos] deploy OK"

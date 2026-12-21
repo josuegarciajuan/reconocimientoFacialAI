@@ -2044,6 +2044,12 @@ def main() -> int:
     # sesiones ONNX (cuyo intra-op se limita en motor/core/model.py).
     from motor.core.threads import limit_threads
     limit_threads()
+    # V4.7 B06: publicar los flags efectivos del proceso real (ojos).
+    try:
+        from motor.core.runtime_flags import write_runtime_flags
+        write_runtime_flags(args.ruta, role="clasificador")
+    except Exception:  # noqa: BLE001
+        pass
 
     # camara_id admite una lista separada por comas (pool): un único proceso
     # atiende varias cámaras en round-robin para reducir el nº de procesos y la

@@ -297,10 +297,16 @@ def test_D07_temporal_desconocida_vs_incompatible_productivo(tmp_path):
     st_pair, _ = w._hq_temporal_state(
         cand_ok, {"event_id": "e1", "ts": 100.0})
     assert st_pair == "unknown"
-    # Demostrada: mismo instante + trazabilidad del fotograma original.
+    # Demostrada: mismo instante + trazabilidad REAL del fotograma original.
+    # V4.7 B02: exige fuente que recupere el fotograma y verifique huella.
     ctx_dem = {"event_id": "e1", "ts": 100.0, "frame_id": "f-1",
-               "frame_bytes": 1234, "frame_retrievable": True,
-               "clock_domain": "captura"}
+               "frame_bytes": 1234, "frame_sha256": "h-1",
+               "frame_retrievable": True, "clock_domain": "captura"}
+    st_self, _ = w._hq_temporal_state(cand_ok, ctx_dem)
+    assert st_self == "unknown"  # auto-declaracion sin fuente real
+    w.frame_resolver = lambda local, cam, fid, fidx: {
+        "ok": True, "sha256": "h-1", "size": 1234, "ts": 100.0,
+        "clock_domain": "captura"}
     st2, _ = w._hq_temporal_state(cand_ok, ctx_dem)
     assert st2 == "demonstrated"
     # Incompatible: desfase mayor que la tolerancia.
