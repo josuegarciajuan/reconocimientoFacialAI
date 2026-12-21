@@ -51,7 +51,21 @@ def test_bench_js_rules_with_node():
     )
     assert out.returncode == 0, out.stdout + out.stderr
     res = json.loads(out.stdout)
-    assert res["ok"] is True and res["checks"] >= 34
+    assert res["ok"] is True and res["checks"] >= 55
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node no disponible")
+def test_live_latest_endpoint_and_low_latency_flags(tmp_path):
+    repo = os.path.abspath(os.path.join(LAB, "..", ".."))
+    src = os.path.join(repo, "live", "mjpeg-stream.js")
+    chk = subprocess.run(["node", "--check", src], capture_output=True, text=True)
+    assert chk.returncode == 0, chk.stderr
+    text = open(src, encoding="utf-8").read()
+    assert '"/live/latest"' in text and "handleLatest" in text
+    assert "X-Frame-Seq" in text and "X-Frame-Age-Ms" in text and "X-Wait-Ms" in text
+    assert "after" in text and "st.latest =" in text
+    assert "nobuffer" in text and "low_delay" in text
+    assert "LIVE_LATEST_FPS" in text
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node no disponible")
@@ -71,6 +85,12 @@ def test_bench_and_ui_scripts_parse_with_node(tmp_path):
     assert "getUserMedia" not in blocks[0] and "mediaDevices" not in blocks[0]
     assert "cam-select" in blocks[0] and "optgroup" in blocks[0]
     assert "Iniciar prueba" in blocks[0] and "Iniciar cámara" not in blocks[0]
+    # El banco de cámara consume siempre el último fotograma (long-poll de
+    # /live/latest con after=<seq>), nunca un MJPEG continuo que acumule cola.
+    assert "pumpLatest" in blocks[0] and "latestUrl" in blocks[0]
+    assert "after=" in blocks[0] and "X-Frame-Seq" in blocks[0] and "X-Frame-Age-Ms" in blocks[0]
+    assert "latencyVerdict" in blocks[0] and "LAT-01" in blocks[0]
+    assert "img.src=cam.live_url" not in blocks[0]
     assert "/rf/admin/api_camaras_lab.php" in blocks[0]
     assert "/ojos/admin/api_camaras_lab.php" in blocks[0]
     assert "sessionStorage" in blocks[0] and "josvision.benchCamera" in blocks[0]

@@ -95,7 +95,7 @@ const CAMERA_SOURCES=[
 const CAMERA_STORAGE_KEY='josvision.benchCamera';
 let selectedCameraKey='';try{selectedCameraKey=sessionStorage.getItem(CAMERA_STORAGE_KEY)||'';}catch(e){}
 let cameraCatalog={sources:[],loadedAt:0};
-const bench={mode:null,img:null,work:null,raf:0,runId:0,frameTimer:0,gotFirst:false,copying:false,camera:null,lastDetect:0,mpTs:0,t0:0,fps:[],last:0,frames:0,lastOut:''};
+const bench={mode:null,img:null,work:null,raf:0,runId:0,frameTimer:0,gotFirst:false,copying:false,camera:null,lastDetect:0,mpTs:0,t0:0,fps:[],last:0,frames:0,lastOut:'',abort:null,objectUrl:'',prevObjectUrl:'',latestSeq:0,lastReplaced:0,dropped:0,ages:[],inferMs:[],armTracker:null,armState:null,startedAt:0};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const dt=s=>s?new Date(s).toLocaleString():'—';
@@ -204,11 +204,16 @@ function renderCatalog(){
 }
 function stopBench(){
   bench.runId++;
+  if(bench.abort){try{bench.abort.abort();}catch(e){}bench.abort=null;}
   if(bench.raf)cancelAnimationFrame(bench.raf);bench.raf=0;
   if(bench.frameTimer){clearTimeout(bench.frameTimer);bench.frameTimer=0;}
+  if(bench.imageTimer){clearTimeout(bench.imageTimer);bench.imageTimer=0;}
+  if(bench.objectUrl){try{URL.revokeObjectURL(bench.objectUrl);}catch(e){}bench.objectUrl='';}
+  if(bench.prevObjectUrl){try{URL.revokeObjectURL(bench.prevObjectUrl);}catch(e){}bench.prevObjectUrl='';}
   if(bench.img){const img=bench.img;img.onload=null;img.onerror=null;try{img.src='';}catch(e){}bench.img=null;}
   const ov=$('ovl');if(ov){const ctx=ov.getContext('2d');if(ctx)ctx.clearRect(0,0,ov.width,ov.height);}
   bench.mode=null;bench.camera=null;bench.work=null;bench.gotFirst=false;bench.copying=false;bench.lastDetect=0;bench.mpTs=0;bench.lastOut='';
+  bench.latestSeq=0;bench.lastReplaced=0;bench.dropped=0;bench.ages=[];bench.inferMs=[];bench.armTracker=null;bench.armState=null;
 }
 function closeDrawer(){stopBench();lastTest=null;$('drawer').classList.remove('on');$('scrim').classList.remove('on');currentCard=null;if(location.hash)history.replaceState(null,'',location.pathname+location.search);}
 function setBadge(t){const b=$('badge');if(b)b.textContent=t;}
@@ -227,6 +232,11 @@ async function loadPose(){
 }
 function showBenchError(e){const out=$('bench-out');if(out)out.innerHTML='<div class="notice bad">'+esc(e.message||String(e))+'</div>';}
 function cameraBadge(cam){return camSourceLabel(cam)+' · '+cam.name+' (cámara '+cam.id+')';}
+function updateArmState(poses,now,scene,aspect){
+  const B=window.JVBench;if(!B||!bench.armTracker)return;
+  const pose=poses&&poses.length?poses[0]:null;
+  bench.armState=bench.armTracker.update(pose,now,{scene:scene,aspect:aspect});
+}
 async function startCamera(){
   const sel=$('cam-select');const key=sel?sel.value:selectedCameraKey;
   if(!key){const out=$('bench-out');if(out)out.innerHTML='<div class="notice warn">Selecciona primero una cámara del desplegable.</div>';return;}
@@ -239,21 +249,13 @@ async function startCamera(){
     const cam=findCamera(key);
     if(!cam)throw new Error('La cámara seleccionada ya no está encendida o disponible. Elige otra.');
     saveSelectedCamera(cam.key);
-    const out=$('bench-out');if(out)out.innerHTML='<div class="muted small">Conectando con la cámara y cargando el modelo local de pose…</div>';
+    const out=$('bench-out');if(out)out.innerHTML='<div class="muted small">Conectando con la cámara (último fotograma) y cargando el modelo local de pose…</div>';
     const img=$('cam');if(!img)return;
     showView(true,false);
     bench.mode='camera';bench.camera=cam;bench.img=img;bench.fps=[];bench.last=0;bench.frames=0;bench.lastOut='';bench.lastDetect=0;bench.mpTs=0;bench.gotFirst=false;bench.copying=false;
-    img.onload=()=>{
-      if(run!==bench.runId)return;
-      bench.gotFirst=true;if(bench.frameTimer){clearTimeout(bench.frameTimer);bench.frameTimer=0;}
-      setBadge(cameraBadge(cam));
-    };
-    img.onerror=()=>{
-      if(run!==bench.runId)return;
-      stopBench();setBadge('No se pudo abrir la cámara');
-      showBenchError(new Error('No se pudo abrir el stream de '+cam.name+'. Comprueba que la cámara esté encendida y vuelve a intentarlo.'));
-    };
-    img.src=cam.live_url+(cam.live_url.includes('?')?'&':'?')+'ts='+Date.now();
+    bench.latestSeq=0;bench.lastReplaced=0;bench.dropped=0;bench.ages=[];bench.inferMs=[];
+    bench.armTracker=window.JVBench?window.JVBench.createArmTracker():null;bench.armState=null;bench.startedAt=performance.now();
+    img.removeAttribute('src');
     bench.frameTimer=setTimeout(()=>{
       if(run!==bench.runId||bench.gotFirst)return;
       stopBench();setBadge('Sin imagen de la cámara');
@@ -265,10 +267,67 @@ async function startCamera(){
     if(!$('ovl')||!bench.img){stopBench();return;}
     bench.work=document.createElement('canvas');
     lastTest={mode:'camera',camera:{source:cam.source,instance:cam.instance,id:cam.id,name:cam.name}};
-    bench.raf=requestAnimationFrame(tick);
+    pumpLatest(run,cam);
   }catch(e){
     if(run!==bench.runId)return;
     stopBench();setBadge('No se pudo iniciar la prueba');showBenchError(e);
+  }
+}
+async function pumpLatest(run,cam){
+  const B=window.JVBench;if(!B)return;
+  const img=bench.img,work=bench.work;
+  let after=0;
+  while(run===bench.runId&&bench.mode==='camera'&&img&&work){
+    let latest=B.latestUrl(cam.latest_url||cam.live_url);
+    if(!latest)break;
+    if(after)latest+=(latest.includes('?')?'&':'?')+'after='+after;
+    latest+=(latest.includes('?')?'&':'?')+'ts='+Date.now();
+    const ctrl=new AbortController();bench.abort=ctrl;
+    const started=performance.now();
+    try{
+      const r=await fetch(latest,{cache:'no-store',credentials:'same-origin',signal:ctrl.signal});
+      if(run!==bench.runId||bench.mode!=='camera')return;
+      if(r.status===204)continue;
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const seq=Number(r.headers.get('X-Frame-Seq')||0);
+      const serverAge=Number(r.headers.get('X-Frame-Age-Ms')||0);
+      const waitMs=Number(r.headers.get('X-Wait-Ms')||0);
+      const replaced=Number(r.headers.get('X-Frame-Replaced')||0);
+      const elapsed=performance.now()-started;
+      const transit=Math.max(0,elapsed-waitMs);
+      const knownAge=Math.max(0,serverAge+transit);
+      const blob=await r.blob();
+      const bmp=await createImageBitmap(blob);
+      if(run!==bench.runId||bench.mode!=='camera'||!bench.img){try{bmp.close();}catch(e){}return;}
+      if(!bench.gotFirst){bench.gotFirst=true;if(bench.frameTimer){clearTimeout(bench.frameTimer);bench.frameTimer=0;}setBadge(cameraBadge(cam));}
+      if(bench.objectUrl)bench.prevObjectUrl=bench.objectUrl;
+      bench.objectUrl=URL.createObjectURL(blob);
+      img.onload=()=>{if(bench.prevObjectUrl){try{URL.revokeObjectURL(bench.prevObjectUrl);}catch(e){}bench.prevObjectUrl='';}};
+      img.src=bench.objectUrl;
+      const w=bmp.width,h=bmp.height;
+      if(work.width!==w)work.width=w;if(work.height!==h)work.height=h;
+      work.getContext('2d',{alpha:false}).drawImage(bmp,0,0,w,h);
+      try{bmp.close();}catch(e){}
+      const c=$('ovl');if(c){if(c.width!==w)c.width=w;if(c.height!==h)c.height=h;}
+      const ts=Math.max(performance.now(),(bench.mpTs||0)+1);bench.mpTs=ts;
+      const t0=performance.now();
+      let res=null;try{res=poseLandmarker.detectForVideo(work,ts);}catch(e){}
+      const inferMs=performance.now()-t0;
+      if(run!==bench.runId||bench.mode!=='camera')return;
+      const prev=bench.last;bench.last=ts;bench.fps.push(ts);bench.frames++;
+      if(seq){after=seq;bench.latestSeq=seq;}
+      if(replaced>bench.lastReplaced)bench.dropped+=replaced-bench.lastReplaced;
+      bench.lastReplaced=Math.max(bench.lastReplaced,replaced);
+      bench.ages.push(knownAge);if(bench.ages.length>120)bench.ages.shift();
+      bench.inferMs.push(inferMs);if(bench.inferMs.length>120)bench.inferMs.shift();
+      if(res){const poses=res.landmarks||[];const scene=B.classifyScene(poses);updateArmState(poses,ts,scene,w/h);renderBench(poses,ts,false,'',knownAge);}
+    }catch(e){
+      if(run!==bench.runId||bench.mode!=='camera')return;
+      if(e&&e.name==='AbortError')return;
+      stopBench();setBadge('No se pudo leer la cámara');
+      showBenchError(new Error('Se perdió la lectura de '+cam.name+': '+((e&&e.message)||e)));
+      return;
+    }
   }
 }
 function startSynthetic(){
@@ -278,6 +337,7 @@ function startSynthetic(){
   showView(true,true);
   c.width=640;c.height=360;
   bench.mode='synthetic';bench.t0=performance.now();bench.fps=[];bench.last=0;bench.lastOut='';
+  bench.armTracker=window.JVBench?window.JVBench.createArmTracker():null;bench.armState=null;bench.startedAt=performance.now();
   lastTest={mode:'synthetic'};
   setBadge('Escena sintética (sin cámara)');
   bench.raf=requestAnimationFrame(tick);
@@ -325,6 +385,7 @@ function tick(now){
   }else if(bench.mode==='synthetic'&&window.JVBench){
     const f=JVBench.syntheticFrame((now-bench.t0)/1000);
     const prev=bench.last;bench.last=now;bench.fps.push(now);bench.frames++;
+    const scene=JVBench.classifyScene(f.poses);updateArmState(f.poses,now,scene,16/9);
     renderBench(f.poses,now,true,f.note,prev?now-prev:0);
   }
   if(bench.mode)bench.raf=requestAnimationFrame(tick);
@@ -384,7 +445,29 @@ function renderBench(poses,now,synthetic,note,ageMs){
   if(id==='PER-01')h+='<div class="bench-big">Personas detectadas: '+scene.persons+(scene.reason==='multiple_persons'?' → escena NO válida':(scene.persons===0?' → no hay persona':' → una persona'))+'</div>';
   if(id==='PER-02')h+='<div class="bench-line">Puntos fiables: '+rc.reliable+'/'+rc.total+' · los dudosos (q &lt; 0,5) se dibujan gris hueco y no se inventan.</div>';
   if(id==='PER-03')h+='<div class="bench-line">IZQ (verde) / DER (naranja) = lado anatómico de la persona, no el lado de la pantalla.</div>';
-  h+='<div class="bench-line muted small">FPS: '+fps+' · edad del dato: '+Math.max(0,Math.round(ageMs||0))+' ms · puntos visibles: '+rc.reliable+'/'+rc.total+'</div>';
+  if(id==='PER-04'&&bench.armState){
+    const a=bench.armState;
+    const sideText=(s,label)=>{const x=a[s],m=x.metrics||{};return label+': '+(m.usable?(m.cls+' ('+x.phase+(x.confirmed?' · confirmado':'')+', h='+(m.h_rel==null?'—':m.h_rel)+')'):('no usable ('+(m.reason||'sin dato')+')'));};
+    const open=(a.left.confirmed?'IZQ ':'')+(a.right.confirmed?'DER':'');
+    h+='<div class="bench-big">'+esc(sideText('left','Brazo IZQ'))+' · '+esc(sideText('right','Brazo DER'))+'</div>';
+    h+='<div class="bench-line">Episodios abiertos: '+(open.trim()||'ninguno')+' · un brazo es raised cuando la muñeca supera el hombro con histéresis relativa a la separación de hombros.</div>';
+  }
+  if(id==='PER-05'&&bench.armState){
+    const a=bench.armState,evs=a.allEvents||[];
+    const phaseLbl={confirmed:'confirmado',closed:'cerrado'};
+    const timeline=evs.slice(-8).map(e=>{const side=e.side==='left'?'IZQ':'DER';const rel=((e.at-(bench.startedAt||e.at))/1000).toFixed(2)+'s';return side+' '+phaseLbl[e.phase]+(e.reason?' ('+e.reason+')':'')+' @'+rel;}).join(' · ');
+    const open=(a.left.confirmed?'IZQ ':'')+(a.right.confirmed?'DER':'');
+    h+='<div class="bench-line">Episodios abiertos: '+(open.trim()||'ninguno')+'</div>';
+    h+='<div class="bench-line">Cronología: '+esc(timeline||'sin episodios todavía (mantén un brazo levantado > 150 ms)')+'</div>';
+  }
+  if(id==='LAT-01'&&!synthetic){
+    const v=B.latencyVerdict({ages:bench.ages});
+    const s=B.summarizeLatency(bench.ages);
+    const inf=B.summarizeLatency(bench.inferMs);
+    const bad=v.accumulating||v.high;
+    h+='<div class="bench-hud'+(bad?' susp':'')+'"><b>LATENCIA: '+esc(v.label)+'</b><div class="bench-line">Edad conocida servidor→pantalla: p50 '+s.p50+' ms · p95 '+s.p95+' ms · máx '+s.max+' ms · tendencia '+v.growth+' ms</div><div class="bench-line">Inferencia: p50 '+inf.p50+' ms · fotogramas saltados: '+bench.dropped+' · FPS: '+fps+'</div><div class="bench-line muted small">Objetivo operativo p95 ≤ 100 ms en el tramo medido, sin acumulación. El tramo cámara→servidor no está incluido y se valida con cámara externa (LAB02.4).</div></div>';
+  }
+  h+='<div class="bench-line muted small">FPS: '+fps+' · edad conocida: '+Math.max(0,Math.round(ageMs||0))+' ms · puntos visibles: '+rc.reliable+'/'+rc.total+'</div>';
   if(h!==bench.lastOut){const out=$('bench-out');if(out)out.innerHTML=h;bench.lastOut=h;}
 }
 function renderAttempts(card){
@@ -393,7 +476,7 @@ function renderAttempts(card){
   return atts.map(a=>'<div class="attempt"><div class="row"><b>'+esc(a.outcome==='passed'?'Resultado esperado observado':'Resultado NO observado')+'</b><span class="spacer"></span><span class="muted small">'+esc(dt(a.created_at))+'</span></div>'+(a.camera?'<div class="small">Cámara: '+esc(camSourceLabel(a.camera)+' · '+a.camera.name+' (id '+a.camera.id+')')+'</div>':'')+(a.mode==='synthetic'?'<div class="small muted">Prueba con esqueleto sintético (sin cámara)</div>':'')+(a.notes?'<div class="small">'+esc(a.notes)+'</div>':'')+'<div class="muted small mono">'+esc(a.revision.slice(0,12)||'sin revisión')+' · '+esc(a.id)+'</div></div>').join('');
 }
 function stageFor(card){
-  if(card.source==='camera')return '<div class="stage" id="stage"><div class="stage-placeholder" id="ph"><div class="big">📷</div><b>Banco de pose en el navegador</b><div class="small">Elige una cámara encendida del proyecto (RF u Ojos) y pulsa Iniciar prueba. El modelo de pose (MediaPipe Pose, copia local del servidor) se ejecuta en tu navegador y dibuja el esqueleto sobre la imagen; los fotogramas no se suben ni se guardan. También puedes ejecutar una escena sintética sin cámara.</div></div><div class="view" id="view"><img id="cam" alt="Imagen en directo de la cámara seleccionada"><canvas id="ovl"></canvas></div><span class="stage-badge" id="badge">Cámara detenida</span></div><div class="stage-actions"><select id="cam-select" aria-label="Cámara del proyecto" disabled><option>Cargando cámaras…</option></select><button class="btn" id="cam-start" disabled>▶ Iniciar prueba</button><button class="btn ghost" id="cam-stop">■ Detener</button><button class="btn ghost" id="syn-start">✨ Esqueleto sintético</button></div><div id="cam-status" class="muted small"></div><div id="bench-out"></div>';
+  if(card.source==='camera'){const syn=card.id==='LAT-01'?'':'<button class="btn ghost" id="syn-start">✨ Esqueleto sintético</button>';return '<div class="stage" id="stage"><div class="stage-placeholder" id="ph"><div class="big">📷</div><b>Banco de pose en el navegador</b><div class="small">Elige una cámara encendida del proyecto (RF u Ojos) y pulsa Iniciar prueba. La captura usa el último fotograma disponible (sin colas) y MediaPipe Pose (copia local del servidor) se ejecuta en tu navegador; los fotogramas no se suben ni se guardan.'+(card.id==='LAT-01'?' Esta tarjeta exige una cámara real para medir la respuesta.':' También puedes ejecutar una escena sintética sin cámara.')+'</div></div><div class="view" id="view"><img id="cam" alt="Imagen en directo de la cámara seleccionada"><canvas id="ovl"></canvas></div><span class="stage-badge" id="badge">Cámara detenida</span></div><div class="stage-actions"><select id="cam-select" aria-label="Cámara del proyecto" disabled><option>Cargando cámaras…</option></select><button class="btn" id="cam-start" disabled>▶ Iniciar prueba</button><button class="btn ghost" id="cam-stop">■ Detener</button>'+syn+'</div><div id="cam-status" class="muted small"></div><div id="bench-out"></div>';}
   if(card.source==='video')return '<div class="stage"><div class="stage-placeholder"><div class="big">🎞️</div><b>Escena de vídeo</b><div class="small">Banco de vídeo previsto para esta capacidad. Reproduce una toma de laboratorio o guía una toma en directo desde esta misma tarjeta cuando el gate se habilite.</div></div></div>';
   return '<div class="stage"><div class="stage-placeholder"><div class="big">✨</div><b>Escena interactiva / simulación</b><div class="small">El banco de esta capacidad se conectará aquí con la escena, los controles y el resultado en vivo correspondientes. La prueba siempre conservará instrucciones, casos negativos y evidencia.</div></div></div>';
 }
@@ -432,6 +515,7 @@ function openCard(id){
   const ra=$('record-attempt');if(ra)ra.onclick=async()=>{
     const out=document.querySelector('input[name="outcome"]:checked').value;const note=$('attempt-note').value;
     if(card.source==='camera'&&!lastTest){alert('Inicia primero una prueba con una cámara o con el esqueleto sintético.');return;}
+    if(card.id==='LAT-01'&&(!lastTest||lastTest.mode!=='camera')){alert('LAT-01 exige una cámara real: el esqueleto sintético no mide latencia.');return;}
     const payload={outcome:out,notes:note,mode:lastTest?lastTest.mode:(card.source==='camera'?'synthetic':card.source)};
     if(lastTest&&lastTest.camera)payload.camera=lastTest.camera;
     try{await api('/api/cards/'+encodeURIComponent(card.id)+'/attempts',{method:'POST',body:JSON.stringify(payload)});await refresh();openCard(card.id);}catch(e){alert(e.message);}

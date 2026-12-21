@@ -94,4 +94,49 @@ const ojosSameId = B.normalizeCameras('ojos', {
 ok('el mismo id en Ojos tiene clave distinta', ojosSameId[0].key === 'ojos:3' && ojosSameId[0].key !== mixed[0].key);
 ok('respuesta sin lista -> vacío', B.normalizeCameras('rf', null).length === 0 && B.normalizeCameras('rf', {}).length === 0);
 
+// --- último fotograma y latencia -------------------------------------------
+ok('latestUrl conserva prefijo y token', B.latestUrl('/rf/live?id=3&token=abc') === '/rf/live/latest?id=3&token=abc');
+ok('latestUrl en ojos', B.latestUrl('/ojos/live?id=3&token=abc') === '/ojos/live/latest?id=3&token=abc');
+ok('latestUrl idempotente', B.latestUrl('/rf/live/latest?id=3') === '/rf/live/latest?id=3');
+const mixedLatest = B.normalizeCameras('rf', {
+  cameras: [{ id: '7', name: 'Lab', live_url: '/rf/live?id=7&token=abc' }]
+});
+ok('normalizeCameras añade latest_url', mixedLatest[0].latest_url === '/rf/live/latest?id=7&token=abc');
+const sl = B.summarizeLatency([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200]);
+ok('summarizeLatency p50/p95/max', sl.n === 20 && sl.p50 === 100 && sl.p95 === 190 && sl.max === 200);
+ok('summarizeLatency vacío', B.summarizeLatency([]).n === 0);
+ok('latencia medible aún no aprobada', B.latencyVerdict({ ages: [10, 12, 11] }).measuring === true);
+ok('latencia estable ok', B.latencyVerdict({ ages: Array(20).fill(20) }).ok === true);
+ok('latencia alta no ok', B.latencyVerdict({ ages: Array(20).fill(150) }).high === true && B.latencyVerdict({ ages: Array(20).fill(150) }).ok === false);
+ok('latencia creciente se detecta', B.latencyVerdict({ ages: [...Array(10).fill(20), ...Array(10).fill(200)] }).accumulating === true);
+ok('latencia creciente etiqueta', B.latencyVerdict({ ages: [...Array(10).fill(20), ...Array(10).fill(200)] }).label === 'LATENCIA ACUMULÁNDOSE');
+
+// --- brazos y gestos (G2) ---------------------------------------------------
+const raisedPose = B.syntheticFrame(1.5).poses[0];
+const standPose = B.syntheticFrame(0.5).poses[0];
+const am = B.armMetrics(raisedPose, { aspect: 16 / 9 });
+ok('armMetrics brazo derecho raised', am.right.usable && am.right.cls === 'raised');
+ok('armMetrics brazo izquierdo lowered', am.left.usable && am.left.cls === 'lowered');
+const amStand = B.armMetrics(standPose, { aspect: 16 / 9 });
+ok('armMetrics de pie ambos lowered', amStand.left.cls === 'lowered' && amStand.right.cls === 'lowered');
+const tr = B.createArmTracker();
+tr.update(raisedPose, 0, { scene: { status: 'ok' }, aspect: 16 / 9 });
+const mid = tr.update(raisedPose, 80, { scene: { status: 'ok' }, aspect: 16 / 9 });
+ok('gesto en curso aún no confirmado', mid.right.phase === 'rising' && mid.right.confirmed === false);
+const confirmed = tr.update(raisedPose, 170, { scene: { status: 'ok' }, aspect: 16 / 9 });
+ok('gesto confirmado tras 150 ms', confirmed.right.phase === 'raised' && confirmed.right.confirmed === true);
+ok('evento confirmed emitido', confirmed.events.some(e => e.side === 'right' && e.phase === 'confirmed'));
+tr.update(standPose, 300, { scene: { status: 'ok' }, aspect: 16 / 9 });
+const closed = tr.update(standPose, 550, { scene: { status: 'ok' }, aspect: 16 / 9 });
+ok('gesto cerrado al bajar', closed.events.some(e => e.side === 'right' && e.phase === 'closed' && e.reason === 'released'));
+const brief = B.createArmTracker();
+brief.update(raisedPose, 0, { scene: { status: 'ok' }, aspect: 16 / 9 });
+brief.update(standPose, 100, { scene: { status: 'ok' }, aspect: 16 / 9 });
+ok('gesto breve no se confirma', brief.events().length === 0);
+const lost = B.createArmTracker();
+lost.update(raisedPose, 0, { scene: { status: 'ok' }, aspect: 16 / 9 });
+lost.update(raisedPose, 200, { scene: { status: 'ok' }, aspect: 16 / 9 });
+const lostNow = lost.update([], 420, { scene: { status: 'no_subject', reason: 'no_subject' } });
+ok('pérdida de señal cierra interrumpido', lostNow.events.some(e => e.phase === 'closed' && e.reason === 'subject_lost'));
+
 console.log(JSON.stringify({ ok: true, checks: checks.length, file }));

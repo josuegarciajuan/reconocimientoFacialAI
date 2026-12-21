@@ -158,7 +158,8 @@ con `bash deploy/labui/install.sh` (la llama `deploy_ojos.sh` cuando cambia el l
 Ver ADR-0013, ADR-0014 y `modelos/mediapipe-pose.md`.
 
 La página es un **catálogo de 42 capacidades observables** con un **banco de prueba visual**
-(A+C). Los gates G1–G16 siguen el orden del plan; las tarjetas se activan por lotes cuando
+(A+C). Los gates G1–G16 siguen el orden del plan, con el gate bloqueante **GL** (latencia
+base, tarjeta LAT-01) entre G1 y G2; las tarjetas se activan por lotes cuando
 OpenCode termina y verifica cada parte del algoritmo. `/rf/lab` ya no lanza pytest ni
 `verify_lab00.py`: esas comprobaciones técnicas se ejecutan desde OpenCode.
 
