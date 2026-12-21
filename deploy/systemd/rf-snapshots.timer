@@ -1,10 +1,10 @@
 [Unit]
-Description=RF Snapshots — refresco periódico (cada 15 s)
+Description=RF Snapshots — respaldo periódico de miniaturas (cada 5 min)
 
 [Timer]
-OnBootSec=20
-OnUnitActiveSec=15
-AccuracySec=2
+OnBootSec=60
+OnUnitActiveSec=300
+AccuracySec=10
 Unit=rf-snapshots.service
 
 [Install]

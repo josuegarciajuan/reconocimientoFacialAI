@@ -41,6 +41,13 @@ from typing import Callable
 from motor.stream_camera_worker import sanitize_error
 from motor.stream_capture_metrics import CaptureMetrics, classify_error
 
+def _env_float_cap(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 #: Bytes del bloque de control: [busy0, busy1, reading0, reading1].
 _CTRL_BYTES = 4
 
@@ -191,6 +198,127 @@ class _MotionChild:
         return meta, False
 
 
+def _probe_url(url: str, open_ms: int = 6000, read_ms: int = 4000,
+               require_width_below: float | None = None) -> dict:
+    """Prueba una URL RTSP: abre, lee un fotograma y mide la resolución."""
+    import cv2
+
+    try:
+        cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(open_ms),
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(read_ms),
+        ])
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": sanitize_error(exc, url)}
+    try:
+        if not cap.isOpened():
+            return {"ok": False, "error": "open_fail"}
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            return {"ok": False, "error": "no_frame"}
+        h, w = frame.shape[:2]
+        if require_width_below is not None and int(w) >= int(require_width_below):
+            return {"ok": False, "error": f"width={w}>= {int(require_width_below)}",
+                    "width": int(w), "height": int(h)}
+        return {"ok": True, "width": int(w), "height": int(h)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": sanitize_error(exc, url)}
+    finally:
+        try:
+            cap.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _resolve_ladder(cfg: dict, probe_fn=None) -> dict | None:
+    """Recorre la escalera global de análisis y devuelve la fuente elegida.
+
+    Acepta la primera que abra, entregue fotograma y (si es substream) tenga
+    ancho < RF_SUBSTREAM_MAX_WIDTH. Para la ruta Hikvision verifica también el
+    principal /Streaming/Channels/<canal>01 antes de usarlo para HQ.
+    """
+    from motor.core.hq_capture import is_main, main_url, url_profile
+
+    cands = list(cfg.get("analysis_candidates") or [])
+    if not cands:
+        return None
+    probe = probe_fn or (lambda u: _probe_url(
+        u, open_ms=int(cfg.get("probe_open_ms") or 6000),
+        read_ms=int(cfg.get("probe_read_ms") or 4000)))
+    max_w = float(cfg.get("sub_max_width") or 1280)
+    notes: list[str] = []
+    for idx, c in enumerate(cands):
+        kind = str(c.get("kind") or "sub")
+        req = max_w if (kind == "sub" and idx < len(cands) - 1) else None
+        if probe_fn is not None:
+            r = probe(c["url"])
+        else:
+            r = _probe_url(c["url"], open_ms=int(cfg.get("probe_open_ms") or 6000),
+                           read_ms=int(cfg.get("probe_read_ms") or 4000),
+                           require_width_below=req)
+        if not r.get("ok"):
+            notes.append(f"{c.get('label')}:{r.get('error') or 'fail'}")
+            continue
+        w = int(r.get("width") or 0)
+        h = int(r.get("height") or 0)
+        if req is not None and w >= int(req):
+            notes.append(f"{c.get('label')}:wide({w})")
+            continue
+        chosen = c
+        prof = url_profile(chosen["url"])
+        resolved = {
+            "label": chosen.get("label"), "kind": kind,
+            "analysis_url": chosen["url"], "width": w, "height": h,
+            "profile": prof, "note": ";".join(notes),
+        }
+        if kind == "main" or is_main(chosen["url"]):
+            resolved.update({
+                "main_label": "principal", "main_url": chosen["url"],
+                "main_width": w, "main_height": h, "main_verified": True,
+            })
+        else:
+            murl = main_url(chosen["url"])
+            mr = (probe(murl) if probe_fn is not None else _probe_url(
+                murl, open_ms=int(cfg.get("probe_open_ms") or 6000),
+                read_ms=int(cfg.get("probe_read_ms") or 4000)))
+            verified = bool(mr.get("ok"))
+            resolved.update({
+                "main_label": "principal_hq" if verified else "no_verificado",
+                "main_url": murl if verified else "",
+                "main_width": mr.get("width") if verified else None,
+                "main_height": mr.get("height") if verified else None,
+                "main_verified": verified,
+            })
+            if not verified:
+                tail = f"main_hq_no_verificado:{mr.get('error') or 'fail'}"
+                resolved["note"] = (resolved["note"] + ";" + tail).strip(";")
+        return resolved
+    return {
+        "label": "fallback_original", "kind": "main",
+        "analysis_url": str(cfg.get("url") or ""), "width": 0, "height": 0,
+        "profile": url_profile(cfg.get("url")),
+        "note": "ladder_sin_exito:" + ";".join(notes),
+        "main_label": "principal", "main_url": str(cfg.get("url") or ""),
+        "main_width": 0, "main_height": 0, "main_verified": True,
+    }
+
+
+def _resolved_public(info: dict) -> dict:
+    """Vista saneada (sin URL ni credenciales) del resultado de la escalera."""
+    return {
+        "label": info.get("label"),
+        "kind": info.get("kind"),
+        "profile": info.get("profile") or {},
+        "width": int(info.get("width") or 0),
+        "height": int(info.get("height") or 0),
+        "note": str(info.get("note") or ""),
+        "main_label": info.get("main_label"),
+        "main_width": info.get("main_width"),
+        "main_height": info.get("main_height"),
+        "main_verified": bool(info.get("main_verified")),
+    }
+
+
 def _child_loop(conn, stop_evt, cfg: dict, opener=None,
                 clock=time.time) -> None:
     """Bucle del proceso hijo: captura con ``LatestFrameCapture`` y publica.
@@ -214,6 +342,27 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
     from motor.core.stream_capture import LatestFrameCapture
 
     url = str(cfg.get("url") or "")
+    ladder = list(cfg.get("analysis_candidates") or [])
+    resolved = None
+    if ladder:
+        try:
+            resolved = _resolve_ladder(cfg)
+        except Exception as exc:  # noqa: BLE001
+            resolved = None
+            try:
+                conn.send({"t": "resolved", "info": {
+                    "label": "fallback_original", "kind": "main",
+                    "profile": {}, "width": 0, "height": 0,
+                    "note": "ladder_error:" + sanitize_error(exc),
+                    "main_verified": False}})
+            except Exception:  # noqa: BLE001
+                pass
+        if resolved:
+            url = str(resolved.get("analysis_url") or url)
+            try:
+                conn.send({"t": "resolved", "info": resolved})
+            except Exception:  # noqa: BLE001
+                pass
     stage_prof = (get_stage_profiler(f"capture_child:{cfg.get('camera_id', '?')}")
                   if stage_profile_enabled() else None)
     cap = LatestFrameCapture(
@@ -239,6 +388,9 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
     published = -1          # slot publicado (-1 = ninguno)
     seq = 0
     last_stats = 0.0
+    reval_t = time.monotonic()
+    reval_of = 0
+    reval_rc = 0
     motion_child = None
     if cfg.get("motion"):
         try:
@@ -304,6 +456,22 @@ def _child_loop(conn, stop_evt, cfg: dict, opener=None,
                                        "meta": meta})
                         except Exception:  # noqa: BLE001
                             break
+
+            if ladder and resolved:
+                # Revalidación por fallo repetido (ventana de 10 s): si la
+                # fuente elegida acumula fallos, se sale y el supervisor
+                # reinicia el hijo, que vuelve a recorrer la escalera.
+                ahora_r = time.monotonic()
+                if ahora_r - reval_t >= 10.0:
+                    try:
+                        st_r = cap.stats() if hasattr(cap, "stats") else {}
+                    except Exception:  # noqa: BLE001
+                        st_r = {}
+                    of = int((st_r or {}).get("open_failures") or 0)
+                    rc = int((st_r or {}).get("reconnects") or 0)
+                    if (of - reval_of) >= 2 or (rc - reval_rc) >= 3:
+                        raise RuntimeError("revalidar_escalera_substream")
+                    reval_of, reval_rc, reval_t = of, rc, ahora_r
 
             ahora = clock()
             if (ahora - last_stats) >= _STATS_EVERY_S:
@@ -562,6 +730,7 @@ class IsolatedFrameCapture:
         clock=time.time,
         rng: random.Random | None = None,
         motion_cfg: dict | None = None,
+        analysis_candidates: list | None = None,
         autostart: bool = True,
         name: str = "isolated-capture",
     ):
@@ -590,6 +759,10 @@ class IsolatedFrameCapture:
         self._opener = opener
         self._name = name
         self.motion_cfg = dict(motion_cfg) if isinstance(motion_cfg, dict) else None
+        self.analysis_candidates = (list(analysis_candidates)
+                                    if analysis_candidates else None)
+        self._resolved: dict | None = None
+        self._resolved_gen = 0
         self._ctx = mp.get_context("spawn")
 
         self.metrics = metrics or CaptureMetrics(
@@ -677,6 +850,11 @@ class IsolatedFrameCapture:
         self.last_frame_ts = float(ts)
         self.metrics.frame_delivered(lag_s=lag)
         return (True, frame, float(ts), self.dropped)
+
+    def resolved_info(self) -> dict | None:
+        """Último resultado saneado de la escalera (sin URL ni credenciales)."""
+        info = self._resolved
+        return dict(info) if isinstance(info, dict) else None
 
     def take_frame_meta(self) -> dict | None:
         """Metadatos de movimiento del último fotograma entregado (o None)."""
@@ -782,6 +960,10 @@ class IsolatedFrameCapture:
             "stable_reset_s": self.stable_reset_s,
             "stderr_path": self._stderr_path,
             "motion": self.motion_cfg,
+            "analysis_candidates": self.analysis_candidates,
+            "sub_max_width": float(_env_float_cap("RF_SUBSTREAM_MAX_WIDTH", 1280)),
+            "probe_open_ms": int(_env_float_cap("RF_SUBSTREAM_PROBE_OPEN_MS", 6000)),
+            "probe_read_ms": int(_env_float_cap("RF_SUBSTREAM_PROBE_READ_MS", 4000)),
         }
 
     def _backoff_actual(self, intento: int) -> float:
@@ -975,6 +1157,14 @@ class IsolatedFrameCapture:
             return
         if tipo == "frame":
             self._aplicar_frame(msg)
+            return
+        if tipo == "resolved":
+            info = msg.get("info")
+            if isinstance(info, dict):
+                with self._cond:
+                    self._resolved = dict(info)
+                    self._resolved_gen += 1
+                    self._cond.notify_all()
             return
         if tipo == "stats":
             if isinstance(msg.get("stage_profile"), dict):

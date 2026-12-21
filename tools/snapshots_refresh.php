@@ -30,10 +30,12 @@ if (!defined("RUTA_PYTHON")) {
     exit(0);
 }
 
-/* 90 s: un ciclo completo tarda ~30 s con 11 cámaras; así el timer pasa de
-   largo por las cámaras ya frescas en vez de capturarlas en bucle continuo. */
-$maxAge = (int)(getenv("RF_SNAP_REFRESH_MAX_AGE") ?: 90);
-if ($maxAge < 10) { $maxAge = 90; }
+/* V4.3/T06 (D4): las miniaturas las genera el motor en directo; este
+   refrescador es SOLO respaldo para cámaras cuya miniatura supere
+   RF_SNAP_FALLBACK_AGE_S (default 300 s): motor parado o cámara sin fotogramas
+   recientes. Antes de D4 se usaba RF_SNAP_REFRESH_MAX_AGE (90 s). */
+$maxAge = (int)(getenv("RF_SNAP_FALLBACK_AGE_S") ?: 300);
+if ($maxAge < 60) { $maxAge = 300; }
 $timeout = (int)(getenv("RF_SNAP_REFRESH_TIMEOUT") ?: 12);
 if ($timeout < 3) { $timeout = 12; }
 

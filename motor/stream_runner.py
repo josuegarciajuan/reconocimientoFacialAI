@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import dataclasses
 import os
 import signal
 import subprocess
@@ -61,7 +62,7 @@ from motor.core.stream_crossings import (
     load_lineas_from_ws,
     persist_crossing,
 )
-from motor.core.hq_capture import motion_substream_enabled
+from motor.core.hq_capture import candidate_ladder, motion_substream_enabled
 from motor.core.stream_health import evaluate as evaluate_health
 from motor.evidence_clip_writer import ClipWriter
 from motor.stream_camera_worker import CameraWorker, sanitize_error
@@ -212,6 +213,8 @@ class CameraSpec:
     stream_motion_note: str = ""
     # URL original (main/único stream) para fallback si el substream falla.
     analysis_fallback_url: str = ""
+    # V4.3/T05: escalera global de candidatos de análisis (misma para las 42).
+    analysis_candidates: list = dataclasses.field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d: dict) -> "CameraSpec":
@@ -663,6 +666,7 @@ class StreamRunner:
         )
 
         self.total_cameras = max(1, len(specs))
+        self._thumb_writer = None
         self.runtimes: list[CameraRuntime] = []
         for spec in specs:
             self.runtimes.append(self._build_runtime(spec))
@@ -781,14 +785,18 @@ class StreamRunner:
         """
         from motor.core.hq_capture import substream_url
 
-        url, motivo = substream_url(getattr(spec, "url", ""))
+        original = getattr(spec, "url", "")
+        ladder = candidate_ladder(original)
+        url, motivo = substream_url(original)
         if url and url != spec.url:
             return replace(spec, url=url,
                            stream_motion_note=str(motivo or ""),
-                           analysis_fallback_url=spec.url)
+                           analysis_fallback_url=spec.url,
+                           analysis_candidates=ladder)
         if motivo and motivo != getattr(spec, "stream_motion_note", ""):
-            return replace(spec, stream_motion_note=str(motivo))
-        return spec
+            return replace(spec, stream_motion_note=str(motivo),
+                           analysis_candidates=ladder)
+        return replace(spec, analysis_candidates=ladder)
 
     def _gov_second_token(self, now: float | None = None) -> bool:
         """Consume 1 token del presupuesto global de mejoras (2º candidato)."""
@@ -966,6 +974,7 @@ class StreamRunner:
                 motion_rescale_ref=(
                     (960, 540) if (fallback_url and self._motion_substream_enabled)
                     else None),
+                on_stream_resolved=self._note_stream_resolved,
                 on_crossing=(
                     (lambda evs, frame, ts, cam=spec.camera_id:
                      self._on_crossings(cam, evs, frame, ts))
@@ -1048,6 +1057,9 @@ class StreamRunner:
             except Exception:  # noqa: BLE001 — sin config se queda en-hilo
                 motion_cfg = None
 
+        ladder = (list(getattr(spec, "analysis_candidates", None) or [])
+                  if self._motion_substream_enabled else None)
+
         def factory(url: str, open_ms: int, read_ms: int):
             from motor.stream_capture_metrics import CaptureMetrics
 
@@ -1068,6 +1080,7 @@ class StreamRunner:
                     backoff_jitter=self.reconnect_jitter,
                     startup_delay_s=offset, metrics=metrics,
                     motion_cfg=motion_cfg,
+                    analysis_candidates=(ladder if url == spec.url else None),
                 )
             from motor.core.stream_capture import LatestFrameCapture
 
@@ -1639,6 +1652,25 @@ class StreamRunner:
         self._hq_seq = 0
         return mgr
 
+    def _note_stream_resolved(self, camera_id: str, info: dict) -> None:
+        """Guarda (fuera de Git) la escalera resuelta por cámara para auditoría."""
+        try:
+            store = getattr(self, "_stream_resolved", None)
+            if store is None:
+                store = self._stream_resolved = {}
+            store[str(camera_id)] = dict(info)
+            local = getattr(self, "_identity_local", None) or 1
+            ruta = os.path.join(self.project_root, "motor", "logs",
+                                f"stream_resolved_{local}.json")
+            tmp = ruta + ".tmp"
+            os.makedirs(os.path.dirname(ruta), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"updated_at": time.time(), "cameras": store}, fh,
+                          ensure_ascii=False)
+            os.replace(tmp, ruta)
+        except Exception:  # noqa: BLE001 — diagnóstico, nunca rompe la captura
+            pass
+
     def _hq_request(self, camera_id: str, roi=None, *, first: bool = False) -> None:
         """Pide una sesión HQ (main) para la cámara si procede.
 
@@ -1684,15 +1716,26 @@ class StreamRunner:
             # URL realmente usada por el worker (puede haber caído a main por
             # fallback de fuente); si ya es main no se abre otra sesión HQ.
             url_efectiva = str(getattr(rt.worker, "url", "") or rt.spec.url)
-            if is_main(url_efectiva):
-                return
+            hq_attr = getattr(rt.worker, "hq_url", "__missing__")
+            if hq_attr != "__missing__":
+                # V4.3/T05: el principal coherente con la ruta elegida
+                # (p. ej. Hik /Streaming/Channels/<canal>01 verificado por la
+                # escalera). Cadena vacía = no verificado → sin HQ.
+                if not hq_attr:
+                    return
+                url = str(hq_attr)
+                if is_main(url_efectiva) and url == url_efectiva:
+                    return
+            else:
+                if is_main(url_efectiva):
+                    return
+                url = main_url(url_efectiva)
             if str(camera_id) in getattr(self, "_retro_taps", {}):
                 # V4/S09: el tap retrospectivo ya mantiene el main comprimido;
                 # no se abre una segunda petición principal innecesaria.
                 self._hq_retro_skipped = int(
                     getattr(self, "_hq_retro_skipped", 0)) + 1
                 return
-            url = main_url(url_efectiva)
             self._hq_manager().request(
                 camera_id, rt.spec.local_id, url, roi=roi,
                 bypass_governor=bypass)
@@ -1893,10 +1936,35 @@ class StreamRunner:
 
     # -- ejecución ------------------------------------------------------
 
+    def _start_thumbnails(self) -> None:
+        """Miniaturas del panel desde el último fotograma del motor (T06/D4)."""
+        if getattr(self, "_thumb_writer", None) is not None:
+            return
+        if not _env_flag_int("RF_THUMB_ENGINE", 1):
+            return
+        try:
+            from motor.core.thumbnails import ThumbnailWriter
+
+            cams = [str(rt.spec.camera_id) for rt in self.runtimes]
+
+            def provider(cam):
+                rt = self._runtime_for(cam)
+                w = getattr(rt, "worker", None) if rt is not None else None
+                return getattr(w, "last_frame", None) if w is not None else None
+
+            tw = ThumbnailWriter(project_root=self.project_root,
+                                 cameras=cams, frame_provider=provider)
+            self._thumb_writer = tw
+            tw.start()
+        except Exception as exc:  # noqa: BLE001 — sin miniaturas se sigue
+            print(f"[stream] aviso: miniaturas del motor no disponibles: {exc}",
+                  file=sys.stderr)
+
     def run(self, *, minutes: float | None = None,
             stop: threading.Event | None = None) -> None:
         stop = stop or threading.Event()
         self.started_at = time.time()
+        self._start_thumbnails()
         for rt in self.runtimes:
             def target(rt=rt):
                 try:
@@ -1996,6 +2064,12 @@ class StreamRunner:
                 w = getattr(self, "inference_worker", None)
                 if w is not None and hasattr(w, "release_temp_resources"):
                     w.release_temp_resources()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                tw = getattr(self, "_thumb_writer", None)
+                if tw is not None:
+                    tw.stop()
             except Exception:  # noqa: BLE001
                 pass
             try:
@@ -2404,6 +2478,18 @@ class StreamRunner:
             last_frame_ts = float(getattr(rt.worker, "last_frame_ts", 0.0) or 0.0)
             cam_pub = dict(rt.spec.public())
             worker_note = getattr(rt.worker, "stream_motion_note", "")
+            eff = getattr(rt.worker, "stream_effective", None)
+            if isinstance(eff, dict) and eff:
+                prof_eff = eff.get("profile") or {}
+                if prof_eff:
+                    cam_pub["stream_profile"] = {
+                        "channel": str(prof_eff.get("channel", "")),
+                        "subtype": str(prof_eff.get("subtype", "")),
+                        "route": str(prof_eff.get("route", "")),
+                    }
+                cam_pub["stream_effective"] = dict(eff)
+                if eff.get("note"):
+                    worker_note = str(eff.get("note"))
             if worker_note:
                 cam_pub["stream_motion_note"] = worker_note
             cameras.append({
@@ -2456,6 +2542,9 @@ class StreamRunner:
             "inference": self._inference_status(),
             "inference_process": (self.infer_process.snapshot()
                                   if self.infer_process is not None else None),
+            "thumbnails": (self._thumb_writer.stats()
+                           if getattr(self, "_thumb_writer", None) is not None
+                           else None),
             "lifecycle": {"stop_reason": self.stop_reason or None},
             # F2: estado de las zonas de caras por cámara (no rompe la clave
             # `inference`; es información adicional para medir la fase).
