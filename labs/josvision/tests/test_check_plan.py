@@ -40,7 +40,8 @@ def mutate(root, fn):
 def test_baseline_is_clean(sandbox):
     code, out = run(sandbox)
     assert code == 0 and out["ok"], out["errors"]
-    assert (out["phases"], out["subphases"], out["fichas"]) == (15, 56, 56)
+    # inventario canónico vigente: 15 fases LAB/VAL + fase RT (RT-00..RT-12) = 16/69
+    assert (out["phases"], out["subphases"], out["fichas"]) == (16, 69, 69)
 
 
 @pytest.mark.parametrize("name,fn,needle", [
