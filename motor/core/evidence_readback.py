@@ -72,11 +72,10 @@ def find_final_evidence(root: str, foto_id):
         return None
 
 
-def _jpeg_dimensions(path: str) -> tuple[int, int] | None:
-    """Ancho/alto del JPEG leyendo cabeceras SOF (sin dependencias)."""
+def jpeg_dimensions_bytes(data: bytes) -> tuple[int, int] | None:
+    """Ancho/alto de un JPEG desde sus bytes (cabeceras SOF). Sin dependencias."""
     try:
-        with open(path, "rb") as fh:
-            data = fh.read(65536)
+        data = data or b""
         if len(data) < 4 or data[:2] != b"\xff\xd8":
             return None
         i = 2
@@ -102,7 +101,17 @@ def _jpeg_dimensions(path: str) -> tuple[int, int] | None:
                 return (int(w), int(h))
             i += 2 + seglen
         return None
-    except (OSError, struct.error, ValueError):
+    except (struct.error, ValueError, IndexError):
+        return None
+
+
+def _jpeg_dimensions(path: str) -> tuple[int, int] | None:
+    """Ancho/alto del JPEG leyendo cabeceras SOF (sin dependencias)."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(65536)
+        return jpeg_dimensions_bytes(data)
+    except OSError:
         return None
 
 

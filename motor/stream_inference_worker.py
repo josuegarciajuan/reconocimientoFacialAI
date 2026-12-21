@@ -683,34 +683,48 @@ def file_publisher(root: str):
         #    admin/fotos_originales/<fotos.id>.jpg al ingerir la foto.
         frame = d.get("frame") or b""
         if frame:
+            ev_sc = os.path.join(
+                root, "motor", "photo_evidence", str(local), str(cam),
+                foto_id + ".jpg.json")
+            # V4.7 B04: sidecar ANTES del JPEG (la ingesta mueve jpg+sidecar
+            # juntos; evita la carrera que dejaba el sidecar sin mover) y con
+            # dimensiones reales del JPEG de evidencia (no del frame_shape de
+            # analisis, que puede diferir tras evidence_jpeg).
+            try:
+                from motor.core.evidence_readback import (
+                    jpeg_dimensions_bytes)
+                dims = jpeg_dimensions_bytes(frame)
+                fs = d.get("frame_shape")
+                w = h = None
+                if dims is not None:
+                    w, h = int(dims[0]), int(dims[1])
+                elif isinstance(fs, (list, tuple)) and len(fs) >= 2:
+                    h, w = int(fs[0]), int(fs[1])
+                sc_payload = {
+                    "foto_id": foto_id,
+                    "evidence_version": int(d.get("evidence_version") or 1),
+                    "source": str(d.get("source") or ""),
+                    "ts": d.get("ts"),
+                }
+                if w is not None and h is not None and w > 0 and h > 0:
+                    sc_payload["width"] = int(w)
+                    sc_payload["height"] = int(h)
+                try:
+                    os.makedirs(os.path.dirname(ev_sc), exist_ok=True)
+                except OSError:
+                    pass
+                _write_sidecar(ev_sc, sc_payload)
+            except Exception:  # noqa: BLE001
+                pass
             if _write_evidence(root, local, cam, foto_id, frame):
                 evidence_counts["written"] += 1
-                # V4.6 F09: sidecar junto a la evidencia final para que el
-                # readback posterior verifique foto_id/version/dimensiones.
-                try:
-                    ev_sc = os.path.join(
-                        root, "motor", "photo_evidence", str(local), str(cam),
-                        foto_id + ".jpg.json")
-                    fs = d.get("frame_shape")
-                    w = h = None
-                    if isinstance(fs, (list, tuple)) and len(fs) >= 2:
-                        h, w = int(fs[0]), int(fs[1])
-                    sc_payload = {
-                        "foto_id": foto_id,
-                        "evidence_version": int(d.get("evidence_version") or 1),
-                        "source": str(d.get("source") or ""),
-                        "ts": d.get("ts"),
-                    }
-                    # V4.7 B04: dimensiones reales; si no se conocen no se
-                    # escriben como null (un null explicito es incoherente).
-                    if w is not None and h is not None and w > 0 and h > 0:
-                        sc_payload["width"] = int(w)
-                        sc_payload["height"] = int(h)
-                    _write_sidecar(ev_sc, sc_payload)
-                except Exception:  # noqa: BLE001
-                    pass
             else:
                 evidence_counts["failed"] += 1
+                try:
+                    if os.path.exists(ev_sc):
+                        os.unlink(ev_sc)
+                except OSError:
+                    pass
                 logger.warning(
                     "evidencia: no se pudo escribir el frame completo "
                     "(local=%s cam=%s foto_id=%s); la foto se publica igual",
@@ -6957,12 +6971,18 @@ class InferenceWorker:
             exp_sha = _hl.sha256(frame).hexdigest() if frame else None
             exp_min = len(frame) if frame else 1
             exp_dims = None
-            fs = ctx.get("frame_shape")
             try:
-                if fs is not None and len(fs) >= 2:
-                    exp_dims = (int(fs[1]), int(fs[0]))
-            except (TypeError, ValueError):
+                if frame:
+                    exp_dims = er.jpeg_dimensions_bytes(frame)
+            except Exception:  # noqa: BLE001
                 exp_dims = None
+            if exp_dims is None:
+                fs = ctx.get("frame_shape")
+                try:
+                    if fs is not None and len(fs) >= 2:
+                        exp_dims = (int(fs[1]), int(fs[0]))
+                except (TypeError, ValueError):
+                    exp_dims = None
             res = er.readback_evidence(
                 str(root), local, cam, foto_id,
                 sidecar_path=sc if os.path.isfile(sc) else None,
