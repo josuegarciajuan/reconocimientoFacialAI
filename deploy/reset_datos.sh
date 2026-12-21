@@ -700,6 +700,16 @@ if [[ ${NO_START} -eq 1 ]]; then
 fi
 
 log "FASE D: rearrancando servicios y timers..."
+# Restaurar el modo que tenía la instancia antes del reset (p. ej. ojos usa
+# `superserver`): la FASE A lo puso en `local` para frenar bridges tardíos. Con
+# --no-start se deja en local para que rf_power.sh on lo restaure al encender.
+if [[ -f "${PREV_FILE}" ]]; then
+  MODO_PREV="$(cat "${PREV_FILE}" 2>/dev/null | tr -d ' \t\r\n' || true)"
+  if [[ "${MODO_PREV}" == "superserver" || "${MODO_PREV}" == "local" ]]; then
+    cmd "Restaurar modo ${MODO_PREV}" sh -c "printf '%s\\n' '${MODO_PREV}' > '${MODE_FILE}'"
+    cmd "Limpiar modo previo" rm -f "${PREV_FILE}"
+  fi
+fi
 # 2026-12-04: con el pipeline de stream en `authority`, rf-stream RECHAZA
 # arrancar si hay productores legacy vivos ("modo authority rechazado: hay
 # procesos legacy del motor activos"). El reset los reencendía y el arranque
