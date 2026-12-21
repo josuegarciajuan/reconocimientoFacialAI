@@ -560,6 +560,19 @@ class HQCaptureManager:
                     else (*cap.read(), self.clock(), 0))
                 if not ok or frame is None:
                     continue
+                # V4.8 C01: si la sesion tuvo contexto de pase y YA ha
+                # caducado (sin ningun contexto vigente), no se siguen
+                # entregando fotogramas sin pase: se cierra la sesion. Asi no
+                # se acumulan fotogramas con `context_expired` ni se reutiliza
+                # la sesion main para otro pase.
+                try:
+                    if sess.had_context:
+                        sess.prune_contexts(self.clock())
+                        if not sess.contexts:
+                            self._last_close_reason = "context_expired"
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
                 if not first:
                     first = True
                     self._open_samples.append(

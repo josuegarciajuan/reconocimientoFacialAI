@@ -699,3 +699,109 @@ def test_C06_correspondencia_temporal_modelo_real_y_rechazo(tmp_path):
                                    "ts": 100.0, "clock_domain": "captura"}
     st2, _ = w._hq_temporal_state(cand, ctx)
     assert st2 in ("unknown", "incompatible")  # huella no coincide -> rechazo
+
+
+def test_C01_hq_confirm_no_throttled_con_broker_ocupado_y_dedupe():
+    """Con inferencia lenta el broker casi siempre tiene un candidato pendiente
+    de la cámara; un hq_confirm con contexto válido NO debe descartarse por
+    throttled (antes => 0 evaluaciones HQ). Se permite 1 por evento/sesión."""
+    from motor.stream_runner import StreamRunner
+
+    cfg = Config()
+    cfg.hq_identity_assist = True
+    cfg.hq_assist_max_age_s = 10.0
+    cfg.hq_open_timeout_ms = 8000
+    cfg.hq_window_s = 3.0
+    cfg.hq_keepalive_s = 20.0
+
+    class _Buf:
+        def push(self, *a, **k):
+            pass
+
+        def pin(self, *a, **k):
+            return True
+
+        def unpin(self, *a, **k):
+            return True
+
+    submitted = []
+
+    class _Sup:
+        def submit(self, worker, cand):
+            submitted.append(cand)
+            return SimpleNamespace(value="accepted")
+
+    class _Broker:
+        def pending_by_camera(self):
+            return {"15": 3}
+
+    rt = SimpleNamespace(buffer=_Buf(), worker=SimpleNamespace(),
+                         spec=SimpleNamespace(local_id=1))
+    r = StreamRunner.__new__(StreamRunner)
+    r.broker = _Broker()
+    r.supervisor = _Sup()
+    r.broker_v2 = False
+    r._runtime_for = lambda cam: rt
+    r._capture_cfg = lambda: cfg
+    ctx = {"event_id": "e1", "session_key": "1:15:7",
+           "request_wall": time.time(), "ts": time.time()}
+    r._on_hq_frame("15", 1, time.time(), b"\xff\xd8x\xff\xd9",
+                   roi=(0.1, 0.1, 0.4, 0.4), context=dict(ctx))
+    assert len(submitted) == 1 and submitted[0].source == "hq_confirm"
+    # Mismo evento/sesión: el segundo se limita (no inunda).
+    r._on_hq_frame("15", 1, time.time(), b"\xff\xd8x\xff\xd9",
+                   roi=(0.1, 0.1, 0.4, 0.4), context=dict(ctx))
+    assert len(submitted) == 1
+    # Otro evento con contexto válido sí entra.
+    ctx2 = dict(ctx, event_id="e2")
+    r._on_hq_frame("15", 1, time.time(), b"\xff\xd8x\xff\xd9",
+                   roi=(0.1, 0.1, 0.4, 0.4), context=ctx2)
+    assert len(submitted) == 2
+
+
+def test_C01_sesion_hq_se_cierra_al_caducar_contexto_sin_context_expired(
+        tmp_path):
+    """Sin contexto vigente no se siguen entregando fotogramas sin pase: la
+    sesión se cierra (context_expired no crece) y no se reutiliza para otro."""
+    from motor.core.hq_capture import HQCaptureManager
+
+    cfg = Config()
+    cfg.hq_capture_enabled = True
+    cfg.hq_keepalive_s = 0.0
+    cfg.hq_window_s = 1.0
+    cfg.hq_open_timeout_ms = 100
+    cfg.hq_assist_max_age_s = 1.0
+    cfg.hq_cooldown_s = 0.0
+    cfg.hq_fps = 50.0
+
+    t = {"now": 1000.0}
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    entregas = []
+
+    class _Cap:
+        def start(self):
+            pass
+
+        def read_latest(self, timeout):
+            t["now"] += 0.5
+            return True, frame, t["now"], 0
+
+        def stop(self):
+            pass
+
+    mgr = HQCaptureManager(
+        on_frame=lambda cam, loc, ts, jpeg, roi, *a: entregas.append(
+            (cam, a[0] if a else None)),
+        cfg=cfg, opener=lambda url: _Cap(), clock=lambda: t["now"])
+    ctx = {"event_id": "e1", "session_key": "1:15:7", "ts": t["now"]}
+    assert mgr.request("15", 1, "rtsp://x/main",
+                       roi=(0.1, 0.1, 0.5, 0.5), context=ctx) == "started"
+    deadline = time.time() + 3.0
+    while mgr.is_active("15") and time.time() < deadline:
+        time.sleep(0.01)
+    mgr.stop()
+    snap = mgr.snapshot()
+    assert not mgr.is_active("15"), "la sesion no se cerro al caducar el contexto"
+    assert int(snap["stats"].get("context_expired", 0)) == 0
+    assert all(c is not None for _cam, c in entregas), (
+        "se entregaron fotogramas sin contexto tras caducar")
