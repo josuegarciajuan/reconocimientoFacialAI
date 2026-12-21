@@ -2743,10 +2743,16 @@ class StreamRunner:
             "consolidation": self.consolidation_status(),
             "hq": ({"manager": self._hq_mgr.snapshot(),
                     "candidates": getattr(self, "_hq_counts", {}),
+                    # V4.7 B01: fotogramas HQ sin pase asociado descartados de
+                    # forma explicita y contabilizada (no reutilizados).
+                    "orphan_discarded": int(getattr(
+                        self, "_hq_orphan_discarded", 0)),
                     "retro_skipped": int(getattr(
                         self, "_hq_retro_skipped", 0))}
                    if getattr(self, "_hq_mgr", None) is not None
                    else {"enabled": False,
+                         "orphan_discarded": int(getattr(
+                             self, "_hq_orphan_discarded", 0)),
                          "retro_skipped": int(getattr(
                              self, "_hq_retro_skipped", 0))}),
             "hq_first": {
