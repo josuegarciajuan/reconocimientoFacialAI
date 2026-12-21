@@ -125,6 +125,10 @@ def build_engine(args) -> tuple[RealtimeEngine, TransportServer]:
 
 
 def main(argv: Optional[list] = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if "--manager" in raw:
+        from .manager import main as manager_main
+        return manager_main([a for a in raw if a != "--manager"])
     ap = argparse.ArgumentParser(description="JosVision Realtime Engine (servicio autonomo)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8795)

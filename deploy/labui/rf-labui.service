@@ -1,19 +1,26 @@
 [Unit]
 Description=JosVision lab visual (/rf/lab, solo 127.0.0.1:8790)
-Documentation=file:///root/reconocimientoFacial/docs/josvision/guia-demo-en-vivo.md
-After=network.target
+Documentation=file://@REPO@/docs/josvision/guia-demo-en-vivo.md
+After=network.target rf-josvision-runtime.service
+# Plantilla: @REPO@, @PYTHON@, @MODEL@ y @EXTRALIBS@ los sustituye
+# deploy/labui/install.sh (usa el venv propio de JosVision con MediaPipe).
 
 [Service]
 Type=simple
-WorkingDirectory=/root/reconocimientoFacial
-Environment=PYTHONPATH=/root/reconocimientoFacial/packages/josvision/src:/root/reconocimientoFacial/packages/josvision-runtime/src:/root/reconocimientoFacial/labs/josvision/src
+WorkingDirectory=@REPO@
 Environment=PYTHONUNBUFFERED=1
-# Runtime de laboratorio DESACTIVADO por defecto (activacion controlada, RT-12).
-# Para habilitarlo: JOSVISION_LABUI_REALTIME=1 en un drop-in revisado.
-Environment=JOSVISION_LABUI_REALTIME=0
-# --out-root persistente: el estado del catálogo (gates, intentos, aprobaciones)
+Environment=JOSVISION_REPO_ROOT=@REPO@
+# Runtime de percepcion ACTIVO: LAT-01 consume el motor del servidor por JVR1.
+Environment=JOSVISION_LABUI_REALTIME=1
+Environment=JOSVISION_MEDIAPIPE_MODEL=@MODEL@
+Environment=JOSVISION_INSTANCE=ojos
+Environment=LD_LIBRARY_PATH=@EXTRALIBS@
+# .env aporta RF_LIVE_TOKEN (firma de URLs internas del live local) y, si se
+# define, JOSVISION_RF_LIVE_BASE / JOSVISION_CAMERA_SOURCES para RF laboral.
+EnvironmentFile=-@REPO@/.env
+# --out-root persistente: el estado del catalogo (gates, intentos, aprobaciones)
 # no se pierde con un reinicio (no usar /tmp).
-ExecStart=/usr/bin/python3 -m josvision_lab labui --host 127.0.0.1 --port 8790 --out-root /var/lib/josvision-labui
+ExecStart=@PYTHON@ -m josvision_lab labui --host 127.0.0.1 --port 8790 --out-root /var/lib/josvision-labui
 Restart=always
 RestartSec=5
 User=root

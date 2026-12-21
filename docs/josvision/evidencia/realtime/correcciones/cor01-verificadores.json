@@ -1,0 +1,95 @@
+{
+  "command": "python3 labs/josvision/verify_realtime_corrections.py --quick",
+  "date": "2026-12-21T23:16:56Z",
+  "evidence_level": "UNIT_TEST",
+  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "limitations": "Pruebas unitarias/regresiones; no acredita modelo real ni latencia fisica.",
+  "metrics": {
+    "manifest": {
+      "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+      "git_revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+      "labui": {
+        "fingerprint": "d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427",
+        "revision": ""
+      },
+      "model": {
+        "expected_sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+        "hash_ok": true,
+        "name": "pose_landmarker_lite",
+        "path": "labs/josvision/src/josvision_lab/labui-assets/pose_landmarker_lite.task",
+        "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+        "version": "pose_landmarker_lite/float16/1"
+      },
+      "profile": {
+        "certifies_realtime": true,
+        "description": "Percepcion visual general en tiempo real.",
+        "id": "GENERAL_REALTIME",
+        "input_fps_min": 20.0,
+        "input_fps_target": 30.0,
+        "max_age_ms": 300.0,
+        "max_gap_ms": 250.0,
+        "max_p95_ms": 100.0,
+        "max_p99_ms": 150.0,
+        "min_quality": 0.5,
+        "optional_capabilities": [
+          "arms"
+        ],
+        "perception_fps_min": 20.0,
+        "perception_fps_target": 30.0,
+        "priority": 50,
+        "required_capabilities": [
+          "body.pose2d"
+        ],
+        "version": "general-realtime/1"
+      },
+      "repo_root": "/root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones",
+      "runtime": {
+        "fingerprint": "f2bdb438c0a4b76196902ad97a6adb8a12177c2538b25aa8ef99494e091097ec",
+        "revision": "7e1f331d0f97f9c790084f7fade86615197fd927"
+      },
+      "schema": "josvision.technical-manifest/1"
+    },
+    "tests": {
+      "check_bench_js": {
+        "cmd": "node /root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/labs/josvision/tools/check_bench_js.js",
+        "duration_s": 0.11,
+        "passed": true
+      },
+      "check_plan": {
+        "cmd": "/usr/bin/python3 /root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/labs/josvision/tools/check_plan.py",
+        "duration_s": 0.24,
+        "passed": true
+      },
+      "core_tests": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider tests",
+        "duration_s": 6.49,
+        "passed": true
+      },
+      "lab_cor_tests": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests/test_cor01_validacion.py tests/test_cor01_verificador.py tests/test_cor03_camaras.py tests/test_cor04_integracion.py tests/test_cor08_gate_renewal.py tests/test_realtime_lat01.py tests/test_labui.py tests/test_labui_pose.py",
+        "duration_s": 34.18,
+        "passed": true
+      },
+      "node_check_mjpeg": {
+        "cmd": "node --check /root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/live/mjpeg-stream.js",
+        "duration_s": 0.13,
+        "passed": true
+      },
+      "py_compile": {
+        "cmd": "/usr/bin/python3 -m py_compile /root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/labs/josvision/verify_realtime_corrections.py /root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/labs/josvision/tools/rt_browser_cor.py /root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/labs/josvision/tools/technical_manifest.py /root/.opencode-worktrees/reconocimientoFacial/20261221T224717Z-josvision-cor-01-a-cor-08-correcciones/labs/josvision/tools/renew_gate.py",
+        "duration_s": 0.1,
+        "passed": true
+      },
+      "runtime_tests": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider tests",
+        "duration_s": 25.63,
+        "passed": true
+      }
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "schema": "josvision.rt-corrections-evidence/1"
+}

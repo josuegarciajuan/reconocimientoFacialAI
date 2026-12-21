@@ -1,0 +1,69 @@
+{
+  "command": "python3 labs/josvision/verify_realtime_corrections.py --deployment",
+  "date": "2026-12-21T23:15:39Z",
+  "evidence_level": "DEPLOYED_SERVICE",
+  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "limitations": "Estados independientes del servicio runtime (servicio activo, proveedor real disponible, modelo cargado, sesiones) y verdad del laboratorio sobre runtime habilitado/proveedor real.",
+  "metrics": {
+    "labui": {
+      "current_gate": "GL",
+      "gates": {
+        "G0": "accepted",
+        "G1": "accepted",
+        "G10": "pending",
+        "G11": "pending",
+        "G12": "pending",
+        "G13": "pending",
+        "G14": "pending",
+        "G15": "pending",
+        "G16": "pending",
+        "G2": "pending",
+        "G3": "pending",
+        "G4": "pending",
+        "G5": "pending",
+        "G6": "pending",
+        "G7": "pending",
+        "G8": "pending",
+        "G9": "pending",
+        "GL": "ready"
+      },
+      "loaded_check": {
+        "changed_files": [],
+        "disk_fingerprint": "500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec",
+        "disk_revision": "ac08340dd941c6bb78278b74c971a78016e19292",
+        "fingerprint_mismatch": false,
+        "loaded_fingerprint": "500d1fda08d9e0b47bd818c60e2bc048fa0596724a829146d096dbf3c795ffec",
+        "loaded_revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
+        "ok": true,
+        "revision_mismatch": true,
+        "stale": false
+      },
+      "loaded_revision": "6cc2bca6370a7122357b260ab6169df977d9c673",
+      "model": null,
+      "provider_real_available": null,
+      "ready": null,
+      "realtime_enabled": false,
+      "runtime_available": true
+    },
+    "model": {
+      "expected_sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+      "hash_ok": true,
+      "name": "pose_landmarker_lite",
+      "path": "labs/josvision/src/josvision_lab/labui-assets/pose_landmarker_lite.task",
+      "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+      "version": "pose_landmarker_lite/float16/1"
+    },
+    "provider_selection": "auto/real exige proveedor real; un proveedor real no disponible devuelve error explicito (probado en test_cor04_integracion.py::test_real_provider_unavailable_is_explicit_error)",
+    "runtime_readyz": {
+      "error": "URLError: <urlopen error [Errno 111] Connection refused>"
+    },
+    "runtime_status": {
+      "error": "URLError: <urlopen error [Errno 111] Connection refused>"
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "BLOCKED",
+  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "schema": "josvision.rt-corrections-evidence/1"
+}

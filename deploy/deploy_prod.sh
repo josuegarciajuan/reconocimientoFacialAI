@@ -294,7 +294,8 @@ want '^motor/cruces\.py$' 'rf-stream'
 # el motor completo (capturar un fallo de una cámara no justifica parar el resto).
 STREAM_ONLY_CORE='^motor/core/(stream_capture|stream_health|stream_capture_metrics)\.py$'
 CORE_COMPARTIDO="$(printf '%s\n' "$CHANGED" | grep -E '^motor/core/' | grep -vE "$STREAM_ONLY_CORE" || true)"
-if [ -n "$CORE_COMPARTIDO" ] || printf '%s\n' "$CHANGED" | grep -qE '^(libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
+SYSTEMD_MOTOR="$(printf '%s\n' "$CHANGED" | grep -E '^deploy/systemd/' | grep -vE '^deploy/systemd/(rf-josvision-runtime|rf-labui)\.service$' || true)"
+if [ -n "$CORE_COMPARTIDO" ] || [ -n "$SYSTEMD_MOTOR" ] || printf '%s\n' "$CHANGED" | grep -qE '^(libs/db\.php|config/config\.php|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
     SVC="$SVC $ALL_SERVICES"
 fi
 if [ "$ALL" = 1 ] || [ "$FORCE_ALL" = 1 ]; then

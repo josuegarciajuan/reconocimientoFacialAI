@@ -49,7 +49,11 @@ affected_services() {
     _want '^motor/core/(stream_capture|stream_health)\.py$' 'rf-stream'
     _want '^motor/cruces\.py$' 'rf-stream'
     core="$(printf '%s\n' "$changed" | grep -E '^motor/core/' | grep -vE '^motor/core/(stream_capture|stream_health|stream_capture_metrics)\.py$' || true)"
-    if [ -n "$core" ] || printf '%s\n' "$changed" | grep -qE '^(libs/db\.php|config/config\.php|deploy/systemd/|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
+    # Las units del runtime/labui de JosVision NO pertenecen al motor facial:
+    # un cambio en deploy/systemd/rf-josvision-runtime.service no debe reiniciar
+    # capturador/detector/clasificador/...
+    systemd_core="$(printf '%s\n' "$changed" | grep -E '^deploy/systemd/' | grep -vE '^deploy/systemd/(rf-josvision-runtime|rf-labui)\.service$' || true)"
+    if [ -n "$core" ] || [ -n "$systemd_core" ] || printf '%s\n' "$changed" | grep -qE '^(libs/db\.php|config/config\.php|deploy/apache/|deploy/install_services\.sh$|motor/requirements\.txt)'; then
         svc="$svc rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-photo rf-pipeline rf-stream rf-stream-viavalentia"
     fi
     for s in $svc; do echo "$s"; done | sort -u | tr '\n' ' ' | sed 's/ *$//'
@@ -193,6 +197,26 @@ if systemctl is-active --quiet rf-labui.service 2>/dev/null; then
         exit 5
     fi
     echo "[ojos] rf-labui: revision cargada verificada ($(cat /tmp/rf-labui-revision.json | head -c 200))"
+fi
+
+# Servicio autonomo del runtime JosVision (rf-josvision-runtime, gestor de
+# sesiones). Se instala/actualiza cuando cambia el runtime o su unidad, o si
+# la unidad no esta instalada/activa. No toca el motor facial.
+if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/runtime/|deploy/systemd/rf-josvision-runtime\.service$|packages/josvision-runtime/|labs/josvision/src/josvision_lab/labui-assets/|deploy/labui/)' \
+        || [ ! -f /etc/systemd/system/rf-josvision-runtime.service ] \
+        || ! systemctl is-active --quiet rf-josvision-runtime.service 2>/dev/null; then
+    echo "[ojos] runtime JosVision -> instalando/reiniciando rf-josvision-runtime"
+    bash "$DIR/deploy/runtime/install.sh" --enable
+fi
+if systemctl is-active --quiet rf-josvision-runtime.service 2>/dev/null; then
+    if ! curl -fsS --max-time 3 http://127.0.0.1:8795/readyz >/tmp/rf-josvision-readyz.json 2>&1; then
+        echo "[ojos] ERROR: rf-josvision-runtime activo pero NO listo (modelo/proveedor)" >&2
+        cat /tmp/rf-josvision-readyz.json >&2 || true
+        exit 6
+    fi
+    echo "[ojos] rf-josvision-runtime listo: $(head -c 200 /tmp/rf-josvision-readyz.json)"
+else
+    echo "[ojos] AVISO: rf-josvision-runtime no activo" >&2
 fi
 
 # Correcciones manuales de identidad: wrapper + regla sudoers para www-data

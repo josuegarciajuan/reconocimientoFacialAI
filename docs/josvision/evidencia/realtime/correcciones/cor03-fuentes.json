@@ -1,0 +1,22 @@
+{
+  "command": "python3 labs/josvision/verify_realtime_corrections.py --integration",
+  "date": "2026-12-21T23:16:56Z",
+  "evidence_level": "INTEGRATION_TEST",
+  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "limitations": "Resolucion de camaras por instancia y aislamiento RF/Ojos (pruebas COR-03); la camara fisica del usuario no se usa.",
+  "metrics": {
+    "camera_sources": "configurable por instancia",
+    "tests": {
+      "lab_cor_tests": {
+        "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests/test_cor01_validacion.py tests/test_cor01_verificador.py tests/test_cor03_camaras.py tests/test_cor04_integracion.py tests/test_cor08_gate_renewal.py tests/test_realtime_lat01.py tests/test_labui.py tests/test_labui_pose.py",
+        "duration_s": 34.18,
+        "passed": true
+      }
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "schema": "josvision.rt-corrections-evidence/1"
+}

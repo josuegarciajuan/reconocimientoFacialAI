@@ -1,21 +1,26 @@
 [Unit]
-Description=JosVision Realtime Engine (motor de percepcion autonomo, opcional y aislado)
-Documentation=file:///root/reconocimientoFacial/docs/josvision/realtime/despliegue.md
+Description=JosVision Realtime Engine (gestor de sesiones autonomo de percepcion)
+Documentation=file://@REPO@/docs/josvision/realtime/despliegue.md
 After=network.target
-# NO forma parte del motor facial ni del despliegue por defecto.
-# Unidad OPCIONAL: solo se instala/activa con deploy/runtime/install.sh --enable
-# y requiere un entorno Python propio de JosVision (ver despliegue.md).
+
+# Servicio del runtime autonomo (COR-02). Arranca SIN abrir camaras: solo crea
+# sesiones cuando se piden por la API loopback (127.0.0.1:8795).
+# Se instala/actualiza con: bash deploy/runtime/install.sh --enable
+# Las plantillas @REPO@, @PYTHON@ y @MODEL@ las sustituye install.sh.
 
 [Service]
 Type=simple
-WorkingDirectory=/root/reconocimientoFacial
-Environment=PYTHONPATH=/root/reconocimientoFacial/packages/josvision-runtime/src
+WorkingDirectory=@REPO@
+Environment=PYTHONUNBUFFERED=1
+Environment=JOSVISION_MEDIAPIPE_MODEL=@MODEL@
 Environment=JOSVISION_RUNTIME_REVISION_FILE=/var/lib/josvision-runtime/loaded-revision.json
-ExecStart=/usr/bin/python3 -m josvision_runtime.server --host 127.0.0.1 --port 8795 --channel lab:engine
+Environment=LD_LIBRARY_PATH=@EXTRALIBS@
+EnvironmentFile=-@REPO@/.env
+ExecStart=@PYTHON@ -m josvision_runtime.server --manager --host 127.0.0.1 --port 8795 --model @MODEL@ --revision-file /var/lib/josvision-runtime/loaded-revision.json
 Restart=on-failure
 RestartSec=5
 User=root
-# Limites de recurso (acotados por defecto; ajustar solo con medicion).
+# Limites de recurso acotados por defecto (ajustar solo con medicion).
 CPUQuota=200%
 MemoryMax=1G
 TasksMax=64

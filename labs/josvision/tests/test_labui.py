@@ -10,7 +10,7 @@ import pytest
 from josvision_lab.labui.catalog import CARDS, GATES, cards_by_gate
 from josvision_lab.labui.server import LabUiServer
 from josvision_lab.labui.store import LabError, LabStore, default_state_path
-from josvision_lab.realtime import RuntimeRegistry
+from josvision_lab.realtime import RuntimeRegistry, make_physical_calibration
 
 
 def _get(url):
@@ -48,18 +48,27 @@ def _lat01_record(registry, revision="revL", **over):
     un registro valido porque esta prueba solo verifica el avance de gates.
     """
     cam = {"source": "rf", "instance": "laboral", "id": "1", "name": "Pasillo"}
+    profile = {"id": "GENERAL_REALTIME", "version": "general-realtime/1",
+               "input_fps_min": 20.0, "perception_fps_min": 20.0,
+               "max_p95_ms": 100.0, "max_p99_ms": 150.0, "max_age_ms": 300.0,
+               "max_gap_ms": 250.0, "min_quality": 0.5, "certifies_realtime": True}
     record = {
         "scope": "rf", "camera": cam, "source_kind": "mjpeg_http", "source_real": True,
         "provider": {"name": "mediapipe-pose-server", "is_real": True},
-        "profile": {"id": "GENERAL_REALTIME", "version": "general-realtime/1"},
+        "profile": profile,
         "revision": revision,
         "metrics": {"samples": 40, "p50_ms": 45.0, "p95_ms": 80.0, "p99_ms": 110.0,
                     "input_fps": 30.0, "analyzed_fps": 28.0, "visual_fps": 28.0,
                     "quality": 0.8, "max_age_ms": 150.0, "max_gap_ms": 120.0,
-                    "identity_mismatches": 0, "expired_used": 0, "profile_satisfied": True},
+                    "identity_mismatches": 0, "expired_used": 0, "profile_satisfied": True,
+                    "duration_s": 30.0, "presented_frames": 60, "distributed_frames": 60},
         "diagnostics": {"confirmed": [], "suspected": []},
         "coverage_state": "OK", "timing_known": True,
-        "physical_latency": {"status": "measured", "p95_ms": 120.0},
+        "duration_s": 30.0,
+        "physical_latency": make_physical_calibration(
+            camera={k: cam[k] for k in ("source", "instance", "id")}, profile=profile,
+            revision=revision, p50_ms=40.0, p95_ms=75.0, p99_ms=90.0, samples=40,
+            uncertainty_ms=5.0),
     }
     record.update(over)
     rec = registry.register(record)
@@ -250,8 +259,11 @@ def test_labui_serves_pose_bench_assets_only_from_whitelist(tmp_path):
     try:
         _, page = _get(srv.url)
         assert "/rf/lab/assets/bench.js" in page
-        assert "PoseLandmarker" in page and "Esqueleto sintético" in page
-        assert "pose_landmarker_lite.task" in page
+        assert "Esqueleto sintético" in page
+        # COR-04: la UI consume el runtime del servidor por WebSocket JVR1 y NO
+        # ejecuta MediaPipe en el navegador para las tarjetas de camara.
+        assert "JVR1" in page and "new WebSocket" in page
+        assert "PoseLandmarker" not in page and "detectForVideo" not in page
         assert "src=\"http" not in page
 
         code, bench = _get(srv.url + "/assets/bench.js")

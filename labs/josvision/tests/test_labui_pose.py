@@ -83,42 +83,41 @@ def test_bench_and_ui_scripts_parse_with_node(tmp_path):
     for path in (js, os.path.join(LAB, "src", "josvision_lab", "labui", "bench.js")):
         chk = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
         assert chk.returncode == 0, chk.stderr
-    # La UI usa el banco y procesa las cámaras del proyecto (MJPEG) en el navegador:
-    # nada de webcam local ni de subir imágenes al servidor.
-    assert "detectForVideo" in blocks[0] and "/rf/lab/assets/pose/vision_bundle.mjs" in blocks[0]
+    # COR-04: las camaras se consumen del runtime del SERVIDOR por WebSocket
+    # binario JVR1 (sin MediaPipe ni descargas HTTP por fotograma en el navegador).
+    assert "new WebSocket" in blocks[0] and "JVR1" in blocks[0]
+    assert "detectForVideo" not in blocks[0]
+    assert "vision_bundle.mjs" not in blocks[0]
+    assert "pose_landmarker_lite.task" not in blocks[0]
     assert "getUserMedia" not in blocks[0] and "mediaDevices" not in blocks[0]
     assert "cam-select" in blocks[0] and "optgroup" in blocks[0]
     assert "Iniciar prueba" in blocks[0] and "Iniciar cámara" not in blocks[0]
-    # El banco de cámara consume siempre el último fotograma (long-poll de
-    # /live/latest con after=<seq>), nunca un MJPEG continuo que acumule cola.
-    assert "pumpLatest" in blocks[0] and "latestUrl" in blocks[0]
-    assert "after=" in blocks[0] and "X-Frame-Seq" in blocks[0] and "X-Frame-Age-Ms" in blocks[0]
-    assert "latencyVerdict" in blocks[0] and "LAT-01" in blocks[0]
+    assert "pumpLatest" not in blocks[0] and "live/latest" not in blocks[0]
+    assert "X-Frame-Seq" not in blocks[0]
+    assert "type:'present'" in blocks[0].replace(" ", "")
+    assert "jointsToPose" in blocks[0] and "parseJvr1" in blocks[0]
+    assert "/api/realtime/sessions" in blocks[0]
+    assert "summarizeLatency" in blocks[0] and "LAT-01" in blocks[0]
     assert "img.src=cam.live_url" not in blocks[0]
     assert "/rf/admin/api_camaras_lab.php" in blocks[0]
     assert "/ojos/admin/api_camaras_lab.php" in blocks[0]
     assert "sessionStorage" in blocks[0] and "josvision.benchCamera" in blocks[0]
-    # RT-10/19.7/19.8: la captura de camara es pumpLatest (un fotograma por respuesta);
-    # el antiguo bucle de tick con img/copyFrameToWork queda retirado y solo
-    # permanece la escena sintetica en tick.
     tick_body = blocks[0].split("function tick(now)")[1].split("function sceneText")[0]
     assert "fetch(" not in tick_body and "detectForVideo" not in tick_body
     assert "syntheticFrame" in tick_body
     assert "copyFrameToWork" not in blocks[0]
-    # La imagen mostrada y el esqueleto salen del MISMO bitmap (canvas atomico).
+    # Imagen y postura del MISMO mensaje JVR1 se dibujan en el mismo paso.
     assert "createImageBitmap" in blocks[0]
-    assert "fc.getContext('2d',{alpha:false}).drawImage(bmp,0,0,w,h)" in blocks[0]
-    assert "work.getContext('2d',{alpha:false}).drawImage(bmp,0,0,w,h)" in blocks[0]
-    assert "id=\"camf\"" in HTML and 'id="cam"' not in HTML
+    assert "fc.getContext('2d',{alpha:false}).drawImage(bmp,0,0,bmp.width,bmp.height)" in blocks[0]
+    assert 'id="camf"' in HTML and 'id="cam"' not in HTML
     assert ".stage .view canvas.frame{" in HTML and "background:#05090e" in HTML
     assert "pointer-events:none;z-index:1" in HTML
-    # Informacion de LAT-01: sincronizacion, diagnostico, exportacion y "SIN MEDIR".
-    assert "diagnoseClient" in blocks[0] and "X-Frame-Generation" in blocks[0]
-    assert "X-Frame-Skipped" in blocks[0]
+    assert "SIN MEDIR" in blocks[0] and "Exportar informe" in blocks[0]
+    assert "browser_mediapipe_used:false" in blocks[0]
     bench_js = open(os.path.join(LAB, "src", "josvision_lab", "labui", "bench.js"), encoding="utf-8").read()
     assert "FRAME_RESULT_MISMATCH" in bench_js and "SOURCE_TIMING_UNKNOWN" in bench_js
     assert "SIN MEDIR" in blocks[0] and "Exportar informe" in blocks[0]
     assert "runtimeSessionId" in blocks[0] and "/api/realtime/sessions" in blocks[0]
-    stop_body = blocks[0].split("function stopBench()")[1].split("function closeDrawer")[0]
-    assert "clearRect" in stop_body
-    assert "camf" in stop_body and "DELETE" in stop_body
+    stop_all = blocks[0].split("function stopRuntime()")[1].split("function closeDrawer")[0]
+    assert "clearRect" in stop_all
+    assert "camf" in stop_all and "DELETE" in stop_all

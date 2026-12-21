@@ -1,0 +1,412 @@
+{
+  "command": "python3 labs/josvision/verify_realtime_corrections.py --performance",
+  "date": "2026-12-21T23:13:51Z",
+  "evidence_level": "SYNTHETIC_VIDEO+REAL_MODEL_BENCH",
+  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "limitations": "A/B simulado en banco local (proveedor 5 ms) para comparar MECANISMOS; capacidad del modelo real medida sobre escena artificial sin persona (no certifica seguimiento humano ni latencia fisica). Host compartido: cifras no extrapolables.",
+  "metrics": {
+    "after_perception_fps": [
+      25.82,
+      26.186,
+      25.802
+    ],
+    "before_perception_fps": [
+      30.02,
+      29.98,
+      29.92
+    ],
+    "compare_runs": {
+      "compare_run_1": {
+        "after": {
+          "analyzed_fps": 25.82,
+          "diagnostics": [
+            "SOURCE_TIMING_UNKNOWN",
+            "PROFILE_NOT_SATISFIED"
+          ],
+          "dropped": 247,
+          "inference_p95_ms": 8.572,
+          "input_fps": 30.005,
+          "internal_p50_ms": 19.044,
+          "internal_p95_ms": 38.024,
+          "mechanism": "MJPEG persistente + latest-frame + planificador + asociacion",
+          "perception_fps": 25.82,
+          "published": 1553,
+          "reconcile_ok": true,
+          "replaced": 1,
+          "source_age_p95_ms": null,
+          "verdict": [
+            "source_timing_unknown"
+          ]
+        },
+        "before": {
+          "frames_received": 1801,
+          "latency_p50_ms": 33.42,
+          "latency_p95_ms": 39.69,
+          "mechanism": "GET HTTP individual por fotograma (/latest) + serie (mismo trabajo por fotograma)",
+          "perception_fps": 30.02,
+          "perception_frames": 1801,
+          "requests": 1801
+        },
+        "caution": "comparacion de MECANISMOS en banco controlado; NO es una medicion de la webcam fisica ni de latencia fisica",
+        "host": "liveyourdre2",
+        "provider": {
+          "delay_ms": 5,
+          "is_real": false,
+          "name": "simulated-pose"
+        },
+        "schema": "josvision.rt-bench-compare/1",
+        "seconds": 60.0,
+        "source": {
+          "fps": 30.0,
+          "kind": "mjpeg_http local",
+          "resolution": [
+            320,
+            240
+          ]
+        }
+      },
+      "compare_run_2": {
+        "after": {
+          "analyzed_fps": 26.186,
+          "diagnostics": [
+            "SOURCE_TIMING_UNKNOWN",
+            "PROFILE_NOT_SATISFIED"
+          ],
+          "dropped": 244,
+          "inference_p95_ms": 6.909,
+          "input_fps": 30.033,
+          "internal_p50_ms": 17.14,
+          "internal_p95_ms": 37.65,
+          "mechanism": "MJPEG persistente + latest-frame + planificador + asociacion",
+          "perception_fps": 26.186,
+          "published": 1551,
+          "reconcile_ok": true,
+          "replaced": 0,
+          "source_age_p95_ms": null,
+          "verdict": [
+            "source_timing_unknown"
+          ]
+        },
+        "before": {
+          "frames_received": 1799,
+          "latency_p50_ms": 33.34,
+          "latency_p95_ms": 39.42,
+          "mechanism": "GET HTTP individual por fotograma (/latest) + serie (mismo trabajo por fotograma)",
+          "perception_fps": 29.98,
+          "perception_frames": 1799,
+          "requests": 1799
+        },
+        "caution": "comparacion de MECANISMOS en banco controlado; NO es una medicion de la webcam fisica ni de latencia fisica",
+        "host": "liveyourdre2",
+        "provider": {
+          "delay_ms": 5,
+          "is_real": false,
+          "name": "simulated-pose"
+        },
+        "schema": "josvision.rt-bench-compare/1",
+        "seconds": 60.0,
+        "source": {
+          "fps": 30.0,
+          "kind": "mjpeg_http local",
+          "resolution": [
+            320,
+            240
+          ]
+        }
+      },
+      "compare_run_3": {
+        "after": {
+          "analyzed_fps": 25.802,
+          "diagnostics": [
+            "SOURCE_TIMING_UNKNOWN",
+            "PROFILE_NOT_SATISFIED"
+          ],
+          "dropped": 244,
+          "inference_p95_ms": 7.048,
+          "input_fps": 29.954,
+          "internal_p50_ms": 19.725,
+          "internal_p95_ms": 38.402,
+          "mechanism": "MJPEG persistente + latest-frame + planificador + asociacion",
+          "perception_fps": 25.802,
+          "published": 1558,
+          "reconcile_ok": true,
+          "replaced": 0,
+          "source_age_p95_ms": null,
+          "verdict": [
+            "source_timing_unknown"
+          ]
+        },
+        "before": {
+          "frames_received": 1795,
+          "latency_p50_ms": 33.24,
+          "latency_p95_ms": 38.28,
+          "mechanism": "GET HTTP individual por fotograma (/latest) + serie (mismo trabajo por fotograma)",
+          "perception_fps": 29.92,
+          "perception_frames": 1795,
+          "requests": 1795
+        },
+        "caution": "comparacion de MECANISMOS en banco controlado; NO es una medicion de la webcam fisica ni de latencia fisica",
+        "host": "liveyourdre2",
+        "provider": {
+          "delay_ms": 5,
+          "is_real": false,
+          "name": "simulated-pose"
+        },
+        "schema": "josvision.rt-bench-compare/1",
+        "seconds": 60.0,
+        "source": {
+          "fps": 30.0,
+          "kind": "mjpeg_http local",
+          "resolution": [
+            320,
+            240
+          ]
+        }
+      }
+    },
+    "real_model_1cam": {
+      "cameras": 1,
+      "date": "2026-12-21T23:13:50Z",
+      "host": "liveyourdre2",
+      "human_subject_present": false,
+      "note": "escena artificial sin persona: mide CAPACIDAD de inferencia real; no certifica seguimiento humano ni latencia fisica",
+      "ok": true,
+      "per_camera": [
+        {
+          "camera": 0,
+          "counters": {
+            "frames_decode_failed": 0,
+            "frames_decoded": 1695,
+            "frames_dropped": 231,
+            "frames_duplicated": 0,
+            "frames_expired": 19,
+            "frames_failed": 0,
+            "frames_inference_completed": 1463,
+            "frames_inference_failed": 0,
+            "frames_inference_started": 1464,
+            "frames_invalid": 0,
+            "frames_mismatch": 0,
+            "frames_out_of_order": 0,
+            "frames_out_of_order_results": 0,
+            "frames_published": 1444,
+            "frames_rendered": 0,
+            "frames_replaced": 0,
+            "frames_result_dropped": 0,
+            "frames_selected": 1695,
+            "frames_source_declared": 0,
+            "frames_source_received": 1695,
+            "frames_unique": 1695
+          },
+          "diagnostics": [
+            "SOURCE_TIMING_UNKNOWN",
+            "PROFILE_NOT_SATISFIED"
+          ],
+          "inference_p50_ms": 30.289,
+          "inference_p95_ms": 60.435,
+          "input_fps": 28.66,
+          "internal_p50_ms": 41.892,
+          "internal_p95_ms": 72.589,
+          "internal_p99_ms": 84.22,
+          "latency_samples": 250,
+          "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+          "perception_fps": 25.918,
+          "pose_status_sample": 0.0,
+          "provider": "mediapipe-pose-server",
+          "provider_is_real": true,
+          "reconcile_ok": true,
+          "rss_mb": 175.13,
+          "verdict_reasons": [
+            "quality_below_min",
+            "source_timing_unknown"
+          ],
+          "verdict_satisfied": false
+        }
+      ],
+      "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+      "profile": {
+        "id": "GENERAL_REALTIME",
+        "max_p95_ms": 100.0,
+        "min_fps": 20.0,
+        "version": "general-realtime/1"
+      },
+      "provider": {
+        "hardware": "cpu (XNNPACK)",
+        "is_real": true,
+        "model": "pose_landmarker_lite",
+        "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+        "name": "mediapipe-pose-server"
+      },
+      "resolution": [
+        320,
+        240
+      ],
+      "schema": "josvision.rt-real-model-bench/1",
+      "seconds_effective": 60.41,
+      "seconds_requested": 60.0,
+      "source_fps": 30.0
+    },
+    "real_model_per_camera": [
+      {
+        "camera": 0,
+        "counters": {
+          "frames_decode_failed": 0,
+          "frames_decoded": 1695,
+          "frames_dropped": 231,
+          "frames_duplicated": 0,
+          "frames_expired": 19,
+          "frames_failed": 0,
+          "frames_inference_completed": 1463,
+          "frames_inference_failed": 0,
+          "frames_inference_started": 1464,
+          "frames_invalid": 0,
+          "frames_mismatch": 0,
+          "frames_out_of_order": 0,
+          "frames_out_of_order_results": 0,
+          "frames_published": 1444,
+          "frames_rendered": 0,
+          "frames_replaced": 0,
+          "frames_result_dropped": 0,
+          "frames_selected": 1695,
+          "frames_source_declared": 0,
+          "frames_source_received": 1695,
+          "frames_unique": 1695
+        },
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "inference_p50_ms": 30.289,
+        "inference_p95_ms": 60.435,
+        "input_fps": 28.66,
+        "internal_p50_ms": 41.892,
+        "internal_p95_ms": 72.589,
+        "internal_p99_ms": 84.22,
+        "latency_samples": 250,
+        "model_hash": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+        "perception_fps": 25.918,
+        "pose_status_sample": 0.0,
+        "provider": "mediapipe-pose-server",
+        "provider_is_real": true,
+        "reconcile_ok": true,
+        "rss_mb": 175.13,
+        "verdict_reasons": [
+          "quality_below_min",
+          "source_timing_unknown"
+        ],
+        "verdict_satisfied": false
+      }
+    ],
+    "real_model_profile_note": "verdict_satisfied=false por quality_below_min (sin persona) y source_timing_unknown (MJPEG sin t_origin)",
+    "source_rates": [
+      {
+        "analyzed_fps": 4.995,
+        "declared_fps": 5,
+        "decoded_unique": 13,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 4.998,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "input_fps_below_min",
+          "perception_fps_below_min",
+          "coverage_not_ok:DEGRADED",
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 15.054,
+        "declared_fps": 15,
+        "decoded_unique": 35,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 15.012,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "input_fps_below_min",
+          "perception_fps_below_min",
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 26.093,
+        "declared_fps": 30,
+        "decoded_unique": 68,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 30.005,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 25.916,
+        "declared_fps": 30,
+        "decoded_unique": 68,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 29.99,
+        "reconcile_ok": true,
+        "resolution": [
+          640,
+          480
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "source_timing_unknown"
+        ]
+      },
+      {
+        "analyzed_fps": 1.498,
+        "declared_fps": 1.5,
+        "decoded_unique": 4,
+        "diagnostics": [
+          "SOURCE_TIMING_UNKNOWN",
+          "PROFILE_NOT_SATISFIED"
+        ],
+        "measured_source_fps": 1.496,
+        "reconcile_ok": true,
+        "resolution": [
+          320,
+          240
+        ],
+        "verdict_ok": false,
+        "verdict_reasons": [
+          "input_fps_below_min",
+          "perception_fps_below_min",
+          "max_gap_ms_exceeds",
+          "coverage_not_ok:INSUFFICIENT_COVERAGE",
+          "source_timing_unknown"
+        ]
+      }
+    ]
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "schema": "josvision.rt-corrections-evidence/1"
+}

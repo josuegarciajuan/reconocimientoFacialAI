@@ -1,0 +1,106 @@
+{
+  "command": "python3 labs/josvision/tools/rt_browser_cor.py --level REAL_MODEL_E2E",
+  "date": "2026-12-21T23:06:30Z",
+  "evidence_level": "UI_FUNCTIONAL+TRANSPORT_E2E+REAL_MODEL_E2E",
+  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "limitations": "Escena artificial controlada; el navegador no ejecuta MediaPipe ni pide /live/latest; sin persona real: la precision de seguimiento humano y la latencia fisica quedan SIN MEDIR.",
+  "metrics": {
+    "human_subject_present": false,
+    "levels": {
+      "REAL_MODEL_E2E": {
+        "checks": {
+          "after_stop_hud": "completa: SIN MEDIR (requiere calibración externa)\nCUMPLIMIENTO\nPerfil: GENERAL_REALTIME · NO SATISFECHO / midiendo\nSesión: rts-64bad55a6200\nVisual (confirmación navegador) FPS: —\nTransporte: WebSocket binario JVR1 · la inferencia y la captura ocurren en el servidor · sin inferencia en el navegador.",
+          "browser_http_live_requests": 0,
+          "canvas_has_image": true,
+          "console_errors": [],
+          "frames_rendered_ge_10": true,
+          "hud_mentions_jvr1": true,
+          "hud_physical_sin_medir": true,
+          "live_latest_blocked_hits": 0,
+          "live_latest_never_requested": true,
+          "mediapipe_blocked_hits": 0,
+          "mediapipe_never_loaded": true,
+          "no_http_frame_requests": true,
+          "no_page_errors": true,
+          "server_camera_id": "1",
+          "server_camera_resolved_via_identity": true,
+          "server_camera_source": "ojos",
+          "server_distributed_frames": 12,
+          "server_presentation_same_session": true,
+          "server_presented_frames": 12,
+          "server_provider": "mediapipe-pose-server",
+          "server_provider_is_real": true,
+          "server_session_id_matches": true,
+          "stops_when_runtime_stopped": true,
+          "ui_presented_frames": 12,
+          "websocket_urls": [
+            "ws://127.0.0.1:49269/rf/lab/ws?channel=ojos%3A1%3Arts-64bad55a6200&mode=video&token=d1e786b6987413128836b2ff35e4e48524059804692e986699488fe4f3626b34"
+          ],
+          "ws_persistent_real": true
+        },
+        "evidence_level": "UI_FUNCTIONAL+TRANSPORT_E2E+REAL_MODEL_E2E",
+        "human_subject_present": false,
+        "level": "REAL_MODEL_E2E",
+        "note": "escena artificial controlada; el proveedor real ejecuta inferencia pero NO hay persona: la precision de seguimiento humano no se certifica",
+        "ok": true,
+        "provider_requested": "auto",
+        "server_status": {
+          "enabled": true,
+          "model_hash_ok": true,
+          "provider_real_available": true,
+          "runtime_available": true
+        }
+      },
+      "TRANSPORT_E2E": {
+        "checks": {
+          "after_stop_hud": "iere calibración externa)\nCUMPLIMIENTO\nPerfil: GENERAL_REALTIME · NO SATISFECHO / midiendo\nSesión: rts-60f4030a0f06\nVisual (confirmación navegador) FPS: 29.6 (no es prueba física)\nTransporte: WebSocket binario JVR1 · la inferencia y la captura ocurren en el servidor · sin inferencia en el navegador.",
+          "browser_http_live_requests": 0,
+          "canvas_has_image": true,
+          "console_errors": [],
+          "frames_rendered_ge_10": true,
+          "hud_mentions_jvr1": true,
+          "hud_physical_sin_medir": true,
+          "live_latest_blocked_hits": 0,
+          "live_latest_never_requested": true,
+          "mediapipe_blocked_hits": 0,
+          "mediapipe_never_loaded": true,
+          "no_http_frame_requests": true,
+          "no_page_errors": true,
+          "server_camera_id": "1",
+          "server_camera_resolved_via_identity": true,
+          "server_camera_source": "ojos",
+          "server_distributed_frames": 11,
+          "server_presentation_same_session": true,
+          "server_presented_frames": 10,
+          "server_provider": "mediapipe-pose-server",
+          "server_provider_is_real": true,
+          "server_session_id_matches": true,
+          "stops_when_runtime_stopped": true,
+          "ui_presented_frames": 10,
+          "websocket_urls": [
+            "ws://127.0.0.1:35879/rf/lab/ws?channel=ojos%3A1%3Arts-60f4030a0f06&mode=video&token=3430dc1d27f33261f79784eb6023bdb6d2eaf0e0abac530bd5b6eba63498a4e9"
+          ],
+          "ws_persistent_real": true
+        },
+        "evidence_level": "UI_FUNCTIONAL+TRANSPORT_E2E",
+        "human_subject_present": false,
+        "level": "TRANSPORT_E2E",
+        "note": "escena artificial controlada; el proveedor real ejecuta inferencia pero NO hay persona: la precision de seguimiento humano no se certifica",
+        "ok": true,
+        "provider_requested": "auto",
+        "server_status": {
+          "enabled": true,
+          "model_hash_ok": true,
+          "provider_real_available": true,
+          "runtime_available": true
+        }
+      }
+    },
+    "provider_real_used": true
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "schema": "josvision.rt-corrections-evidence/1"
+}

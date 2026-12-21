@@ -1,0 +1,48 @@
+# Despliegue
+
+## Mecanismo
+
+`workflow_finish` ejecuta `bash deploy/ojos/deploy_all.sh`
+(`deploy_prod.sh` para laboral via SSH + `deploy_ojos.sh` para liveyourdre2) y
+`bash deploy/smoke_v44.sh`.
+
+`deploy_ojos.sh` incorpora:
+
+1. `deploy/labui/install.sh`: instala paquetes en `site-packages` del venv
+   `/root/.venvs/josvision-runtime`, renderiza `rf-labui.service` con `@PYTHON@` (venv),
+   `@MODEL@`, `@EXTRALIBS@`, `JOSVISION_LABUI_REALTIME=1`, `EnvironmentFile=.env`;
+   reinicia `rf-labui` y verifica `/rf/lab/api/status`.
+2. `deploy/runtime/install.sh --enable`: verifica sha256 del modelo, instala paquetes fuera del
+   checkout, renderiza `rf-josvision-runtime.service` (`--manager`, puerto 8795), arranca y exige
+   `/readyz` 200. Si el modelo falta o el hash no coincide, NO instala/declara listo.
+3. Verificacion de revision cargada (`verify_loaded_revision.py`) contra el checkout.
+4. Seleccion de servicios: los cambios en `deploy/systemd/rf-josvision-runtime.service` y
+   `deploy/systemd/rf-labui.service` NO entran en la lista de reinicio del motor facial
+   (`deploy_ojos.sh` y `deploy_prod.sh` excluyen esas dos unidades).
+5. `rf-josvision-runtime` debe quedar `active` y `/readyz` 200; si no, el despliegue falla (exit 6).
+
+## Revision cargada
+
+* `rf-labui`: `env.loaded.revision` + fingerprint de ficheros del laboratorio (capturado al
+  arrancar, no re-leido por peticion). `verify_loaded_revision.py` detecta proceso obsoleto.
+* `rf-josvision-runtime`: `/var/lib/josvision-runtime/loaded-revision.json` se escribe SOLO tras
+  arrancar con readiness (modelo cargado). Contiene revision, fingerprint, config.
+
+## Estado del gate tras el despliegue
+
+Herramientas: `labs/josvision/tools/technical_manifest.py` y `tools/renew_gate.py`
+(renovacion tecnica auditada: conserva historial y G1, no fabrica rechazo ni decision humana,
+exige revision+fingerprint+checks+motivo, G2 sigue bloqueado, LAT-01 no se aprueba).
+
+Comando ejecutado tras verificar el despliegue:
+
+```bash
+python3 labs/josvision/tools/technical_manifest.py --out /tmp/opencode/jv-cor/manifest.json
+python3 labs/josvision/tools/renew_gate.py --gate GL   --state /var/lib/josvision-labui/lab-state.json   --revision "$(git rev-parse HEAD)" --manifest /tmp/opencode/jv-cor/manifest.json   --check "pytest runtime 95 passed" --check "pytest lab 217 passed"   --check "pytest cor01/cor03/cor04/cor08 passed" --check "rt_browser_cor REAL_MODEL_E2E ok"   --reason "revision tecnica vigente tras COR-01..COR-08"
+```
+
+Comprobacion en vivo: `python3 labs/josvision/verify_realtime_corrections.py --deployment`.
+
+Antes del despliegue (evidencia `cor08-despliegue.json` de esta sesion): `BLOCKED`
+—`rf-josvision-runtime inactive`, `rf-labui` sirviendo fingerprint anterior—; el despliegue
+efectivo lo realiza `workflow_finish` y se comprueba despues.
