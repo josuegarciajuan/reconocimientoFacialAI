@@ -866,13 +866,20 @@ class AutonomousIdentityService:
         local_id: int,
         camera_id: str,
         session_key: str | None = None,
+        defer_birth: bool = False,
     ) -> IdentityDecision:
-        """Evalúa una observación con la config de SU cámara (docs/specs/31)."""
+        """Evalúa una observación con la config de SU cámara (docs/specs/31).
+
+        ``defer_birth`` (V4.4): si el pase iba a crear una persona, se
+        devuelve DEFER ``hq_birth_wait`` SIN asignar código ni mutar la sesión
+        (corrección U03.03/U03.04: antes se creaba el código y luego se
+        reemplazaba la decisión por DEFER, dejando personas huérfanas).
+        """
         try:
             with self.usar_camara(camera_id):
                 return self._decide(
                     obs, local_id=local_id, camera_id=camera_id,
-                    session_key=session_key)
+                    session_key=session_key, defer_birth=defer_birth)
         finally:
             try:
                 tls = getattr(self, "_tls_scores", None)
@@ -888,11 +895,12 @@ class AutonomousIdentityService:
         local_id: int,
         camera_id: str,
         session_key: str | None = None,
+        defer_birth: bool = False,
     ) -> IdentityDecision:
         """Envuelve `_decide_impl` y adjunta el estado de EVIDENCIA F8."""
         d = self._decide_impl(
             obs, local_id=local_id, camera_id=camera_id,
-            session_key=session_key)
+            session_key=session_key, defer_birth=defer_birth)
         if d is not None and not getattr(d, "evidence_state", ""):
             try:
                 cls = qg.classify_evidence_state(
@@ -917,6 +925,7 @@ class AutonomousIdentityService:
         local_id: int,
         camera_id: str,
         session_key: str | None = None,
+        defer_birth: bool = False,
     ) -> IdentityDecision:
         """Evalúa una observación y devuelve la acción a aplicar."""
         now = self.clock()
@@ -1053,7 +1062,8 @@ class AutonomousIdentityService:
             plausible = bool(r.person) and float(r.best_score) >= self._new_low_floor()
             if session.ready_profile(self.cfg) and not plausible:
                 return self._create_provisional(
-                    session, obs, profile_only=True, candidate_scores=r.scores)
+                    session, obs, profile_only=True, candidate_scores=r.scores,
+                    defer_birth=defer_birth)
             self._defer("profile_known" if plausible else R_PROFILE_CASCADE)
             return IdentityDecision(
                 DEFER, R_PROFILE_CASCADE if not plausible else "profile_known",
@@ -1243,7 +1253,8 @@ class AutonomousIdentityService:
 
         if session.ready(self.cfg):
             return self._create_provisional(
-                session, obs, candidate_scores=result.scores)
+                session, obs, candidate_scores=result.scores,
+                defer_birth=defer_birth)
 
         self._defer("accumulating")
         return IdentityDecision(
@@ -1691,6 +1702,16 @@ class AutonomousIdentityService:
         min_coh = float(getattr(self.cfg, "identity_gallery_min_coherence", 0.0))
         purity_on = (bool(getattr(self.cfg, "purity_audit", True))
                      and bool(getattr(self.cfg, "purity_quarantine", True)))
+        # V4.4 corrección U04.02: el estado de veto por hilo se reinicia
+        # SIEMPRE al entrar, antes de cualquier retorno anticipado. Antes se
+        # reiniciaba dentro del try, después del early-return por len<2, de
+        # modo que un `top_vetoed=True` de una evaluación anterior contaminaba
+        # la siguiente (una única candidata válida quedaba vetada por residuo).
+        tls_p = getattr(self, "_tls_purity", None)
+        if tls_p is None:
+            tls_p = threading.local()
+            self._tls_purity = tls_p
+        tls_p.top_vetoed = False
         if (min_coh <= 0.0 and not purity_on) or len(scores) < 2:
             return scores
         top = max(scores.values())
@@ -1699,11 +1720,6 @@ class AutonomousIdentityService:
         veto_flag = bool(getattr(self.cfg, "purity_quarantine_veto", False))
         try:
             from motor.core.gallery_health import coherence, purity_suspect
-            tls_p = getattr(self, "_tls_purity", None)
-            if tls_p is None:
-                tls_p = threading.local()
-                self._tls_purity = tls_p
-            tls_p.top_vetoed = False
             for c in band:
                 encs = self.store.person_encodings(c)
                 # `person_encodings` devuelve un ndarray: `encs or []` lanzaba
@@ -1712,7 +1728,16 @@ class AutonomousIdentityService:
                 n_enc = 0 if encs is None else len(encs)
                 if min_coh > 0.0 and n_enc >= 4:
                     if coherence(self.store, c) < min_coh:
-                        out.pop(c, None)
+                        # V4.4 corrección U04.01: con el veto activo una ficha
+                        # del top-1 con coherencia baja NO puede desaparecer en
+                        # silencio y ceder el match al 2º. Se mantiene en el
+                        # ranking y se marca como vetada (decisión DEFER). Antes
+                        # este `pop` ocurría ANTES del chequeo de pureza y
+                        # anulaba la política de cuarentena.
+                        if veto_flag and scores.get(c, 0.0) >= top:
+                            tls_p.top_vetoed = True
+                        else:
+                            out.pop(c, None)
                         continue
                 if purity_on and n_enc >= 2:
                     if purity_suspect(self.store, c, float(getattr(
@@ -2047,9 +2072,20 @@ class AutonomousIdentityService:
 
     def _create_provisional(self, session: _Session, obs: Observation,
                             profile_only: bool = False,
-                            candidate_scores: dict | None = None
+                            candidate_scores: dict | None = None,
+                            defer_birth: bool = False
                             ) -> IdentityDecision:
         rep = session.representative() or obs
+        # V4.4 corrección U03.03/U03.04: diferir el NACIMIENTO hasta que llegue
+        # el material HQ (o venza su plazo) ANTES de asignar código, marcar la
+        # sesión, incrementar contadores o auditar. Así una decisión pospuesta
+        # no deja personas huérfanas, códigos sin publicar ni auditorías
+        # incompatibles con el resultado definitivo. No se difiere un perfil.
+        if defer_birth and not profile_only:
+            self._defer("hq_birth_wait")
+            return IdentityDecision(
+                DEFER, "hq_birth_wait", session_key=session.key,
+                observations=session.size, representative=rep)
         gate = self._gate_birth(
             session.observations, rep,
             path="profile_only" if profile_only else "normal",
@@ -2118,6 +2154,114 @@ class AutonomousIdentityService:
                     s.published_rank = rep.quality_rank()
         if hit:
             self.profile_confirmed += 1
+
+    def confirm_with_hq(self, obs: Observation, *, session_key: str,
+                        event_id: str = "", local_id: int | None = None,
+                        camera_id: str = "", meta: dict | None = None,
+                        idempotency_key: str | None = None) -> dict:
+        """V4.4 (U03.01/U03.05): confirma identidad con embedding HQ.
+
+        Contrato:
+        - SOLO confirma/refuerza una sesión existente que YA tiene persona.
+        - NUNCA crea una persona ni un nacimiento desde HQ.
+        - Idempotente por ``idempotency_key``; un duplicado no aplica nada.
+        - Respeta la misma compuerta de calidad y umbrales de identidad.
+        - Devuelve un dict con ``status`` (``confirmed``/``rejected``/
+          ``no_session``/``duplicate``/``stale``), ``person`` y, si procede,
+          ``decision`` durable a aplicar (REINFORCE) en el escritor único.
+
+        No muta la sesión hasta validar la coincidencia con la persona de la
+        sesión de origen; toda correspondencia ambigua queda sin confirmación.
+        """
+        out: dict = {"status": "rejected", "person": None, "decision": None,
+                     "session_key": session_key, "score": 0.0,
+                     "event_id": event_id}
+        try:
+            idem = getattr(self, "_hq_confirm_seen", None)
+            if idem is None:
+                idem = collections.OrderedDict()
+                self._hq_confirm_seen = idem
+            if idempotency_key and idempotency_key in idem:
+                self.hq_confirm_duplicates = int(
+                    getattr(self, "hq_confirm_duplicates", 0)) + 1
+                out["status"] = "duplicate"
+                return out
+            # Solo sesiones ya abiertas con persona; nunca nacimiento por HQ.
+            persons = {s.person for s in self._sessions.get(session_key, [])
+                       if s.person is not None}
+            if not persons:
+                self.hq_confirm_no_session = int(
+                    getattr(self, "hq_confirm_no_session", 0)) + 1
+                out["status"] = "no_session"
+                return out
+            if len(persons) > 1:
+                # Ambigüedad: dos sujetos distintos en la misma pista → sin
+                # confirmación (corrección U03.01).
+                self.hq_confirm_rejected = int(
+                    getattr(self, "hq_confirm_rejected", 0)) + 1
+                out["status"] = "rejected"
+                return out
+            person = next(iter(persons))
+            # Compuerta de calidad (misma política que el pase normal).
+            if self.quality_reject(obs) is not None:
+                self.hq_confirm_rejected = int(
+                    getattr(self, "hq_confirm_rejected", 0)) + 1
+                out["status"] = "rejected"
+                return out
+            # Coincidencia del embedding HQ con la persona de la sesión.
+            score = self._score_person(obs, person)
+            out["score"] = float(score)
+            if float(score) < float(self.secure_threshold()):
+                self.hq_confirm_rejected = int(
+                    getattr(self, "hq_confirm_rejected", 0)) + 1
+                out["status"] = "rejected"
+                return out
+            # Idempotencia acotada (se conserva solo un número finito de claves).
+            if idempotency_key:
+                idem[idempotency_key] = obs.key if hasattr(obs, "key") else 1
+                while len(idem) > 2048:
+                    idem.popitem(last=False)
+            out["status"] = "confirmed"
+            out["person"] = person
+            # Refuerza el representante si el HQ es mejor (decisión durable).
+            ses = [s for s in self._sessions.get(session_key, [])
+                   if s.person == person]
+            if ses and obs.quality_rank() > ses[0].published_rank:
+                ses[0].published_rank = obs.quality_rank()
+                self.reinforced = int(getattr(self, "reinforced", 0)) + 1
+                out["decision"] = IdentityDecision(
+                    REINFORCE, "hq_confirm", person=person,
+                    session_key=session_key, score=float(score),
+                    representative=obs, admission_score=float(score),
+                    admission_source="hq_confirm", admission_verified=True)
+            self.hq_confirm_confirmed = int(
+                getattr(self, "hq_confirm_confirmed", 0)) + 1
+            return out
+        except Exception:  # noqa: BLE001 — nunca rompe la decisión normal
+            out["status"] = "rejected"
+            return out
+
+    def _score_person(self, obs: Observation, person: str) -> float:
+        """Coseno máximo del embedding de `obs` contra las plantillas de
+        `person` en la galería. 0.0 si no hay plantillas."""
+        try:
+            encs = self.store.person_encodings(person)
+            if encs is None or len(encs) == 0:
+                return 0.0
+            emb = np.asarray(obs.embedding, dtype=np.float32)
+            ne = float(np.linalg.norm(emb))
+            if ne <= 1e-9:
+                return 0.0
+            emb = emb / ne
+            best = 0.0
+            for v in np.asarray(encs, dtype=np.float32):
+                nv = float(np.linalg.norm(v))
+                if nv <= 1e-9:
+                    continue
+                best = max(best, float(np.dot(emb, v / nv)))
+            return best
+        except Exception:  # noqa: BLE001
+            return 0.0
 
     def revert_provisional(self, session_key: str, person: str) -> None:
         """Deshace una provisional cuya publicación FALLÓ.

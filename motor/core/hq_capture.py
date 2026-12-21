@@ -267,7 +267,33 @@ class _Session:
     stop: threading.Event
     thread: threading.Thread | None = None
     bypass_governor: bool = False
-    context: dict | None = None
+    # V4.4 U03.02: el contexto lógico de cada petición tiene su propio plazo y
+    # NO se sobrescribe al refrescar la conexión de la misma cámara. La
+    # conexión de vídeo (esta sesión) y la petición/observación/decisión se
+    # separan: varias peticiones distintas coexistiendo => ambiguo => sin
+    # confirmación.
+    contexts: dict = dataclasses.field(default_factory=dict)
+
+    def add_context(self, context: dict, now: float, window: float) -> None:
+        if not isinstance(context, dict):
+            return
+        ev = str(context.get("event_id") or "")
+        sk = str(context.get("session_key") or "")
+        key = (ev, sk) if (ev or sk) else ("", f"anon:{id(context)}")
+        self.contexts[key] = {"ctx": dict(context),
+                              "expires": float(now) + float(window)}
+
+    def prune_contexts(self, now: float) -> None:
+        for k in [k for k, v in list(self.contexts.items())
+                  if float(v.get("expires", 0.0)) <= float(now)]:
+            self.contexts.pop(k, None)
+
+    def active_context(self, now: float) -> dict | None:
+        """Contexto único vigente o None si no hay o si hay ambigüedad."""
+        self.prune_contexts(now)
+        if len(self.contexts) == 1:
+            return next(iter(self.contexts.values()))["ctx"]
+        return None
 
 
 class HQCaptureManager:
@@ -360,7 +386,10 @@ class HQCaptureManager:
             if sess is not None:
                 sess.roi = tuple(roi) if roi is not None else sess.roi
                 if isinstance(context, dict):
-                    sess.context = dict(context)
+                    # V4.4 U03.02: nueva petición lógica con su plazo; NO se
+                    # pisa el contexto de una petición anterior. Si coexisten
+                    # contextos de eventos distintos, queda ambiguo (None).
+                    sess.add_context(context, now, window)
                 sess.deadline = max(sess.deadline, now + window + keep)
                 self.stats["refreshed"] += 1
                 return "active"
@@ -378,8 +407,9 @@ class HQCaptureManager:
                 roi=tuple(roi) if roi is not None else None,
                 deadline=now + window + keep,
                 stop=threading.Event(),
-                bypass_governor=bool(bypass_governor),
-                context=(dict(context) if isinstance(context, dict) else None))
+                bypass_governor=bool(bypass_governor))
+            if isinstance(context, dict):
+                sess.add_context(context, now, window)
             self._sessions[cam] = sess
         try:
             t = threading.Thread(
@@ -502,10 +532,13 @@ class HQCaptureManager:
                 if crop is not None:
                     self.stats["crops"] += 1
                 try:
-                    if sess.context is not None:
+                    ctx_frame = sess.active_context(self.clock())
+                    if ctx_frame is not None:
                         self.on_frame(cam, sess.local_id, float(ts or now),
-                                      jpeg, sess.roi, sess.context)
+                                      jpeg, sess.roi, ctx_frame)
                     else:
+                        if len(sess.contexts) > 1:
+                            self.stats["context_ambiguous"] += 1
                         self.on_frame(cam, sess.local_id, float(ts or now),
                                       jpeg, sess.roi)
                 except Exception as exc:  # noqa: BLE001 — nunca romper la sesión
