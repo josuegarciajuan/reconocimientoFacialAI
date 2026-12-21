@@ -1,0 +1,54 @@
+{
+  "command": "pytest tests/test_transport.py + verify_realtime.py --transport",
+  "date": "2026-12-21T21:51:28Z",
+  "evidence_level": "LOCAL_NETWORK_SIMULATION",
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "limitations": "Sesion corta en loopback; modo --long permite 600 s. Sin latencia de red real.",
+  "metrics": {
+    "connections_after_close": 0,
+    "latest_policy": "cada consumidor guarda como maximo un fotograma pendiente",
+    "observations_only_bytes": 0,
+    "on_engine": {
+      "analyzed_fps": 24.983,
+      "internal_p95_ms": 36.307,
+      "published": 257
+    },
+    "reconcile_ok": true,
+    "seconds": 10.0,
+    "transport": {
+      "channels": {},
+      "connections": 0,
+      "host": "127.0.0.1",
+      "ok": true,
+      "port": 42407,
+      "proto": 1,
+      "published_events": 0,
+      "published_frames": 257,
+      "published_observations": 0,
+      "rejected_auth": 0,
+      "subscribers": [],
+      "uptime_s": 10.425652503967285
+    },
+    "video_client_fps": 12.8,
+    "video_client_frames": 128
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-evidence/1",
+  "versions": {
+    "PIL": "11.3.0",
+    "av": "17.1.0",
+    "cv2": "4.13.0",
+    "ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg develop",
+    "mediapipe": "absent",
+    "node": "v20.5.1",
+    "numpy": "2.2.6",
+    "onnxruntime": "1.23.2",
+    "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+    "psutil": "7.2.2",
+    "pytest": "9.1.1",
+    "python": "3.10.12"
+  }
+}

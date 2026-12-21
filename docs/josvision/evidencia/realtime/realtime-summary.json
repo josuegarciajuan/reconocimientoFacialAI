@@ -1,0 +1,80 @@
+{
+  "date": "2026-12-21T21:51:29Z",
+  "evidence_files": [
+    "rt00-baseline.json",
+    "rt01-sources.json",
+    "rt02-capture.json",
+    "rt03-temporal.json",
+    "rt04-inference.json",
+    "rt05-synchronization.json",
+    "rt06-transport.json",
+    "rt07-multicamera.json",
+    "rt08-profiles.json",
+    "rt09-latency.json",
+    "rt10-labui.json",
+    "rt11-regression.json",
+    "rt12-deployment.json"
+  ],
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "lat01": "NO APROBADA",
+  "limitations": [
+    "latencia fisica y webcam real no medidas (prueba en persona pendiente)",
+    "RTSP server real y webcam USB fisica no disponibles en este entorno",
+    "pruebas de 10 min / 15 min / 1 h: disponibles con --long; no ejecutadas aqui",
+    "RTMPose/ONNX bloqueado por pesos (puerta 1)"
+  ],
+  "per_04": "BLOQUEADA",
+  "per_05": "BLOQUEADA",
+  "physical_latency": "SIN MEDIR",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-summary/1",
+  "states": {
+    "RT-00": "PASS_SYNTHETIC",
+    "RT-01": "PASS_PARCIAL",
+    "RT-02": "PASS_PARCIAL",
+    "RT-03": "PASS_UNIT",
+    "RT-04": "PASS_REAL_MODEL_PARCIAL",
+    "RT-05": "PASS_BROWSER_E2E",
+    "RT-06": "PASS_LOCAL",
+    "RT-07": "PASS_SIMULATED",
+    "RT-08": "PASS_UNIT",
+    "RT-09": "PASS_UNIT_FISICA_PENDIENTE",
+    "RT-10": "PASS_SERVIDOR_UI",
+    "RT-11": "PASS_PARCIAL",
+    "RT-12": "PENDIENTE_WORKFLOW"
+  },
+  "tests": {
+    "check_bench_js": {
+      "cmd": "node /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/labs/josvision/tools/check_bench_js.js",
+      "passed": true
+    },
+    "check_bench_parity": {
+      "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests/test_arm_parity.py",
+      "passed": true
+    },
+    "check_plan": {
+      "cmd": "/usr/bin/python3 /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/labs/josvision/tools/check_plan.py",
+      "passed": true
+    },
+    "core_tests": {
+      "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+      "passed": true
+    },
+    "lab_tests": {
+      "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+      "passed": true
+    },
+    "node_check_mjpeg": {
+      "cmd": "node --check /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/live/mjpeg-stream.js",
+      "passed": true
+    },
+    "runtime_tests": {
+      "cmd": "/usr/bin/python3 -m pytest -q -p no:cacheprovider --confcutdir=. tests",
+      "passed": true
+    },
+    "verify_lab00": {
+      "cmd": "/usr/bin/python3 /root/.opencode-worktrees/reconocimientoFacial/20261221T202227Z-josvision-motor-de-percepcion-rt-00-a-rt/labs/josvision/verify_lab00.py --out /tmp/opencode/jv-rt-final2/lab00-verify",
+      "passed": true
+    }
+  }
+}

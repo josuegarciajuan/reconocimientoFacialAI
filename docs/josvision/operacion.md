@@ -242,3 +242,22 @@ Volver al estado anterior = no integrar la rama (o revertir sus commits con `git
   `docs/adr`; el despliegue copiaría código sin referencias desde el motor.
 
 **Prueba frente a despliegue:** una prueba JosVision usa directorios temporales y no toca servicios; un despliegue (futuro) instalaría la rueda en el entorno de cada instancia (laboral y `ojos` por separado) tras LAB06.5 y con aprobación expresa.
+
+
+## Verificación y operación del JosVision Realtime Engine (RT)
+
+```bash
+python3 labs/josvision/verify_realtime.py --quick --out /tmp/opencode/jv-rt-quick
+python3 labs/josvision/verify_realtime.py --full  --out /tmp/opencode/jv-rt-full --emit-evidence
+python3 labs/josvision/verify_realtime.py --validate-evidence
+# servicio autónomo opcional (solo loopback)
+python3 -m josvision_runtime.server --source-kind synthetic --fps 30 --port 8795 --profile DIAGNOSTIC
+# activar el runtime de laboratorio (controlado)
+#   JOSVISION_LABUI_REALTIME=1 + (opcional) JOSVISION_MEDIAPIPE_MODEL=<ruta .task>
+#   en un drop-in de rf-labui; ver realtime/despliegue.md
+```
+
+El runtime de laboratorio está **desactivado por defecto**; sin él LAT-01 no puede
+aprobarse (correcto). El proveedor real (MediaPipe Pose Landmarker, modelo autorizado)
+requiere un venv propio (`josvision-runtime[pose-mediapipe]`), nunca `motor/venv`.
+Detalles: [realtime/despliegue.md](realtime/despliegue.md), [realtime/pendientes.md](realtime/pendientes.md).

@@ -1,0 +1,49 @@
+{
+  "command": "pytest packages/josvision-runtime/tests (capture/buffers)",
+  "date": "2026-12-21T21:51:27Z",
+  "evidence_level": "SYNTHETIC_VIDEO",
+  "fingerprint": "74e3cd2cc700deb15449a478f93f4a77681bd36d0af4fc0909dcd90c027e59ae",
+  "limitations": "Memoria verificada en ventana corta; prueba de 10 minutos disponible con modo --long.",
+  "metrics": {
+    "scenarios": {
+      "delivered": 43,
+      "fps_delivered": 28.67,
+      "history": {
+        "bytes": 75669,
+        "count": 32,
+        "evicted_age": 0,
+        "evicted_bytes": 0,
+        "evicted_count": 11,
+        "max_age_us": 2000000,
+        "max_bytes": 8388608,
+        "max_count": 32,
+        "rejected": 0
+      }
+    },
+    "stability": {
+      "analyzed_fps": 26.061,
+      "reconcile_ok": true,
+      "rss_growth_mb": 1.55,
+      "seconds": 60.0
+    }
+  },
+  "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "result": "PASS",
+  "revision": "4fb46ac09202ea8bdc8c2124bb25d7e91ada167e",
+  "schema": "josvision.rt-evidence/1",
+  "versions": {
+    "PIL": "11.3.0",
+    "av": "17.1.0",
+    "cv2": "4.13.0",
+    "ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg develop",
+    "mediapipe": "absent",
+    "node": "v20.5.1",
+    "numpy": "2.2.6",
+    "onnxruntime": "1.23.2",
+    "platform": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
+    "psutil": "7.2.2",
+    "pytest": "9.1.1",
+    "python": "3.10.12"
+  }
+}
