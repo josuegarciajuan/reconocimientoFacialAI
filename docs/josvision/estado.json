@@ -11,7 +11,8 @@
   "rama": "work/20261220T211516Z-josvision-live-demo",
   "revision_comprobada": {
     "commit": "66fa23e",
-    "nota": "verify_lab00.py PASS 12/12 con M1-M5, LABUI (/rf/lab) y pruebas sinteticas; commit solo de docs posterior."
+    "nota": "verify_lab00.py PASS 12/12 con M1-M5, LABUI (/rf/lab) y pruebas sinteticas; commit solo de docs posterior.",
+    "g1_pose_navegador": "a2efa74: test_labui.py + test_labui_pose.py + check_bench_js.js PASS; verify_lab00.py PASS 12/12 en la rama work/20261221T121506Z-g1-pose-navegador; evidencia docs/josvision/evidencia/labui-pose.json"
   },
   "estados_posibles": [
     "planificado",
@@ -1858,6 +1859,24 @@
       "solo_loopback": true,
       "evidencia": "docs/josvision/evidencia/labui.json",
       "pruebas": "labs/josvision/tests/test_labui.py",
+      "pose_navegador": {
+        "estado": "implementado_sin_verificar",
+        "adr": "docs/adr/0013-josvision-pose-en-el-navegador-para-el-banco-visual.md",
+        "ficha": "docs/josvision/modelos/mediapipe-pose.md",
+        "libreria": "@mediapipe/tasks-vision 1.5.0 (Apache-2.0, local en labs/josvision/src/josvision_lab/labui-assets/)",
+        "modelo": "pose_landmarker_lite",
+        "donde": "navegador (el video no sale del navegador)",
+        "gate": "G1 (PER-01, PER-02, PER-03)",
+        "evidencia": "docs/josvision/evidencia/labui-pose.json",
+        "pruebas": [
+          "labs/josvision/tests/test_labui_pose.py",
+          "labs/josvision/tools/check_bench_js.js",
+          "labs/josvision/tests/test_labui.py"
+        ],
+        "unit": "deploy/labui/rf-labui.service (out-root /var/lib/josvision-labui)",
+        "nivel_evidencia": "demostracion_sintetica_y_camara_navegador",
+        "nota": "Evidencia de interfaz y postura observable; NO valida precision de RTMPose ni mide latencia fisica."
+      },
       "checks": [
         "live-synthetic",
         "live-replay",

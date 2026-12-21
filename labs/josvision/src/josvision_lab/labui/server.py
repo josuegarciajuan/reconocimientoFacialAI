@@ -28,6 +28,29 @@ PREFIX = "/rf/lab"
 OUT_ROOT_DEFAULT = "/tmp/opencode/josvision-labui"
 MAX_BODY = 1_048_576
 
+# Banco de pose en el navegador: reglas puras (bench.js) y assets de MediaPipe
+# alojados en el propio servidor (sin CDN). Solo se sirve lo listado aquí.
+BENCH_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench.js")
+POSE_ASSETS_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "labui-assets")
+)
+POSE_ASSETS = {
+    "manifest.json": "application/json; charset=utf-8",
+    "LICENSE": "text/plain; charset=utf-8",
+    "vision_bundle.mjs": "text/javascript; charset=utf-8",
+    "vision_wasm_internal.js": "text/javascript; charset=utf-8",
+    "vision_wasm_internal.wasm": "application/wasm",
+    "pose_landmarker_lite.task": "application/octet-stream",
+}
+
+
+def pose_assets_ready() -> bool:
+    """True si los assets del banco de pose están presentes en el checkout."""
+    for name in POSE_ASSETS:
+        if not os.path.isfile(os.path.join(POSE_ASSETS_DIR, name)):
+            return False
+    return True
+
 
 def find_repo_root() -> str | None:
     env = os.environ.get("JOSVISION_REPO_ROOT")
@@ -75,6 +98,13 @@ class LabApp:
             "out_root": self.ctx.get("out_root"),
             "revision": _git_revision(self.ctx.get("repo_root")),
             "url": self.ctx.get("url"),
+            "pose": {
+                "client": True,
+                "assets_ready": pose_assets_ready(),
+                "library": "@mediapipe/tasks-vision 1.5.0",
+                "model": "pose_landmarker_lite",
+                "in_browser": True,
+            },
         }
 
     def status(self) -> dict:
@@ -90,6 +120,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_asset(self, path: str, ctype: str):
+        """Sirve un asset del banco de pose (solo loopback, lista cerrada)."""
+        try:
+            with open(path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            self._send(404, b"asset no encontrado", "text/plain; charset=utf-8")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -122,6 +168,15 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if path in (PREFIX, PREFIX + "/"):
                 self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == PREFIX + "/assets/bench.js":
+                self._send_asset(BENCH_JS, "text/javascript; charset=utf-8")
+            elif path.startswith(PREFIX + "/assets/pose/"):
+                name = path[len(PREFIX + "/assets/pose/"):]
+                ctype = POSE_ASSETS.get(name)
+                if ctype is None:
+                    self._send(404, b"asset no encontrado", "text/plain; charset=utf-8")
+                else:
+                    self._send_asset(os.path.join(POSE_ASSETS_DIR, name), ctype)
             elif path == PREFIX + "/api/status":
                 self._json(200, app.status())
             elif path.startswith(PREFIX + "/api/cards/"):

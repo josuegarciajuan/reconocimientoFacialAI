@@ -1,0 +1,36 @@
+{
+  "schema": "josvision.labui-assets/1",
+  "proposito": "Pose en el navegador para el banco visual de /rf/lab (G1). El video no sale del navegador.",
+  "library": {
+    "name": "@mediapipe/tasks-vision",
+    "version": "1.5.0",
+    "license": "Apache-2.0",
+    "source": "https://registry.npmjs.org/@mediapipe/tasks-vision/-/tasks-vision-1.5.0.tgz",
+    "files": {
+      "vision_bundle.mjs": {
+        "bytes": 168229,
+        "sha256": "841243fae6e875aabc14ee1578edb8ca3eb718aaa2914685dedb9ad198a5e43e"
+      },
+      "vision_wasm_internal.js": {
+        "bytes": 345233,
+        "sha256": "67b4ad679449712b3711f2979a580f893980e05e6ccec74c89149094387ed8b4"
+      },
+      "vision_wasm_internal.wasm": {
+        "bytes": 13793926,
+        "sha256": "19a52123f13011bc106556d5c40f5deda922e01220ebb9acca9b2c7292bd0122"
+      },
+      "LICENSE": {
+        "bytes": 12331,
+        "sha256": "8707eef0533987efc5b155d64761eeb6e20793f50b9bd1a68dad1cf4719d0ed8"
+      }
+    }
+  },
+  "model": {
+    "name": "pose_landmarker_lite",
+    "task": "mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1",
+    "license": "Apache-2.0 (MediaPipe model card)",
+    "file": "pose_landmarker_lite.task",
+    "bytes": 5777746,
+    "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a"
+  }
+}

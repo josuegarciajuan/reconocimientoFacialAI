@@ -137,12 +137,21 @@ python3 -m josvision_lab lab05-synthetic
 ### UI local en `/rf/lab` (solo 127.0.0.1, sin tocar el panel/Apache)
 
 ```bash
-nice -n 19 python3 -m josvision_lab labui --port 8790
-# abrir: http://127.0.0.1:8790/rf/lab
+# en liveyourdre2 corre como unit systemd rf-labui (deploy/labui/), solo 127.0.0.1:8790
+systemctl status rf-labui            # estado en /var/lib/josvision-labui/lab-state.json
+# a mano, con estado en otro directorio:
+nice -n 19 python3 -m josvision_lab labui --port 8790 --out-root /var/lib/josvision-labui
+# abrir: http://127.0.0.1:8790/rf/lab  (público tras el patrón: https://josue.ink/rf/lab)
 # desde tu PC si corre en liveyourdre2: ssh -L 8790:127.0.0.1:8790 root@92.113.151.136
 #   y abrir http://127.0.0.1:8790/rf/lab
 # opcional con cámara real (puerta 1): añadir --model <pesos.onnx> --camera 0 --profile labs/josvision/profiles/lab01.json
 ```
+
+Desde G1 el banco de las tarjetas de cámara ejecuta **MediaPipe Pose en el navegador** (copia
+local en `labs/josvision/src/josvision_lab/labui-assets/`, servida en `/rf/lab/assets/pose/`; el vídeo no sale
+del navegador) y ofrece un **esqueleto sintético** sin cámara. La unit `rf-labui` se reinstala
+con `bash deploy/labui/install.sh` (la llama `deploy_ojos.sh` cuando cambia el laboratorio).
+Ver ADR-0013 y `modelos/mediapipe-pose.md`.
 
 La página es un **catálogo de 42 capacidades observables** con un **banco de prueba visual**
 (A+C). Los gates G1–G16 siguen el orden del plan; las tarjetas se activan por lotes cuando
@@ -153,7 +162,7 @@ Flujo de un lote:
 
 ```bash
 # 1) OpenCode verifica (pytest, verify_lab00.py, regresión) y habilita el gate actual
-python3 -m josvision_lab labui-state --out-root /tmp/opencode/josvision-labui \
+python3 -m josvision_lab labui-state --out-root /var/lib/josvision-labui \
     ready --gate G1 --revision <commit> --check "pytest -q labs/josvision/tests" \
     --check "verify_lab00.py PASS"
 # 2) El operador prueba cada tarjeta en /rf/lab, registra el intento y aprueba/rechaza.

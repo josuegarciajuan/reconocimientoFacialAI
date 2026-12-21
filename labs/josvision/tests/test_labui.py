@@ -194,6 +194,41 @@ def test_invalidation_reopens_gate_and_keeps_history(tmp_path):
     assert os.path.isfile(default_state_path(str(tmp_path)))
 
 
+def test_labui_serves_pose_bench_assets_only_from_whitelist(tmp_path):
+    srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=None)
+    srv.start()
+    try:
+        _, page = _get(srv.url)
+        assert "/rf/lab/assets/bench.js" in page
+        assert "PoseLandmarker" in page and "Esqueleto sintético" in page
+        assert "pose_landmarker_lite.task" in page
+        assert "src=\"http" not in page
+
+        code, bench = _get(srv.url + "/assets/bench.js")
+        assert code == 200 and "classifyScene" in bench
+
+        with urllib.request.urlopen(srv.url + "/assets/pose/manifest.json", timeout=10) as r:
+            assert r.status == 200
+            assert "application/json" in r.headers["Content-Type"]
+            manifest = json.loads(r.read().decode("utf-8"))
+        assert manifest["schema"] == "josvision.labui-assets/1"
+        assert manifest["library"]["version"] == "1.5.0"
+
+        # Solo los nombres de la lista cerrada; nada de rutas arbitrarias.
+        for bad in ("/assets/pose/no-existe", "/assets/pose/..%2F..%2Fserver.py",
+                    "/assets/pose/..%2Fui.py", "/assets/pose/"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(srv.url + bad, timeout=10)
+            assert exc.value.code == 404
+
+        _, raw = _get(srv.url + "/api/status")
+        pose = json.loads(raw)["env"]["pose"]
+        assert pose["client"] is True and pose["assets_ready"] is True
+        assert pose["in_browser"] is True
+    finally:
+        srv.stop()
+
+
 def test_http_api_ready_attempt_decision_and_errors(tmp_path):
     srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=None)
     srv.start()
