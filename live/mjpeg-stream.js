@@ -2,6 +2,11 @@
 /*
  * RF Live — servidor MJPEG (RTSP → navegador) para la sección "En Directo" del panel.
  *
+ * COR-03/COR-04: el runtime de JosVision (LAT-01) consume el stream MJPEG CONTINUO
+ * `/live?id=<camara>` con UNA conexion HTTP persistente por sesion (sin peticion por
+ * fotograma). `/live/latest` (long-poll `after=<seq>`) queda solo como snapshot
+ * para diagnostico/compatibilidad; nunca se usa en la ruta principal de LAT-01.
+ *
  * Sustituye al iframe de ipcamlive.com (alias sin configurar -> no cargaba).
  * Para cada cámara lanza UN solo `ffmpeg` (RTSP sobre TCP) y sirve el resultado
  * como multipart/x-mixed-replace (MJPEG) a TODOS los espectadores a la vez.
