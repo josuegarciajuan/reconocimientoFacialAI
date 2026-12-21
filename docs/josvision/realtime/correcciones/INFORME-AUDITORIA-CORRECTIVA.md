@@ -56,7 +56,18 @@ Ver [arquitectura-efectiva.md](arquitectura-efectiva.md) y [flujo-lat01.md](fluj
 | Deja de recibir percepcion si se detiene el runtime? | SI | `stops_when_runtime_stopped=true` |
 | Imagen y postura de la misma sesion/fotograma? | SI | un unico mensaje JVR1 `frame` + `pose` + payload JPEG |
 
-## 5. Despliegue
+## 5. Despliegue (verificado en vivo)
+
+Tras `workflow_finish`: `rf-live`, `rf-labui` y `rf-josvision-runtime` **active**;
+`GET 127.0.0.1:8795/readyz` -> `ready=true`, `provider_real_available=true`, `model_loaded=true`,
+`model_hash_ok=true`; `GET 127.0.0.1:8790/rf/lab/api/status` -> loaded `b12060482b6d`
+(`stale=false`), `realtime.enabled=true`, `realtime.ready=true`. Marcador del runtime
+`/var/lib/josvision-runtime/loaded-revision.json` con revision `b12060482b6d` == disco.
+GL renovado a `b12060482b6d` (historial conservado, G1 accepted, G2 pending, LAT-01
+`lista_para_probar` y NO aprobada). Evidencia: `cor02-runtime.json`, `cor08-despliegue.json`
+(result `PASS`).
+
+## 5b. Despliegue (detalle)
 
 Ver [despliegue.md](despliegue.md). La publicacion la realiza `workflow_finish`
 (`deploy_all.sh` -> `deploy_prod.sh` + `deploy_ojos.sh`, que instala

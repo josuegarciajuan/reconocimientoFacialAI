@@ -1,25 +1,36 @@
 {
-  "date": "2026-12-21T23:16:56Z",
-  "deployment_status": "BLOCKED_PRE_WORKFLOW_FINISH (se re-verifica tras el despliegue)",
-  "fingerprint": "a7a92edc05088ecc8976d663615e37b1656d35e8a6f44c67ddb4c2a8e6247e3d",
+  "date": "2026-12-21T23:26:54Z",
+  "deployment_status": "PASS (rf-live/rf-labui/rf-josvision-runtime active; readyz ready; modelo cargado; revision cargada == disco)",
+  "fingerprint": "0451b62c8d3a774b76deb24ea7b5b78de6f48758d92ce8a703f7b966d630bdd9",
   "g2": "BLOQUEADO",
+  "gl_renewal": {
+    "g1": "accepted",
+    "g2": "pending",
+    "gate": "GL",
+    "history_count": 1,
+    "previous_revision": "af8a33943b7b019ae1bd015b04f2e43d6d06390d",
+    "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+    "status": "ready"
+  },
   "lat01_approval": "NO_APROBADA (requiere decision humana y latencia fisica)",
   "limitations": [
     "sin latencia fisica ni camara fisica del usuario",
     "sin video humano autorizado: seguimiento corporal no certificado (COR-05)",
     "pruebas prolongadas (>=600/900/3600 s) no ejecutadas",
     "oraculo geometrico independiente de desplazamiento de esqueleto pendiente (T-COR06-03/04)",
-    "despliegue/instalacion del servicio se completa en workflow_finish"
+    "escena artificial en el banco con modelo real (sin persona)"
   ],
-  "long_duration_note": "T-COR07-01..04 (600/900/900/3600 s) no ejecutadas en esta sesion; comandos disponibles.",
+  "long_duration_note": "T-COR07-01..04 (600/900/900/3600 s) no ejecutadas; comandos disponibles.",
   "overall_result": "PASS_PARCIAL",
+  "per_04": "BLOQUEADA",
+  "per_05": "BLOQUEADA",
   "physical_status": {
     "HUMAN_VIDEO_TRACKING": "BLOCKED_NO_AUTHORIZED_HUMAN_VIDEO",
     "PHYSICAL_LATENCY": "SIN MEDIR"
   },
   "results_by_file": {
     "cor01-verificadores.json": "PASS",
-    "cor02-runtime.json": "BLOCKED",
+    "cor02-runtime.json": "PASS",
     "cor03-fuentes.json": "PASS",
     "cor04-integracion.json": "PASS",
     "cor05-modelo-real.json": "PASS_PARCIAL",
@@ -27,8 +38,8 @@
     "cor07-estabilidad.json": "PASS",
     "cor07-multicamara.json": "PASS",
     "cor07-rendimiento.json": "PASS",
-    "cor08-despliegue.json": "BLOCKED"
+    "cor08-despliegue.json": "PASS"
   },
-  "revision": "7e1f331d0f97f9c790084f7fade86615197fd927",
+  "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
   "schema": "josvision.rt-corrections-summary/1"
 }
