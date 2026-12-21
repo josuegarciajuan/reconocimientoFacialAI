@@ -1,6 +1,6 @@
 {
-  "fingerprint": "0451b62c8d3a774b76deb24ea7b5b78de6f48758d92ce8a703f7b966d630bdd9",
-  "git_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+  "fingerprint": "f15386f6bb171a17fde070ed002281987cc3a00270ffa505260340b577cdc1ca",
+  "git_revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a",
   "labui": {
     "fingerprint": "d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427",
     "revision": ""
@@ -35,10 +35,10 @@
     ],
     "version": "general-realtime/1"
   },
-  "repo_root": "/root/.opencode-worktrees/reconocimientoFacial/20261221T232411Z-josvision-cor-gl-final-y-evidencia-despl",
+  "repo_root": "/root/.opencode-worktrees/reconocimientoFacial/20261221T232922Z-josvision-cor-gl-revision-cargada-y-cier",
   "runtime": {
     "fingerprint": "290e200c356fc794ee47648d4fe58a0baa3c0a40f7cd3a4899b03381477bbab6",
-    "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b"
+    "revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a"
   },
   "schema": "josvision.technical-manifest/1"
 }

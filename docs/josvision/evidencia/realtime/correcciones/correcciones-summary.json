@@ -1,15 +1,15 @@
 {
-  "date": "2026-12-21T23:26:54Z",
-  "deployment_status": "PASS (rf-live/rf-labui/rf-josvision-runtime active; readyz ready; modelo cargado; revision cargada == disco)",
-  "fingerprint": "0451b62c8d3a774b76deb24ea7b5b78de6f48758d92ce8a703f7b966d630bdd9",
+  "date": "2026-12-21T23:29:47Z",
+  "deployment_status": "PASS (rf-live/rf-labui/rf-josvision-runtime active; readyz ready; modelo real cargado; labui loaded=5ca9cb1; runtime fingerprint == disco)",
+  "fingerprint": "f15386f6bb171a17fde070ed002281987cc3a00270ffa505260340b577cdc1ca",
   "g2": "BLOQUEADO",
   "gl_renewal": {
     "g1": "accepted",
     "g2": "pending",
     "gate": "GL",
-    "history_count": 1,
-    "previous_revision": "af8a33943b7b019ae1bd015b04f2e43d6d06390d",
-    "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+    "history_count": 2,
+    "previous_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+    "revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a",
     "status": "ready"
   },
   "lat01_approval": "NO_APROBADA (requiere decision humana y latencia fisica)",
@@ -40,6 +40,6 @@
     "cor07-rendimiento.json": "PASS",
     "cor08-despliegue.json": "PASS"
   },
-  "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+  "revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a",
   "schema": "josvision.rt-corrections-summary/1"
 }

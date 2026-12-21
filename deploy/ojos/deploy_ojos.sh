@@ -178,7 +178,10 @@ fi
 # UI de laboratorio JosVision (/rf/lab -> 127.0.0.1:8790): unit propia,
 # aislada del motor. Se instala/reinicia si cambia el laboratorio o si la unit
 # aún no existe; no entra en la lista de servicios del motor.
-if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/labui/|labs/josvision/|packages/josvision/|packages/josvision-runtime/)' \
+# Solo se reinstala/reinicia rf-labui si cambia CODIGO que el proceso sirve o su
+# unidad; cambios en tests/herramientas/docs del laboratorio (labs/josvision/tests,
+# tools, verify_*) no justifican reiniciar el servicio (T-COR08-08).
+if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/labui/|labs/josvision/src/|packages/josvision/src/|packages/josvision-runtime/src/)' \
         || [ ! -f /etc/systemd/system/rf-labui.service ]; then
     echo "[ojos] laboratorio JosVision -> instalando/reiniciando rf-labui"
     bash "$DIR/deploy/labui/install.sh"

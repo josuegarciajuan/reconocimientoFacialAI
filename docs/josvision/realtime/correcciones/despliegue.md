@@ -87,3 +87,23 @@ Ejecutado con `tools/renew_gate.py` sobre `/var/lib/josvision-labui/lab-state.js
 | PER-04 / PER-05 | `bloqueada` |
 
 No se edito `lab-state.json` a mano; la operacion es la de dominio (`LabStore.renew_gate_ready`).
+
+
+## Estado final verificado (revision cargada por rf-labui: 5ca9cb11fb9f)
+
+`python3 labs/josvision/verify_realtime_corrections.py --deployment` -> **PASS**:
+
+* `rf-live`, `rf-labui`, `rf-josvision-runtime`: active.
+* `/readyz`: `ready=true`, proveedor real disponible, modelo cargado, hash ok.
+* `/rf/lab/api/status`: `loaded=5ca9cb11fb9f...`, `stale=false`, `realtime.enabled=true`,
+  `realtime.ready=true`.
+* Marcador del runtime: revision `b12060482b6d` con fingerprint de codigo `290e200c356f...`
+  **identico** al fingerprint actual en disco (el codigo del runtime no cambio desde entonces;
+  HEAD avanzo solo por documentacion/evidencia). El verificador compara el fingerprint
+  (codigo cargado real), no solo el SHA de HEAD.
+* GL renovado a `5ca9cb11fb9f...` (la revision efectivamente cargada por rf-labui):
+  `history_count=2`, G1 `accepted`, GL `ready`, G2 `pending`, LAT-01 `lista_para_probar`
+  y **NO aprobada**, PER-04/PER-05 `bloqueada`.
+* `deploy_ojos.sh` solo reinstala `rf-labui` si cambia codigo servido
+  (`labs/josvision/src/`, `packages/*/src/`, `deploy/labui/`) o falta la unidad: un
+  despliegue sin cambios de codigo no reinicia servicios (T-COR08-08).

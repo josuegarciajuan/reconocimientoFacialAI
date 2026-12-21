@@ -1,8 +1,8 @@
 {
   "command": "python3 labs/josvision/verify_realtime_corrections.py --deployment",
-  "date": "2026-12-21T23:24:23Z",
+  "date": "2026-12-21T23:29:38Z",
   "evidence_level": "DEPLOYED_SERVICE",
-  "fingerprint": "0451b62c8d3a774b76deb24ea7b5b78de6f48758d92ce8a703f7b966d630bdd9",
+  "fingerprint": "f15386f6bb171a17fde070ed002281987cc3a00270ffa505260340b577cdc1ca",
   "limitations": "Comprobacion en vivo de los servicios desplegados; la aprobacion humana de LAT-01 no se toca.",
   "metrics": {
     "labui": {
@@ -30,15 +30,15 @@
       "loaded_check": {
         "changed_files": [],
         "disk_fingerprint": "d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427",
-        "disk_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+        "disk_revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a",
         "fingerprint_mismatch": false,
         "loaded_fingerprint": "d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427",
-        "loaded_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+        "loaded_revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a",
         "ok": true,
         "revision_mismatch": false,
         "stale": false
       },
-      "loaded_revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+      "loaded_revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a",
       "model": {
         "configured": true,
         "hash_ok": true,
@@ -52,14 +52,16 @@
     },
     "loaded_revision_check": {
       "passed": true,
-      "tail": "y\": \"e122ba30f3d5b178574d672e7321fde24e6ecb111bbfb549b66da2961d2eba48\"}, \"pid\": 3977375, \"started_at\": 1797895350.551}, \"check\": {\"ok\": true, \"stale\": false, \"loaded_revision\": \"b12060482b6d7837744b9e7c5fcbe03b8f3f279b\", \"disk_revision\": \"\", \"changed_files\": [], \"revision_mismatch\": false, \"fingerprint_mismatch\": false, \"loaded_fingerprint\": \"d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427\", \"disk_fingerprint\": \"d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427\"}}"
+      "tail": "y\": \"e122ba30f3d5b178574d672e7321fde24e6ecb111bbfb549b66da2961d2eba48\"}, \"pid\": 3992396, \"started_at\": 1797895678.234}, \"check\": {\"ok\": true, \"stale\": false, \"loaded_revision\": \"5ca9cb11fb9f757d9f1834db0daba4f82934ae9a\", \"disk_revision\": \"\", \"changed_files\": [], \"revision_mismatch\": false, \"fingerprint_mismatch\": false, \"loaded_fingerprint\": \"d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427\", \"disk_fingerprint\": \"d48cb809f01cda0c84743fdc3cc958a404c3e1bc72baeaa93b57207b6987e427\"}}"
     },
     "runtime_loaded_marker": {
+      "disk_runtime_fingerprint": "290e200c356fc794ee47648d4fe58a0baa3c0a40f7cd3a4899b03381477bbab6",
       "fingerprint": "290e200c356fc794ee47648d4fe58a0baa3c0a40f7cd3a4899b03381477bbab6",
-      "matches_disk": true,
+      "fingerprint_matches_disk": true,
       "path": "/var/lib/josvision-runtime/loaded-revision.json",
       "pid": 3977848,
       "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+      "revision_matches_disk": false,
       "started_at_iso": "2026-12-21T23:22:39Z"
     },
     "runtime_readyz": {
@@ -93,6 +95,6 @@
   "os": "Linux-5.15.0-191-generic-x86_64-with-glibc2.35",
   "python": "3.10.12",
   "result": "PASS",
-  "revision": "b12060482b6d7837744b9e7c5fcbe03b8f3f279b",
+  "revision": "5ca9cb11fb9f757d9f1834db0daba4f82934ae9a",
   "schema": "josvision.rt-corrections-evidence/1"
 }
