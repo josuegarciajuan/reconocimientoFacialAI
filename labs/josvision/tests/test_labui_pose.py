@@ -78,3 +78,9 @@ def test_bench_and_ui_scripts_parse_with_node(tmp_path):
     # El bucle de captura no llama a fetch: solo copia la imagen MJPEG a un canvas local.
     tick_body = blocks[0].split("function tick(now)")[1].split("function sceneText")[0]
     assert "fetch(" not in tick_body and "detectForVideo(work" in tick_body
+    # El canvas del esqueleto es un overlay transparente: no debe tapar la imagen MJPEG.
+    assert ".stage canvas{" in HTML and "background:transparent" in HTML
+    assert "pointer-events:none;z-index:1" in HTML
+    assert ".stage img{" in HTML and "background:#05090e" in HTML
+    stop_body = blocks[0].split("function stopBench()")[1].split("function closeDrawer")[0]
+    assert "clearRect" in stop_body
