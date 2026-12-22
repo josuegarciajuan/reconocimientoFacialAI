@@ -221,11 +221,15 @@ def test_mjpeg_incertidumbre_medida_por_intervalo():
     assert d["ok"] is True
     unc = [f["clock_uncertainty_s"] for f in d["jpeg_frames"]]
     intervalos = [f["capture_interval_s"] for f in d["jpeg_frames"]]
-    assert unc == [None, None, None]        # no se inventa certeza
+    # Cota de cuantización en dominio de llegada: error <= intervalo real.
+    assert unc[0] is None                    # primer frame: desconocida
+    assert abs(unc[1] - 0.25) < 1e-6
+    assert abs(unc[2] - 0.25) < 1e-6
     assert intervalos[0] is None
     assert abs(intervalos[1] - 0.25) < 1e-6  # cadencia medida
     assert abs(intervalos[2] - 0.25) < 1e-6
     assert all(u != 0.5 for u in unc if u is not None)
+    assert src.stats()["uncertainty_arrival_bound"] >= 2
 
 
 def test_mjpeg_incertidumbre_explicita_se_conserva():

@@ -226,6 +226,15 @@ class NativeJpegHistorySource:
             if clock_uncertainty_s is not None:
                 unc: float | None = max(0.0, float(clock_uncertainty_s))
                 self.stats_d["uncertainty_measured"] += 1
+            elif interval is not None and interval > 0.0:
+                # Cota honesta en dominio de LLEGADA: el instante de captura
+                # cae entre dos llegadas consecutivas, así que asignar la
+                # llegada tiene error <= intervalo. NO es un valor fijo ni una
+                # medida de sincronización entre relojes; si el intervalo es
+                # grande, la compuerta temporal (tol) rechazará el pase.
+                unc = round(float(interval), 6)
+                self.stats_d["uncertainty_arrival_bound"] = int(
+                    self.stats_d.get("uncertainty_arrival_bound", 0)) + 1
             else:
                 unc = None
             if ts <= self._last_capture_ts:
