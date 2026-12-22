@@ -208,6 +208,12 @@ def test_sintetico_45_camaras_1_fuente_no_pasa(tmp_path):
                               "hq_detector_calls": 0},
                     hq_assist={"requests": 0, "confirmed": 0})
             for n in ("ojos", "oficina", "via")]
+    # Compuesto defectuoso SIN recibo E2E correlacionado (no hay confirmación
+    # real acreditada): debe seguir siendo insuficiente en confirmación.
+    for p in envs:
+        d = json.load(open(p))
+        d["inference"]["hq_e2e_receipts"] = []
+        json.dump(d, open(p, "w"))
     res = verificar(str(run), envs, expected_sha=SHA, now=time.time())
     assert res["resultado"] != PASS
     ck = _checks(res)
