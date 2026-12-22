@@ -790,6 +790,7 @@ class InferenceWorker:
         profile_ms=None,
         on_sin_identidad=None,
         on_hq_history_request=None,
+        on_hq_delivery=None,
         on_retro_feedback=None,
         stage_profiler=None,
         resource_governor=None,
@@ -871,6 +872,7 @@ class InferenceWorker:
         # PassRequest INMUTABLE y devuelve el estado de admisión; si está
         # presente, sustituye a la apertura de main bajo demanda.
         self.on_hq_history_request = on_hq_history_request
+        self.on_hq_delivery = on_hq_delivery
         # Trayectoria reciente por pase (session_key) para el PassRequest.
         self._hq_trajectory = collections.OrderedDict()
         self.on_retro_feedback = on_retro_feedback
@@ -3500,9 +3502,35 @@ class InferenceWorker:
         self.detector_ok_total = int(
             getattr(self, "detector_ok_total", 0) or 0) + 1
 
+    def _notify_hq_delivery(self, candidate, outcome: AttemptResult) -> None:
+        """AC08: ACK/NACK real al servicio histórico al terminar el candidato.
+
+        Solo para candidatos ``hq_confirm`` con ``request_id`` del pase. Un
+        error de detector/decodificación es NACK (reintentable); una
+        inferencia real (aunque sin caras) es ACK de entrega procesada.
+        """
+        cb = getattr(self, "on_hq_delivery", None)
+        if cb is None:
+            return
+        if str(getattr(candidate, "source", "") or "") != "hq_confirm":
+            return
+        ctx = getattr(candidate, "hq_context", None)
+        if not isinstance(ctx, dict):
+            return
+        rid = str(ctx.get("request_id") or "")
+        if not rid:
+            return
+        ok = outcome in (AttemptResult.DETECTOR_OK_FACES,
+                         AttemptResult.DETECTOR_OK_EMPTY)
+        try:
+            cb(rid, ok, str(getattr(outcome, "value", outcome) or ""))
+        except Exception:  # noqa: BLE001 — nunca rompe la inferencia
+            pass
+
     def _complete_attempt(self, candidate, outcome: AttemptResult,
                           post_failure: bool) -> None:
         """Cierra el intento una sola vez, conservando compatibilidad de fakes."""
+        self._notify_hq_delivery(candidate, outcome)
         sup = self.supervisor
         try:
             sup.complete_with(self.release, candidate, result=outcome,

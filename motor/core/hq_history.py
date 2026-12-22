@@ -211,6 +211,8 @@ class HistoryConfig:
     association_max_extrap_s: float = 2.0
     # V4.10 (AC05): TTL de la caché NEGATIVA de geometría (reintenta calibrar).
     geometry_negative_ttl_s: float = 60.0
+    # V4.10 (AC08): estado durable de peticiones (FSM/ACK). Vacío = en memoria.
+    ledger_path: str = ""
 
     @classmethod
     def from_env(cls, *, cameras: int = 0) -> "HistoryConfig":
@@ -243,6 +245,7 @@ class HistoryConfig:
                 "RF_HQ_HISTORY_DECODE_TIMEOUT_S", 20.0)),
             post_wait_max_s=max(0.0, _env_float(
                 "RF_HQ_HISTORY_POST_WAIT_MAX_S", 4.0)),
+            ledger_path=str(_env("RF_HQ_HISTORY_LEDGER_PATH") or "").strip(),
         )
 
     def budget_por_camara(self, cameras: int) -> int:
@@ -1076,8 +1079,20 @@ class MainHistoryService:
         tap_factory=None,
         ring_factory=None,
         sub_jpeg_provider=None,
+        ledger=None,
+        ledger_path: str | None = None,
     ) -> None:
         self.cfg = cfg or HistoryConfig.from_env()
+        # AC08/AC09: FSM durable de peticiones y ACK real del consumidor.
+        self.ledger = ledger
+        if self.ledger is None:
+            path = ledger_path if ledger_path is not None else getattr(
+                self.cfg, "ledger_path", "")
+            if path:
+                from motor.core.hq_request_ledger import HQRequestLedger
+                self.ledger = HQRequestLedger(
+                    str(path), clock=clock, max_retries=2)
+        self._delivered_acked: set[str] = set()
         self.on_candidate = on_candidate
         self._decoder = decoder
         self._analyzer = analyzer
@@ -1508,6 +1523,11 @@ class MainHistoryService:
                         window_end=float(req.window_end))
                     self._requests[prev.request_id] = merged
                     self.counters["hq_windows_extended"] += 1
+                    if self.ledger is not None:
+                        self.ledger.admit(
+                            prev.request_id, window_start=merged.window_start,
+                            window_end=merged.window_end, camera_id=cid,
+                            session_key=str(merged.session_key))
                     self._requeue_extension(prev.request_id, analyzer)
                     return {"admitted": True, "status": "extended",
                             "request_id": prev.request_id,
@@ -1531,6 +1551,11 @@ class MainHistoryService:
                                        w_end))
                     self._requests[existing_id] = merged
                     self.counters["hq_windows_extended"] += 1
+                    if self.ledger is not None:
+                        self.ledger.admit(
+                            existing_id, window_start=merged.window_start,
+                            window_end=merged.window_end, camera_id=cid,
+                            session_key=str(merged.session_key))
                     self._requeue_extension(existing_id, analyzer)
                     return {"admitted": True, "status": "extended",
                             "request_id": existing_id,
@@ -1538,6 +1563,20 @@ class MainHistoryService:
                             "window_end": merged.window_end}
             # Nueva petición.
             self._prune_requests_locked(now)
+            if self.ledger is not None:
+                led = self.ledger.admit(
+                    pass_req.request_id, window_start=req.window_start,
+                    window_end=req.window_end, camera_id=cid,
+                    session_key=str(pass_req.session_key))
+                if (led.get("status") == "deduplicated"
+                        and self.ledger.is_terminal(pass_req.request_id)):
+                    # AC09: tras reinicio/reenvío de un pase ya ACKED no se
+                    # vuelve a procesar ni a publicar.
+                    self.counters["hq_windows_deduplicated"] += 1
+                    return {"admitted": True, "status": "deduplicated",
+                            "request_id": pass_req.request_id,
+                            "window_start": req.window_start,
+                            "window_end": req.window_end, "terminal": True}
             self._requests[pass_req.request_id] = req
             self._session_to_req[str(pass_req.session_key)] = \
                 pass_req.request_id
@@ -1560,9 +1599,55 @@ class MainHistoryService:
                 if self._session_to_req.get(str(pass_req.session_key)) \
                         == pass_req.request_id:
                     self._session_to_req.pop(str(pass_req.session_key), None)
+            self._ledger_transition(pass_req.request_id, "ERROR",
+                                    reason="cola_llena")
             self._note_missing("cola_llena", cid)
             return {"admitted": False, "status": "rejected_cola_llena",
                     "request_id": pass_req.request_id}
+
+    def _ledger_transition(self, request_id: str, state: str,
+                           *, reason: str = "") -> None:
+        if self.ledger is None:
+            return
+        try:
+            self.ledger.transition(str(request_id), state, reason=reason)
+        except Exception:  # noqa: BLE001 — la FSM nunca rompe la captura
+            pass
+
+    def ack_request(self, request_id: str, *, ok: bool = True,
+                    reason: str = "") -> dict:
+        """ACK/NACK real del consumidor sobre una petición histórica (AC08).
+
+        ACK solo es válido tras DELIVERING; NACK vuelve a encolar la petición
+        con reintento acotado. Sin ledger, no inventa un estado.
+        """
+        rid = str(request_id)
+        if self.ledger is None:
+            return {"status": "sin_ledger", "request_id": rid}
+        if ok:
+            try:
+                res = self.ledger.ack(rid, detail=reason)
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "error", "request_id": rid,
+                        "error": f"{type(exc).__name__}: {exc}"}
+            if res.get("status") == "acked":
+                self._delivered_acked.add(rid)
+                self.counters["hq_delivery_acked"] += 1
+            elif res.get("status") == "duplicate":
+                self.counters["hq_delivery_duplicate"] += 1
+            return res
+        try:
+            res = self.ledger.nack(rid, reason=reason or "nack_consumidor")
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "request_id": rid,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        self.counters["hq_delivery_nacks"] += 1
+        if res.get("status") == "retry_queued":
+            with self._lock:
+                still = self._requests.get(rid)
+            if still is not None:
+                self._requeue_extension(rid, None)
+        return res
 
     def _prune_requests_locked(self, now: float) -> None:
         """Elimina peticiones terminales antiguas (evita crecimiento infinito).
@@ -1657,13 +1742,20 @@ class MainHistoryService:
         return _dec
 
     def _resolver_uno(self, request_id: str, analyzer) -> None:
+        rid = str(request_id)
         with self._lock:
-            req = self._requests.get(request_id)
+            req = self._requests.get(rid)
         if req is None:
             return
+        if self.ledger is not None:
+            st = self.ledger.get(rid)
+            if st is not None and st.state == "ACKED":
+                # AC09: ya entregado y confirmado; nunca se reprocesa.
+                return
         cid = str(req.camera_id)
         ring = self.buffers.get(cid)
         if ring is None:
+            self._ledger_transition(rid, "ERROR", reason="sin_tap")
             self._note_missing("sin_tap", cid)
             return
         w_start = float(req.window_start if req.window_start is not None
@@ -1689,6 +1781,8 @@ class MainHistoryService:
                 break
             if str(snap.get("motivo")) != "waiting_tail":
                 break
+            self._ledger_transition(rid, "WAITING_TAIL",
+                                    reason="waiting_tail")
             if _i >= _max_attempts - 1 or self._stop.is_set():
                 break
             self.counters["hq_waiting_tail_retries"] = int(
@@ -1696,16 +1790,25 @@ class MainHistoryService:
             self._wait_until(float(self.clock()) + min(0.5, _budget))
         if not snap.get("ok"):
             motivo = str(snap.get("motivo") or "snapshot_fail")
+            self._ledger_transition(
+                rid, "EXPIRED" if motivo in ("waiting_tail", "head_evicted",
+                                             "head_truncado") else "ERROR",
+                reason=motivo)
             self._note_missing(motivo, cid)
             self._note_motive(f"snapshot:{motivo}")
             return
         with self._lock:
             self._cam(cid)["ventanas_ok"] += 1
         self.counters["hq_snapshots_ok"] += 1
+        self._ledger_transition(rid, "SNAPSHOT_RESERVED",
+                                reason="snapshot_ok")
         # Decode acotado por semáforo global (máx simultáneos).
         if not self._decode_sem.acquire(timeout=self.max_decode_wait_s):
+            self._ledger_transition(rid, "EXPIRED",
+                                    reason="decode_saturado")
             self._note_missing("decode_saturado", cid)
             return
+        self._ledger_transition(rid, "DECODING", reason="decode_inicio")
         try:
             try:
                 if snap.get("jpeg_frames") is not None:
@@ -1727,6 +1830,7 @@ class MainHistoryService:
                           else "decode_error")
                 self.counters["hq_decode_timeouts" if motivo == "decode_timeout"
                               else "hq_decode_errors"] += 1
+                self._ledger_transition(rid, "ERROR", reason=motivo)
                 self._note_missing(motivo, cid)
                 self._note_motive(f"{motivo}:{msg[:60]}")
                 return
@@ -1734,6 +1838,8 @@ class MainHistoryService:
             self._decode_sem.release()
         frames = [f for f in (frames or []) if isinstance(f, dict)]
         if not frames:
+            self._ledger_transition(rid, "REJECTED_NO_FACE",
+                                    reason="decode_sin_frames")
             self._note_missing("decode_sin_frames", cid)
             return
         # Límite de frames por ventana (muestreo equiespaciado, conservando
@@ -1747,22 +1853,36 @@ class MainHistoryService:
         frames = [f for f in frames
                   if (w_start - tol) <= float(f.get("ts", 0.0)) <= (w_end + tol)]
         if not frames:
+            self._ledger_transition(rid, "REJECTED_NO_FACE",
+                                    reason="frames_fuera_de_ventana")
             self._note_missing("frames_fuera_de_ventana", cid)
             return
         self.counters["hq_frames_decoded"] += len(frames)
         with self._lock:
             self._cam(cid)["frames_decodificados"] += len(frames)
+        self._ledger_transition(rid, "ANALYZED", reason="ventana_decodificada")
+        self._last_reject_reason = ""
         mejor = self._elegir_mejor(req, frames, analyzer, cid)
         if mejor is None:
+            motivo = str(getattr(self, "_last_reject_reason", "") or "")
+            estado = {"ambiguo": "REJECTED_AMBIGUOUS",
+                      "unknown": "REJECTED_UNKNOWN"}.get(
+                          motivo.split(":", 1)[0], "REJECTED_NO_FACE")
+            self._ledger_transition(rid, estado, reason=motivo or "sin_cara")
             return
         with self._lock:
             self._cam(cid)["candidatos"] += 1
             self.counters["hq_candidates_delivered"] += 1
+        # Solo tras el envío real al consumidor se entra en DELIVERING; el
+        # estado ACKED exige el ACK confirmado (AC08).
+        self._ledger_transition(rid, "DELIVERING", reason="candidato_enviado")
         if callable(self.on_candidate):
             try:
                 self.on_candidate(req, mejor)
             except Exception as exc:  # noqa: BLE001
                 self._note_motive(f"callback_error:{type(exc).__name__}")
+                if self.ledger is not None:
+                    self.ack_request(rid, ok=False, reason="callback_error")
 
     def _run_analyzer(self, analyzer, img) -> tuple[str, list]:
         """Ejecuta el analizador histórico y CLASIFICA el resultado.
@@ -1849,6 +1969,7 @@ class MainHistoryService:
         best = None
         best_score = -1.0
         best_info = None
+        reject_reason = ""
         for f in frames:
             ts = float(f.get("ts", 0.0))
             img = f.get("frame")
@@ -1922,12 +2043,17 @@ class MainHistoryService:
                     self.counters["hq_association_ambiguous"] += 1
                     with self._lock:
                         self._cam(cid_key)["ambiguas"] += 1
+                    if not reject_reason:
+                        reject_reason = "ambiguo:asociacion_ambigua"
                     self._note_motive("asociacion_ambigua")
                     continue
                 if state == "unknown":
                     self.counters["hq_association_unknown"] += 1
                     with self._lock:
                         self._cam(cid_key)["desconocidas"] += 1
+                    if not reject_reason:
+                        reject_reason = (f"unknown:"
+                                         f"{assoc.get('reason')}")
                     self._note_motive(f"asociacion_unknown:"
                                       f"{assoc.get('reason')}")
                     continue
@@ -1956,6 +2082,7 @@ class MainHistoryService:
                 self._note_motive(f"frame_error:{type(exc).__name__}")
                 continue
         if best is None:
+            self._last_reject_reason = reject_reason or "sin_cara"
             self._note_motive("sin_candidato")
             return None
         crop = best["crop"]
@@ -2086,6 +2213,10 @@ class MainHistoryService:
                 "window_missing": dict(self.window_missing),
                 "motives": dict(self.motives),
                 "geometry": self.geometry.stats(),
+                "ledger": (self.ledger.stats() if self.ledger is not None
+                           else {"enabled": False}),
+                "ledger_accounting": (self.ledger.accounting()
+                                      if self.ledger is not None else None),
                 "jpeg_sources": {
                     cid: src.stats()
                     for cid, src in self.jpeg_sources.items()

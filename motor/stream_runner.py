@@ -770,6 +770,12 @@ class StreamRunner:
             if not history_enabled():
                 return
             cfg = HistoryConfig.from_env(cameras=len(specs or []))
+            # AC08/AC09: FSM durable en disco (gitignored). Vacío en cfg ->
+            # ruta por defecto del proyecto para sobrevivir reinicios.
+            ledger_path = str(getattr(cfg, "ledger_path", "") or "")
+            if not ledger_path:
+                ledger_path = os.path.join(
+                    PROYECTO, "motor", "logs", "hq_request_ledger.json")
             svc = MainHistoryService(
                 on_candidate=self._on_hq_history_resolved,
                 cfg=cfg,
@@ -777,7 +783,8 @@ class StreamRunner:
                 owner_id=f"hqhist:{self.instance}:{os.getpid()}",
                 clock=time.time,
                 logger=getattr(self, "_logger", None),
-                sub_jpeg_provider=self._hq_history_sub_jpeg)
+                sub_jpeg_provider=self._hq_history_sub_jpeg,
+                ledger_path=ledger_path)
             svc._analyzer = self._hq_history_analyzer
             info = svc.start(specs)
             self.hq_history_service = svc
@@ -1088,6 +1095,24 @@ class StreamRunner:
                 self._hq_history_counts.get("other", 0)) + 1
             try:
                 rt.buffer.unpin(idx)
+            except Exception:  # noqa: BLE001
+                pass
+            # AC08: NACK real si el broker no acepta el candidato.
+            fn = getattr(getattr(self, "hq_history_service", None),
+                         "ack_request", None)
+            if callable(fn):
+                try:
+                    fn(rid, ok=False, reason=f"broker_{name}")
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _on_hq_delivery(self, request_id, ok, outcome) -> None:
+        """ACK/NACK del worker al servicio histórico (AC08)."""
+        svc = getattr(self, "hq_history_service", None)
+        fn = getattr(svc, "ack_request", None) if svc is not None else None
+        if callable(fn):
+            try:
+                fn(request_id, ok=bool(ok), reason=str(outcome or ""))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -2035,6 +2060,7 @@ class StreamRunner:
             on_face_found=self._mark_face,
             on_sin_identidad=lambda cam, roi=None, context=None: self._hq_request(cam, roi, context=context),
             on_hq_history_request=self._hq_history_request,
+            on_hq_delivery=self._on_hq_delivery,
             on_retro_feedback=self._retro_feedback,
             facezones_for=zones_for, facezones_save=zones_save,
             max_frame_age_s=self.max_frame_age_s,
