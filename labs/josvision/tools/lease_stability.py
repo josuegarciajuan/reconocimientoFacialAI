@@ -67,6 +67,7 @@ class _WS:
         self.handshake = data.split(b"\r\n", 1)[0].decode("latin-1")
         self.ok = "101" in self.handshake
         self.closed = False
+        self.close_code = None
         self._buf = bytearray()
 
     def send_text(self, text):
@@ -107,6 +108,8 @@ class _WS:
                         del self._buf[:offset + length]
                         if opcode == 0x8:
                             self.closed = True
+                            if len(payload) >= 2:
+                                self.close_code = struct.unpack(">H", payload[:2])[0]
                         return opcode, payload
                 chunk = self.sock.recv(65536)
                 if not chunk:
@@ -290,7 +293,9 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
                 in_freeze = False
             if now - last_sample >= sample_interval_s:
                 last_sample = now
-                _, st = call("GET", "/status")
+                # /v1/leases es barato y no dispara readiness (que recarga el
+                # modelo); evita que el propio muestreo cargue el servicio.
+                _, st = call("GET", "/v1/leases")
                 runtime_counts.append(len(st.get("runtimes") or []))
                 lease_counts.append(len(st.get("leases") or []))
                 rss_samples.append(_rss_kb())
@@ -435,9 +440,9 @@ def run_stability_labui(
         return _request(api_base + path, method, body)
 
     def counts():
-        # Preferimos el estado del servicio autonomo real (runtimes + leases).
+        # Preferimos /v1/leases (barato, sin recargar el modelo en readiness).
         if runtime_base:
-            code, st = _request(runtime_base + "/status")
+            code, st = _request(runtime_base + "/v1/leases")
             if code == 200:
                 return len(st.get("runtimes") or []), len(st.get("leases") or [])
         code, st = call("GET", "/api/realtime/status")
@@ -475,25 +480,54 @@ def run_stability_labui(
         if code != 200 or not lease_id:
             return {**metrics, "passed": False, "reasons": ["lease_create_failed"],
                     "error": resp}
-        runtime_id = session.get("runtime_id")
-        tr = session.get("transport") or {}
-        ws_path = tr.get("ws_path") or "/rf/lab/ws"
+        state = {
+            "lease_id": lease_id,
+            "runtime_id": session.get("runtime_id"),
+            "ws_path": (session.get("transport") or {}).get("ws_path") or "/rf/lab/ws",
+            "connect_failed": False,
+        }
+        lease_recreations = 0
+        lease_expirations = 0
+
+        def _new_session():
+            nonlocal lease_recreations
+            # Si la lease propia expiró: se recrea para la MISMA camara, como
+            # hace el cliente de LabUI (reutiliza el runtime si otra lease vive).
+            c, r = call("POST", "/api/realtime/sessions", body)
+            s = (r or {}).get("session") or {}
+            lid = s.get("lease_id") or s.get("session_id")
+            if c != 200 or not lid:
+                return None
+            tr = s.get("transport") or {}
+            state["lease_id"] = lid
+            state["runtime_id"] = s.get("runtime_id")
+            state["ws_path"] = tr.get("ws_path") or "/rf/lab/ws"
+            lease_recreations += 1
+            if not tr.get("ticket"):
+                return None
+            return tr
 
         def connect():
-            code, tk = call("POST", f"/api/realtime/sessions/{lease_id}/ticket", {})
+            code, tk = call("POST",
+                            f"/api/realtime/sessions/{state['lease_id']}/ticket", {})
             t = (tk or {}).get("transport") or {}
             if code != 200 or not t.get("ticket"):
-                return _WS(ws_target["port"], "/invalido", timeout=2.0,
-                           host=ws_target["host"], tls=ws_target["tls"])
-            lease_q = t.get("lease_id") or lease_id
-            rid_q = t.get("runtime_id") or runtime_id
+                t = _new_session()
+                if t is None:
+                    state["connect_failed"] = True
+                    return None
+            lease_q = t.get("lease_id") or state["lease_id"]
+            rid_q = t.get("runtime_id") or state["runtime_id"]
             q = urllib.parse.urlencode({
                 "channel": t.get("channel"), "lease_id": lease_q,
                 "runtime_id": rid_q, "mode": "video", "token": t.get("ticket")})
-            return _WS(ws_target["port"], f"{ws_path}?{q}",
+            return _WS(ws_target["port"], f"{state['ws_path']}?{q}",
                        host=ws_target["host"], tls=ws_target["tls"])
 
         ws = connect()
+        if ws is None:
+            return {**metrics, "passed": False,
+                    "reasons": ["ws_connect_failed"]}
         frames = 0
         last_frame_t = time.monotonic()
         max_gap = 0.0
@@ -540,22 +574,41 @@ def run_stability_labui(
                     ws.send_text(json.dumps({
                         "type": "present", "seq": frame.get("seq"),
                         "frame_id": frame.get("frame_id"),
-                        "session_id": runtime_id}))
+                        "session_id": state["runtime_id"]}))
                 except Exception:  # noqa: BLE001
                     ws.closed = True
             if ws.closed:
                 ws.close()
-                ws = connect()
+                new_ws = connect()
+                if new_ws is None:
+                    break
+                ws = new_ws
                 reconnects += 1
                 last_reconnect = time.monotonic()
                 last_frame_t = time.monotonic()
                 in_freeze = False
             if now - last_hb >= 2.0:
-                call("POST", f"/api/realtime/sessions/{lease_id}/heartbeat", {})
+                hb_code, _hb = call(
+                    "POST", f"/api/realtime/sessions/{state['lease_id']}/heartbeat", {})
                 last_hb = now
+                if hb_code != 200:
+                    # Lease expirada: recrear (connect -> _new_session) y seguir.
+                    lease_expirations += 1
+                    ws.close()
+                    new_ws = connect()
+                    if new_ws is None:
+                        break
+                    ws = new_ws
+                    reconnects += 1
+                    last_reconnect = time.monotonic()
+                    last_frame_t = time.monotonic()
+                    in_freeze = False
             if now - last_reconnect >= reconnect_every_s:
                 ws.close()
-                ws = connect()
+                new_ws = connect()
+                if new_ws is None:
+                    break
+                ws = new_ws
                 reconnects += 1
                 last_reconnect = time.monotonic()
                 last_frame_t = time.monotonic()
@@ -569,7 +622,7 @@ def run_stability_labui(
                 thread_samples.append(threading.active_count())
             if now - last_diag >= 5.0:
                 last_diag = now
-                code, ls = call("GET", f"/api/realtime/sessions/{lease_id}")
+                code, ls = call("GET", f"/api/realtime/sessions/{state['lease_id']}")
                 m = (ls or {}).get("metrics") or {}
                 if isinstance(m.get("input_fps"), (int, float)):
                     input_fps_samples.append(float(m["input_fps"]))
@@ -585,7 +638,7 @@ def run_stability_labui(
         elapsed = time.monotonic() - start
         rss_end = _rss_kb()
         threads_end = threading.active_count()
-        call("DELETE", f"/api/realtime/sessions/{lease_id}")
+        call("DELETE", f"/api/realtime/sessions/{state['lease_id']}")
         # El runtime cierra el ultimo runtime tras la gracia configurada; se
         # espera de forma acotada antes de declarar fugas.
         final_runtimes = final_leases = None
@@ -626,10 +679,17 @@ def run_stability_labui(
             "threads_max": max(thread_samples) if thread_samples else None,
             "final_leases": final_leases,
             "final_runtimes": final_runtimes,
-            "runtime_id": runtime_id,
+            "runtime_id": state["runtime_id"],
+            "lease_recreations": lease_recreations,
+            "lease_expirations": lease_expirations,
+            "connect_failed": bool(state["connect_failed"]),
         })
         if frames == 0:
             reasons.append("no_frames_received")
+        if state["connect_failed"]:
+            reasons.append("ws_connect_failed")
+        if lease_recreations > 0:
+            reasons.append(f"lease_recreated={lease_recreations}")
         if runtime_counts and (max(runtime_counts) != 1 or min(runtime_counts) != 1):
             reasons.append("runtime_count_not_always_one")
         if lease_counts and (max(lease_counts) != 1 or min(lease_counts) != 1):
