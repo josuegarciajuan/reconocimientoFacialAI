@@ -1048,13 +1048,21 @@ class StreamRunner:
             hist = history_frame.to_dict()
         except Exception:  # noqa: BLE001
             hist = {}
+        # V4.10: el pase histórico usa un event_id PROPIO y estable por pase.
+        # El evento original del substream ya está cerrado/terminal en el
+        # broker; reutilizarlo hacía rechazar el candidato como
+        # `event_terminal`. Se conserva el original como traza.
+        origin_event_id = str(getattr(pass_req, "event_id", "") or "")
+        hist_event_id = (f"hqhist:{int(getattr(pass_req, 'local_id', 0) or 0)}:"
+                         f"{cid}:{rid}")
         hq_confirm = dict(hist)
         hq_confirm.update({
             "source_kind": "hq_history",
             "hq_active": True,
             "camera_id": cid,
             "local_id": int(getattr(pass_req, "local_id", 0) or 0),
-            "event_id": str(getattr(pass_req, "event_id", "") or ""),
+            "event_id": hist_event_id,
+            "origin_event_id": origin_event_id,
             "session_key": str(getattr(pass_req, "session_key", "") or ""),
             "track_id": str(getattr(pass_req, "track_id", "") or ""),
             "request_id": rid,
@@ -1071,7 +1079,7 @@ class StreamRunner:
         })
         cand = FrameCandidate(
             candidate_id=candidate_id,
-            event_id=str(getattr(pass_req, "event_id", "") or ""),
+            event_id=hist_event_id,
             local_id=int(getattr(pass_req, "local_id", 0) or 0),
             camera_id=cid,
             frame_idx=idx,
