@@ -5669,12 +5669,20 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
 
-    def _analyze_generic(self, img, det_size: int, min_score: float):
-        """Analiza con el proveedor configurado (proceso aislado si existe)."""
+    def _analyze_generic(self, img, det_size, min_score: float):
+        """Analiza con el proveedor configurado (proceso aislado si existe).
+
+        Acepta int o tuple/list ((1280,1280)); V4.9 hacía `int((1280,1280))`,
+        que lanzaba TypeError y el analizador histórico lo convertía en "sin
+        caras" (el detector nunca se ejecutaba). Se normaliza explícitamente y
+        se rechaza un tamaño no cuadrado en lugar de coaccionar en silencio.
+        """
+        from motor.core.hq_history import detector_size_scalar
+        ds = detector_size_scalar(det_size)
         fn = getattr(self, "analyze_fn_generic", None)
         if callable(fn):
-            return fn(img, int(det_size), float(min_score))
-        return _default_analyze(img, (int(det_size), int(det_size)), float(min_score))
+            return fn(img, ds, float(min_score))
+        return _default_analyze(img, (ds, ds), float(min_score))
 
     def _reembed_generic(self, img, kps):
         """Embedding ArcFace directo (proceso aislado si existe)."""
@@ -6084,11 +6092,16 @@ class InferenceWorker:
             tol = self._hq_history_clock_tol()
             if cap < w_start - tol or cap > w_end + tol:
                 return ("incompatible", "frames_fuera_de_ventana")
+            # V4.10 (D08): incertidumbre ausente/inválida NO equivale a 0
+            # (cierto). NaN/negativo también se rechazan.
+            unc_raw = hq_ctx.get("clock_uncertainty_s", None)
+            if unc_raw is None:
+                return ("unknown", "incertidumbre_ausente")
             try:
-                unc = float(hq_ctx.get("clock_uncertainty_s", 0.0) or 0.0)
+                unc = float(unc_raw)
             except (TypeError, ValueError):
-                unc = 0.0
-            if unc > tol:
+                return ("unknown", "incertidumbre_invalida")
+            if not (unc >= 0.0) or unc > tol:
                 return ("unknown", "reloj_incierto")
             assoc = hq_ctx.get("association")
             if not isinstance(assoc, dict):

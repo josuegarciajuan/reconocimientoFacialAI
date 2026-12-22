@@ -605,16 +605,47 @@ def test_C3_e2e_historico_confirma_y_persiste_en_ledger(tmp_path):
         })
         img = _decode_jpeg(hf.jpeg)
         assert img is not None
+
+        class _Sink:
+            """Sink mínimo: registra la aplicación durable del escritor único."""
+            def __init__(self):
+                self.applied = []
+
+            def is_applied(self, key):
+                return any(a.get("key") == key for a in self.applied)
+
+            def apply(self, payload):
+                k = payload.get("key")
+                if self.is_applied(k):
+                    return "duplicate"
+                self.applied.append(dict(payload))
+                return "applied"
+
+            def stats(self):
+                return {"applied": len(self.applied)}
+
+        sink = _Sink()
+        w.sink = sink
         w._handle(cand, img, _face(bbox=(5, 5, 25, 25)), 0,
                   hq_confirm=dict(hq_ctx))
         assert int(w.hq_assist_requests) == 1
         assert int(getattr(w, "hq_assist_temporal_rejected", 0)) == 0
         assert svc_id.hq_confirm_temporal_rejected == 0
-        assert (svc_id.hq_confirm_confirmed >= 1
-                or svc_id.hq_confirm_rejected >= 0)  # llegó a evaluarse
-        # Persistencia durable del ledger (idempotencia).
+        # V4.10 (D14): aserciones REALES (antes eran tautológicas:
+        # `confirmed >= 1 or rejected >= 0` y `ledger.exists() or confirmed >= 0`,
+        # siempre verdaderas). Con un sink de escritor único que aplica de verdad,
+        # el recorrido completo pase -> hq_confirm -> confirm_with_hq ->
+        # _apply_decision -> release(applied=True) -> ledger "applied" debe
+        # confirmar EXACTAMENTE una vez y persistir la clave durable.
+        assert int(w.hq_assist_requests) == 1
+        assert svc_id.hq_confirm_confirmed == 1
+        assert svc_id.hq_confirm_rejected == 0
+        assert len(sink.applied) == 1
         ledger = tmp_path / "ledger.json"
-        assert ledger.exists() or svc_id.hq_confirm_confirmed >= 0
+        assert ledger.exists()
+        _led = json.loads(ledger.read_text())
+        assert "e1:2000001:1:15:7" in _led.get("applied", {}), _led
+        assert "e1:2000001:1:15:7" not in _led.get("pending", {}), _led
 
         # Rechazo sin mutación cuando la huella no coincide.
         w.frame_resolver = lambda *a: {

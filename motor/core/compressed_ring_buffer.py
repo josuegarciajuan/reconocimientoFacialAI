@@ -715,12 +715,24 @@ class CompressedRingBuffer:
             return {"ok": False, "motivo": "ventana_vacia"}
         first_ts = min(p.ts for p in cand)
         last_ts = max(p.ts for p in cand)
-        if last_ts < tf1 - float(tol_cobertura_s):
-            evicted = self._packets[-1].ts < tf1 - float(tol_cobertura_s)
-            motivo = "ventana_evictada" if evicted else "sin_cobertura_hasta_t1"
+        tol = float(tol_cobertura_s)
+        if last_ts < tf1 - tol:
+            # V4.10 (D04): distinguir ESPERA DE COLA de VENTANA PERDIDA.
+            # V4.9 hacía `evicted = _packets[-1].ts < tf1 - tol` y etiquetaba
+            # "ventana_evictada" cualquier cola retrasada, descartando pases que
+            # aún podían recuperarse al llegar el resto del stream.
+            tail_ts = float(self._packets[-1].ts)
+            head_ts = float(self._packets[0].ts)
+            if tail_ts < tf1 - tol:
+                motivo = "waiting_tail"     # la cola aún no alcanza t1
+            elif head_ts > tf0 + tol:
+                motivo = "head_evicted"     # el inicio pedido ya fue desalojado
+            else:
+                motivo = "capture_gap"      # falta cobertura interna hasta t1
             self.snapshots_fail += 1
             self.ultimo_motivo_snapshot = motivo
             return {"ok": False, "motivo": motivo, "last_ts": float(last_ts),
+                    "tail_ts": tail_ts, "head_ts": head_ts,
                     "t1": tf1, "requested": {"start": tf0, "end": tf1}}
         gap_lim = (float(max_gap_s) if max_gap_s is not None
                    else max(2.0, self.permitir_reorder_s * 2.0))

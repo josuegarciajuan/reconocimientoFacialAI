@@ -55,6 +55,98 @@ DEFAULT_PER_CAMERA_BUDGET_MB = 64
 
 
 # ---------------------------------------------------------------------------
+# Normalización del tamaño de detector y resultado TIPADO del analizador.
+#
+# V4.9 tenía un defecto funcional crítico: el worker guardaba
+# `det_size_high=(1280, 1280)` (tupla) y el analizador histórico hacía
+# `int((1280, 1280))` -> TypeError, atrapado por `except Exception: return []`,
+# de modo que el detector NUNCA se ejecutaba y toda imagen parecía "sin caras".
+# ---------------------------------------------------------------------------
+
+class InvalidDetectorSize(ValueError):
+    """Tamaño de detector inválido (no coercible sin ambigüedad)."""
+
+
+def normalize_detector_size(value) -> tuple[int, int]:
+    """Normaliza det_size/det_size_low/det_size_high a (w, h) validado.
+
+    Acepta int (cuadrado) o tuple/list de 2 enteros positivos. Rechaza bool,
+    cadenas, None, negativos/cero y secuencias de longitud != 2. Nunca ejecuta
+    `int(tuple)`.
+    """
+    if value is None or isinstance(value, bool):
+        raise InvalidDetectorSize(f"det_size inválido: {value!r}")
+
+    def _as_int(x):
+        if isinstance(x, bool) or x is None:
+            raise InvalidDetectorSize(f"det_size inválido: {value!r}")
+        if isinstance(x, int):
+            return x
+        if hasattr(x, "__index__"):  # numpy entero
+            return int(x)
+        raise InvalidDetectorSize(f"det_size no entero: {value!r}")
+
+    if isinstance(value, int):
+        w = h = value
+    elif isinstance(value, (tuple, list)) and len(value) == 2:
+        w = _as_int(value[0])
+        h = _as_int(value[1])
+    else:
+        raise InvalidDetectorSize(f"det_size inválido: {value!r}")
+    w = int(w)
+    h = int(h)
+    if w <= 0 or h <= 0:
+        raise InvalidDetectorSize(f"det_size no positivo: {value!r}")
+    return (w, h)
+
+
+def detector_size_scalar(value) -> int:
+    """Tamaño cuadrado escalar; rechaza (w, h) no cuadrado explícitamente."""
+    w, h = normalize_detector_size(value)
+    if w != h:
+        raise InvalidDetectorSize(f"detector no cuadrado no soportado: {w}x{h}")
+    return w
+
+
+# Estados tipados del analizador histórico.
+DETECTOR_OK_FACES = "detector_ok_faces"
+DETECTOR_OK_EMPTY = "detector_ok_empty"
+DETECTOR_INVALID_CONFIG = "detector_invalid_config"
+DETECTOR_UNAVAILABLE = "detector_unavailable"
+DETECTOR_TIMEOUT = "detector_timeout"
+DETECTOR_IPC_ERROR = "detector_ipc_error"
+DETECTOR_INVALID_FRAME = "detector_invalid_frame"
+DETECTOR_MODEL_ERROR = "detector_model_error"
+DETECTOR_INTERNAL_ERROR = "detector_internal_error"
+_DETECTOR_ERROR_STATES = frozenset({
+    DETECTOR_INVALID_CONFIG, DETECTOR_UNAVAILABLE, DETECTOR_TIMEOUT,
+    DETECTOR_IPC_ERROR, DETECTOR_INVALID_FRAME, DETECTOR_MODEL_ERROR,
+    DETECTOR_INTERNAL_ERROR,
+})
+
+
+def is_detector_error(status) -> bool:
+    return str(status) in _DETECTOR_ERROR_STATES
+
+
+def detector_outcome(faces=None, status=None, error=None, det_size=None,
+                     elapsed_s=None) -> dict:
+    """Resultado TIPADO del analizador; nunca confunde error con vacío."""
+    faces_list = list(faces or [])
+    if status is None:
+        status = DETECTOR_OK_FACES if faces_list else DETECTOR_OK_EMPTY
+    return {
+        "status": str(status),
+        "faces": faces_list,
+        "error": (str(error) if error is not None else None),
+        "det_size": (list(det_size) if isinstance(det_size, (tuple, list))
+                     else det_size),
+        "elapsed_s": (round(float(elapsed_s), 4)
+                      if elapsed_s is not None else None),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Configuración global (os.environ > .env > default)
 # ---------------------------------------------------------------------------
 
@@ -233,12 +325,12 @@ class HistoryFrame:
     capture_ts: float
     capture_mono: float
     pts: float | None
-    clock_uncertainty_s: float
+    clock_uncertainty_s: float | None
     jpeg: bytes
     width: int
     height: int
-    packet_seq: int
-    keyframe_seq: int
+    packet_seq: int | None
+    keyframe_seq: int | None
     codec: str
     source_size: tuple[int, int]
     association: dict
@@ -264,11 +356,15 @@ class HistoryFrame:
             "capture_ts": float(self.capture_ts),
             "capture_mono": float(self.capture_mono),
             "pts": (float(self.pts) if self.pts is not None else None),
-            "clock_uncertainty_s": float(self.clock_uncertainty_s),
+            "clock_uncertainty_s": (float(self.clock_uncertainty_s)
+                                    if self.clock_uncertainty_s is not None
+                                    else None),
             "width": int(self.width),
             "height": int(self.height),
-            "packet_seq": int(self.packet_seq),
-            "keyframe_seq": int(self.keyframe_seq),
+            "packet_seq": (int(self.packet_seq)
+                           if self.packet_seq is not None else None),
+            "keyframe_seq": (int(self.keyframe_seq)
+                             if self.keyframe_seq is not None else None),
             "codec": self.codec,
             "source_size": [int(v) for v in self.source_size],
             "association": dict(self.association),
@@ -700,13 +796,29 @@ def _jpeg_size(jpeg: bytes) -> tuple[int, int] | None:
         return None
 
 
+def _seq_floats(v):
+    """Convierte una secuencia (incl. numpy.ndarray) a lista de float, sin bool."""
+    if v is None:
+        return None
+    try:
+        return [float(x) for x in v]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _face_dict(f) -> dict:
+    """Normaliza una cara SIN evaluación booleana de arrays numpy.
+
+    V4.9 usaba `bbox = getattr(f, "bbox", ...) or (...)`; cuando `bbox` es un
+    numpy.ndarray, `bool(array)` lanza ValueError ("truth value ... ambiguous").
+    """
     if isinstance(f, dict):
-        bbox = f.get("bbox") or (0, 0, 0, 0)
-        return {"bbox": [float(v) for v in bbox[:4]],
-                "det_score": float(f.get("det_score", 0.0) or 0.0),
+        bbox = _seq_floats(f.get("bbox")) or [0.0, 0.0, 0.0, 0.0]
+        ds = f.get("det_score", 0.0)
+        return {"bbox": bbox[:4],
+                "det_score": float(ds) if ds is not None else 0.0,
                 "yaw": f.get("yaw"), "pitch": f.get("pitch")}
-    bbox = getattr(f, "bbox", (0, 0, 0, 0)) or (0, 0, 0, 0)
+    bbox = _seq_floats(getattr(f, "bbox", None)) or [0.0, 0.0, 0.0, 0.0]
     pose = getattr(f, "pose", None)
     yaw = pitch = None
     if pose is not None:
@@ -714,8 +826,9 @@ def _face_dict(f) -> dict:
             yaw, pitch = float(pose[0]), float(pose[1])
         except (TypeError, ValueError, IndexError):
             yaw = pitch = None
-    return {"bbox": [float(v) for v in bbox[:4]],
-            "det_score": float(getattr(f, "det_score", 0.0) or 0.0),
+    ds = getattr(f, "det_score", 0.0)
+    return {"bbox": bbox[:4],
+            "det_score": float(ds) if ds is not None else 0.0,
             "yaw": yaw, "pitch": pitch}
 
 
@@ -1210,6 +1323,58 @@ class MainHistoryService:
             except Exception as exc:  # noqa: BLE001
                 self._note_motive(f"callback_error:{type(exc).__name__}")
 
+    def _run_analyzer(self, analyzer, img) -> tuple[str, list]:
+        """Ejecuta el analizador histórico y CLASIFICA el resultado.
+
+        Nunca convierte un fallo de integración en "sin caras". Devuelve
+        (status, faces). Acepta el analizador tipado (dict con "status") y el
+        legado (lista de caras).
+        """
+        self.counters["hq_detector_calls"] += 1
+        if not callable(analyzer):
+            self.counters["hq_detector_errors"] += 1
+            self.counters["hq_detector_unavailable"] += 1
+            self._note_motive(f"detector:{DETECTOR_UNAVAILABLE}")
+            return DETECTOR_UNAVAILABLE, []
+        try:
+            res = analyzer(img)
+        except InvalidDetectorSize:
+            self.counters["hq_detector_errors"] += 1
+            self.counters["hq_detector_invalid_config"] += 1
+            self._note_motive(f"detector:{DETECTOR_INVALID_CONFIG}")
+            return DETECTOR_INVALID_CONFIG, []
+        except TimeoutError:
+            self.counters["hq_detector_errors"] += 1
+            self.counters["hq_detector_timeout"] += 1
+            self._note_motive(f"detector:{DETECTOR_TIMEOUT}")
+            return DETECTOR_TIMEOUT, []
+        except Exception:  # noqa: BLE001
+            self.counters["hq_detector_errors"] += 1
+            self.counters["hq_detector_internal_error"] += 1
+            self._note_motive(f"detector:{DETECTOR_INTERNAL_ERROR}")
+            return DETECTOR_INTERNAL_ERROR, []
+        if isinstance(res, dict) and "status" in res:
+            status = str(res.get("status"))
+            faces = list(res.get("faces") or [])
+            if is_detector_error(status):
+                self.counters["hq_detector_errors"] += 1
+                self.counters[f"hq_{status}"] += 1
+                self._note_motive(f"detector:{status}")
+                return status, []
+            self.counters["hq_detector_ok"] += 1
+            if faces:
+                self.counters["hq_detector_ok_faces"] += 1
+            else:
+                self.counters["hq_detector_ok_empty"] += 1
+            return status, faces
+        faces = list(res or [])
+        self.counters["hq_detector_ok"] += 1
+        if faces:
+            self.counters["hq_detector_ok_faces"] += 1
+            return DETECTOR_OK_FACES, faces
+        self.counters["hq_detector_ok_empty"] += 1
+        return DETECTOR_OK_EMPTY, []
+
     def _elegir_mejor(self, req: PassRequest, frames: list, analyzer,
                       cid: str) -> HistoryFrame | None:
         cid_key = str(req.camera_id)
@@ -1227,14 +1392,7 @@ class MainHistoryService:
                     main_size = (int(shape[1]), int(shape[0]))
                 else:
                     main_size = req.ref_size or (0, 0)
-                faces = []
-                if callable(analyzer):
-                    try:
-                        faces = analyzer(img) or []
-                    except Exception:  # noqa: BLE001
-                        faces = []
-                else:
-                    faces = []
+                status, faces = self._run_analyzer(analyzer, img)
                 if faces:
                     self.counters["hq_frames_face_detected"] += 1
                     with self._lock:
@@ -1313,7 +1471,25 @@ class MainHistoryService:
         jpeg = crop["jpeg"]
         sha = hashlib.sha256(jpeg).hexdigest()
         frame = best["frame"]
-        snap_meta = frame.get("keyframe_seq", None)
+        # V4.10 (D08): NUNCA inventar packet_seq/keyframe_seq/codec = 0/"h264".
+        # Solo se propaga lo que el decoder devolvió de forma trazable; si
+        # falta, queda None (el worker lo rechaza como unknown).
+        kf_raw = frame.get("keyframe_seq")
+        try:
+            keyframe_seq = (int(kf_raw) if kf_raw is not None else None)
+        except (TypeError, ValueError):
+            keyframe_seq = None
+        pkt_raw = frame.get("packet_seq")
+        try:
+            packet_seq = (int(pkt_raw) if pkt_raw is not None else None)
+        except (TypeError, ValueError):
+            packet_seq = None
+        codec_val = str(frame.get("codec") or "").lower()
+        unc_raw = frame.get("incertidumbre_s")
+        try:
+            clock_unc = (float(unc_raw) if unc_raw is not None else None)
+        except (TypeError, ValueError):
+            clock_unc = None
         # Trazabilidad de paquete/keyframe: se propaga si el decoder lo trajo.
         assoc = dict(best["assoc"])
         assoc["score"] = best["score_info"]
@@ -1331,13 +1507,13 @@ class MainHistoryService:
             capture_ts=float(best["ts"]),
             capture_mono=float(self.mono()),
             pts=frame.get("pts_presentacion"),
-            clock_uncertainty_s=float(frame.get("incertidumbre_s", 0.0) or 0.0),
+            clock_uncertainty_s=clock_unc,
             jpeg=jpeg,
             width=int(crop["width"]),
             height=int(crop["height"]),
-            packet_seq=int(snap_meta if isinstance(snap_meta, int) else 0),
-            keyframe_seq=int(frame.get("keyframe_seq", 0) or 0),
-            codec=str(frame.get("codec", "h264") or "h264"),
+            packet_seq=packet_seq,
+            keyframe_seq=keyframe_seq,
+            codec=codec_val,
             source_size=(int(best["size"][0]), int(best["size"][1])),
             association=assoc,
             faces=faces_tuple,
