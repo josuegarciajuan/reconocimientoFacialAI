@@ -104,7 +104,29 @@ y una creación fallida no deja entrada parcial ni runtime huérfano.
 consumidor. Cada adquisición devuelve una lease distinta; cerrar o expirar una lease no
 interrumpe las demás. El runtime se cierra limpiamente cuando desaparece su última lease
 (con periodo de gracia configurable `grace_s`, por defecto 5 s, para reconexiones). La
-clave no incluye el modelo físico de cámara.
+clave no incluye el modelo físico de cámara ni el modelo físico de fuente: usa el
+`source_kind` **real resuelto** (`synthetic`, `mjpeg_http`, `snapshot`, `file_video`,
+`rtsp_ffmpeg`, `usb`). Un kind desconocido o no configurable se rechaza de forma explícita;
+nunca se coerciona a `mjpeg_http` ni se aceptan URLs arbitrarias del navegador (solo el
+resolver de cámaras del servidor construye la URL/parámetros del origen).
+
+**Cierre atómico (`CameraRuntime.closing`):** la decisión de retirar un runtime sin leases
+y la transición `running → closing` se toman bajo el mismo lock del `LeaseManager`, y el
+runtime se saca del pool en esa misma sección crítica. `runtime.close()` se ejecuta fuera
+del lock. Si una adquisición gana antes del cierre, el cierre aborta; si gana el cierre, la
+adquisición reintenta y crea/usa un runtime nuevo. Un runtime en `closing` no se devuelve
+por el pool ni recibe leases; si el registro de la lease falla (p. ej. `CAPACITY_EXCEEDED`)
+un runtime recién creado se cierra y no queda huérfano.
+
+**Ticket/WebSocket ligados a la lease exacta:** el ticket HMAC firma
+`channel + lease_id + runtime_id + ventana temporal`; el handshake y la conexión
+comprueban la vigencia de la lease en el momento de conectar y durante toda la conexión,
+sin depender de que el reaper haya pasado. Al liberar o expirar una lease se cierran solo
+las conexiones WebSocket de ese `lease_id` (código `4004`) e inmediatamente dejan de
+recibir; los tickets de una lease liberada/expirada se rechazan (HTTP 403) aunque otra
+lease siga activa en el mismo channel/runtime. Semántica única de lease activa:
+existe y `expires_at_s > now` (aplicada a listado, consulta, heartbeat, ticket, proxy y
+transporte).
 
 **Servicio autónomo (`rf-josvision-runtime`, `127.0.0.1:8795`):**
 
@@ -127,11 +149,14 @@ distinta; `DELETE` solo libera esa lease, sin la semántica destructiva anterior
 
 **LabUI como cliente/proxy:** `RuntimeService` habla la API de leases en loopback
 (`JOSVISION_RUNTIME_URL`, por defecto `http://127.0.0.1:8795`). El navegador solo ve la
-ruta relativa `/rf/lab/ws`; el proxy de la UI valida que el canal pertenezca a una lease
-vigente y usa exclusivamente el puerto de transporte autorizado reportado por el
-servicio (host loopback fijo, nunca proxy abierto). El cliente reconecta con backoff y
-ticket renovado; si la lease expiró, crea una nueva para la misma cámara; en `pagehide`,
-`beforeunload` o cambio de cámara detiene su heartbeat y libera **solo su lease**.
+ruta relativa `/rf/lab/ws`, `channel`, `lease_id`, `runtime_id` y `ticket`; el proxy de la
+UI exige la **lease exacta** (`lease_id` + `channel` vigentes según `/v1/leases`) y usa
+exclusivamente el puerto de transporte autorizado reportado por el servicio (host
+loopback fijo `127.0.0.1`, nunca proxy abierto; el puerto interno nunca se expone). El
+cliente reconecta con backoff y ticket renovado; si la lease expiró, crea una nueva para
+la misma cámara (reutilizando el runtime compartido si otra lease lo mantiene vivo); en
+`pagehide`, `beforeunload` o cambio de cámara detiene su heartbeat y libera **solo su
+lease**.
 3. `associator.submit()` valida en este orden: identidad completa → generación vigente →
    edad/plazo → estado/calidad → capacidades obligatorias → orden (no retrocede).
 4. Un resultado que no corresponde **no consume la espera**; se cuenta `mismatch`.

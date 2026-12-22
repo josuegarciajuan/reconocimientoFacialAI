@@ -43,6 +43,36 @@ bash deploy/runtime/install.sh --enable \
   `503 RUNTIME_UNAVAILABLE`; con `JOSVISION_LABUI_REALTIME=0` → `409 REALTIME_DISABLED`.
 - Verificación desplegada: `GET http://127.0.0.1:8795/healthz|readyz|status`; una sesión
   creada desde LabUI debe aparecer en `/status` de `rf-josvision-runtime` (runtimes/leases).
+- Ticket y WebSocket están ligados a la lease exacta (`channel + lease_id + runtime_id +
+  ventana`). Liberar o expirar una lease cierra solo sus conexiones (`4004`) e invalida
+  sus tickets de reconexión (403) aunque otra lease siga activa en el mismo channel.
+  El proxy `/rf/lab/ws` exige `lease_id` + `channel` vigentes; nunca autoriza por canal
+  suelto. La decisión de cerrar un runtime sin leases y su transición `closing` son
+  atómicas respecto de la adquisición.
+
+## 3.1 Prueba de estabilidad de 10 minutos por ruta desplegada
+
+La prueba de estabilidad puede ejecutarse por la ruta desplegada (LabUI —y Apache por
+`/rf/lab`— hasta el runtime autónomo real), sin usar un `SessionManager` in-process:
+
+```bash
+# Por LabUI local (127.0.0.1:8790)
+python3 labs/josvision/tools/lease_stability.py --target labui \
+  --base-url http://127.0.0.1:8790/rf/lab --seconds 600 \
+  --out docs/josvision/evidencia/realtime/lease-stability-600s.json
+
+# Atravesando Apache (ruta pública /rf/lab)
+python3 labs/josvision/tools/lease_stability.py --target labui \
+  --base-url https://josue.ink/rf/lab --seconds 600 \
+  --out docs/josvision/evidencia/realtime/lease-stability-apache-600s.json
+
+# Variante in-process solo diagnostica
+python3 labs/josvision/tools/lease_stability.py --target service --seconds 600
+```
+
+Usa solo fuente sintética diagnóstica y proveedor simulado, no persiste imágenes
+humanas, declara `physical=false` y comprueba al terminar ausencia de leases/runtimes
+(esperando de forma acotada la gracia del runtime), frescura, reconexión e hilos/RSS.
 
 ## 4. Health check y readiness
 
