@@ -59,7 +59,22 @@ class _WS:
             data += chunk
         self.handshake = data.split(b"\r\n", 1)[0].decode("latin-1")
         self.ok = "101" in self.handshake
+        self.closed = False
         self._buf = bytearray()
+
+    def send_text(self, text):
+        payload = text.encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        else:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
 
     def recv_frame(self, timeout=1.0):
         self.sock.settimeout(timeout)
@@ -83,12 +98,18 @@ class _WS:
                     if len(self._buf) >= offset + length:
                         payload = bytes(self._buf[offset:offset + length])
                         del self._buf[:offset + length]
+                        if opcode == 0x8:
+                            self.closed = True
                         return opcode, payload
                 chunk = self.sock.recv(65536)
                 if not chunk:
+                    self.closed = True
                     return None
                 self._buf += chunk
-        except (socket.timeout, TimeoutError, ConnectionResetError, OSError):
+        except (socket.timeout, TimeoutError):
+            return None
+        except (ConnectionResetError, OSError):
+            self.closed = True
             return None
 
     def recv_jvr1(self, timeout=0.5):
@@ -190,6 +211,7 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
         last_frame_t = time.monotonic()
         max_gap = 0.0
         freezes = 0
+        in_freeze = False
         reconnects = 0
         last_seq = None
         seq_regressions = 0
@@ -198,8 +220,12 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
         lease_counts: list[int] = []
         rss_samples: list[int] = []
         thread_samples: list[int] = []
+        input_fps_samples: list[float] = []
+        analyzed_fps_samples: list[float] = []
+        source_states: set[str] = set()
         last_reconnect = time.monotonic()
         last_sample = 0.0
+        last_diag = 0.0
         last_hb = 0.0
 
         while time.monotonic() - start < seconds:
@@ -217,12 +243,29 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
                     if last_seq is not None and seq < last_seq:
                         seq_regressions += 1
                     last_seq = seq
-                gap = time.monotonic() - last_frame_t
+                arrival = time.monotonic()
+                gap = arrival - last_frame_t
                 if gap > max_gap:
                     max_gap = gap
-                if gap > freeze_threshold_s:
-                    freezes += 1
+                last_frame_t = arrival
+                in_freeze = False
+                # Como el navegador: confirmar presentacion y mantener viva la
+                # conexion (el TransportServer cierra consumidores inactivos).
+                try:
+                    ws.send_text(json.dumps({
+                        "type": "present", "seq": frame.get("seq"),
+                        "frame_id": frame.get("frame_id"),
+                        "session_id": runtime_id}))
+                except Exception:  # noqa: BLE001
+                    ws.closed = True
+            # Si el servicio cerro la conexion, reconectar con nuevo ticket.
+            if ws.closed:
+                ws.close()
+                ws = connect()
+                reconnects += 1
+                last_reconnect = time.monotonic()
                 last_frame_t = time.monotonic()
+                in_freeze = False
             # Heartbeat de la lease cada ~2 s.
             if now - last_hb >= 2.0:
                 call("POST", f"/v1/leases/{lease_id}/heartbeat", {})
@@ -234,6 +277,7 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
                 reconnects += 1
                 last_reconnect = time.monotonic()
                 last_frame_t = time.monotonic()
+                in_freeze = False
             if now - last_sample >= sample_interval_s:
                 last_sample = now
                 _, st = call("GET", "/status")
@@ -241,10 +285,23 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
                 lease_counts.append(len(st.get("leases") or []))
                 rss_samples.append(_rss_kb())
                 thread_samples.append(threading.active_count())
-            # Deteccion de congelacion sin frames.
-            if time.monotonic() - last_frame_t > freeze_threshold_s:
+            # Diagnostico del motor (input/analyzed fps, estado de fuente) cada 5 s.
+            if now - last_diag >= 5.0:
+                last_diag = now
+                _, ls = call("GET", f"/v1/leases/{lease_id}")
+                status = ls.get("status") or {}
+                m = status.get("metrics") or {}
+                if isinstance(m.get("input_fps"), (int, float)):
+                    input_fps_samples.append(float(m["input_fps"]))
+                if isinstance(m.get("analyzed_fps"), (int, float)):
+                    analyzed_fps_samples.append(float(m["analyzed_fps"]))
+                if isinstance(status.get("source_state"), str):
+                    source_states.add(status["source_state"])
+            # Deteccion de congelacion: contar cada episodio una sola vez y sin
+            # reiniciar last_frame_t (eso ocultaria el hueco real).
+            if (time.monotonic() - last_frame_t) > freeze_threshold_s and not in_freeze:
                 freezes += 1
-                last_frame_t = time.monotonic()
+                in_freeze = True
 
         ws.close()
         elapsed = time.monotonic() - start
@@ -266,6 +323,11 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
                 round(sorted(internal_ages_ms)[max(0, int(len(internal_ages_ms) * 0.95) - 1)], 2)
                 if internal_ages_ms else None),
             "freezes_over_threshold": freezes,
+            "input_fps_min": min(input_fps_samples) if input_fps_samples else None,
+            "input_fps_max": max(input_fps_samples) if input_fps_samples else None,
+            "analyzed_fps_min": min(analyzed_fps_samples) if analyzed_fps_samples else None,
+            "analyzed_fps_max": max(analyzed_fps_samples) if analyzed_fps_samples else None,
+            "source_states": sorted(source_states),
             "reconnects": reconnects,
             "seq_regressions": seq_regressions,
             "runtime_count_min": min(runtime_counts) if runtime_counts else None,
