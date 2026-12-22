@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Prueba tecnica de estabilidad (por defecto 10 minutos) de la ruta de leases.
+
+Usa SOLO una fuente sintetica (no humana) y proveedor simulado (diagnostico).
+No persiste imagenes: unicamente guarda/emite metricas tecnicas sanitizadas.
+
+Mide:
+  * frescura y continuidad de los mensajes JVR1 recibidos (maximo hueco/freeze);
+  * reconexion periodica renovando ticket (sin duplicar runtime);
+  * recursos del proceso (RSS via /proc/self/statm e hilos activos);
+  * invariante de un unico runtime y una unica lease por consumidor.
+
+Uso:
+  python3 labs/josvision/tools/lease_stability.py --seconds 600 [--out file.json]
+
+NO sustituye una prueba fisica: es evidencia SYNTHETIC de software.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+
+LAB = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO = os.path.abspath(os.path.join(LAB, "..", ".."))
+for p in (os.path.join(REPO, "packages", "josvision-runtime", "src"),
+          os.path.join(REPO, "packages", "josvision", "src"),
+          os.path.join(LAB, "src")):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+from josvision_runtime.cameras import CameraResolver  # noqa: E402
+from josvision_runtime.manager import SessionManager  # noqa: E402
+from josvision_runtime.transport import decode_message  # noqa: E402
+
+
+class _WS:
+    def __init__(self, port, path, timeout=3.0):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+               f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(req.encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        self.handshake = data.split(b"\r\n", 1)[0].decode("latin-1")
+        self.ok = "101" in self.handshake
+        self._buf = bytearray()
+
+    def recv_frame(self, timeout=1.0):
+        self.sock.settimeout(timeout)
+        try:
+            while True:
+                if len(self._buf) >= 2:
+                    b0, b1 = self._buf[0], self._buf[1]
+                    opcode = b0 & 0x0F
+                    length = b1 & 0x7F
+                    offset = 2
+                    if length == 126:
+                        if len(self._buf) < 4:
+                            raise ValueError("short")
+                        length = struct.unpack_from(">H", self._buf, 2)[0]
+                        offset = 4
+                    elif length == 127:
+                        if len(self._buf) < 10:
+                            raise ValueError("short")
+                        length = struct.unpack_from(">Q", self._buf, 2)[0]
+                        offset = 10
+                    if len(self._buf) >= offset + length:
+                        payload = bytes(self._buf[offset:offset + length])
+                        del self._buf[:offset + length]
+                        return opcode, payload
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    return None
+                self._buf += chunk
+        except (socket.timeout, TimeoutError, ConnectionResetError, OSError):
+            return None
+
+    def recv_jvr1(self, timeout=0.5):
+        frame = self.recv_frame(timeout=timeout)
+        if frame is None:
+            return None
+        opcode, payload = frame
+        if opcode != 0x2:
+            return None
+        try:
+            meta, _body = decode_message(payload)
+        except Exception:  # noqa: BLE001
+            return None
+        if meta.get("type") != "frame":
+            return None
+        return meta
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _rss_kb() -> int:
+    try:
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            return int(fh.read().split()[1]) * 4
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
+                  sample_interval_s: float = 1.0, freeze_threshold_s: float = 1.5,
+                  fps: float = 20.0) -> dict:
+    """Ejecuta la prueba y devuelve metricas tecnicas sanitizadas."""
+    manager = SessionManager(
+        model_path=None, revision="stability", resolver=CameraResolver({}),
+        lease_ttl_s=6.0, lease_heartbeat_interval_s=2.0, lease_grace_s=0.0,
+        start_reaper=True)
+    httpd = manager.make_http("127.0.0.1", 0)
+    port = httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def call(method, path, body=None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(base + path, data=data, method=method,
+                                     headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw.decode("utf-8")) if raw else {})
+        except Exception as exc:  # noqa: BLE001
+            return 0, {"error": {"code": "REQUEST_FAILED", "message": str(exc)}}
+
+    body = {
+        "camera": {"source": "lab", "instance": "lab", "id": "stability",
+                   "name": "synthetic"},
+        "source": {"kind": "synthetic", "fps": fps, "diagnostic": True,
+                   "width": 160, "height": 120, "fmt": "jpeg"},
+        "profile": "DIAGNOSTIC", "provider": "simulated",
+    }
+    metrics = {
+        "schema": "josvision.lease-stability/1",
+        "evidence_level": "SYNTHETIC_VIDEO",
+        "physical": False,
+        "human_images_persisted": False,
+        "requested_seconds": float(seconds),
+        "source": "synthetic",
+        "provider": "simulated",
+    }
+    start = time.monotonic()
+    threads_start = threading.active_count()
+    rss_start = _rss_kb()
+    reasons: list[str] = []
+    try:
+        code, lease = call("POST", "/v1/leases", body)
+        if code != 200 or not lease.get("lease_id"):
+            return {**metrics, "passed": False, "reasons": ["lease_create_failed"]}
+        lease_id = lease["lease_id"]
+        runtime_id = lease["runtime_id"]
+
+        def connect():
+            _, tk = call("POST", f"/v1/leases/{lease_id}/ticket", {})
+            tr = (tk.get("transport") or {})
+            q = urllib.parse.urlencode({"channel": tr.get("channel"),
+                                        "mode": "video", "token": tr.get("ticket")})
+            return _WS(port, "/ws?" + q)
+
+        ws = connect()
+        frames = 0
+        last_frame_t = time.monotonic()
+        max_gap = 0.0
+        freezes = 0
+        reconnects = 0
+        last_seq = None
+        seq_regressions = 0
+        runtime_counts: list[int] = []
+        lease_counts: list[int] = []
+        rss_samples: list[int] = []
+        thread_samples: list[int] = []
+        last_reconnect = time.monotonic()
+        last_sample = 0.0
+        last_hb = 0.0
+
+        while time.monotonic() - start < seconds:
+            now = time.monotonic()
+            msg = ws.recv_jvr1(timeout=0.25)
+            if msg is not None:
+                frames += 1
+                frame = msg.get("frame") or {}
+                seq = frame.get("seq")
+                if isinstance(seq, int):
+                    if last_seq is not None and seq < last_seq:
+                        seq_regressions += 1
+                    last_seq = seq
+                gap = time.monotonic() - last_frame_t
+                if gap > max_gap:
+                    max_gap = gap
+                if gap > freeze_threshold_s:
+                    freezes += 1
+                last_frame_t = time.monotonic()
+            # Heartbeat de la lease cada ~2 s.
+            if now - last_hb >= 2.0:
+                call("POST", f"/v1/leases/{lease_id}/heartbeat", {})
+                last_hb = now
+            # Reconexion periodica renovando ticket (sin duplicar runtime).
+            if now - last_reconnect >= reconnect_every_s:
+                ws.close()
+                ws = connect()
+                reconnects += 1
+                last_reconnect = time.monotonic()
+                last_frame_t = time.monotonic()
+            if now - last_sample >= sample_interval_s:
+                last_sample = now
+                _, st = call("GET", "/status")
+                runtime_counts.append(len(st.get("runtimes") or []))
+                lease_counts.append(len(st.get("leases") or []))
+                rss_samples.append(_rss_kb())
+                thread_samples.append(threading.active_count())
+            # Deteccion de congelacion sin frames.
+            if time.monotonic() - last_frame_t > freeze_threshold_s:
+                freezes += 1
+                last_frame_t = time.monotonic()
+
+        ws.close()
+        elapsed = time.monotonic() - start
+        rss_end = _rss_kb()
+        threads_end = threading.active_count()
+        call("DELETE", f"/v1/leases/{lease_id}")
+        time.sleep(1.2)
+        _, final_st = call("GET", "/status")
+        final_runtimes = len(final_st.get("runtimes") or [])
+        final_leases = len(final_st.get("leases") or [])
+
+        metrics.update({
+            "elapsed_s": round(elapsed, 2),
+            "frames_received": frames,
+            "avg_fps": round(frames / elapsed, 2) if elapsed > 0 else 0.0,
+            "max_gap_s": round(max_gap, 3),
+            "freezes_over_threshold": freezes,
+            "reconnects": reconnects,
+            "seq_regressions": seq_regressions,
+            "runtime_count_min": min(runtime_counts) if runtime_counts else None,
+            "runtime_count_max": max(runtime_counts) if runtime_counts else None,
+            "lease_count_min": min(lease_counts) if lease_counts else None,
+            "lease_count_max": max(lease_counts) if lease_counts else None,
+            "rss_start_kb": rss_start,
+            "rss_end_kb": rss_end,
+            "rss_growth_kb": rss_end - rss_start,
+            "rss_samples_max_kb": max(rss_samples) if rss_samples else None,
+            "threads_start": threads_start,
+            "threads_end": threads_end,
+            "threads_max": max(thread_samples) if thread_samples else None,
+            "final_leases": final_leases,
+            "final_runtimes": final_runtimes,
+            "runtime_id": runtime_id,
+        })
+        if frames == 0:
+            reasons.append("no_frames_received")
+        if runtime_counts and (max(runtime_counts) != 1 or min(runtime_counts) != 1):
+            reasons.append("runtime_count_not_always_one")
+        if lease_counts and (max(lease_counts) != 1 or min(lease_counts) != 1):
+            reasons.append("lease_count_not_always_one")
+        if freezes > 0:
+            reasons.append(f"freezes={freezes}")
+        if seq_regressions > 0:
+            reasons.append("sequence_regressions")
+        if final_leases != 0 or final_runtimes != 0:
+            reasons.append("resources_not_cleaned")
+        if (rss_end - rss_start) > 200 * 1024:
+            reasons.append("rss_growth_excessive")
+        if threads_end - threads_start > 8:
+            reasons.append("thread_growth_excessive")
+        metrics["passed"] = not reasons
+        metrics["reasons"] = reasons
+        return metrics
+    finally:
+        try:
+            httpd.shutdown()
+            httpd.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            manager.stop_all()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Estabilidad de leases (sintetica)")
+    ap.add_argument("--seconds", type=float, default=600.0)
+    ap.add_argument("--reconnect-every", type=float, default=30.0)
+    ap.add_argument("--out", default="")
+    args = ap.parse_args(argv)
+    result = run_stability(args.seconds, reconnect_every_s=args.reconnect_every)
+    text = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"metricas escritas en {args.out}")
+    print(text)
+    return 0 if result.get("passed") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -30,6 +30,9 @@ import math
 import os
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -272,6 +275,8 @@ class RuntimeRegistry:
         counts = rec.get("counts") or {}
         return {
             "session_id": rec["session_id"],
+            "runtime_id": rec.get("runtime_id"),
+            "lease_id": rec.get("lease_id"),
             "scope": rec.get("scope"),
             "camera": {k: cam.get(k) for k in ("source", "instance", "id", "name")} if cam else None,
             "source_kind": rec.get("source_kind"),
@@ -456,15 +461,28 @@ def validate_lat01_attempt(record: Optional[dict], *, expected_revision: str,
 # Servicio de runtime del laboratorio
 # --------------------------------------------------------------------------
 
-class RuntimeService:
-    """Sesiones del motor autonomo dentro del laboratorio (activacion controlada).
+class RuntimeUnavailableError(RuntimeError):
+    """El servicio autonomo ``rf-josvision-runtime`` no responde en loopback."""
 
-    * Las camaras se resuelven en el SERVIDOR por identidad (``CameraResolver``);
-      nunca se acepta una URL arbitraria enviada por el navegador.
-    * Un proveedor real solicitado y no disponible es un ERROR explicito
-      (``ProviderUnavailableError``); jamas se cae en silencio al simulado.
-    * Cada sesion publica JVR1 por un ``TransportServer`` interno; la UI expone
-      el endpoint WS autenticado con token HMAC por sesion.
+    code = "runtime_unavailable"
+
+
+class RuntimeService:
+    """Cliente loopback del servicio autonomo ``rf-josvision-runtime``.
+
+    La UI de laboratorio NO aloja ningun motor: no crea ``CameraRuntimePool``,
+    ni fuentes, ni proveedor/MediaPipe, ni ``TransportServer``. Solo consume la
+    API de leases del servicio autonomo (``POST /v1/leases``,
+    ``/heartbeat``, ``/ticket``, ``DELETE``) y mantiene un registro
+    autoritativo (``RuntimeRegistry``) de las evidencias de sus propias leases
+    para la validacion de LAT-01.
+
+    * Solo se habla con loopback (``runtime_url`` por defecto
+      ``http://127.0.0.1:8795``).
+    * El cliente no dicta URLs de camara (salvo ``allow_explicit_sources`` para
+      pruebas internas).
+    * ``ws`` se proxiara en el servidor de la UI hacia el puerto de transporte
+      autorizado por el servicio, nunca a un destino arbitrario.
     """
 
     def __init__(self, registry: RuntimeRegistry, *, repo_root: Optional[str] = None,
@@ -472,8 +490,10 @@ class RuntimeService:
                  revision: str = "", allow_loopback_urls: bool = True,
                  resolver: Optional[CameraResolver] = None,
                  allow_explicit_sources: bool = False,
-                 transport_secret: Optional[str] = None,
+                 runtime_url: Optional[str] = None,
+                 request_timeout_s: float = 5.0,
                  token_window_s: Optional[int] = None,
+                 transport_secret: Optional[str] = None,
                  consumers_ttl_s: Optional[float] = None,
                  startup_ttl_s: Optional[float] = None):
         self.registry = registry
@@ -484,142 +504,167 @@ class RuntimeService:
         self.allow_loopback_urls = allow_loopback_urls
         self.resolver = resolver or CameraResolver.from_env()
         self.allow_explicit_sources = bool(allow_explicit_sources)
+        self.runtime_url = (runtime_url or os.environ.get("JOSVISION_RUNTIME_URL")
+                            or "http://127.0.0.1:8795").rstrip("/")
+        self.request_timeout_s = float(request_timeout_s)
         self._lock = threading.RLock()
-        self._engines: dict[str, dict] = {}
-        self._transport = None
-        self._transport_secret = (transport_secret
-                                  if transport_secret is not None
-                                  else os.environ.get("JOSVISION_RUNTIME_TOKEN", "")
-                                  or uuid.uuid4().hex)
-        if token_window_s is None:
-            try:
-                token_window_s = int(os.environ.get("JOSVISION_WS_TOKEN_WINDOW_S", "300"))
-            except ValueError:
-                token_window_s = 300
-        self._token_window_s = max(30, int(token_window_s))
-        if consumers_ttl_s is None:
-            try:
-                consumers_ttl_s = float(os.environ.get(
-                    "JOSVISION_SESSION_CONSUMERS_TTL_S", "15"))
-            except ValueError:
-                consumers_ttl_s = 15.0
-        if startup_ttl_s is None:
-            try:
-                startup_ttl_s = float(os.environ.get(
-                    "JOSVISION_SESSION_STARTUP_TTL_S", "30"))
-            except ValueError:
-                startup_ttl_s = 30.0
-        self._consumers_ttl_s = consumers_ttl_s if consumers_ttl_s and consumers_ttl_s > 0 else None
-        self._startup_ttl_s = startup_ttl_s if startup_ttl_s and startup_ttl_s > 0 else None
-        from josvision_runtime.camera_runtime import CameraRuntimePool
-        self._pool = CameraRuntimePool(
-            transport_getter=lambda: self._transport,
-            consumers_ttl_s=self._consumers_ttl_s,
-            startup_ttl_s=self._startup_ttl_s,
-            on_reap=self._on_runtime_reaped)
+        self._own_leases: set[str] = set()
+        self._lease_channel: dict[str, str] = {}
+        self._lease_meta: dict[str, dict] = {}
+        self._transport_ports: dict[str, int] = {}
         self._started_at = time.time()
 
-    # -- disponibilidad ------------------------------------------------------
+    # -- transporte HTTP loopback -------------------------------------------
+    def _call(self, method: str, path: str, body: Optional[dict] = None,
+              timeout: Optional[float] = None) -> tuple[int, dict]:
+        url = self.runtime_url + path
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.request_timeout_s) as r:
+                raw = r.read()
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                return r.status, payload if isinstance(payload, dict) else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                payload = {}
+            return exc.code, payload if isinstance(payload, dict) else {}
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeUnavailableError(
+                f"servicio de runtime no disponible ({url}): {type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _http_error(code: int, payload: dict) -> Exception:
+        err = (payload or {}).get("error") or {}
+        ec = str(err.get("code") or f"HTTP_{code}")
+        msg = str(err.get("message") or ec)
+        if code == 503 or ec == "provider_unavailable":
+            return ProviderNotAvailableError(f"{ec}: {msg}")
+        if code == 400 or ec in ("CONFIG_INVALID", "CAMERA_UNKNOWN"):
+            return ValueError(f"{ec}: {msg}")
+        if code == 429 or ec == "CAPACITY_EXCEEDED":
+            return RuntimeError(f"{ec}: {msg}")
+        return RuntimeError(f"{ec}: {msg}")
+
+    # -- disponibilidad y estado --------------------------------------------
     def runtime_available(self) -> tuple[bool, str]:
         try:
-            import josvision_runtime  # noqa: F401
+            code, data = self._call("GET", "/healthz", timeout=1.5)
+        except RuntimeUnavailableError as exc:
+            return False, str(exc)
+        if code == 200 and data.get("ok"):
             return True, ""
-        except Exception as exc:  # noqa: BLE001
-            return False, f"josvision_runtime no importable: {type(exc).__name__}"
+        return False, f"runtime service HTTP {code}"
 
     def _model_state(self) -> dict:
         path = self.mediapipe_model
-        if not path:
-            return {"configured": False, "present": False, "hash_ok": False, "path": None}
-        present = os.path.isfile(path)
-        hash_ok = False
-        digest = ""
-        if present:
-            try:
-                from josvision_runtime.inference import POSE_LANDMARKER_LITE_SHA256
-                h = hashlib.sha256()
-                with open(path, "rb") as fh:
-                    for block in iter(lambda: fh.read(1 << 20), b""):
-                        h.update(block)
-                digest = h.hexdigest()
-                hash_ok = digest == POSE_LANDMARKER_LITE_SHA256
-            except Exception:  # noqa: BLE001
-                hash_ok = False
-        return {"configured": True, "present": present, "hash_ok": hash_ok,
-                "sha256": digest or None}
+        return {"configured": bool(path), "present": bool(path and os.path.isfile(path)),
+                "hash_ok": None, "path": path}
 
     def providers(self) -> list[dict]:
-        ok, _ = self.runtime_available()
-        if not ok:
+        try:
+            code, data = self._call("GET", "/status")
+        except RuntimeUnavailableError:
             return []
-        from josvision_runtime.inference import provider_catalog
-        return provider_catalog(model_path=None, mediapipe_model_path=self.mediapipe_model)
+        return list(data.get("providers") or []) if code == 200 else []
 
     def provider_real_available(self) -> bool:
-        for p in self.providers():
-            if p.get("name") == "mediapipe-pose-server":
-                return bool(p.get("available"))
-        return False
+        return any(p.get("name") == "mediapipe-pose-server" and p.get("available")
+                   for p in self.providers())
 
     def profiles(self) -> list[dict]:
-        ok, _ = self.runtime_available()
-        if not ok:
+        try:
+            code, data = self._call("GET", "/status")
+        except RuntimeUnavailableError:
             return []
-        from josvision_runtime.profiles import DEFAULT_PROFILES, profile_summary
-        return [profile_summary(p) for p in DEFAULT_PROFILES.values()]
-
-    def _transport_get(self):
-        with self._lock:
-            if self._transport is None:
-                from josvision_runtime.transport import TransportServer
-                self._transport = TransportServer(
-                    host="127.0.0.1", port=0, secret=self._transport_secret,
-                    token_window_s=self._token_window_s).start()
-            return self._transport
-
-    @property
-    def transport_port(self) -> Optional[int]:
-        with self._lock:
-            return self._transport.port if self._transport is not None else None
-
-    @property
-    def transport_secret(self) -> str:
-        return self._transport_secret
+        return list(data.get("profiles") or []) if code == 200 else []
 
     def status(self) -> dict:
-        ok, reason = self.runtime_available()
-        model = self._model_state()
-        with self._lock:
-            sessions = [
-                {"session_id": sid, "scope": info.get("scope"),
-                 "camera": (info.get("camera") or {}).get("id"),
-                 "camera_source": (info.get("camera") or {}).get("source"),
-                 "source_kind": info.get("source_kind"),
-                 "source_real": bool(info.get("source_real")),
-                 "provider": (info.get("provider") or {}).get("name"),
-                 "provider_real": bool((info.get("provider") or {}).get("is_real")),
-                 "profile": info.get("profile_id"), "closed": bool(info.get("closed")),
-                 "runtime_key": (info.get("runtime").key
-                                 if info.get("runtime") is not None else None)}
-                for sid, info in self._engines.items()
-            ]
-        provs = self.providers() if ok else []
-        real_ok = any(p.get("name") == "mediapipe-pose-server" and p.get("available")
-                      for p in provs)
-        return {
-            "schema": "josvision.labui-realtime/1",
+        base = {
+            "schema": "josvision.labui-realtime/2",
             "enabled": self.enabled,
             "service_active": True,
-            "runtime_available": ok,
-            "runtime_reason": reason,
-            "provider_real_available": real_ok,
-            "model": model,
-            "ready": bool(self.enabled and ok and real_ok and model.get("hash_ok")),
-            "camera_sources": self.resolver.sources(),
-            "providers": provs,
-            "profiles": self.profiles() if ok else [],
-            "sessions": sessions,
+            "runtime_available": False,
+            "runtime_reason": "",
+            "provider_real_available": False,
+            "model": self._model_state(),
+            "ready": False,
+            "camera_sources": [],
+            "providers": [],
+            "profiles": [],
+            "sessions": [],
+            "leases": [],
+            "heartbeat_interval_s": None,
+            "ttl_s": None,
         }
+        if not self.enabled:
+            base["runtime_reason"] = "disabled"
+            return base
+        try:
+            code, data = self._call("GET", "/status")
+        except RuntimeUnavailableError as exc:
+            base["service_active"] = False
+            base["runtime_reason"] = str(exc)
+            return base
+        if code != 200:
+            base["service_active"] = False
+            base["runtime_reason"] = f"runtime status HTTP {code}"
+            return base
+        readiness = data.get("readiness") or {}
+        provs = list(data.get("providers") or [])
+        real_ok = any(p.get("name") == "mediapipe-pose-server" and p.get("available")
+                      for p in provs)
+        leases = data.get("leases") or []
+        runtimes = {r.get("runtime_id"): r for r in (data.get("runtimes") or [])}
+        sessions = []
+        for lease in leases:
+            rid = lease.get("runtime_id")
+            rt = runtimes.get(rid) or {}
+            sessions.append({
+                "session_id": lease.get("lease_id"),
+                "lease_id": lease.get("lease_id"),
+                "runtime_id": rid,
+                "channel": lease.get("channel"),
+                "expires_at_s": lease.get("expires_at_s"),
+                "closed": not bool(lease.get("runtime_present", True)),
+                "runtime_key": rt.get("runtime_key"),
+                "camera": (rt.get("camera") or {}).get("id") if rt else None,
+                "source_kind": rt.get("source_kind"),
+                "source_real": bool(rt.get("source_real")) if rt else None,
+                "provider": rt.get("provider"),
+                "profile": rt.get("profile_id"),
+            })
+        policy = data.get("lease_policy") or {}
+        base.update({
+            "service_active": True,
+            "runtime_available": True,
+            "runtime_reason": "",
+            "provider_real_available": real_ok,
+            "model": {
+                "configured": readiness.get("model_configured"),
+                "present": readiness.get("model_present"),
+                "hash_ok": readiness.get("model_hash_ok"),
+                "sha256": readiness.get("model_sha256"),
+                "path": self.mediapipe_model,
+            },
+            "ready": bool(readiness.get("ready")),
+            "camera_sources": list(data.get("camera_sources") or []),
+            "providers": provs,
+            "profiles": list(data.get("profiles") or []),
+            "sessions": sessions,
+            "leases": leases,
+            "heartbeat_interval_s": policy.get("heartbeat_interval_s"),
+            "ttl_s": policy.get("ttl_s"),
+            "revision": readiness.get("revision"),
+        })
+        return base
 
     @staticmethod
     def _validate_local_url(url: str, *, allow_loopback: bool) -> str:
@@ -631,388 +676,227 @@ class RuntimeService:
             return url
         raise ValueError("solo se admiten URLs locales del laboratorio")
 
-    # -- creacion de sesiones ------------------------------------------------
-    def _on_runtime_reaped(self, runtime) -> None:
-        """Un runtime sin consumidores se cerro: se refleja cerrado en la sesion."""
+    # -- leases --------------------------------------------------------------
+    def _browser_payload(self, payload: dict) -> dict:
+        lease_id = str(payload.get("lease_id") or payload.get("session_id") or "")
+        runtime_id = payload.get("runtime_id")
+        transport = payload.get("transport") or {}
+        channel = transport.get("channel") or payload.get("channel")
         with self._lock:
-            entry = self._engines.get(runtime.session_id)
-            if entry is not None:
-                entry["closed"] = True
-        try:
-            self.registry.close(runtime.session_id)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _entry_from_runtime(self, runtime) -> dict:
+            if lease_id:
+                self._own_leases.add(lease_id)
+                if channel:
+                    self._lease_channel[lease_id] = channel
+                self._lease_meta[lease_id] = payload
+            port = transport.get("port")
+            if channel and isinstance(port, int) and not isinstance(port, bool):
+                self._transport_ports[channel] = port
         return {
-            "engine": runtime.engine, "source": runtime.source,
-            "transport": runtime.transport, "runtime": runtime,
-            "revision": runtime.revision,
-            "session_id": runtime.session_id, "scope": runtime.scope,
-            "instance": runtime.instance, "camera": dict(runtime.camera),
-            "source_kind": runtime.source_kind, "source_real": runtime.source_real,
-            "provider": runtime.provider_info, "profile_id": runtime.profile_id,
-            "profile_version": runtime.profile_version, "closed": False,
-            "clock_domain": runtime.clock.domain,
-            "channel": runtime.channel, "started_at_s": runtime.started_at_s,
+            "session_id": lease_id,
+            "lease_id": lease_id,
+            "runtime_id": runtime_id,
+            "scope": payload.get("scope"),
+            "camera": payload.get("camera"),
+            "source_kind": payload.get("source_kind"),
+            "source_real": payload.get("source_real"),
+            "profile_id": payload.get("profile_id"),
+            "profile_version": payload.get("profile_version"),
+            "provider": payload.get("provider"),
+            "runtime_key": payload.get("runtime_key"),
+            "expires_at_s": payload.get("expires_at_s"),
+            "heartbeat_interval_s": payload.get("heartbeat_interval_s"),
+            "ttl_s": payload.get("ttl_s"),
+            "runtime": payload.get("runtime"),
+            "source": payload.get("source"),
+            "transport": {
+                "ws_path": "/rf/lab/ws",
+                "channel": channel,
+                "ticket": transport.get("ticket"),
+                "mode": "video",
+                "protocol": "JVR1",
+                "token_window_s": transport.get("token_window_s"),
+            },
         }
 
-    def _session_payload(self, runtime) -> dict:
-        from josvision_runtime.transport import make_token
-        client_ticket = make_token(self._transport_secret, runtime.channel, time.time(),
-                                   window_s=self._token_window_s)
+    def start_session(self, *, camera: dict, source: dict,
+                      profile_id: str = "GENERAL_REALTIME",
+                      provider_kind: str = "auto") -> dict:
+        if not self.enabled:
+            raise PermissionError("runtime de laboratorio desactivado (JOSVISION_LABUI_REALTIME=1)")
+        camera = camera if isinstance(camera, dict) else {}
+        source = source if isinstance(source, dict) else {}
+        url = source.get("url")
+        if url:
+            if not self.allow_explicit_sources:
+                raise ValueError("source_url_not_allowed: el cliente no puede dictar la URL")
+            self._validate_local_url(str(url), allow_loopback=self.allow_loopback_urls)
+        body = {
+            "camera": camera,
+            "source": source,
+            "profile": profile_id,
+            "provider": provider_kind,
+            "diagnostic": bool(source.get("diagnostic")),
+        }
+        code, data = self._call("POST", "/v1/leases", body)
+        if code != 200 or not data.get("lease_id"):
+            if code == 404:
+                raise RuntimeError("endpoint de leases no disponible en el runtime")
+            raise self._http_error(code, data)
+        return self._browser_payload(data)
+
+    def heartbeat(self, session_id: str) -> Optional[dict]:
+        sid = urllib.parse.quote(str(session_id), safe="")
+        try:
+            code, data = self._call("POST", f"/v1/leases/{sid}/heartbeat", {})
+        except RuntimeUnavailableError:
+            return None
+        if code != 200:
+            return None
+        transport = data.get("transport") or {}
+        channel = transport.get("channel")
+        port = transport.get("port")
+        with self._lock:
+            if channel and isinstance(port, int) and not isinstance(port, bool):
+                self._transport_ports[channel] = port
         return {
-            "session_id": runtime.session_id,
-            "scope": runtime.scope,
-            "source_kind": runtime.source_kind,
-            "source_real": runtime.source_real,
-            "profile_id": runtime.profile_id,
-            "provider": runtime.provider_info,
-            "transport": {"ws_path": "/rf/lab/ws", "channel": runtime.channel,
-                          "ticket": client_ticket, "mode": "video",
-                          "protocol": "JVR1", "token_window_s": self._token_window_s},
+            "session_id": session_id,
+            "lease_id": session_id,
+            "runtime_id": data.get("runtime_id"),
+            "expires_at_s": data.get("expires_at_s"),
+            "heartbeat_interval_s": data.get("heartbeat_interval_s"),
+            "ttl_s": data.get("ttl_s"),
+            "channel": channel,
+            "ticket": transport.get("ticket"),
+            "ws_path": "/rf/lab/ws",
         }
 
     def renew_ticket(self, session_id: str) -> Optional[dict]:
-        """Emite un ticket HMAC nuevo para una sesion activa (reconexion WS)."""
-        with self._lock:
-            entry = self._engines.get(str(session_id))
-        runtime = entry.get("runtime") if entry is not None else None
-        if runtime is None or runtime.closed or entry.get("closed"):
-            return None
-        from josvision_runtime.transport import make_token
-        ticket = make_token(self._transport_secret, runtime.channel, time.time(),
-                            window_s=self._token_window_s)
-        return {"session_id": runtime.session_id, "channel": runtime.channel,
-                "ticket": ticket, "protocol": "JVR1",
-                "token_window_s": self._token_window_s}
-
-    def start_session(self, *, camera: dict, source: dict, profile_id: str = "GENERAL_REALTIME",
-                      provider_kind: str = "auto") -> dict:
-        """Inicia una sesion real del motor.
-
-        ``camera``: identidad {source, instance, id, name}. El servidor resuelve
-        la fuente. ``source`` solo se admite para pruebas internas explícitas
-        (``allow_explicit_sources=True``) o para fuentes sinteticas del banco.
-
-        El motor (fuente + planificador + modelo) se COMPARTE por la clave
-        generica ``(scope, instance, camera_id, source_kind, provider, profile)``:
-        pedir de nuevo la misma camara con el mismo perfil/proveedor reutiliza el
-        runtime existente en vez de abrir otra captura o cargar otro modelo.
-        """
-        if not self.enabled:
-            raise PermissionError("runtime de laboratorio desactivado (JOSVISION_LABUI_REALTIME=1)")
-        ok, reason = self.runtime_available()
-        if not ok:
-            raise RuntimeError(reason)
-        from josvision_runtime import (
-            SimulatedPoseProvider, build_provider, get_profile, open_source,
-        )
-        from josvision_runtime.camera_runtime import (
-            CameraRuntime, canonical_provider_name, make_runtime_key,
-        )
-        from josvision_runtime.sources import LocalClock
-
-        source = source if isinstance(source, dict) else {}
-        camera = camera if isinstance(camera, dict) else {}
-        kind = str(source.get("kind") or "")
-        scope = str(camera.get("source") or "lab")
-        instance = str(camera.get("instance") or scope)
-        camera_id = str(camera.get("id") or "")
-        if not camera_id:
-            raise ValueError("camara sin id")
-        profile = get_profile(profile_id)
-
-        # 1) Resolver la fuente (sin abrir conexion) para conocer su tipo.
-        synthetic = kind == "synthetic" and source.get("diagnostic") is True
-        resolved: Optional[dict] = None
-        url = None
-        if synthetic:
-            source_kind = "synthetic"
-            source_real = False
-        else:
-            explicit = bool(source.get("url"))
-            if explicit:
-                if not self.allow_explicit_sources:
-                    raise ValueError("source_url_not_allowed: el cliente no puede dictar la URL")
-                url = self._validate_local_url(str(source.get("url")),
-                                               allow_loopback=self.allow_loopback_urls)
-                resolved_kind = kind or "mjpeg_http"
-                if resolved_kind not in ("mjpeg_http", "snapshot"):
-                    raise ValueError(f"tipo de fuente no admitido: {resolved_kind!r}")
-                resolved = {"kind": resolved_kind, "url": url, "source": scope,
-                            "instance": instance, "camera_id": camera_id}
-            else:
-                try:
-                    resolved = self.resolver.resolve(camera)
-                except CameraSourceError as exc:
-                    raise ValueError(f"{exc.code}: {exc.message}") from exc
-            source_kind = resolved["kind"]
-            instance = str(resolved.get("instance") or instance)
-            if source_kind not in ("mjpeg_http", "snapshot"):
-                raise ValueError(f"tipo de fuente no admitido en el laboratorio: {source_kind!r}")
-            source_real = True
-
-        # 2) Clave generica de runtime compartido (sin cargar el modelo aun).
-        provider_name = canonical_provider_name(provider_kind)
-        runtime_key = make_runtime_key(
-            scope=scope, instance=instance, camera_id=camera_id,
-            source_kind=source_kind, provider=provider_name, profile=profile["id"])
-        existing = self._pool.get_by_key(runtime_key)
-        if existing is not None and not existing.closed:
-            if camera.get("name"):
-                existing.camera["name"] = camera.get("name")
-            return self._session_payload(existing)
-
-        # 3) Construir proveedor y fuente solo si no habia runtime compartido.
-        provider, provider_info = self._build_provider(
-            provider_kind, SimulatedPoseProvider, build_provider,
-            model_path=self.mediapipe_model, unavailable_cls=ProviderNotAvailableError)
-        session_id = "rts-" + uuid.uuid4().hex[:12]
-        clock = LocalClock()
-        if synthetic:
-            src = open_source("synthetic", scope=scope, camera_id=camera_id,
-                              session_id=session_id,
-                              fps=float(source.get("fps") or 30), width=320, height=240,
-                              origin="known", clock=clock)
-        elif source_kind == "mjpeg_http":
-            src = open_source("mjpeg_http", scope=scope, camera_id=camera_id,
-                              session_id=session_id, url=resolved["url"], clock=clock)
-        else:  # snapshot
-            src = open_source("snapshot", scope=scope, camera_id=camera_id,
-                              session_id=session_id, url=resolved["url"], clock=clock,
-                              interval_s=float(source.get("interval_s") or 0.2))
-
-        transport = self._transport_get()
-        runtime = CameraRuntime.create(
-            key=runtime_key, scope=scope, instance=instance, camera_id=camera_id,
-            camera=dict(camera), source_kind=source_kind, source_real=source_real,
-            source=src, provider=provider, clock=clock, profile=profile,
-            provider_info=provider_info, revision=self.revision, transport=transport,
-            session_id=session_id,
-            consumers_ttl_s=self._consumers_ttl_s,
-            startup_ttl_s=self._startup_ttl_s)
-        runtime.start()
-        self._pool.register(runtime)
-        self._pool.start_reaper()
-        entry = self._entry_from_runtime(runtime)
-        with self._lock:
-            self._engines[session_id] = entry
-        self._publish_snapshot(session_id)
-        return self._session_payload(runtime)
-
-    @staticmethod
-    def _build_provider(provider_kind: str, simulated_cls, build_provider, *,
-                        model_path: Optional[str] = None, unavailable_cls=None):
-        """Elige proveedor. Un proveedor real pedido y no disponible es ERROR.
-
-        El simulado SOLO se usa si se pide explicitamente (diagnostico/banco).
-        """
-        kind = str(provider_kind or "auto").strip().lower()
-        if kind in ("simulated", "simulated-pose"):
-            prov = simulated_cls()
-            return prov, prov.info().as_dict()
-        real_kind = {"auto": "mediapipe", "real": "mediapipe", "mediapipe": "mediapipe",
-                     "onnx": "onnx", "rtmpose": "onnx"}.get(kind)
-        if real_kind is None:
-            raise ValueError(f"proveedor desconocido: {provider_kind!r}")
-        prov = build_provider(real_kind, model_path=model_path)
-        info = prov.info()
-        if not info.available:
-            try:
-                prov.close()
-            except Exception:  # noqa: BLE001
-                pass
-            exc_cls = unavailable_cls or RuntimeError
-            raise exc_cls(f"{info.name}: {info.unavailable_reason or 'no disponible'}")
-        return prov, info.as_dict()
-
-    def _presentation_stats(self, entry: dict) -> dict:
-        transport = entry.get("transport")
-        channel = entry.get("channel")
-        reports: list[dict] = []
-        if transport is not None and channel:
-            reports = transport.presentation_reports(channel)
-        valid = []
-        seen = set()
-        for r in reports:
-            seq = r.get("seq")
-            fid = r.get("frame_id")
-            if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
-                continue
-            if not isinstance(fid, str) or not fid:
-                continue
-            key = (seq, fid)
-            if key in seen:
-                continue
-            seen.add(key)
-            t = _num(r.get("_received_s"))
-            if t is None:
-                continue
-            valid.append((t, seq, fid))
-        valid.sort()
-        visual_fps = None
-        if len(valid) >= 2:
-            span = valid[-1][0] - valid[0][0]
-            if span > 0.05:
-                visual_fps = round((len(valid) - 1) / span, 3)
-        # tasa visual reciente (ultimos 2 s) para detectar estancamiento
-        recent = [v for v in valid if valid and v[0] >= valid[-1][0] - 2.0] if valid else []
-        recent_fps = None
-        if len(recent) >= 2 and recent[-1][0] - recent[0][0] > 0.05:
-            recent_fps = round((len(recent) - 1) / (recent[-1][0] - recent[0][0]), 3)
-        last = valid[-1] if valid else None
-        return {
-            "source": "browser_confirmation",
-            "physical": False,
-            "note": "confirmacion del consumidor; no es prueba fisica de encendido de pixeles",
-            "reports": len(reports),
-            "frames_presented": len(valid),
-            "unique_frames": len(seen),
-            "visual_fps": recent_fps if recent_fps is not None else visual_fps,
-            "visual_fps_overall": visual_fps,
-            "last_presented_seq": last[1] if last else None,
-            "last_presented_frame_id": last[2] if last else None,
-            "age_s": (round(time.time() - last[0], 3) if last else None),
-        }
-
-    def _distributed_frames(self, entry: dict) -> int:
-        transport = entry.get("transport")
-        channel = entry.get("channel")
-        if transport is None or not channel:
-            return 0
+        sid = urllib.parse.quote(str(session_id), safe="")
         try:
-            stats = transport.channel_stats(channel)
-        except Exception:  # noqa: BLE001
-            return 0
-        return int(sum(int(s.get("video_sent") or 0) for s in stats.get("subscribers") or []))
-
-    def _publish_snapshot(self, session_id: str) -> Optional[dict]:
-        with self._lock:
-            entry = self._engines.get(session_id)
-        if entry is None:
+            code, data = self._call("POST", f"/v1/leases/{sid}/ticket", {})
+        except RuntimeUnavailableError:
             return None
-        engine = entry["engine"]
-        st = engine.status()
-        proc = st.get("processing") or {}
-        latency = st.get("latency") or {}
-        internal = latency.get("internal") or {}
-        counters = proc.get("counters") or {}
-        presentation = self._presentation_stats(entry)
-        distributed = self._distributed_frames(entry)
-        duration_s = max(0.0, time.time() - float(entry.get("started_at_s") or time.time()))
-        metrics = {
-            "samples": internal.get("n"),
-            "p50_ms": internal.get("p50"), "p95_ms": internal.get("p95"),
-            "p99_ms": internal.get("p99"), "max_ms": internal.get("max"),
-            "input_fps": proc.get("input_fps"),
-            "analyzed_fps": proc.get("perception_fps"),
-            "visual_fps": presentation.get("visual_fps"),
-            "quality": (st.get("metrics") or {}).get("quality"),
-            "max_age_ms": (st.get("metrics") or {}).get("max_age_ms"),
-            "max_gap_ms": (st.get("metrics") or {}).get("max_gap_ms"),
-            "identity_mismatches": (st.get("synchronization") or {}).get("mismatches"),
-            "expired_used": int((st.get("synchronization") or {}).get("expired") or 0),
-            "profile_satisfied": bool((st.get("verdict") or {}).get("satisfied")),
-            "duration_s": round(duration_s, 2),
-            "presented_frames": presentation.get("frames_presented"),
-            "distributed_frames": distributed,
+        if code != 200:
+            return None
+        t = data.get("transport") or {}
+        channel = t.get("channel") or data.get("channel")
+        port = t.get("port")
+        with self._lock:
+            if channel and isinstance(port, int) and not isinstance(port, bool):
+                self._transport_ports[channel] = port
+        return {
+            "session_id": session_id,
+            "lease_id": session_id,
+            "runtime_id": data.get("runtime_id"),
+            "channel": channel,
+            "ticket": t.get("ticket"),
+            "protocol": t.get("protocol") or "JVR1",
+            "token_window_s": t.get("token_window_s"),
+            "ws_path": "/rf/lab/ws",
         }
-        diag = st.get("diagnostics") or {}
-        source_state = ((st.get("source") or {}).get("state"))
+
+    def stop_session(self, session_id: str) -> bool:
+        sid = urllib.parse.quote(str(session_id), safe="")
+        try:
+            code, _data = self._call("DELETE", f"/v1/leases/{sid}")
+        except RuntimeUnavailableError:
+            return False
+        with self._lock:
+            self._own_leases.discard(session_id)
+            channel = self._lease_channel.pop(session_id, None)
+            self._lease_meta.pop(session_id, None)
+            if channel:
+                self._transport_ports.pop(channel, None)
+        return code == 200
+
+    def transport_target(self, channel: str) -> Optional[tuple[str, int]]:
+        """Destino loopback autorizado para proxiar un canal JVR1 (o None).
+
+        Solo devuelve un destino si el canal pertenece a una lease/transporte
+        vigente reportado por el servicio. Nunca convierte la UI en proxy
+        abierto: host fijo loopback y puerto autorizado por el runtime.
+        """
+        if not channel:
+            return None
+        try:
+            code, data = self._call("GET", "/v1/leases", timeout=2.5)
+        except RuntimeUnavailableError:
+            return None
+        if code != 200:
+            return None
+        port = (data.get("transport") or {}).get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not (0 < port <= 65535):
+            return None
+        active = {l.get("channel") for l in (data.get("leases") or [])}
+        if channel not in active:
+            return None
+        return ("127.0.0.1", port)
+
+    # -- evidencias / snapshot ----------------------------------------------
+    def _record_from_lease(self, data: dict, status: dict) -> dict:
+        lease_id = str(data.get("lease_id") or data.get("session_id") or "")
+        camera = status.get("camera") or data.get("camera") or {}
         record = {
-            "session_id": session_id, "scope": entry["scope"], "camera": entry["camera"],
-            "source_kind": entry["source_kind"], "source_real": entry["source_real"],
-            "provider": proc.get("provider") or entry.get("provider") or {},
-            "profile": st.get("profile") or {"id": entry.get("profile_id"),
-                                             "version": entry.get("profile_version")},
-            "revision": entry.get("revision") or (st.get("engine") or {}).get("revision"),
-            "metrics": metrics, "diagnostics": {
-                "confirmed": diag.get("confirmed") or [], "suspected": diag.get("suspected") or []},
-            "coverage_state": (st.get("coverage") or {}).get("state"),
-            "physical_latency": (self.registry.get(session_id) or {}).get(
-                "physical_latency", {"status": "SIN MEDIR"}),
-            "timing_known": (st.get("source") or {}).get("timing_known"),
-            "presentation": presentation,
-            "counts": {"frames_published": counters.get("frames_published"),
-                       "frames_distributed": distributed,
-                       "frames_presented": presentation.get("frames_presented"),
-                       "frames_expired": counters.get("frames_expired"),
-                       "frames_dropped": counters.get("frames_dropped"),
-                       "frames_replaced": counters.get("frames_replaced"),
-                       "frames_mismatch": counters.get("frames_mismatch")},
-            "source_state": source_state,
-            "source_connected": source_state in ("streaming", "connected", "running"),
-            "duration_s": round(duration_s, 2),
+            "session_id": lease_id,
+            "scope": status.get("scope") or data.get("scope"),
+            "camera": camera,
+            "source_kind": status.get("source_kind") or data.get("source_kind"),
+            "source_real": bool(status.get("source_real", data.get("source_real"))),
+            "provider": status.get("provider") or data.get("provider") or {},
+            "profile": status.get("profile") or {
+                "id": data.get("profile_id"), "version": data.get("profile_version")},
+            "revision": status.get("revision") or data.get("revision") or self.revision,
+            "metrics": status.get("metrics") or {},
+            "diagnostics": status.get("diagnostics") or {},
+            "coverage_state": status.get("coverage_state"),
+            "timing_known": status.get("timing_known"),
+            "presentation": status.get("presentation") or {},
+            "counts": status.get("counts") or {},
+            "duration_s": status.get("duration_s"),
+            "runtime_id": status.get("runtime_id") or data.get("runtime_id"),
+            "lease_id": lease_id,
         }
-        saved = self.registry.get(session_id)
-        if saved is not None:
-            self.registry.update(session_id, record)
-        else:
-            self.registry.register(record)
         return record
 
     def snapshot(self, session_id: str) -> Optional[dict]:
-        with self._lock:
-            entry = self._engines.get(session_id)
-        if entry is None:
+        sid = urllib.parse.quote(str(session_id), safe="")
+        try:
+            code, data = self._call("GET", f"/v1/leases/{sid}")
+        except RuntimeUnavailableError:
             return self.registry.summary(session_id)
-        if entry.get("closed"):
+        if code != 200:
             return self.registry.summary(session_id)
-        self._publish_snapshot(session_id)
+        status = data.get("status") or {}
+        record = self._record_from_lease(data, status)
+        saved = self.registry.get(session_id)
+        if saved is not None:
+            record["physical_latency"] = saved.get(
+                "physical_latency", {"status": "SIN MEDIR"})
+            if saved.get("created_at"):
+                record["created_at"] = saved.get("created_at")
+        else:
+            record["physical_latency"] = {"status": "SIN MEDIR"}
+        if saved is None:
+            self.registry.register(record)
+        else:
+            self.registry.update(session_id, record)
         summary = self.registry.summary(session_id)
-        with self._lock:
-            engine = entry["engine"]
-        if summary is not None and engine is not None:
-            summary["snapshot"] = _public_snapshot(engine.status())
+        if summary is not None:
+            summary["snapshot"] = _public_snapshot(status)
         return summary
 
     def attach_physical_calibration(self, session_id: str, calibration: dict) -> Optional[dict]:
-        """Asocia una calibracion fisica EXTERNA a una sesion (validable despues)."""
-        with self._lock:
-            entry = self._engines.get(session_id)
-        if entry is None:
+        if self.registry.get(session_id) is None:
             return None
         return self.registry.set_physical_calibration(session_id, dict(calibration))
 
-    def stop_session(self, session_id: str) -> bool:
-        with self._lock:
-            entry = self._engines.get(session_id)
-            if entry is None:
-                return False
-            entry["closed"] = True
-            runtime = entry.get("runtime")
-            engine = entry.get("engine")
-        try:
-            self._publish_snapshot(session_id)
-        except Exception:  # noqa: BLE001
-            pass
-        if runtime is not None:
-            runtime.close()
-            self._pool.remove(session_id)
-        elif engine is not None:
-            try:
-                engine.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self.registry.close(session_id)
-        return True
-
     def stop_all(self) -> None:
-        try:
-            self._pool.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        """Libera SOLO las leases propias; no cierra motores de otros consumidores."""
         with self._lock:
-            ids = list(self._engines)
+            ids = list(self._own_leases)
         for sid in ids:
-            self.stop_session(sid)
-        with self._lock:
-            transport = self._transport
-            self._transport = None
-        if transport is not None:
             try:
-                transport.stop()
+                self.stop_session(sid)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1046,7 +930,8 @@ def _public_snapshot(status: dict) -> dict:
 
 
 __all__ = [
-    "RuntimeRegistry", "RuntimeService", "validate_lat01_attempt", "SCHEMA",
+    "RuntimeRegistry", "RuntimeService", "RuntimeUnavailableError",
+    "validate_lat01_attempt", "SCHEMA",
     "LAT01_MIN_SAMPLES", "LAT01_MIN_PRESENTED", "LAT01_MIN_DURATION_S",
     "BLOCKING_DIAGNOSTICS", "CameraResolver", "CameraSourceError",
     "ProviderNotAvailableError",

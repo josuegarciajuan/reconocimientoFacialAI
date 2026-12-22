@@ -92,11 +92,11 @@ let S=null,selectedCategory='todas',selectedFilter='todas',draftOutcome='passed'
  * Imagen y postura llegan EN EL MISMO mensaje binario JVR1 del servidor.
  * El navegador NO ejecuta inferencia ni descarga imagenes por HTTP: solo
  * decodifica el JPEG publicado y dibuja su pose en el mismo fotograma. */
-const rt={ws:null,sessionId:null,camera:null,provider:null,profile:null,profileInfo:null,
+const rt={ws:null,sessionId:null,leaseId:null,runtimeId:null,camera:null,provider:null,profile:null,profileInfo:null,
   runId:0,decoding:false,pending:null,droppedClient:0,framesRecv:0,framesPresented:0,
   presentedSeq:0,analyzedSeq:0,generation:0,lastMsgAt:0,lastMeta:null,lastPose:null,
   recvTimes:[],presentTimes:[],ages:[],inferMs:[],stale:false,error:'',timer:0,
-  statusTimer:0,serverStatus:null,transport:null,lastReport:null,
+  statusTimer:0,heartbeatTimer:0,heartbeatMs:2000,leaseTtlMs:6000,serverStatus:null,transport:null,lastReport:null,
   reconnectTimer:0,reconnectAttempts:0,reconnecting:false};
 const CAMERA_SOURCES=[
   {key:'rf',label:'RF · Laboral',path:'/rf/admin/api_camaras_lab.php'},
@@ -225,10 +225,11 @@ function stopRuntime(){
   rt.runId++;
   if(rt.timer){clearInterval(rt.timer);rt.timer=0;}
   if(rt.statusTimer){clearInterval(rt.statusTimer);rt.statusTimer=0;}
+  if(rt.heartbeatTimer){clearInterval(rt.heartbeatTimer);rt.heartbeatTimer=0;}
   if(rt.reconnectTimer){clearTimeout(rt.reconnectTimer);rt.reconnectTimer=0;}
   rt.reconnecting=false;rt.reconnectAttempts=0;
   if(rt.ws){try{rt.ws.onclose=null;rt.ws.onerror=null;rt.ws.onmessage=null;rt.ws.close(1000,'stop');}catch(e){}rt.ws=null;}
-  const sid=rt.sessionId;rt.sessionId=null;
+  const sid=rt.sessionId;rt.sessionId=null;rt.leaseId=null;rt.runtimeId=null;
   rt.decoding=false;rt.pending=null;rt.droppedClient=0;rt.framesRecv=0;rt.framesPresented=0;
   rt.presentedSeq=0;rt.analyzedSeq=0;rt.generation=0;rt.lastMsgAt=0;rt.lastMeta=null;rt.lastPose=null;
   rt.recvTimes=[];rt.presentTimes=[];rt.ages=[];rt.inferMs=[];rt.stale=false;rt.error='';rt.serverStatus=null;rt.lastReport=null;rt.transport=null;
@@ -308,14 +309,18 @@ async function startCamera(){
     }
     if(run!==rt.runId)return;
     const s=resp.session||{};
-    rt.sessionId=s.session_id||null;rt.camera=cam;rt.provider=s.provider||null;
+    rt.sessionId=s.session_id||null;rt.leaseId=s.lease_id||s.session_id||null;rt.runtimeId=s.runtime_id||null;
+    rt.camera=cam;rt.provider=s.provider||null;
     rt.profile=s.profile_id||'GENERAL_REALTIME';rt.profileInfo=null;rt.transport=s.transport||null;
+    rt.heartbeatMs=Math.max(500,Math.round(Number(s.heartbeat_interval_s||2)*1000));
+    rt.leaseTtlMs=Math.max(1500,Math.round(Number(s.ttl_s||6)*1000));
     rt.framesRecv=0;rt.framesPresented=0;rt.presentedSeq=0;rt.analyzedSeq=0;rt.generation=0;
     rt.recvTimes=[];rt.presentTimes=[];rt.ages=[];rt.inferMs=[];rt.droppedClient=0;rt.stale=false;rt.error='';rt.lastMeta=null;rt.lastPose=null;
     bench.mode='runtime';bench.camera=cam;bench.lastOut='';bench.startedAt=performance.now();bench.lastReport=null;
     bench.armTracker=window.JVBench?window.JVBench.createArmTracker():null;bench.armState=null;
     lastTest={mode:'camera',camera:{source:cam.source,instance:cam.instance,id:cam.id,name:cam.name}};
     openRuntimeSocket(run,cam,s);
+    startLeaseHeartbeat(run,cam);
     /* Vigilancia de vigencia: si el runtime deja de publicar, la percepcion
      * vigente se invalida y la superposicion se limpia (nunca datos viejos). */
     rt.timer=setInterval(()=>{
@@ -391,23 +396,48 @@ async function reconnectRuntimeSocket(run,cam){
     openRuntimeSocket(run,cam,{transport:rt.transport});
     return;
   }
-  // La sesion ya no existe en el servidor: se recrea para la misma camara.
+  // La lease/sesion ya no existe en el servidor: se recrea para la misma camara.
   try{
     const resp=await api('/api/realtime/sessions',{method:'POST',body:JSON.stringify({
       camera:{source:cam.source,instance:cam.instance,id:cam.id,name:cam.name},
       profile:rt.profile||'GENERAL_REALTIME',provider:'auto'})});
     if(run!==rt.runId)return;
     const s=resp.session||{};
-    rt.sessionId=s.session_id||null;rt.provider=s.provider||rt.provider;
+    rt.sessionId=s.session_id||null;rt.leaseId=s.lease_id||s.session_id||null;rt.runtimeId=s.runtime_id||null;
+    rt.provider=s.provider||rt.provider;
     rt.profile=s.profile_id||rt.profile;rt.transport=s.transport||null;
+    rt.heartbeatMs=Math.max(500,Math.round(Number(s.heartbeat_interval_s||2)*1000));
+    rt.leaseTtlMs=Math.max(1500,Math.round(Number(s.ttl_s||6)*1000));
     if(!rt.transport||!rt.transport.channel||!rt.transport.ticket)throw new Error('sesión sin transporte');
     rt.generation=0;rt.presentedSeq=0;rt.analyzedSeq=0;
     openRuntimeSocket(run,cam,{transport:rt.transport});
+    startLeaseHeartbeat(run,cam);
   }catch(e){
     if(run!==rt.runId)return;
     rt.reconnecting=false;
     scheduleRuntimeReconnect(run,cam,(e&&e.message)||'No se pudo recuperar la sesión JVR1');
   }
+}
+function startLeaseHeartbeat(run,cam){
+  if(run!==rt.runId||!rt.sessionId)return;
+  if(rt.heartbeatTimer){clearInterval(rt.heartbeatTimer);rt.heartbeatTimer=0;}
+  rt.heartbeatTimer=setInterval(()=>{leaseHeartbeatTick(run,cam).catch(()=>{});},Math.max(500,rt.heartbeatMs||2000));
+}
+async function leaseHeartbeatTick(run,cam){
+  if(run!==rt.runId||!rt.sessionId)return;
+  let out=null;
+  try{
+    out=await api('/api/realtime/sessions/'+encodeURIComponent(rt.sessionId)+'/heartbeat',{method:'POST',body:'{}'});
+  }catch(e){out=null;}
+  if(run!==rt.runId)return;
+  if(out&&out.lease){
+    const l=out.lease;
+    if(l.expires_at_s)rt.leaseExpiresAt=l.expires_at_s;
+    if(l.ticket&&rt.transport){rt.transport.ticket=l.ticket;}
+    return;
+  }
+  // Lease expirada o servicio caido: renovar ticket y, si ya no existe, recrear.
+  if(!rt.reconnecting)await reconnectRuntimeSocket(run,cam).catch(()=>{});
 }
 function markRuntimeDisconnected(run,msg){
   if(run!==rt.runId)return;
@@ -457,7 +487,7 @@ async function presentJvr1(msg,run){
     const gen=Number(frame.generation||0);
     if(gen&&rt.generation&&gen<rt.generation){rt.droppedClient++;return;} // generacion anterior
     const sessId=frame.session_id;
-    if(rt.sessionId&&sessId&&sessId!==rt.sessionId){rt.droppedClient++;return;} // otra sesion
+    if(rt.runtimeId&&sessId&&sessId!==rt.runtimeId){rt.droppedClient++;return;} // otro runtime
     if(gen)rt.generation=gen;
     const bmp=await createImageBitmap(new Blob([msg.payload],{type:'image/jpeg'}));
     if(run!==rt.runId||!$('camf')||!$('ovl')){try{bmp.close();}catch(e){}return;}
@@ -740,6 +770,7 @@ async function refresh(){
   }catch(e){$('catalog').innerHTML='<div class="notice bad">No se pudo cargar el laboratorio: '+esc(e.message)+'</div>';}
 }
 function beaconCloseSession(){
+  if(rt.heartbeatTimer){clearInterval(rt.heartbeatTimer);rt.heartbeatTimer=0;}
   const sid=rt.sessionId;if(!sid)return;
   try{
     const url='/rf/lab/api/realtime/sessions/'+encodeURIComponent(sid)+'/close';

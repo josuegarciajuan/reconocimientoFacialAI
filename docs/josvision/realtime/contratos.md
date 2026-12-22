@@ -109,3 +109,34 @@ Cabeceras: `X-Frame-Seq`, `X-Frame-Generation`, `X-Frame-At`, `X-Frame-Age-Ms`,
 consumidor), `X-Frame-Same` (bytes idénticos al anterior), `X-Source-Seq`.
 `after` > secuencia actual o `gen` distinto ⇒ respuesta inmediata (nunca espera eterna).
 `X-Frame-Replaced` se elimina (contaba todos los fotogramas producidos).
+
+## 11. API de leases del servicio autónomo (`rf-josvision-runtime`)
+
+Servicio loopback (`127.0.0.1:8795`) propietario del motor. `LabUI` solo consume esta API.
+
+| Método y ruta | Contrato |
+|---|---|
+| `POST /v1/leases` | Crea/adquiere una lease para `(scope, instance, camera_id, source_kind, provider, profile)`. Adquisición **atómica** por clave (single-flight). Devuelve `lease_id`, `runtime_id`, `runtime_key` (pública, sin URLs ni secretos), canal JVR1, ticket HMAC renovable, `heartbeat_interval_s` (2 s), `ttl_s` (6 s), `expires_at_s`, estado del runtime y del origen. Cada adquisición devuelve una `lease_id` distinta. |
+| `GET /v1/leases/<lease_id>` | Lease + `status` del runtime (métricas, diagnósticos, cobertura, `timing_known`, proveedor, perfil, revisión). 404 `LEASE_UNKNOWN`. |
+| `POST /v1/leases/<lease_id>/heartbeat` | Renueva `expires_at_s` y ticket. 404 `LEASE_EXPIRED` si expiró/no existe. |
+| `POST /v1/leases/<lease_id>/ticket` | Emite ticket HMAC nuevo para reconexión sin recrear motor. |
+| `DELETE /v1/leases/<lease_id>` | Libera la lease. **Idempotente** (200 repetible). Si era la última lease inicia el cierre limpio del runtime tras `grace_s`. |
+| `GET /v1/leases` | Lista de leases activas + `transport.port` autorizado (usado por LabUI para validar el proxy WS). |
+| `GET /v1/runtimes/<runtime_id>` | Resumen/estado del runtime compartido. |
+
+Invariantes:
+- Un único runtime por clave; `runtime_id` identifica el motor y `lease_id` al consumidor.
+- Cerrar/expirar una lease no interrumpe otras; el runtime se cierra solo al desaparecer
+  su última lease (más `grace_s`).
+- Creación fallida no deja runtime huérfano ni entrada parcial.
+- `DELETE` `idempotente`; `heartbeat`/`ticket` sobre lease expirada → 404.
+- Los endpoints `/sessions` (POST/GET/DELETE) son **adaptadores explícitos** a leases:
+  cada POST es una lease nueva y `DELETE` solo libera esa lease.
+
+Errores JSON: `{"error": {"code": "...", "message": "..."}}` con `CONFIG_INVALID` /
+`CAMERA_UNKNOWN` (400), `provider_unavailable` (503), `CAPACITY_EXCEEDED` (429),
+`LEASE_UNKNOWN`/`LEASE_EXPIRED` (404).
+
+Proxy WebSocket de LabUI: `/rf/lab/ws` solo reenvía a `127.0.0.1:<transport.port>` si el
+`channel` pertenece a una lease vigente reportada por el servicio; en otro caso responde
+403 (no es proxy abierto). El puerto interno nunca se expone al navegador.
