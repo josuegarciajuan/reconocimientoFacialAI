@@ -54,6 +54,10 @@ _ESSENTIAL_TESTS = (
     "motor/tests/test_v410_ac_cierre.py",
     "motor/tests/test_v410_sensibilidad.py",
     "motor/tests/test_v410_verificador.py",
+    "motor/tests/test_v410_ledger_fsm.py",
+    "motor/tests/test_v410_productive_paths.py",
+    "motor/tests/test_v410_presence_hq.py",
+    "tests/photo_evidence_ingest_ac10_test.php",
 )
 
 # Tolerancia para solicitudes en vuelo (dequeued pero aún resolviéndose).
