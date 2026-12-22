@@ -54,6 +54,8 @@ def _labui(tmp_path, harness):
 def _ws_via_labui(srv, session):
     t = session["transport"]
     q = urllib.parse.urlencode({"channel": t["channel"], "mode": "video",
+                                "lease_id": t.get("lease_id", session["lease_id"]),
+                                "runtime_id": t.get("runtime_id", session.get("runtime_id")),
                                 "token": t["ticket"]})
     return WSClient(srv.port, "/rf/lab/ws?" + q)
 
@@ -116,6 +118,10 @@ def test_labui_ws_proxy_two_consumers_and_isolated_close(tmp_path):
         b = _create_labui(srv)
         assert a["runtime_id"] == b["runtime_id"]
         assert a["lease_id"] != b["lease_id"]
+        # Ambas leases aparecen en rf-josvision-runtime.
+        leases = {l["lease_id"] for l in h.call("GET", "/v1/leases")[1]["leases"]}
+        assert {a["lease_id"], b["lease_id"]} <= leases
+        old_a_path = None
         ws_a = _ws_via_labui(srv, a)
         ws_b = _ws_via_labui(srv, b)
         try:
@@ -125,6 +131,11 @@ def test_labui_ws_proxy_two_consumers_and_isolated_close(tmp_path):
             assert fa is not None and fb is not None
             assert fa[1]["frame"]["frame_id"] and fa[1]["pose"]
             # Cerrar la lease A (via DELETE) no interrumpe a B.
+            t = a["transport"]
+            old_a_path = "/rf/lab/ws?" + urllib.parse.urlencode({
+                "channel": t["channel"], "mode": "video",
+                "lease_id": a["lease_id"], "runtime_id": a["runtime_id"],
+                "token": t["ticket"]})
             _delete(srv.url + f"/api/realtime/sessions/{a['lease_id']}")
             ws_a.close()
             seq_b0 = fb[1]["frame"]["seq"]
@@ -136,10 +147,81 @@ def test_labui_ws_proxy_two_consumers_and_isolated_close(tmp_path):
                     got = True
                     break
             assert got, "B dejo de recibir JVR1 tras cerrar la lease A"
+            # A no puede reconectar a traves del proxy con su ticket anterior.
+            ws_a2 = WSClient(srv.port, old_a_path)
+            assert ws_a2.ok is False, "el proxy acepto reconectar una lease liberada"
+            assert "403" in ws_a2.handshake
+            ws_a2.close()
+            # Solo la lease B sigue activa en el runtime.
+            leases = {l["lease_id"] for l in h.call("GET", "/v1/leases")[1]["leases"]}
+            assert leases == {b["lease_id"]}
             assert len(h.call("GET", "/status")[1]["runtimes"]) == 1
-            # B es la ultima lease: cerrarla cierra el runtime.
+            # B es la ultima lease: cerrarla cierra el runtime y las leases.
             _delete(srv.url + f"/api/realtime/sessions/{b['lease_id']}")
-            assert h.call("GET", "/status")[1]["runtimes"] == []
+            status = h.call("GET", "/status")[1]
+            assert status["leases"] == [] and status["runtimes"] == []
+        finally:
+            ws_a.close()
+            ws_b.close()
+    finally:
+        srv.stop()
+        h.stop()
+
+
+def test_labui_expired_lease_does_not_cut_other_and_cannot_reconnect(tmp_path):
+    class FakeClock:
+        def __init__(self):
+            self.t = 7000.0
+
+        def __call__(self):
+            return self.t
+
+        def advance(self, dt):
+            self.t += float(dt)
+
+    clock = FakeClock()
+    h = ServiceHarness(lease_ttl_s=6.0, lease_heartbeat_interval_s=2.0,
+                       lease_grace_s=0.0, clock_s=clock, start_reaper=False)
+    srv = _labui(tmp_path, h)
+    try:
+        a = _create_labui(srv)
+        b = _create_labui(srv)
+        t = a["transport"]
+        old_a_path = "/rf/lab/ws?" + urllib.parse.urlencode({
+            "channel": t["channel"], "mode": "video",
+            "lease_id": a["lease_id"], "runtime_id": a["runtime_id"],
+            "token": t["ticket"]})
+        ws_a = _ws_via_labui(srv, a)
+        ws_b = _ws_via_labui(srv, b)
+        try:
+            assert ws_a.ok and ws_b.ok
+            assert ws_a.recv_frame_message(timeout=5.0) is not None
+            fb = ws_b.recv_frame_message(timeout=5.0)
+            assert fb is not None
+            # Renovar B y dejar expirar A sin llamar al reaper.
+            clock.advance(4.0)
+            assert _post(srv.url + f"/api/realtime/sessions/{b['lease_id']}/heartbeat",
+                         {})[0] == 200
+            clock.advance(3.0)
+            # El proxy rechaza reconectar A aunque B siga activa en el mismo canal.
+            ws_a2 = WSClient(srv.port, old_a_path)
+            assert ws_a2.ok is False and "403" in ws_a2.handshake
+            ws_a2.close()
+            assert _post_error(
+                srv.url + f"/api/realtime/sessions/{a['lease_id']}/heartbeat",
+                {})[0] == 404
+            assert _post_error(
+                srv.url + f"/api/realtime/sessions/{a['lease_id']}/ticket",
+                {})[0] == 404
+            seq_b0 = fb[1]["frame"]["seq"]
+            got = False
+            end = time.time() + 2.5
+            while time.time() < end:
+                m = ws_b.recv_frame_message(timeout=1.0)
+                if m and m[1]["frame"]["seq"] > seq_b0:
+                    got = True
+                    break
+            assert got, "B dejo de recibir al expirar la lease A"
         finally:
             ws_a.close()
             ws_b.close()

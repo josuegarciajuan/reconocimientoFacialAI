@@ -90,10 +90,14 @@ Un proveedor no disponible lanza `ProviderUnavailableError`; no hay fallback a s
   `event`, `diagnostics`, `events_gap`, `hello_ack`; `v=1`.
 - `frame.meta`: `frame` (identidad completa), `pose`, `provider`, `t_pub_us`,
   `server_clock`, `valid`, `reason`, `quality`.
-- WebSocket: `GET /ws?channel=<scope:camara>&mode=video|observations&token=<hmac>`.
-  Token HMAC-SHA256 por ventana de 300 s (se acepta la anterior); rechazo HTTP 403;
-  expiración en sesión → cierre `4001`; consumidor bloqueado > `stall_timeout_s` →
-  cierre `4002`. Solo loopback.
+- WebSocket: `GET /ws?channel=<scope:camara>&lease_id=<id>&runtime_id=<id>&mode=video|observations&token=<hmac>`.
+  Token HMAC-SHA256 por ventana de 300 s (se acepta la anterior) que firma
+  `channel + lease_id + runtime_id + ventana`; el servicio exige `lease_id` y valida la
+  vigencia de la lease en el handshake y durante toda la conexión (sin depender del
+  reaper). Rechazo HTTP 403 si el token no coincide con la lease/canal/runtime o si la
+  lease está liberada/expirada; expiración de token en sesión → cierre `4001`; consumidor
+  bloqueado > `stall_timeout_s` → cierre `4002`; lease revocada/expirada → cierre `4004`
+  (solo esa lease; las demás del mismo channel siguen). Solo loopback.
 - HTTP: `/healthz` (vivo), `/readyz` (listo: proveedor/fuente/modelo/perfil; 200/503),
   `/status`.
 
@@ -116,27 +120,34 @@ Servicio loopback (`127.0.0.1:8795`) propietario del motor. `LabUI` solo consume
 
 | Método y ruta | Contrato |
 |---|---|
-| `POST /v1/leases` | Crea/adquiere una lease para `(scope, instance, camera_id, source_kind, provider, profile)`. Adquisición **atómica** por clave (single-flight). Devuelve `lease_id`, `runtime_id`, `runtime_key` (pública, sin URLs ni secretos), canal JVR1, ticket HMAC renovable, `heartbeat_interval_s` (2 s), `ttl_s` (6 s), `expires_at_s`, estado del runtime y del origen. Cada adquisición devuelve una `lease_id` distinta. |
-| `GET /v1/leases/<lease_id>` | Lease + `status` del runtime (métricas, diagnósticos, cobertura, `timing_known`, proveedor, perfil, revisión). 404 `LEASE_UNKNOWN`. |
+| `POST /v1/leases` | Crea/adquiere una lease para `(scope, instance, camera_id, source_kind, provider, profile)` usando el `source_kind` **real resuelto** por el servidor (`synthetic`, `mjpeg_http`, `snapshot`, `file_video`, `rtsp_ffmpeg`, `usb`); un kind desconocido/mismatch se rechaza (400), sin coerción ni URLs del cliente. Adquisición **atómica** por clave (single-flight) con transición `closing` atómica. Devuelve `lease_id`, `runtime_id`, `runtime_key` (pública, sin URLs ni secretos), canal JVR1, `lease_id`/`runtime_id` de transporte, ticket HMAC ligado a lease, `heartbeat_interval_s` (2 s), `ttl_s` (6 s), `expires_at_s`, estado del runtime y del origen. Cada adquisición devuelve una `lease_id` distinta. |
+| `GET /v1/leases/<lease_id>` | Lease viva + `status` del runtime (métricas, diagnósticos, cobertura, `timing_known`, proveedor, perfil, revisión). Una lease expirada es inactiva → 404. |
 | `POST /v1/leases/<lease_id>/heartbeat` | Renueva `expires_at_s` y ticket. 404 `LEASE_EXPIRED` si expiró/no existe. |
-| `POST /v1/leases/<lease_id>/ticket` | Emite ticket HMAC nuevo para reconexión sin recrear motor. |
-| `DELETE /v1/leases/<lease_id>` | Libera la lease. **Idempotente** (200 repetible). Si era la última lease inicia el cierre limpio del runtime tras `grace_s`. |
-| `GET /v1/leases` | Lista de leases activas + `transport.port` autorizado (usado por LabUI para validar el proxy WS). |
+| `POST /v1/leases/<lease_id>/ticket` | Emite ticket HMAC nuevo (ligado a `channel + lease_id + runtime_id`) para reconexión sin recrear motor. 404 si la lease expiró. |
+| `DELETE /v1/leases/<lease_id>` | Libera la lease y **revoca sus conexiones WebSocket** (sin tocar otras). **Idempotente** (200 repetible). Si era la última lease inicia el cierre limpio del runtime tras `grace_s`. |
+| `GET /v1/leases` | Lista de leases **activas** (`expires_at_s > now`) + `transport.port` autorizado (usado por LabUI para validar el proxy WS). |
 | `GET /v1/runtimes/<runtime_id>` | Resumen/estado del runtime compartido. |
 
 Invariantes:
 - Un único runtime por clave; `runtime_id` identifica el motor y `lease_id` al consumidor.
-- Cerrar/expirar una lease no interrumpe otras; el runtime se cierra solo al desaparecer
-  su última lease (más `grace_s`).
-- Creación fallida no deja runtime huérfano ni entrada parcial.
+- Semántica única de lease activa: existe y `expires_at_s > now`. Una lease expirada no
+  aparece como activa, no autoriza WebSocket, no admite heartbeat/ticket y no recibe
+  frames, aunque el reaper aún no la haya limpiado físicamente.
+- Cerrar/expirar una lease cierra solo sus conexiones (`4004`) y no interrumpe otras; el
+  runtime se cierra solo al desaparecer su última lease (más `grace_s`).
+- Cierre/adquisición atómicos: un runtime en `closing` no se devuelve por el pool ni
+  recibe lease; nunca queda lease activa apuntando a un runtime cerrado; nunca hay dos
+  runtimes activos para la misma clave.
+- Creación/registro fallido no deja runtime huérfano ni entrada parcial.
 - `DELETE` `idempotente`; `heartbeat`/`ticket` sobre lease expirada → 404.
 - Los endpoints `/sessions` (POST/GET/DELETE) son **adaptadores explícitos** a leases:
   cada POST es una lease nueva y `DELETE` solo libera esa lease.
 
 Errores JSON: `{"error": {"code": "...", "message": "..."}}` con `CONFIG_INVALID` /
-`CAMERA_UNKNOWN` (400), `provider_unavailable` (503), `CAPACITY_EXCEEDED` (429),
-`LEASE_UNKNOWN`/`LEASE_EXPIRED` (404).
+`CAMERA_UNKNOWN` / `unknown_source_kind` / `source_kind_mismatch` (400),
+`provider_unavailable` (503), `CAPACITY_EXCEEDED` (429), `LEASE_UNKNOWN`/`LEASE_EXPIRED`
+(404).
 
-Proxy WebSocket de LabUI: `/rf/lab/ws` solo reenvía a `127.0.0.1:<transport.port>` si el
-`channel` pertenece a una lease vigente reportada por el servicio; en otro caso responde
-403 (no es proxy abierto). El puerto interno nunca se expone al navegador.
+Proxy WebSocket de LabUI: `/rf/lab/ws` exige `channel` + `lease_id` exactos vigentes
+reportados por el servicio y reenvía al `127.0.0.1:<transport.port>` autorizado; en otro
+caso responde 403 (no es proxy abierto). El puerto interno nunca se expone al navegador.

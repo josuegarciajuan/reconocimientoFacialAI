@@ -30,6 +30,8 @@ class FakeClock:
 def _ws(harness, lease):
     t = lease["transport"]
     q = urllib.parse.urlencode({"channel": t["channel"], "mode": "video",
+                                "lease_id": t.get("lease_id", lease["lease_id"]),
+                                "runtime_id": t.get("runtime_id", lease["runtime_id"]),
                                 "token": t["ticket"]})
     return WSClient(harness.manager.transport.port, "/ws?" + q)
 
@@ -204,8 +206,11 @@ def test_ticket_renewable_reconnect_without_duplicate_engine():
         code, t = h.call("POST", f"/v1/leases/{lease['lease_id']}/ticket", {})
         assert code == 200 and t["transport"]["ticket"]
         t2 = t["transport"]
-        q = urllib.parse.urlencode({"channel": t2["channel"], "mode": "video",
-                                    "token": t2["ticket"]})
+        q = urllib.parse.urlencode({
+            "channel": t2["channel"], "mode": "video",
+            "lease_id": t2.get("lease_id", lease["lease_id"]),
+            "runtime_id": t2.get("runtime_id", lease["runtime_id"]),
+            "token": t2["ticket"]})
         ws = WSClient(h.manager.transport.port, "/ws?" + q)
         try:
             assert ws.ok
@@ -252,3 +257,275 @@ def test_old_sessions_endpoints_are_lease_adapters_not_destructive():
         assert h.call("GET", f"/sessions/{sid2}")[0] == 200
     finally:
         h.stop()
+
+
+# --------------------------------------------------------------------------
+# 4. Ticket y WebSocket ligados a la lease exacta; revocacion y expiracion
+# --------------------------------------------------------------------------
+def _ws_path(lease):
+    t = lease["transport"]
+    q = urllib.parse.urlencode({
+        "channel": t["channel"], "mode": "video",
+        "lease_id": t.get("lease_id", lease["lease_id"]),
+        "runtime_id": t.get("runtime_id", lease["runtime_id"]),
+        "token": t["ticket"]})
+    return "/ws?" + q
+
+
+def _wait_close_code(ws, timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        msg = ws.recv_message(timeout=0.5)
+        if msg is None:
+            continue
+        if msg[0] == "close":
+            return msg[1]
+    return None
+
+
+def test_released_lease_stops_consuming_and_cannot_reconnect_others_continue():
+    h = ServiceHarness(lease_grace_s=0)
+    try:
+        _, a = h.call("POST", "/v1/leases", lifetime_body())
+        _, b = h.call("POST", "/v1/leases", lifetime_body())
+        assert a["runtime_id"] == b["runtime_id"]
+        assert a["channel"] == b["channel"]
+        old_path_a = _ws_path(a)
+        ws_a = WSClient(h.manager.transport.port, old_path_a)
+        ws_b = _ws(h, b)
+        try:
+            assert ws_a.ok and ws_b.ok
+            fa = ws_a.recv_frame_message(timeout=5.0)
+            fb = ws_b.recv_frame_message(timeout=5.0)
+            assert fa is not None and fb is not None
+            # Liberar A revoca SOLO la conexion de A.
+            assert h.call("DELETE", f"/v1/leases/{a['lease_id']}")[0] == 200
+            code = _wait_close_code(ws_a, timeout=3.0)
+            assert code is not None, "la conexion WS de A no se cerro al liberar la lease"
+            # A no puede reconectar con su ticket anterior aunque B siga activa
+            # en el mismo channel/runtime.
+            ws_a2 = WSClient(h.manager.transport.port, old_path_a)
+            assert ws_a2.ok is False and "403" in ws_a2.handshake
+            ws_a2.close()
+            # B sigue recibiendo frames del mismo runtime.
+            seq_b0 = fb[1]["frame"]["seq"]
+            got = False
+            end = time.time() + 3.0
+            while time.time() < end:
+                m = ws_b.recv_frame_message(timeout=1.0)
+                if m and m[1]["frame"]["seq"] > seq_b0:
+                    got = True
+                    break
+            assert got, "B dejo de recibir tras liberar la lease A"
+            # Liberar B (ultima) cierra el runtime.
+            assert h.call("DELETE", f"/v1/leases/{b['lease_id']}")[0] == 200
+            st = h.call("GET", "/status")[1]
+            assert st["leases"] == [] and st["runtimes"] == []
+        finally:
+            ws_a.close()
+            ws_b.close()
+    finally:
+        h.stop()
+
+
+def test_expired_lease_stops_consuming_without_reaper():
+    clock = FakeClock()
+    h = ServiceHarness(lease_ttl_s=6.0, lease_heartbeat_interval_s=2.0,
+                       lease_grace_s=0.0, clock_s=clock, start_reaper=False)
+    try:
+        _, a = h.call("POST", "/v1/leases", lifetime_body())
+        _, b = h.call("POST", "/v1/leases", lifetime_body())
+        old_path_a = _ws_path(a)
+        ws_a = WSClient(h.manager.transport.port, old_path_a)
+        ws_b = _ws(h, b)
+        try:
+            assert ws_a.ok and ws_b.ok
+            assert ws_a.recv_frame_message(timeout=5.0) is not None
+            fb = ws_b.recv_frame_message(timeout=5.0)
+            assert fb is not None
+            # Renovar B en t+4; A queda sin renovar y expira en t+6.
+            clock.advance(4.0)
+            assert h.call("POST", f"/v1/leases/{b['lease_id']}/heartbeat", {})[0] == 200
+            clock.advance(3.0)  # t+7: A expirada, B viva hasta t+10
+            # SIN llamar al reaper/sweep: el transporte valida vigencia exacta.
+            code = _wait_close_code(ws_a, timeout=3.0)
+            assert code is not None, "la conexion WS de A no se cerro al expirar"
+            # A no puede reconectar, ni heartbeat/ticket, ni figurar activa.
+            ws_a2 = WSClient(h.manager.transport.port, old_path_a)
+            assert ws_a2.ok is False and "403" in ws_a2.handshake
+            ws_a2.close()
+            assert h.call("POST", f"/v1/leases/{a['lease_id']}/heartbeat", {})[0] == 404
+            assert h.call("POST", f"/v1/leases/{a['lease_id']}/ticket", {})[0] == 404
+            assert h.call("GET", f"/v1/leases/{a['lease_id']}")[0] == 404
+            active_ids = {l["lease_id"] for l in h.call("GET", "/v1/leases")[1]["leases"]}
+            assert a["lease_id"] not in active_ids
+            assert b["lease_id"] in active_ids
+            # B sigue recibiendo sin verse afectada.
+            seq_b0 = fb[1]["frame"]["seq"]
+            got = False
+            end = time.time() + 3.0
+            while time.time() < end:
+                m = ws_b.recv_frame_message(timeout=1.0)
+                if m and m[1]["frame"]["seq"] > seq_b0:
+                    got = True
+                    break
+            assert got, "B dejo de recibir al expirar la lease A"
+        finally:
+            ws_a.close()
+            ws_b.close()
+        # Ahora tambien expira B (sin reaper); deja de recibir y no admite heartbeat.
+        clock.advance(10.0)
+        assert h.call("POST", f"/v1/leases/{b['lease_id']}/heartbeat", {})[0] == 404
+        assert h.call("GET", "/v1/leases")[1]["leases"] == []
+    finally:
+        h.stop()
+
+
+def test_ticket_is_bound_to_exact_lease_and_channel():
+    h = ServiceHarness(lease_grace_s=0)
+    try:
+        _, a = h.call("POST", "/v1/leases", lifetime_body())
+        _, b = h.call("POST", "/v1/leases", lifetime_body())
+        ta = a["transport"]
+        tb = b["transport"]
+        assert ta["channel"] == tb["channel"]  # mismo channel/runtime
+        assert ta["lease_id"] != tb["lease_id"]
+        port = h.manager.transport.port
+
+        def attempt(lease_id, runtime_id, channel, ticket):
+            q = urllib.parse.urlencode({"channel": channel, "mode": "video",
+                                        "lease_id": lease_id, "runtime_id": runtime_id,
+                                        "token": ticket})
+            ws = WSClient(port, "/ws?" + q)
+            ws.close()
+            return ws
+
+        # Ticket de A usado con lease B (mismo channel/runtime): rechazado.
+        bad = attempt(tb["lease_id"], tb["runtime_id"], tb["channel"], ta["ticket"])
+        assert bad.ok is False and "403" in bad.handshake
+        # Ticket de A usado con runtime equivocado: rechazado.
+        bad2 = attempt(ta["lease_id"], "rts-otro", ta["channel"], ta["ticket"])
+        assert bad2.ok is False and "403" in bad2.handshake
+        # Ticket de A usado con otro channel: rechazado.
+        bad3 = attempt(ta["lease_id"], ta["runtime_id"], "lab:otra", ta["ticket"])
+        assert bad3.ok is False and "403" in bad3.handshake
+        # Sin lease_id: rechazado (no se autoriza por channel suelto).
+        q = urllib.parse.urlencode({"channel": ta["channel"], "mode": "video",
+                                    "token": ta["ticket"]})
+        bad4 = WSClient(port, "/ws?" + q)
+        assert bad4.ok is False and "403" in bad4.handshake
+        bad4.close()
+        # El ticket correcto de la lease A si conecta.
+        good = attempt(ta["lease_id"], ta["runtime_id"], ta["channel"], ta["ticket"])
+        assert good.ok is True
+    finally:
+        h.stop()
+
+
+# --------------------------------------------------------------------------
+# 5. Fuentes genericas: sin coercion a mjpeg_http ni URLs del cliente
+# --------------------------------------------------------------------------
+def _snapshot_server():
+    import http.server
+    import io
+    import threading as _threading
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 24), (10, 200, 10)).save(buf, format="JPEG", quality=70)
+    jpeg = buf.getvalue()
+    state = {"requests": []}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            return
+
+        def do_GET(self):
+            state["requests"].append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(jpeg)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    _threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, state
+
+
+def test_generic_sources_preserve_real_kind_and_reject_unknown():
+    from josvision_runtime.cameras import CameraResolver
+
+    snap_srv, snap_state = _snapshot_server()
+    resolver = CameraResolver({
+        "lab": {"live_base": f"http://127.0.0.1:{snap_srv.server_address[1]}",
+                "instances": ["lab"], "cameras": [7], "kind": "snapshot"},
+        "raro": {"live_base": "http://127.0.0.1:9", "instances": ["lab"],
+                 "cameras": [7], "kind": "webrtc_in"},
+    }, env={})
+    h = ServiceHarness(resolver=resolver, lease_grace_s=0)
+    try:
+        # Snapshot resuelto por el servidor: conserva kind real, sin coercion.
+        body_snap = {"camera": {"source": "lab", "instance": "lab", "id": "7"},
+                     "source": {}, "profile": "DIAGNOSTIC", "provider": "simulated"}
+        code, snap = h.call("POST", "/v1/leases", body_snap)
+        assert code == 200, snap
+        assert snap["source_kind"] == "snapshot"
+        assert snap["runtime_key"]["source_kind"] == "snapshot"
+        assert snap["source_real"] is True
+        # Synthetic (diagnostico) convive como OTRO kind/runtime, sin coercion.
+        body_syn = {"camera": {"source": "lab", "instance": "lab", "id": "7"},
+                    "source": {"kind": "synthetic", "diagnostic": True},
+                    "profile": "DIAGNOSTIC", "provider": "simulated"}
+        code2, syn = h.call("POST", "/v1/leases", body_syn)
+        assert code2 == 200, syn
+        assert syn["source_kind"] == "synthetic"
+        assert syn["runtime_key"]["source_kind"] == "synthetic"
+        assert syn["runtime_id"] != snap["runtime_id"]
+        status = h.call("GET", "/status")[1]
+        kinds = {r["source_kind"] for r in status["runtimes"]}
+        assert kinds == {"snapshot", "synthetic"}
+        # La URL resuelta del servidor se uso realmente para snapshot.
+        assert snap_state["requests"], "snapshot no consulto la URL resuelta"
+        # El frame de snapshot llega por JVR1 con su kind real.
+        ws = _ws(h, snap)
+        try:
+            assert ws.ok
+            msg = ws.recv_frame_message(timeout=5.0)
+            assert msg is not None and msg[1]["frame"]["frame_id"]
+        finally:
+            ws.close()
+        # kind desconocido en la peticion: error explicito, no degradacion.
+        code3, err = h.call("POST", "/v1/leases", {
+            "camera": {"source": "lab", "instance": "lab", "id": "7"},
+            "source": {"kind": "webrtc_in", "diagnostic": True},
+            "profile": "DIAGNOSTIC", "provider": "simulated"})
+        assert code3 == 400
+        assert err["error"]["code"] == "CONFIG_INVALID"
+        assert "unknown_source_kind" in err["error"]["message"]
+        # kind resuelto no soportado por el resolver: error explicito.
+        code4, err4 = h.call("POST", "/v1/leases", {
+            "camera": {"source": "raro", "instance": "lab", "id": "7"},
+            "source": {}, "profile": "DIAGNOSTIC", "provider": "simulated"})
+        assert code4 == 400 and "unknown_source_kind" in err4["error"]["message"]
+        # kind pedido distinto del resuelto: sin coercion silenciosa.
+        code5, err5 = h.call("POST", "/v1/leases", {
+            "camera": {"source": "lab", "instance": "lab", "id": "7"},
+            "source": {"kind": "mjpeg_http"},
+            "profile": "DIAGNOSTIC", "provider": "simulated"})
+        assert code5 == 400 and "source_kind_mismatch" in err5["error"]["message"]
+        # El cliente no puede dictar URL arbitraria: sin instancia configurada
+        # falla aunque envie source.url.
+        code6, err6 = h.call("POST", "/v1/leases", {
+            "camera": {"source": "no-config", "instance": "x", "id": "7"},
+            "source": {"url": "http://127.0.0.1:9/evil"},
+            "profile": "DIAGNOSTIC", "provider": "simulated"})
+        assert code6 == 400
+    finally:
+        h.stop()
+        snap_srv.shutdown()
+        snap_srv.server_close()

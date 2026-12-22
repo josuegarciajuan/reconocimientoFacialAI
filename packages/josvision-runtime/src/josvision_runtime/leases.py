@@ -59,6 +59,7 @@ class LeaseManager:
                  grace_s: float = DEFAULT_GRACE_S,
                  clock_s: Optional[Callable[[], float]] = None,
                  on_close: Optional[Callable[[str], None]] = None,
+                 on_revoke: Optional[Callable[["Lease"], None]] = None,
                  sweep_interval_s: float = 0.5,
                  max_leases: int = 0):
         self._pool = pool
@@ -67,6 +68,7 @@ class LeaseManager:
         self.grace_s = max(0.0, float(grace_s))
         self._clock = clock_s or time.time
         self._on_close = on_close
+        self._on_revoke = on_revoke
         self._lock = threading.RLock()
         self._leases: dict[str, Lease] = {}
         self._leases_by_runtime: dict[str, set[str]] = {}
@@ -84,34 +86,70 @@ class LeaseManager:
     def acquire(self, *, key: tuple, factory: Callable) -> tuple[Lease, object]:
         """Devuelve ``(lease, runtime)``; crea el runtime solo si es necesario.
 
-        La adquisicion/creacion es atomica por clave (delegada al pool). La
-        lease se registra bajo lock; si el runtime se cerro en la carrera, se
-        reintenta.
+        La adquisicion/creacion es atomica por clave (delegada al pool). El
+        registro de la lease y la decision de retirar un runtime sin leases se
+        serializan bajo el mismo lock, de modo que:
+          * un runtime en cierre/retirado nunca recibe una lease nueva;
+          * si la lease gana la carrera, el cierre no se inicia;
+          * si el cierre gana, se reintenta y se crea/usa un runtime nuevo;
+          * un runtime recien creado cuyo registro de lease falla no queda
+            huerfano.
         """
+        key = tuple(key)
         while True:
-            runtime = self._pool.acquire_or_create(key, factory)
-            now = self.now()
-            lease = Lease(
-                lease_id="lease-" + uuid.uuid4().hex[:16],
-                runtime_id=runtime.session_id,
-                key=tuple(key),
-                channel=runtime.channel,
-                created_at_s=now,
-                last_heartbeat_s=now,
-                expires_at_s=now + self.ttl_s,
-                ttl_s=self.ttl_s,
-                heartbeat_interval_s=self.heartbeat_interval_s,
-            )
+            runtime, created = self._pool.acquire_or_create_with_info(key, factory)
+            retire: Optional[object] = None
+            error: Optional[BaseException] = None
             with self._lock:
-                if runtime.closed:
-                    continue
-                if self._max_leases and len(self._leases) >= self._max_leases:
-                    raise RuntimeError("CAPACITY_EXCEEDED: lease limit reached")
-                self._leases[lease.lease_id] = lease
-                self._leases_by_runtime.setdefault(lease.runtime_id, set()).add(
-                    lease.lease_id)
-                self._idle_since.pop(lease.runtime_id, None)
-            return lease, runtime
+                # Nunca registrar una lease sobre un runtime en cierre o que ya
+                # dejo de ser el vigente para la clave.
+                if (runtime.closed or runtime.closing
+                        or self._pool.get_by_key(key) is not runtime):
+                    retry = True
+                else:
+                    retry = False
+                    now = self.now()
+                    if (self._max_leases
+                            and len(self._active_leases_locked(now)) >= self._max_leases):
+                        error = RuntimeError("CAPACITY_EXCEEDED: lease limit reached")
+                        if created and not self._leases_by_runtime.get(runtime.session_id):
+                            if runtime.begin_closing():
+                                self._pool.remove_runtime(runtime)
+                                retire = runtime
+                    else:
+                        try:
+                            lease = Lease(
+                                lease_id="lease-" + uuid.uuid4().hex[:16],
+                                runtime_id=runtime.session_id,
+                                key=key,
+                                channel=runtime.channel,
+                                created_at_s=now,
+                                last_heartbeat_s=now,
+                                expires_at_s=now + self.ttl_s,
+                                ttl_s=self.ttl_s,
+                                heartbeat_interval_s=self.heartbeat_interval_s,
+                            )
+                            self._leases[lease.lease_id] = lease
+                            self._leases_by_runtime.setdefault(
+                                lease.runtime_id, set()).add(lease.lease_id)
+                            self._idle_since.pop(lease.runtime_id, None)
+                        except BaseException as exc:  # noqa: BLE001
+                            error = exc
+                            if created and not self._leases_by_runtime.get(runtime.session_id):
+                                if runtime.begin_closing():
+                                    self._pool.remove_runtime(runtime)
+                                    retire = runtime
+                        else:
+                            return lease, runtime
+            if retry:
+                continue
+            if retire is not None:
+                try:
+                    retire.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if error is not None:
+                raise error
 
     # -- consulta ------------------------------------------------------------
     def get(self, lease_id: str) -> Optional[Lease]:
@@ -133,17 +171,38 @@ class LeaseManager:
         with self._lock:
             return list(self._leases.values())
 
-    def leases_for_runtime(self, runtime_id: str) -> list[Lease]:
+    def _active_leases_locked(self, now: float) -> list[Lease]:
+        return [l for l in self._leases.values() if l.expires_at_s > now]
+
+    def active_leases(self) -> list[Lease]:
+        """Leases con semantica unica de actividad: existe y ``expires_at_s > now``.
+
+        No depende de que el reaper haya limpiado fisicamente una lease vencida.
+        """
+        now = self.now()
+        with self._lock:
+            return self._active_leases_locked(now)
+
+    def leases_for_runtime(self, runtime_id: str, *, active_only: bool = False) -> list[Lease]:
+        now = self.now()
         with self._lock:
             ids = set(self._leases_by_runtime.get(str(runtime_id), set()))
-            return [self._leases[i] for i in ids if i in self._leases]
+            out = [self._leases[i] for i in ids if i in self._leases]
+            if active_only:
+                out = [l for l in out if l.expires_at_s > now]
+            return out
 
-    def lease_for_channel(self, channel: str) -> Optional[Lease]:
+    def lease_for_channel(self, channel: str, lease_id: Optional[str] = None) -> Optional[Lease]:
         now = self.now()
         with self._lock:
             for lease in self._leases.values():
-                if lease.channel == channel and lease.expires_at_s > now:
-                    return lease
+                if lease.expires_at_s <= now:
+                    continue
+                if lease.channel != channel:
+                    continue
+                if lease_id is not None and lease.lease_id != str(lease_id):
+                    continue
+                return lease
             return None
 
     def active_runtime_ids(self) -> set[str]:
@@ -171,18 +230,30 @@ class LeaseManager:
             return lease
 
     # -- liberacion ----------------------------------------------------------
+    def _notify_revoke(self, lease: Lease) -> None:
+        cb = self._on_revoke
+        if cb is None:
+            return
+        try:
+            cb(lease)
+        except Exception:  # noqa: BLE001
+            pass
+
     def release(self, lease_id: str) -> bool:
         """Libera la lease. Idempotente: liberar dos veces no falla.
 
         Si era la ultima lease del runtime, inicia su cierre limpio (inmediato
         cuando ``grace_s == 0``; si no, lo recoge ``sweep`` tras la gracia).
+        Revoca las conexiones de ESA lease (nunca las de otras).
         """
         now = self.now()
+        released: Optional[Lease] = None
         released_rid: Optional[str] = None
         with self._lock:
             lease = self._leases.pop(str(lease_id), None)
             if lease is None:
                 return True
+            released = lease
             live = self._leases_by_runtime.get(lease.runtime_id)
             if live is not None:
                 live.discard(lease.lease_id)
@@ -190,11 +261,20 @@ class LeaseManager:
                     self._leases_by_runtime.pop(lease.runtime_id, None)
                     self._idle_since[lease.runtime_id] = now
                     released_rid = lease.runtime_id
+        if released is not None:
+            self._notify_revoke(released)
         if released_rid is not None and self.grace_s <= 0:
             self._close_runtime_if_idle(released_rid, now)
         return True
 
     def _close_runtime_if_idle(self, runtime_id: str, now: float) -> Optional[object]:
+        """Retira y cierra un runtime sin leases de forma atomica respecto de acquire.
+
+        Bajo ``self._lock`` se comprueba que no quedan leases, se cumple la
+        gracia y se marca el runtime como ``closing`` sacandolo del pool. Asi
+        ninguna adquisicion puede registrar una lease sobre un runtime en cierre.
+        ``runtime.close()`` se ejecuta FUERA del lock.
+        """
         with self._lock:
             if self._leases_by_runtime.get(runtime_id):
                 return None
@@ -204,22 +284,21 @@ class LeaseManager:
                 idle = now
             if (now - idle) < self.grace_s:
                 return None
-            self._idle_since.pop(runtime_id, None)
             runtime = self._pool.get(runtime_id)
-        if runtime is None:
-            return None
+            self._idle_since.pop(runtime_id, None)
+            if runtime is None:
+                return None
+            if not runtime.begin_closing():
+                return None
+            self._pool.remove_runtime(runtime)
         try:
             runtime.close()
         finally:
-            try:
-                self._pool.remove_runtime(runtime)
-            except Exception:  # noqa: BLE001
-                pass
-        if self._on_close is not None:
-            try:
-                self._on_close(runtime_id)
-            except Exception:  # noqa: BLE001
-                pass
+            if self._on_close is not None:
+                try:
+                    self._on_close(runtime_id)
+                except Exception:  # noqa: BLE001
+                    pass
         return runtime
 
     # -- recolecta de leases abandonadas ------------------------------------
@@ -227,10 +306,12 @@ class LeaseManager:
         """Expira leases vencidas y cierra runtimes sin leases tras la gracia."""
         now = self.now() if now_s is None else float(now_s)
         expired: list[str] = []
+        expired_leases: list[Lease] = []
         with self._lock:
             for lease_id, lease in list(self._leases.items()):
                 if lease.expires_at_s <= now:
                     expired.append(lease_id)
+                    expired_leases.append(lease)
                     self._leases.pop(lease_id, None)
                     live = self._leases_by_runtime.get(lease.runtime_id)
                     if live is not None:
@@ -240,6 +321,10 @@ class LeaseManager:
                             self._idle_since.setdefault(lease.runtime_id, now)
             idle_runtimes = [rid for rid in list(self._idle_since)
                              if not self._leases_by_runtime.get(rid)]
+        # Revocar conexiones de leases expiradas (no bloquea la correccion: el
+        # transporte valida vigencia en cada conexion sin depender del reaper).
+        for lease in expired_leases:
+            self._notify_revoke(lease)
         closed: list[str] = []
         for rid in idle_runtimes:
             runtime = self._close_runtime_if_idle(rid, now)

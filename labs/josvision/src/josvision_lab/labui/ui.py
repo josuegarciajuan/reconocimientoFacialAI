@@ -343,7 +343,9 @@ async function refreshRuntimeStatus(run){
 }
 function runtimeSocketUrl(t){
   const proto=location.protocol==='https:'?'wss:':'ws:';
-  return proto+'//'+location.host+(t.ws_path||'/rf/lab/ws')+'?channel='+encodeURIComponent(t.channel)+'&mode=video&token='+encodeURIComponent(t.ticket);
+  const lease=(t.lease_id||rt.leaseId||'');
+  const rid=(t.runtime_id||rt.runtimeId||'');
+  return proto+'//'+location.host+(t.ws_path||'/rf/lab/ws')+'?channel='+encodeURIComponent(t.channel)+'&lease_id='+encodeURIComponent(lease)+'&runtime_id='+encodeURIComponent(rid)+'&mode=video&token='+encodeURIComponent(t.ticket);
 }
 function openRuntimeSocket(run,cam,s){
   const t=s.transport||{};

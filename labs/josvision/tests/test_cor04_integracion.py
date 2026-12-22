@@ -229,7 +229,7 @@ def test_jvr1_session_end_to_end_with_identity_resolution(lab_env):
     assert tr["protocol"] == "JVR1" and tr["channel"] and tr["ticket"]
     assert "url" not in json.dumps(sess.get("provider", {})).lower()
     # 2. Consumidor WebSocket binario a traves de la UI (/rf/lab/ws)
-    ws = WsClient(srv.port, f"/rf/lab/ws?channel={tr['channel']}&mode=video&token={tr['ticket']}")
+    ws = WsClient(srv.port, f"/rf/lab/ws?channel={tr['channel']}&lease_id={tr.get('lease_id', sid)}&runtime_id={tr.get('runtime_id', sess['runtime_id'])}&mode=video&token={tr['ticket']}")
     try:
         assert b"101" in ws.handshake
         deadline = time.time() + 6
@@ -280,7 +280,10 @@ def test_two_consumers_share_one_capture_and_inference(lab_env):
         "camera": _camera(), "profile": "GENERAL_REALTIME", "provider": "simulated"})
     sid = resp["session"]["session_id"]
     tr = resp["session"]["transport"]
-    path = f"/rf/lab/ws?channel={tr['channel']}&mode=video&token={tr['ticket']}"
+    sid = resp["session"]["session_id"]
+    rtid = resp["session"]["runtime_id"]
+    path = (f"/rf/lab/ws?channel={tr['channel']}&lease_id={tr.get('lease_id', sid)}"
+            f"&runtime_id={tr.get('runtime_id', rtid)}&mode=video&token={tr['ticket']}")
     a = WsClient(srv.port, path)
     b = WsClient(srv.port, path)
     try:

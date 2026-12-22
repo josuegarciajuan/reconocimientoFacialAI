@@ -109,6 +109,9 @@ class CameraResolver:
         if allowed_ids is not None and int(cam_id) not in {int(x) for x in allowed_ids}:
             raise CameraSourceError("camera_not_in_instance",
                                     f"la camara {cam_id} no existe en la instancia {key!r}")
+        kind = str(cfg.get("kind") or "mjpeg_http").strip().lower()
+        if not kind:
+            raise CameraSourceError("source_kind_invalid", "la instancia no declara tipo de fuente")
         live_base = str(cfg.get("live_base") or "").rstrip("/")
         if not live_base.startswith(("http://", "https://")):
             raise CameraSourceError("live_base_invalid", "live_base no es una URL http(s)")
@@ -122,5 +125,11 @@ class CameraResolver:
                 ticket = hmac.new(signing_key.encode("utf-8"), f"live:{cam_id}:{window}".encode("utf-8"),
                                   hashlib.sha256).hexdigest()
         url = f"{live_base}/live?id={cam_id}" + (f"&token={ticket}" if ticket else "")
-        return {"kind": "mjpeg_http", "url": url, "source": key, "instance": instance,
-                "camera_id": cam_id, "signed": bool(ticket)}
+        out = {"kind": kind, "url": url, "source": key, "instance": instance,
+               "camera_id": cam_id, "signed": bool(ticket)}
+        # Parametros opcionales por tipo (se conservan sin exponerlos al cliente).
+        for k in ("interval_s", "path", "device", "transport", "fps", "scale",
+                  "quality", "origin_mode", "realtime", "loop", "width", "height"):
+            if k in cfg:
+                out[k] = cfg[k]
+        return out

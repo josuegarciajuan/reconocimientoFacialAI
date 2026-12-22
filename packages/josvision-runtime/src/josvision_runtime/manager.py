@@ -59,7 +59,7 @@ from .leases import (
 )
 from .profiles import DEFAULT_PROFILES, get_profile, profile_summary
 from .revision import RuntimeMarker, write_marker
-from .sources import LocalClock, open_source
+from .sources import SOURCE_FACTORIES, LocalClock, SourceError, open_source
 from .transport import TransportServer, make_token
 
 
@@ -120,10 +120,37 @@ class SessionManager:
             heartbeat_interval_s=lease_heartbeat_interval_s,
             grace_s=lease_grace_s,
             clock_s=self._clock_s,
+            on_revoke=self._revoke_transport_lease,
             sweep_interval_s=lease_sweep_interval_s,
         )
+        # El transporte valida la vigencia EXACTA de la lease en cada handshake y
+        # durante toda la conexion (sin depender de que pase el reaper).
+        self.transport.set_lease_validator(self._lease_transport_valid)
         if start_reaper:
             self._leases.start_reaper()
+
+    # -- autorizacion de transporte por lease --------------------------------
+    def _revoke_transport_lease(self, lease) -> None:
+        try:
+            self.transport.revoke_lease(lease.lease_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _lease_transport_valid(self, channel: str, lease_id: str,
+                               runtime_id: str = "") -> bool:
+        if not lease_id:
+            return False
+        lease = self._leases.active_lease(lease_id)
+        if lease is None:
+            return False
+        if channel and lease.channel != channel:
+            return False
+        if runtime_id and lease.runtime_id != runtime_id:
+            return False
+        runtime = self._pool.get(lease.runtime_id)
+        if runtime is None or runtime.closed or runtime.closing:
+            return False
+        return True
 
     # -- estado --------------------------------------------------------------
     def providers(self) -> list[dict]:
@@ -186,10 +213,12 @@ class SessionManager:
         }
 
     def status(self) -> dict:
-        leases = [self._lease_view(l) for l in self._leases.leases()]
+        # Solo leases activas (existe y expires_at_s > now); una lease vencida no
+        # se presenta como activa aunque el reaper aun no la haya limpiado.
+        leases = [self._lease_view(l) for l in self._leases.active_leases()]
         runtimes = []
         for rt in self._pool.all():
-            if rt.closed:
+            if rt.closed or rt.closing:
                 continue
             runtimes.append({
                 "runtime_id": rt.session_id,
@@ -207,7 +236,8 @@ class SessionManager:
                 "provider": rt.provider_info.get("name"),
                 "profile_id": rt.profile_id,
                 "profile_version": rt.profile_version,
-                "active_leases": len(self._leases.leases_for_runtime(rt.session_id)),
+                "active_leases": len(self._leases.leases_for_runtime(
+                    rt.session_id, active_only=True)),
             })
         return {
             "schema": "josvision.runtime-service/2",
@@ -241,11 +271,14 @@ class SessionManager:
     def _transport_payload(self, lease, now_s: Optional[float] = None) -> dict:
         runtime = self._pool.get(lease.runtime_id)
         channel = lease.channel if runtime is None else runtime.channel
+        runtime_id = lease.runtime_id
         now = self._clock_s() if now_s is None else float(now_s)
         ticket = make_token(self._signing_key, channel, now,
-                            window_s=self._token_window_s)
+                            window_s=self._token_window_s,
+                            lease_id=lease.lease_id, runtime_id=runtime_id)
         return {
             "path": "/ws", "port": self.transport.port, "channel": channel,
+            "lease_id": lease.lease_id, "runtime_id": runtime_id,
             "ticket": ticket, "mode": "video", "protocol": "JVR1",
             "token_window_s": self._token_window_s,
         }
@@ -280,9 +313,10 @@ class SessionManager:
             "expires_at_s": lease.expires_at_s,
             "runtime": {
                 "runtime_id": runtime.session_id,
-                "state": "running" if not runtime.closed else "closed",
+                "state": "running" if not (runtime.closed or runtime.closing) else "closed",
                 "source_state": source_state,
-                "active_leases": len(self._leases.leases_for_runtime(runtime.session_id)),
+                "active_leases": len(self._leases.leases_for_runtime(
+                    runtime.session_id, active_only=True)),
             },
             "source": {
                 "kind": runtime.source_kind,
@@ -423,7 +457,8 @@ class SessionManager:
             "source_connected": source_state in ("streaming", "connected", "running"),
             "verdict": st.get("verdict"),
             "duration_s": round(duration_s, 2),
-            "active_leases": len(self._leases.leases_for_runtime(runtime.session_id)),
+            "active_leases": len(self._leases.leases_for_runtime(
+                runtime.session_id, active_only=True)),
             "closed": bool(runtime.closed),
         }
 
@@ -452,7 +487,15 @@ class SessionManager:
         if not camera_id:
             raise ValueError("camera_incomplete: falta id")
 
-        synthetic = source_req.get("kind") == "synthetic"
+        # El navegador nunca dicta URL ni kind arbitrario: el kind explicito solo
+        # puede ser synthetic (banco diagnostico) o coincidir con el resuelto por
+        # el servidor para la identidad de camara. Ningun tipo se coerciona.
+        requested_kind = str(source_req.get("kind") or "").strip().lower()
+        if requested_kind and requested_kind not in SOURCE_FACTORIES:
+            raise ValueError(
+                f"unknown_source_kind: tipo de fuente no soportado {requested_kind!r} "
+                f"(disponibles: {sorted(SOURCE_FACTORIES)})")
+        synthetic = requested_kind == "synthetic"
         resolved = None
         if synthetic:
             if not diagnostic:
@@ -462,8 +505,23 @@ class SessionManager:
         else:
             resolved = self.resolver.resolve(camera)
             instance = str(resolved.get("instance") or instance)
-            source_real = True
-            source_kind = "mjpeg_http"
+            resolved_kind = str(resolved.get("kind") or "").strip().lower()
+            if not resolved_kind:
+                raise ValueError(
+                    "source_kind_missing: el resolver no indico el tipo real de fuente")
+            if resolved_kind not in SOURCE_FACTORIES:
+                raise ValueError(
+                    f"unknown_source_kind: tipo de fuente resuelto no soportado {resolved_kind!r} "
+                    f"(disponibles: {sorted(SOURCE_FACTORIES)})")
+            if requested_kind and requested_kind != resolved_kind:
+                raise ValueError(
+                    f"source_kind_mismatch: pedido {requested_kind!r} pero resuelto "
+                    f"{resolved_kind!r}")
+            if resolved_kind == "synthetic" and not diagnostic:
+                raise ValueError(
+                    "synthetic_requires_diagnostic: el banco sintetico exige diagnostic=true")
+            source_kind = resolved_kind
+            source_real = source_kind != "synthetic"
 
         is_simulated = provider_kind in ("simulated", "simulated-pose")
         if not is_simulated and provider_kind not in ("auto", "real", "mediapipe"):
@@ -481,6 +539,43 @@ class SessionManager:
             "is_simulated": is_simulated, "profile": profile,
             "provider_name": provider_name, "runtime_key": runtime_key,
         }
+
+    @staticmethod
+    def _resolved_source_kwargs(source_kind: str, resolved: dict,
+                                source_req: dict) -> dict:
+        """Parametros de ``open_source`` para el kind real resuelto (generico)."""
+        resolved = resolved or {}
+        url = resolved.get("url")
+        if source_kind in ("mjpeg_http", "snapshot", "rtsp_ffmpeg"):
+            if not url:
+                raise ValueError(
+                    f"source_incomplete: falta url resuelta para {source_kind!r}")
+            kw: dict = {"url": str(url)}
+            if source_kind == "snapshot":
+                interval = resolved.get("interval_s")
+                if interval is not None:
+                    kw["interval_s"] = float(interval)
+            elif source_kind == "rtsp_ffmpeg":
+                for k in ("transport", "fps", "scale", "quality", "realtime_file"):
+                    if resolved.get(k) is not None:
+                        kw[k] = resolved[k]
+            return kw
+        if source_kind == "file_video":
+            path = resolved.get("path") or url
+            if not path:
+                raise ValueError("source_incomplete: falta path resuelto para file_video")
+            kw = {"path": str(path)}
+            for k in ("origin_mode", "realtime", "loop", "fps_override"):
+                if resolved.get(k) is not None:
+                    kw[k] = resolved[k]
+            return kw
+        if source_kind == "usb":
+            kw = {"device": int(resolved.get("device", 0) or 0)}
+            for k in ("width", "height", "fps"):
+                if resolved.get(k) is not None:
+                    kw[k] = resolved[k]
+            return kw
+        raise ValueError(f"unknown_source_kind: tipo de fuente no soportado {source_kind!r}")
 
     def _make_factory(self, prepared: dict) -> Callable[[], CameraRuntime]:
         scope = prepared["scope"]
@@ -511,7 +606,7 @@ class SessionManager:
                             f"{provider.info().unavailable_reason or 'no disponible'}")
                 session_id = "rts-" + uuid.uuid4().hex[:12]
                 clock = LocalClock()
-                if synthetic:
+                if source_kind == "synthetic":
                     source = open_source(
                         "synthetic", scope=scope, camera_id=camera_id,
                         session_id=session_id,
@@ -521,9 +616,13 @@ class SessionManager:
                         fmt=str(source_req.get("fmt") or "jpeg"),
                         origin="known", clock=clock)
                 else:
+                    # Abre la fuente con su kind REAL y solo parametros resueltos
+                    # por el servidor (nunca URL arbitraria del cliente).
+                    source_kwargs = self._resolved_source_kwargs(
+                        source_kind, resolved, source_req)
                     source = open_source(
-                        "mjpeg_http", scope=scope, camera_id=camera_id,
-                        session_id=session_id, url=resolved["url"], clock=clock)
+                        source_kind, scope=scope, camera_id=camera_id,
+                        session_id=session_id, clock=clock, **source_kwargs)
                 runtime = CameraRuntime.create(
                     key=prepared["runtime_key"], scope=scope, instance=instance,
                     camera_id=camera_id, camera=dict(camera),
@@ -565,19 +664,15 @@ class SessionManager:
         return payload
 
     def get_lease(self, lease_id: str) -> Optional[dict]:
-        lease = self._leases.get(lease_id)
+        # Una lease expirada se trata como inactiva aunque el reaper no la haya
+        # limpiado fisicamente todavia.
+        lease = self._leases.active_lease(lease_id)
         if lease is None:
             return None
         runtime = self._pool.get(lease.runtime_id)
-        if runtime is None:
-            return {
-                "lease_id": lease.lease_id, "session_id": lease.lease_id,
-                "runtime_id": lease.runtime_id, "channel": lease.channel,
-                "expires_at_s": lease.expires_at_s,
-                "runtime": {"runtime_id": lease.runtime_id, "state": "closed",
-                            "active_leases": 0},
-                "closed": True,
-            }
+        if runtime is None or runtime.closed or runtime.closing:
+            # No debe quedar una lease activa apuntando a un runtime cerrado.
+            return None
         return self._lease_payload(lease, runtime)
 
     def heartbeat_lease(self, lease_id: str) -> Optional[dict]:
@@ -585,7 +680,7 @@ class SessionManager:
         if lease is None:
             return None
         runtime = self._pool.get(lease.runtime_id)
-        if runtime is None or runtime.closed:
+        if runtime is None or runtime.closed or runtime.closing:
             return None
         payload = self._lease_payload(lease, runtime, include_status=False)
         payload["ok"] = True
@@ -597,7 +692,7 @@ class SessionManager:
         if lease is None:
             return None
         runtime = self._pool.get(lease.runtime_id)
-        if runtime is None or runtime.closed:
+        if runtime is None or runtime.closed or runtime.closing:
             return None
         return {
             "lease_id": lease.lease_id,
@@ -684,10 +779,12 @@ class SessionManager:
                 elif path == "/v1/leases":
                     self._json(200, {
                         "ok": True,
-                        "leases": [manager._lease_view(l) for l in manager._leases.leases()],
+                        "leases": [manager._lease_view(l)
+                                   for l in manager._leases.active_leases()],
                         "runtimes": [
                             {"runtime_id": rt.session_id, "channel": rt.channel}
-                            for rt in manager._pool.all() if not rt.closed
+                            for rt in manager._pool.all()
+                            if not rt.closed and not rt.closing
                         ],
                         "transport": {"port": manager.transport.port,
                                       "path": "/ws"},
@@ -739,6 +836,9 @@ class SessionManager:
                         out = manager.create_lease(self._body())
                     except CameraSourceError as exc:
                         self._json(400, {"error": {"code": exc.code, "message": exc.message}})
+                    except SourceError as exc:
+                        self._json(400, {"error": {"code": getattr(exc, "code", "SOURCE_ERROR"),
+                                                   "message": str(exc)}})
                     except ProviderRequiredError as exc:
                         self._json(503, {"error": {"code": exc.code, "message": str(exc)}})
                     except ValueError as exc:
