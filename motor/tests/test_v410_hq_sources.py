@@ -58,7 +58,11 @@ def _svc(spec, *, clock, analyzer=None, extra_specs=None):
         start_worker=True,
         tap_factory=lambda url, on_packet, name="x": SimpleNamespace(
             start=lambda: taps.append(name), stop=lambda: None))
-    specs = [spec] + list(extra_specs or [])
+    def _decl(d):
+        return ({**d, "same_framing": True,
+                 "same_framing_basis": "perfil_declarado_test"}
+                if isinstance(d, dict) else d)
+    specs = [_decl(spec)] + [_decl(x) for x in (extra_specs or [])]
     svc.start(specs)
     return svc, taps, delivered
 
@@ -202,19 +206,39 @@ def test_decoder_no_inventa_incertidumbre_ausente():
 # ---------------------------------------------------------------------------
 
 def test_mjpeg_incertidumbre_medida_por_intervalo():
+    """AC02: la CADENCIA entre capturas no es incertidumbre del reloj.
+
+    El intervalo real se publica como ``capture_interval_s``; la incertidumbre
+    permanece ``None`` si no se aporta una medida real (nunca 0.5 inventado).
+    """
     src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
                                   clock=lambda: 1000.0)
     src.max_fps = 1000.0
-    src.append_jpeg(_jpeg(), 100.0)   # sin predecesor -> desconocida (None)
+    src.append_jpeg(_jpeg(), 100.0)   # sin predecesor -> desconocida
     src.append_jpeg(_jpeg(), 100.25)  # intervalo real 0.25 s
     src.append_jpeg(_jpeg(), 100.50)  # intervalo real 0.25 s
     d = src.snapshot_decodificable_detalle(100.0, 100.5)
     assert d["ok"] is True
     unc = [f["clock_uncertainty_s"] for f in d["jpeg_frames"]]
-    assert unc[0] is None                    # no se inventa 0.5
-    assert abs(unc[1] - 0.25) < 1e-6         # medido
-    assert abs(unc[2] - 0.25) < 1e-6
+    intervalos = [f["capture_interval_s"] for f in d["jpeg_frames"]]
+    assert unc == [None, None, None]        # no se inventa certeza
+    assert intervalos[0] is None
+    assert abs(intervalos[1] - 0.25) < 1e-6  # cadencia medida
+    assert abs(intervalos[2] - 0.25) < 1e-6
     assert all(u != 0.5 for u in unc if u is not None)
+
+
+def test_mjpeg_incertidumbre_explicita_se_conserva():
+    """Solo una incertidumbre aportada por la fuente se publica como tal."""
+    src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
+                                  clock=lambda: 1000.0)
+    src.max_fps = 1000.0
+    src.append_jpeg(_jpeg(), 100.0, clock_uncertainty_s=0.08)
+    src.append_jpeg(_jpeg(), 100.2, clock_uncertainty_s=0.08)
+    d = src.snapshot_decodificable_detalle(100.0, 100.2)
+    assert d["ok"] is True
+    unc = [f["clock_uncertainty_s"] for f in d["jpeg_frames"]]
+    assert all(abs(u - 0.08) < 1e-6 for u in unc)
 
 
 # ---------------------------------------------------------------------------

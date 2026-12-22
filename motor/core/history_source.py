@@ -55,6 +55,7 @@ class JpegHistoryEntry:
     arrival_mono: float
     clock_domain: str
     clock_uncertainty_s: float | None
+    capture_interval_s: float | None
     jpeg: bytes
     width: int
     height: int
@@ -78,6 +79,9 @@ class JpegHistoryEntry:
             "clock_uncertainty_s": (float(self.clock_uncertainty_s)
                                     if self.clock_uncertainty_s is not None
                                     else None),
+            "capture_interval_s": (float(self.capture_interval_s)
+                                   if self.capture_interval_s is not None
+                                   else None),
             "width": int(self.width),
             "height": int(self.height),
             "sha256": self.sha256,
@@ -197,9 +201,9 @@ class NativeJpegHistorySource:
           ``cv2.VideoCapture``). Se etiqueta ``reencoded_ndarray_jpeg`` y nunca
           se declara ``native_source_jpeg``. El consumidor debe conocer que el
           original del bridge no está accesible por esa vía.
-        - ``clock_uncertainty_s=None``: se MIDE a partir del intervalo real
-          entre capturas (``capture_ts - previo``). No se inventa 0.5 s como
-          certeza; si aún no hay predecesor el valor queda ``None`` (desconocido).
+        - El intervalo entre capturas es CADENCIA, no incertidumbre del reloj.
+          Se conserva en ``capture_interval_s``; si no se suministra una
+          incertidumbre medida, ésta permanece ``None``.
         """
         with self._lock:
             self.stats_d["received"] += 1
@@ -216,13 +220,11 @@ class NativeJpegHistorySource:
                     and (ts - self._last_capture_ts) < (min_dt * 0.9)):
                 self.stats_d["rejected_rate"] += 1
                 return {"ok": False, "motivo": "rate_limit"}
-            # Incertidumbre medida (intervalo real entre capturas) si no se
-            # aporta un valor explícito. Nunca se usa 0.5 como certeza fija.
+            interval = (round(ts_raw - self._last_capture_ts, 6)
+                        if self._has_capture_ts
+                        and ts_raw > self._last_capture_ts else None)
             if clock_uncertainty_s is not None:
                 unc: float | None = max(0.0, float(clock_uncertainty_s))
-                self.stats_d["uncertainty_measured"] += 1
-            elif self._has_capture_ts and ts_raw > self._last_capture_ts:
-                unc = round(ts_raw - self._last_capture_ts, 6)
                 self.stats_d["uncertainty_measured"] += 1
             else:
                 unc = None
@@ -250,6 +252,7 @@ class NativeJpegHistorySource:
                                    else now_mono),
                 clock_domain=str(clock_domain),
                 clock_uncertainty_s=unc,
+                capture_interval_s=interval,
                 jpeg=bytes(jpeg), width=w, height=h, sha256=sha,
                 size=len(jpeg), reencoded=bool(reencoded),
                 jpeg_source_kind=kind)
