@@ -33,6 +33,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
+from .camera_runtime import (
+    CameraRuntime, CameraRuntimePool, canonical_provider_name, make_runtime_key,
+)
 from .cameras import CameraResolver, CameraSourceError
 from .engine import EngineConfig, RealtimeEngine
 from .inference import (
@@ -79,11 +82,15 @@ class SessionManager:
         shared_key = transport_secret if transport_secret is not None else (
             os.environ.get("JOSVISION_RUNTIME_TOKEN", "") or uuid.uuid4().hex)
         self._signing_key = shared_key
+        self._token_window_s = 300
         self.transport = TransportServer(host="127.0.0.1", port=0, secret=shared_key,
+                                         token_window_s=self._token_window_s,
                                          health_provider=self.readiness)
         self.transport.start()
         self._lock = threading.RLock()
         self._sessions: dict[str, dict] = {}
+        # Un unico motor por camara (clave generica), compartido por sesiones.
+        self._pool = CameraRuntimePool()
         self._started_at = time.time()
 
     # -- estado --------------------------------------------------------------
@@ -162,6 +169,19 @@ class SessionManager:
             return ""
 
     # -- sesiones ------------------------------------------------------------
+    def _session_payload(self, entry: dict) -> dict:
+        client_ticket = make_token(self._signing_key, entry["channel"], time.time(),
+                                   window_s=self._token_window_s)
+        return {
+            "session_id": entry["session_id"], "scope": entry["scope"],
+            "source_kind": entry["source_kind"], "source_real": entry["source_real"],
+            "profile_id": entry["profile_id"], "profile_version": entry["profile_version"],
+            "provider": entry["provider"],
+            "transport": {"path": "/ws", "port": self.transport.port,
+                          "channel": entry["channel"], "ticket": client_ticket,
+                          "mode": "video", "protocol": "JVR1"},
+        }
+
     def start_session(self, body: dict) -> dict:
         camera = body.get("camera") if isinstance(body.get("camera"), dict) else {}
         source_req = body.get("source") if isinstance(body.get("source"), dict) else {}
@@ -170,68 +190,83 @@ class SessionManager:
         diagnostic = bool(body.get("diagnostic"))
 
         scope = str(camera.get("source") or "lab")
+        instance = str(camera.get("instance") or scope)
         camera_id = str(camera.get("id") or "")
         if not camera_id:
             raise ValueError("camera_incomplete: falta id")
-        session_id = "rts-" + uuid.uuid4().hex[:12]
-        clock = LocalClock()
 
-        if source_req.get("kind") == "synthetic":
+        synthetic = source_req.get("kind") == "synthetic"
+        if synthetic:
             if not diagnostic:
                 raise ValueError("synthetic_requires_diagnostic: el banco sintetico exige diagnostic=true")
-            src = open_source("synthetic", scope=scope, camera_id=camera_id, session_id=session_id,
-                              fps=float(source_req.get("fps") or 30), width=320, height=240,
-                              origin="known", clock=clock)
             source_real = False
             source_kind = "synthetic"
         else:
             resolved = self.resolver.resolve(camera)
-            src = open_source("mjpeg_http", scope=scope, camera_id=camera_id,
-                              session_id=session_id, url=resolved["url"], clock=clock)
+            instance = str(resolved.get("instance") or instance)
             source_real = True
             source_kind = "mjpeg_http"
 
-        if provider_kind in ("simulated", "simulated-pose"):
+        is_simulated = provider_kind in ("simulated", "simulated-pose")
+        if is_simulated:
             if not diagnostic:
                 raise ValueError("simulated_requires_diagnostic: el proveedor simulado exige diagnostic=true")
+        elif provider_kind not in ("auto", "real", "mediapipe"):
+            raise ValueError(f"proveedor desconocido: {provider_kind!r}")
+
+        profile = get_profile(profile_id)
+        provider_name = canonical_provider_name(provider_kind)
+        runtime_key = make_runtime_key(
+            scope=scope, instance=instance, camera_id=camera_id,
+            source_kind=source_kind, provider=provider_name, profile=profile["id"])
+        existing = self._pool.get_by_key(runtime_key)
+        if existing is not None and not existing.closed:
+            with self._lock:
+                entry = self._sessions.get(existing.session_id)
+            if entry is not None and not entry.get("closed"):
+                return self._session_payload(entry)
+
+        if is_simulated:
             prov = SimulatedPoseProvider()
             provider_info = prov.info().as_dict()
         else:
-            if provider_kind not in ("auto", "real", "mediapipe"):
-                raise ValueError(f"proveedor desconocido: {provider_kind!r}")
             prov = build_provider("mediapipe", model_path=self.model_path)
             provider_info = prov.info().as_dict()
             if not prov.info().available:
                 raise ProviderRequiredError(
                     f"mediapipe-pose-server: {prov.info().unavailable_reason or 'no disponible'}")
 
-        profile = get_profile(profile_id)
-        channel = f"{scope}:{camera_id}:{session_id}"
-        config = EngineConfig(scope=scope, session_id=session_id, profile=profile, workers=1,
-                              provider_key=provider_info.get("name", "provider"),
-                              channel=channel, revision=self.revision)
-        engine = RealtimeEngine(src, prov, config=config, clock=clock,
-                                transport=self.transport,
-                                revision_marker=self.revision_marker)
-        engine.start()
-        info = {
+        session_id = "rts-" + uuid.uuid4().hex[:12]
+        clock = LocalClock()
+        if synthetic:
+            src = open_source("synthetic", scope=scope, camera_id=camera_id,
+                              session_id=session_id, fps=float(source_req.get("fps") or 30),
+                              width=320, height=240, origin="known", clock=clock)
+        else:
+            src = open_source("mjpeg_http", scope=scope, camera_id=camera_id,
+                              session_id=session_id, url=resolved["url"], clock=clock)
+
+        runtime = CameraRuntime.create(
+            key=runtime_key, scope=scope, instance=instance, camera_id=camera_id,
+            camera=dict(camera), source_kind=source_kind, source_real=source_real,
+            source=src, provider=prov, clock=clock, profile=profile,
+            provider_info=provider_info, revision=self.revision,
+            transport=self.transport, revision_marker=self.revision_marker,
+            session_id=session_id)
+        runtime.start()
+        self._pool.register(runtime)
+        entry = {
             "session_id": session_id, "camera": camera, "scope": scope,
             "source_kind": source_kind, "source_real": source_real,
             "provider": provider_info, "profile_id": profile["id"],
-            "profile_version": profile["version"], "channel": channel,
-            "started_at_s": time.time(), "closed": False,
-            "engine": engine, "source": src, "clock": clock, "revision": self.revision,
+            "profile_version": profile["version"], "channel": runtime.channel,
+            "started_at_s": runtime.started_at_s, "closed": False,
+            "engine": runtime.engine, "source": src, "clock": clock,
+            "revision": self.revision, "runtime": runtime,
         }
         with self._lock:
-            self._sessions[session_id] = info
-        client_ticket = make_token(self._signing_key, channel, time.time())
-        return {
-            "session_id": session_id, "scope": scope, "source_kind": source_kind,
-            "source_real": source_real, "profile_id": profile["id"],
-            "profile_version": profile["version"], "provider": provider_info,
-            "transport": {"path": "/ws", "port": self.transport.port, "channel": channel,
-                          "ticket": client_ticket, "mode": "video", "protocol": "JVR1"},
-        }
+            self._sessions[session_id] = entry
+        return self._session_payload(entry)
 
     def summary(self, session_id: str) -> Optional[dict]:
         with self._lock:
@@ -274,14 +309,23 @@ class SessionManager:
             if entry is None:
                 return False
             entry["closed"] = True
+            runtime = entry.get("runtime")
             engine = entry.get("engine")
-        try:
-            engine.close()
-        except Exception:  # noqa: BLE001
-            pass
+        if runtime is not None:
+            runtime.close()
+            self._pool.remove(session_id)
+        elif engine is not None:
+            try:
+                engine.close()
+            except Exception:  # noqa: BLE001
+                pass
         return True
 
     def stop_all(self) -> None:
+        try:
+            self._pool.stop()
+        except Exception:  # noqa: BLE001
+            pass
         with self._lock:
             ids = list(self._sessions)
         for sid in ids:

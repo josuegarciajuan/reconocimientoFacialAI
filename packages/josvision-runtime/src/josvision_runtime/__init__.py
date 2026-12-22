@@ -12,6 +12,9 @@ from .buffers import (
 from .calibration import (
     CalibrationAnalyzer, FlashSchedule, ReferenceEvent, calibration_procedure, detect_flashes,
 )
+from .camera_runtime import (
+    CameraRuntime, CameraRuntimePool, canonical_provider_name, make_runtime_key,
+)
 from .cameras import CameraResolver, CameraSourceError
 from .capture import CaptureLoop
 from .diagnostics import (
@@ -64,4 +67,5 @@ __all__ = [
     "decode_message", "make_token", "token_valid", "DEFAULT_PROFILES", "get_profile",
     "evaluate_profile", "validate_profile", "load_profile", "CalibrationAnalyzer",
     "detect_flashes", "RuntimeMarker", "compare_loaded_vs_disk", "git_revision",
+    "CameraRuntime", "CameraRuntimePool", "make_runtime_key", "canonical_provider_name",
 ]

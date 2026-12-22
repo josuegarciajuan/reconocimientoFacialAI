@@ -112,7 +112,12 @@ class PerceptionScheduler:
             raise ProviderError(f"proveedor no registrado en el planificador: {provider_key}")
         key = (scope, camera_id, session_id)
         p95 = profile.get("max_p95_ms")
-        deadline_ms = float(p95) if p95 else float(profile.get("max_age_ms", 300.0))
+        # El plazo de descarte por frescura es ``max_age_ms`` (caducidad real del
+        # fotograma), NO el objetivo p95 del perfil. El p95 es una meta de
+        # rendimiento que se evalua en el veredicto; usarlo como deadline hacia
+        # que un resultado valido se descartara y la imagen se congelara.
+        freshness_ms = profile.get("max_age_ms")
+        deadline_ms = float(freshness_ms) if freshness_ms else float(p95 or 300.0)
         policy = CameraPolicy(
             camera_key=key, provider_key=provider_key, profile_id=str(profile.get("id", "")),
             target_fps=float(profile.get("perception_fps_target", 15.0)),

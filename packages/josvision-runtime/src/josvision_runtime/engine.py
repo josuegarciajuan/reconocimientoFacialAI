@@ -222,8 +222,12 @@ class RealtimeEngine:
     def _on_dispatch(self, identity: FrameIdentity) -> None:
         self.counters.inc("frames_inference_started")
         now = self.clock.now_us()
-        deadline = identity.t_recv_us + int(self.profile["max_p95_ms"] * 1000) \
-            if self.profile.get("max_p95_ms") else None
+        # El objetivo p95 NO es un deadline de descarte: un resultado que supera
+        # la meta p95 sigue siendo valido mientras el fotograma no haya caducado
+        # (``max_age_ms``). El p95 se evalua como metrica del perfil.
+        freshness_ms = self.profile.get("max_age_ms")
+        deadline = identity.t_recv_us + int(float(freshness_ms) * 1000) \
+            if freshness_ms else None
         self.associator.expect(identity, expected_at_us=now, deadline_us=deadline)
 
     def _on_result(self, outcome: InferenceOutcome) -> None:
