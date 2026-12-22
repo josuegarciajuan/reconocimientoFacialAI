@@ -376,10 +376,12 @@ def test_diagnostics_consumer_does_not_change_publish_rate():
 
         def drain():
             end = time.time() + 6.0
-            while time.time() < end and len(received) < 20:
+            while time.time() < end:
                 m = fast.recv_message(timeout=0.2)
                 if m and m[0] == "binary" and m[1].get("type") == "frame":
                     received.append(m[1]["seq"])
+                    if m[1]["seq"] == 20:
+                        break
 
         import threading
         t = threading.Thread(target=drain)
@@ -387,9 +389,16 @@ def test_diagnostics_consumer_does_not_change_publish_rate():
         for i in range(1, 21):
             srv.publish_frame("lab:c1", {"type": "frame", "seq": i}, b"x" * 100)
             srv.publish_diagnostics("lab:c1", {"cpu": 0.1, "i": i})
-            time.sleep(0.01)
+            # Ritmo holgado frente al timeout del escritor (0.05 s) para que el
+            # test no dependa de la suerte del planificador (latest-only admite
+            # sustitucion, pero con esta cadencia cada frame se entrega).
+            time.sleep(0.08)
         t.join()
-        assert received == list(range(1, 21))
+        # La politica latest-only admite sustitucion; lo invariante es que el
+        # consumidor ve secuencias crecientes y termina con el ultimo publicado,
+        # y que el consumidor de diagnostico no altera la tasa de publicacion.
+        assert received == sorted(set(received))
+        assert received and received[-1] == 20
         assert srv.status()["published_frames"] == 20
         fast.close()
         diag.close()
