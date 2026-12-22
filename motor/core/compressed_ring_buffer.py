@@ -265,6 +265,25 @@ class CompressedRingBuffer:
             raise ValueError("códec incompatible con el búfer")
         self.codec_params = params
 
+    @_locked
+    def adoptar_codec(self, codec: str, params: "CodecParams | None" = None) -> bool:
+        """V4.9: adopta el códec REAL del stream si el búfer aún está vacío.
+
+        El tap FFmpeg detecta el códec real (H.264/H.265). Crear el búfer con
+        un códec fijo hacía que las cámaras HEVC rechazaran TODOS los paquetes
+        (`codec_distinto`) y se quedaran sin ventana. Solo se cambia mientras
+        no hay paquetes retenidos (nunca se mezclan códecs).
+        """
+        c = str(codec or "").lower()
+        if c not in CODECS:
+            return False
+        if self._packets:
+            return c == self.codec
+        self.codec = c
+        if params is not None and getattr(params, "codec", None) == c:
+            self.codec_params = params
+        return True
+
     @property
     def bytes(self) -> int:
         return self._bytes
