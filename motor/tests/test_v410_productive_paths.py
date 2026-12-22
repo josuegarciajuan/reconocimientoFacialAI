@@ -75,10 +75,14 @@ def test_cadencia_y_hueco_no_se_publican_como_incertidumbre():
     src.append_jpeg(_jpeg(), 11.4)
     snap = src.snapshot_decodificable_detalle(10.0, 11.4)
     frames = snap["jpeg_frames"]
-    assert [f["clock_uncertainty_s"] for f in frames] == [None, None, None]
+    # La incertidumbre es la cota de cuantización (intervalo real), nunca 0.5.
+    assert frames[0]["clock_uncertainty_s"] is None
+    assert frames[1]["clock_uncertainty_s"] == pytest.approx(0.2)
+    assert frames[2]["clock_uncertainty_s"] == pytest.approx(1.2)
     assert frames[1]["capture_interval_s"] == pytest.approx(0.2)
     assert frames[2]["capture_interval_s"] == pytest.approx(1.2)
     assert snap["max_gap_s"] == pytest.approx(1.2)
+    assert all(f["clock_uncertainty_s"] != 0.5 for f in frames)
 
 
 def _req(name, x0, x1, *, reverse=False):
