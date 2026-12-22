@@ -770,3 +770,47 @@ def test_servicio_reserva_y_libera_ventana():
             ("libera", "resv1"))
     finally:
         svc.stop()
+
+
+def test_reconciliacion_recibo_staging_a_final(tmp_path):
+    """AC10/AC14: un recibo en staging se eleva cuando PHP ya ingirio la foto."""
+    import hashlib
+    import json
+    import cv2
+    from motor.stream_inference_worker import InferenceWorker
+    img = np.full((60, 80, 3), 120, dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    jpg = buf.tobytes()
+    sha = hashlib.sha256(jpg).hexdigest()
+    final_dir = tmp_path / "admin" / "fotos_originales"
+    final_dir.mkdir(parents=True)
+    (final_dir / "77.jpg").write_bytes(jpg)
+    sc = {"foto_id": "corrX", "identificador_unico": "corrX",
+          "evidence_version": 1, "sha256": sha, "bytes": len(jpg),
+          "width": 80, "height": 60,
+          "dimensions": {"width": 80, "height": 60}, "foto_id_final": 77}
+    (final_dir / "77.jpg.json").write_text(json.dumps(sc), encoding="utf-8")
+    ev = tmp_path / "motor" / "photo_evidence"
+    ev.mkdir(parents=True)
+    (ev / "final_index.json").write_text(json.dumps({"entries": {
+        "corrX": {"foto_id": 77,
+                  "path": "admin/fotos_originales/77.jpg"}}}),
+        encoding="utf-8")
+    w = InferenceWorker.__new__(InferenceWorker)
+    w.generation = "g1"
+    w.clock = lambda: 100.0
+    w._hq_e2e_receipts = [{
+        "correlation_id": "corrX", "request_id": "r1", "generation": "g1",
+        "local_id": 1, "camera_id": "2", "sha256": sha,
+        "php_ingested": False, "db_row": None, "readback_ok": True,
+        "location": "staging"}]
+    n = w._reconcile_hq_receipts(str(tmp_path))
+    assert n == 1
+    rec = w._hq_e2e_receipts[0]
+    assert rec["php_ingested"] is True and rec["db_row"] == 77
+    assert rec["location"] == "final" and rec["readback_ok"] is True
+    # El recibo final queda registrado en el JSONL de auditoria.
+    lines = (tmp_path / "motor" / "logs" /
+             "hq_e2e_receipts.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
