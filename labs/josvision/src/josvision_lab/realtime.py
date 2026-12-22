@@ -711,6 +711,8 @@ class RuntimeService:
             "transport": {
                 "ws_path": "/rf/lab/ws",
                 "channel": channel,
+                "lease_id": lease_id,
+                "runtime_id": runtime_id,
                 "ticket": transport.get("ticket"),
                 "mode": "video",
                 "protocol": "JVR1",
@@ -786,7 +788,7 @@ class RuntimeService:
                 self._transport_ports[channel] = port
         return {
             "session_id": session_id,
-            "lease_id": session_id,
+            "lease_id": t.get("lease_id") or session_id,
             "runtime_id": data.get("runtime_id"),
             "channel": channel,
             "ticket": t.get("ticket"),
@@ -809,14 +811,19 @@ class RuntimeService:
                 self._transport_ports.pop(channel, None)
         return code == 200
 
-    def transport_target(self, channel: str) -> Optional[tuple[str, int]]:
+    def transport_target(self, channel: str,
+                         lease_id: Optional[str] = None) -> Optional[tuple[str, int]]:
         """Destino loopback autorizado para proxiar un canal JVR1 (o None).
 
-        Solo devuelve un destino si el canal pertenece a una lease/transporte
-        vigente reportado por el servicio. Nunca convierte la UI en proxy
-        abierto: host fijo loopback y puerto autorizado por el runtime.
+        Valida la lease EXACTA (``lease_id`` + ``channel``) contra las leases
+        vigentes reportadas por el servicio, no solo el canal. Nunca convierte la
+        UI en proxy abierto: host fijo loopback y puerto autorizado por el runtime.
         """
         if not channel:
+            return None
+        lease_id = str(lease_id or "")
+        if not lease_id:
+            # El proxy nunca autoriza por canal suelto: exige lease exacta.
             return None
         try:
             code, data = self._call("GET", "/v1/leases", timeout=2.5)
@@ -827,8 +834,10 @@ class RuntimeService:
         port = (data.get("transport") or {}).get("port")
         if isinstance(port, bool) or not isinstance(port, int) or not (0 < port <= 65535):
             return None
-        active = {l.get("channel") for l in (data.get("leases") or [])}
-        if channel not in active:
+        # /v1/leases solo devuelve leases activas (existe y expires_at_s > now).
+        active = [(l.get("lease_id"), l.get("channel"))
+                  for l in (data.get("leases") or [])]
+        if (lease_id, channel) not in active:
             return None
         return ("127.0.0.1", port)
 

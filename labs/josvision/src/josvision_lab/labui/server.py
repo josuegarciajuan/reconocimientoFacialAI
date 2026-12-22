@@ -115,10 +115,15 @@ class LabApp:
         u = urlsplit(handler.path)
         params = parse_qs(u.query)
         channel = (params.get("channel") or [""])[0]
-        target = self.realtime.transport_target(channel)
+        lease_id = (params.get("lease_id") or [""])[0]
+        if not lease_id:
+            handler._send(403, b"lease_id requerido para el proxy WebSocket",
+                          "text/plain; charset=utf-8")
+            return
+        target = self.realtime.transport_target(channel, lease_id)
         if target is None:
-            # Nunca proxy abierto: solo canales vigentes y puerto autorizado.
-            handler._send(403, b"canal sin lease vigente o destino no autorizado",
+            # Nunca proxy abierto: solo lease exacta vigente y puerto autorizado.
+            handler._send(403, b"lease sin vigencia exacta o destino no autorizado",
                           "text/plain; charset=utf-8")
             return
         host, port = target
