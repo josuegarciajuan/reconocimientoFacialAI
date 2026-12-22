@@ -24,9 +24,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .store import LabError, LabStore, default_state_path
 from .ui import HTML
+from .calibration_ui import HTML as CALIBRATION_HTML
 from ..realtime import (
     CameraResolver, ProviderNotAvailableError, RuntimeRegistry, RuntimeService,
-    RuntimeUnavailableError,
+    RuntimeUnavailableError, make_screen_loopback_calibration,
+    validate_physical_calibration,
 )
 from .. import versioning
 
@@ -265,6 +267,19 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if path in (PREFIX, PREFIX + "/"):
                 self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == PREFIX + "/calibrate":
+                self._send(200, CALIBRATION_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == PREFIX + "/api/calibration/latest":
+                from urllib.parse import parse_qs, urlsplit
+                qs = parse_qs(urlsplit(self.path).query)
+                def q(k: str) -> str:
+                    return str((qs.get(k) or [""])[0])
+                cal_latest = app.store.latest_calibration(
+                    camera={"source": q("source"), "instance": q("instance"), "id": q("id")},
+                    profile={"id": q("profile_id") or q("profile"),
+                             "version": q("profile_version") or q("version")},
+                    revision=q("revision"))
+                self._json(200, {"ok": True, "calibration": cal_latest})
             elif path == PREFIX + "/assets/bench.js":
                 self._send_asset(BENCH_JS, "text/javascript; charset=utf-8")
             elif path.startswith(PREFIX + "/assets/pose/"):
@@ -333,6 +348,37 @@ class _Handler(BaseHTTPRequestHandler):
                     reason=str(body.get("reason") or ""),
                 )
                 self._json(200, {"ok": True, "ready": ready})
+            elif path.startswith(PREFIX + "/api/realtime/sessions/") and path.endswith("/calibration"):
+                sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/calibration")].strip("/")
+                record = app.registry.get(sid)
+                if record is None:
+                    raise LabError("SESSION_UNKNOWN",
+                                   "sesión de runtime desconocida para calibrar", 404)
+                pairs = body.get("pairs")
+                if not isinstance(pairs, list):
+                    raise LabError("CALIBRATION_INVALID",
+                                   "pairs debe ser una lista de pares [t_flash_ms, t_seen_ms]", 400)
+                camera = record.get("camera") or {}
+                profile = record.get("profile") or {}
+                revision = str(record.get("revision") or "")
+                try:
+                    cal = make_screen_loopback_calibration(
+                        pairs, camera=camera, profile=profile, revision=revision,
+                        display_refresh_ms=body.get("display_refresh_ms"),
+                        operator_reference=str(body.get("operator_reference") or ""))
+                except (ValueError, TypeError) as exc:
+                    raise LabError("CALIBRATION_INVALID", str(exc), 400)
+                result = validate_physical_calibration(
+                    cal, camera=camera, profile=profile, expected_revision=revision)
+                if not result["ok"]:
+                    raise LabError(
+                        "CALIBRATION_INVALID",
+                        "Calibración física inválida: " + ", ".join(result["reasons"]),
+                        400)
+                app.store.record_calibration(
+                    cal, camera=camera, profile=profile, revision=revision)
+                app.realtime.attach_physical_calibration(sid, cal)
+                self._json(200, {"ok": True, "calibration": cal, "validation": result})
             elif path.startswith(PREFIX + "/api/realtime/sessions/") and path.endswith("/ticket"):
                 sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/ticket")].strip("/")
                 out = app.realtime.renew_ticket(sid)

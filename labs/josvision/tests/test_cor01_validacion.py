@@ -16,7 +16,8 @@ if os.path.isdir(RUNTIME_SRC) and RUNTIME_SRC not in sys.path:
     sys.path.insert(0, RUNTIME_SRC)
 
 from josvision_lab.realtime import (  # noqa: E402
-    make_physical_calibration, validate_lat01_attempt,
+    make_physical_calibration, make_screen_loopback_calibration,
+    validate_lat01_attempt, validate_physical_calibration,
 )
 
 CAM = {"source": "rf", "instance": "laboral", "id": "1", "name": "Pasillo"}
@@ -198,3 +199,135 @@ def test_simulated_provider_never_certifies_real_ai():
     assert out["eligible"] is False and "provider_not_real" in out["reasons"]
     out2 = _val(_record(provider={"name": "simulated-pose", "is_real": True}))
     assert out2["eligible"] is False and "provider_not_real" in out2["reasons"]
+
+
+# --- screen_loopback_flash: calibracion en bucle con una sola pantalla ------
+
+def _loopback_cal(latencies, refresh=12.0, **over):
+    pairs = [(i * 2000.0, i * 2000.0 + float(lat)) for i, lat in enumerate(latencies)]
+    kw = dict(camera=CAM, profile=PROFILE, revision=REV, display_refresh_ms=refresh)
+    kw.update(over)
+    return make_screen_loopback_calibration(pairs, **kw)
+
+
+def _manual_loopback(**over):
+    kw = dict(camera=CAM, profile=PROFILE, revision=REV, p50_ms=40.0, p95_ms=75.0,
+              p99_ms=90.0, samples=25, uncertainty_ms=12.0,
+              method="screen_loopback_flash", display_refresh_ms=12.0,
+              source="screen_loopback_measurement")
+    kw.update(over)
+    return make_physical_calibration(**kw)
+
+
+def _validate_cal(cal):
+    return validate_physical_calibration(cal, camera=CAM, profile=PROFILE,
+                                         expected_revision=REV)
+
+
+def test_screen_loopback_flash_accepted_and_bounded_by_profile():
+    cal = _loopback_cal([40.0] * 25, refresh=12.0)
+    res = _validate_cal(cal)
+    assert res["ok"] is True, res
+    assert cal["method"] == "screen_loopback_flash"
+    assert cal["source"] == "screen_loopback_measurement"
+    assert cal["samples"] == 25
+    assert cal["uncertainty_ms"] == 12.0
+    # p95 por encima del perfil (150 > 100) -> rechazado
+    over = _loopback_cal([150.0] * 25, refresh=12.0)
+    res_over = _validate_cal(over)
+    assert res_over["ok"] is False
+    assert "physical_p95_exceeds_profile" in res_over["reasons"]
+
+
+def test_screen_loopback_flash_rejects_bad_samples_refresh_uncertainty_source():
+    # menos de 20 pares validos: el constructor lanza ValueError
+    with pytest.raises(ValueError):
+        _loopback_cal([40.0] * 19, refresh=12.0)
+    # y el validador rechaza pocas muestras en una calibracion firmada
+    res = _validate_cal(_manual_loopback(samples=10))
+    assert "physical_samples_insufficient" in res["reasons"]
+    # refresco ausente o fuera de [4, 100]
+    for bad in (None, 3.0, 101.0, float("nan"), "16"):
+        res = _validate_cal(_manual_loopback(display_refresh_ms=bad))
+        assert "physical_display_refresh_invalid" in res["reasons"], bad
+        assert res["ok"] is False
+    # incertidumbre menor que el refresco de pantalla
+    res = _validate_cal(_manual_loopback(display_refresh_ms=16.0, uncertainty_ms=10.0))
+    assert "physical_uncertainty_invalid" in res["reasons"]
+    assert res["ok"] is False
+    # source incorrecto en ambos sentidos
+    res = _validate_cal(_manual_loopback(source="external_calibration"))
+    assert "physical_latency_not_external" in res["reasons"]
+    res = _validate_cal(make_physical_calibration(
+        camera=CAM, profile=PROFILE, revision=REV, p50_ms=40.0, p95_ms=75.0,
+        p99_ms=90.0, samples=25, uncertainty_ms=5.0,
+        method="flash_external_camera", source="screen_loopback_measurement"))
+    assert "physical_latency_not_external" in res["reasons"]
+
+
+def test_make_screen_loopback_calibration_percentiles_and_invalid_count():
+    import math
+    lats = [float(v) for v in range(10, 41, 2)] + [45.0, 50.0, 55.0, 60.0, 70.0]  # 21 validos
+    pairs = [(i * 2000.0, i * 2000.0 + lat) for i, lat in enumerate(lats)]
+    # pares invalidos: reloj no finito, negativo, >5000 y estructura rota
+    pairs += [("x", 10.0), (100.0, None), (5000.0, 4999.0),
+              (1000.0, 7000.0), (float("nan"), 10.0), (1.0, 2.0, 3.0)]
+    cal = make_screen_loopback_calibration(
+        pairs, camera=CAM, profile=PROFILE, revision=REV,
+        display_refresh_ms=16.4, operator_reference="op-loop")
+    assert cal["samples"] == len(lats)
+    assert cal["operator_reference"] == "op-loop"
+    assert cal["method"] == "screen_loopback_flash"
+    assert cal["source"] == "screen_loopback_measurement"
+    assert cal["uncertainty_ms"] == 16.4
+    ordered = sorted(lats)
+
+    def nearest(p):
+        i = min(len(ordered) - 1, max(0, math.ceil((p / 100.0) * len(ordered)) - 1))
+        return round(ordered[i], 3)
+
+    assert cal["p50_ms"] == nearest(50)
+    assert cal["p95_ms"] == nearest(95)
+    assert cal["p99_ms"] == nearest(99)
+    # con solo 19 validos + invalidos sigue rechazando
+    with pytest.raises(ValueError):
+        make_screen_loopback_calibration(
+            pairs[:19] + [("x", 10.0), (1.0, 9000.0)],
+            camera=CAM, profile=PROFILE, revision=REV, display_refresh_ms=16.0)
+
+
+def test_valid_calibration_covers_source_timing_unknown():
+    cal = _loopback_cal([40.0] * 25, refresh=12.0)
+    base_metrics = {"profile_satisfied": False}
+    verdict_timing = {"profile_id": "GENERAL_REALTIME",
+                      "profile_version": "general-realtime/1",
+                      "satisfied": False, "reasons": ["source_timing_unknown"]}
+    rec = _record(timing_known=False, metrics=base_metrics,
+                  profile_verdict=verdict_timing, physical_latency=cal)
+    out = _val(rec)
+    assert out["eligible"] is True, out
+    assert out["checks"]["timing_covered_by_calibration"] is True
+    assert "source_timing_unknown" not in out["reasons"]
+    assert "profile_not_satisfied" not in out["reasons"]
+    # tambien cubre not_measured:source_timing_known
+    rec2 = _record(timing_known=False, metrics=base_metrics,
+                   profile_verdict={**verdict_timing,
+                                    "reasons": ["not_measured:source_timing_known"]},
+                   physical_latency=cal)
+    assert _val(rec2)["eligible"] is True
+    # sin calibracion fisica valida, timing_known=False sigue rechazando
+    rec3 = _record(timing_known=False,
+                   metrics={"profile_satisfied": True},
+                   profile_verdict=verdict_timing,
+                   physical_latency={"status": "SIN MEDIR"})
+    out3 = _val(rec3)
+    assert out3["eligible"] is False
+    assert "source_timing_unknown" in out3["reasons"]
+    # un veredicto con una razon NO de timing no lo cubre la calibracion
+    rec4 = _record(timing_known=False, metrics=base_metrics,
+                   profile_verdict={**verdict_timing,
+                                    "reasons": ["source_timing_unknown", "p95_ms_over_budget"]},
+                   physical_latency=cal)
+    out4 = _val(rec4)
+    assert out4["eligible"] is False
+    assert "profile_not_satisfied" in out4["reasons"]
