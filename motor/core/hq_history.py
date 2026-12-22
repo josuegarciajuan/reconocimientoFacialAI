@@ -1552,7 +1552,20 @@ class MainHistoryService:
                 return {"admitted": False,
                         "status": "rejected_window_expired",
                         "request_id": pass_req.request_id}
-            if latest is not None and (now - float(latest)) > stale_s:
+            # V4.10: la frescura de la FUENTE se mide por LLEGADA real de
+            # paquetes (ultimo_paquet_wall), no por el PTS. Un main RTSP puede
+            # llevar retraso de PTS y aun estar recibiendo paquetes ahora: no
+            # debe rechazarse como stale_source (era el caso de oficina).
+            with self._lock:
+                st_cam = dict(self._cam(cid))
+            arrival_last = st_cam.get("ultimo_paquet_wall")
+            if arrival_last is not None:
+                stale = (now - float(arrival_last)) > stale_s
+            elif latest is not None:
+                stale = (now - float(latest)) > stale_s
+            else:
+                stale = False
+            if stale:
                 self._note_missing("rejected_stale_source", cid)
                 return {"admitted": False,
                         "status": "rejected_stale_source",
@@ -1955,11 +1968,23 @@ class MainHistoryService:
             self._ledger_transition(rid, "WAITING_TAIL",
                                     reason="waiting_tail")
             budget = float(getattr(self.cfg, "tail_wait_max_s", 30.0) or 0.0)
+            # Presupuesto ADAPTADO al desfase real PTS<->llegada del main
+            # (RTSP con buffering/retraso de reloj): esperar lo necesario para
+            # que el tail alcance la ventana, con tope de seguridad.
+            try:
+                idx_now = ring.indice()
+                last_pts = idx_now.get("last_ts")
+                if last_pts is not None:
+                    lag = max(0.0, float(self.clock()) - float(last_pts))
+                    if lag > 1.0:
+                        budget = max(budget, min(240.0, lag + 15.0))
+            except Exception:  # noqa: BLE001
+                pass
             if budget > 0.0 and not self._stop.is_set():
                 first = self._tail_first_seen.setdefault(rid, self.mono())
                 elapsed = self.mono() - float(first)
                 attempts = int(self._tail_attempts.get(rid, 0))
-                if elapsed < budget and attempts < 120:
+                if elapsed < budget and attempts < 1200:
                     self._tail_attempts[rid] = attempts + 1
                     self.counters["hq_waiting_tail_retries"] = int(
                         self.counters.get("hq_waiting_tail_retries", 0)) + 1
@@ -2358,7 +2383,13 @@ class MainHistoryService:
             if n == 0:
                 out[cid] = "WARMING"
                 continue
-            age = (now - float(last)) if last is not None else None
+            # Frescura por LLEGADA real (no por PTS): un main con retraso de
+            # PTS pero recibiendo paquetes ahora NO está degradado.
+            arrival = st.get("ultimo_paquet_wall")
+            if arrival is not None:
+                age = now - float(arrival)
+            else:
+                age = (now - float(last)) if last is not None else None
             if age is not None and age > stale_s:
                 out[cid] = "DEGRADED"
                 continue
