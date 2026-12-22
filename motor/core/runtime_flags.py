@@ -84,14 +84,18 @@ def effective_flags(config=None, extra: dict | None = None) -> dict:
         cfg_h = config if config is not None else _CfgHQ()
         flags["hq_history"] = int(bool(
             getattr(cfg_h, "hq_history_enabled", False)))
-        flags["hq_history_window_s"] = int(float(
-            getattr(cfg_h, "hq_history_window_s", 45.0) or 45.0))
-        flags["hq_history_max_window_s"] = int(float(
-            getattr(cfg_h, "hq_history_max_window_s", 60.0) or 60.0))
-        flags["hq_history_post_s"] = int(float(
-            getattr(cfg_h, "hq_history_post_s", 2.5) or 2.5))
-        flags["hq_history_clock_tol_s"] = int(float(
-            getattr(cfg_h, "hq_history_clock_tol_s", 0.9) or 0.9))
+        # V4.10 (D13): conservar precisión decimal de los flags reales
+        # (antes `int(float(0.9))->0`, `int(float(2.5))->2`).
+        def _dec(name, defecto):
+            try:
+                return round(float(getattr(cfg_h, name, defecto) or defecto), 3)
+            except (TypeError, ValueError):
+                return float(defecto)
+
+        flags["hq_history_window_s"] = _dec("hq_history_window_s", 45.0)
+        flags["hq_history_max_window_s"] = _dec("hq_history_max_window_s", 60.0)
+        flags["hq_history_post_s"] = _dec("hq_history_post_s", 2.5)
+        flags["hq_history_clock_tol_s"] = _dec("hq_history_clock_tol_s", 0.9)
         flags["hq_history_require_geometry"] = int(bool(
             getattr(cfg_h, "hq_history_require_geometry", True)))
     except Exception:  # noqa: BLE001

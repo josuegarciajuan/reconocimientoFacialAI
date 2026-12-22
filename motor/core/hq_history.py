@@ -1634,6 +1634,41 @@ class MainHistoryService:
                                 if frame.get("jpeg_original") else ""),
         )
 
+    def _salud_por_camara(self) -> dict:
+        """Estado funcional honesto por cámara (no "operativo" por existir)."""
+        out: dict = {}
+        now = float(self.clock())
+        stale_s = max(2.0 * float(self.cfg.window_s),
+                      float(self.cfg.window_s) + 10.0)
+        with self._lock:
+            cams = list(self._specs)
+            pcs = {k: dict(v) for k, v in self.por_camara.items()}
+        for cid in cams:
+            buf = self.buffers.get(cid)
+            st = pcs.get(cid) or {}
+            if buf is None:
+                out[cid] = "SOURCE_UNAVAILABLE"
+                continue
+            try:
+                idx = buf.indice()
+            except Exception:  # noqa: BLE001
+                idx = {}
+            n = int(idx.get("packets") or 0)
+            last = idx.get("last_ts")
+            if n == 0:
+                out[cid] = "WARMING"
+                continue
+            age = (now - float(last)) if last is not None else None
+            if age is not None and age > stale_s:
+                out[cid] = "DEGRADED"
+                continue
+            if (st.get("caras_detectadas", 0) or 0) > 0 \
+                    or (st.get("frames_decodificados", 0) or 0) > 0:
+                out[cid] = "HEALTHY"
+            else:
+                out[cid] = "HISTORY_AVAILABLE"
+        return out
+
     # -- estado ----------------------------------------------------------
     def stats(self) -> dict:
         with self._lock:
@@ -1661,5 +1696,6 @@ class MainHistoryService:
                     cid: src.stats()
                     for cid, src in self.jpeg_sources.items()
                 },
+                "salud_por_camara": self._salud_por_camara(),
                 "por_camara": {k: dict(v) for k, v in self.por_camara.items()},
             }
