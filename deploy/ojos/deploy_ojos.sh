@@ -245,8 +245,21 @@ if [ -d "$DIR/sql" ]; then
     done < <(find "$DIR/sql" -maxdepth 1 -name '*.sql' | sort)
 fi
 
-# Recargar PHP-FPM/Apache SOLO si el diff toca web (admin/, *.php o vhost).
-if printf '%s\n' "$CHANGED" | grep -qE '(^admin/|\.php$|^deploy/apache/)'; then
+# Proxy WebSocket /rf/lab/ws: sin upgrade=websocket Apache responde 426 y el
+# navegador cierra JVR1 con 1006. Se aplica de forma idempotente siempre que
+# falte la regla (o cambie el parcheador), aunque el diff de git no la incluya.
+NEED_APACHE_RELOAD=0
+if printf '%s\n' "$CHANGED" | grep -qE '^deploy/ojos/patch_apache\.py$' \
+        || ! grep -q 'ProxyPass /rf/lab/ws .*upgrade=websocket' /etc/apache2/sites-available/panels-internal.conf 2>/dev/null \
+        || ! grep -q 'ProxyPass /rf/lab/ws .*upgrade=websocket' /etc/apache2/sites-available/josue.ink-le-ssl.conf 2>/dev/null; then
+    python3 "$DIR/deploy/ojos/patch_apache.py"
+    NEED_APACHE_RELOAD=1
+fi
+
+# Recargar PHP-FPM/Apache SOLO si el diff toca web (admin/, *.php o vhost) o
+# si acaba de corregirse el proxy WebSocket del laboratorio.
+if printf '%s\n' "$CHANGED" | grep -qE '(^admin/|\.php$|^deploy/apache/)' \
+        || [ "$NEED_APACHE_RELOAD" = 1 ]; then
     SOCK="$(ls -1 /run/php/php[0-9]*-fpm.sock 2>/dev/null | sort -V | tail -1 || true)"
     if [ -n "$SOCK" ]; then
         PHPVER="$(basename "$SOCK" | sed -E 's/^php([0-9.]+)-fpm\.sock$/\1/')"
