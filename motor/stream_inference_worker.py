@@ -6687,8 +6687,23 @@ class InferenceWorker:
                     self.hq_assist_not_allowed = int(
                         getattr(self, "hq_assist_not_allowed", 0)) + 1
                     return
-                idem = (f"{getattr(candidate, 'event_id', '')}:{frame_idx}:"
-                        f"{session_key}")
+                # V4.10 (AC09): para el HQ HISTÓRICO la clave idempotente NO
+                # puede depender de `frame_idx` (en hq_confirm es un
+                # 2_000_000+secuencia LOCAL del proceso -> cambia tras
+                # reinicio -> doble publicación). Se usa una clave ESTABLE
+                # derivada del pase (evento+sesión+request_id, que a su vez es
+                # local:cam:evento:sesion). La ruta live conserva su clave.
+                if (str(hq_confirm.get("source_kind") or "") == "hq_history"):
+                    _rid = str(hq_confirm.get("request_id") or "").strip()
+                    if not _rid:
+                        _rid = f"{candidate.local_id}:{candidate.camera_id}:" \
+                               f"{getattr(candidate, 'event_id', '')}:" \
+                               f"{session_key}"
+                    idem = (f"{getattr(candidate, 'event_id', '')}:"
+                            f"{session_key}:hqhist:{_rid}")
+                else:
+                    idem = (f"{getattr(candidate, 'event_id', '')}:"
+                            f"{frame_idx}:{session_key}")
                 hq_idem_key = idem
                 # V4.6 F04/A05: correspondencia temporal REAL (demostrable por
                 # trazabilidad del fotograma original). `unknown` RECHAZA: no

@@ -648,8 +648,10 @@ def test_C3_e2e_historico_confirma_y_persiste_en_ledger(tmp_path):
         ledger = tmp_path / "ledger.json"
         assert ledger.exists()
         _led = json.loads(ledger.read_text())
-        assert "e1:2000001:1:15:7" in _led.get("applied", {}), _led
-        assert "e1:2000001:1:15:7" not in _led.get("pending", {}), _led
+        # V4.10 (AC09): clave estable del pase (no frame_idx de proceso).
+        _stable = "e1:1:15:7:hqhist:1:15:e1:1:15:7"
+        assert _stable in _led.get("applied", {}), _led
+        assert _stable not in _led.get("pending", {}), _led
 
         # Rechazo sin mutación cuando la huella no coincide.
         w.frame_resolver = lambda *a: {

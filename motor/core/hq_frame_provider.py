@@ -1506,7 +1506,8 @@ class FFmpegPacketTap:
     def __init__(self, url: str, on_packet, *, ffmpeg_bin: str = "ffmpeg",
                  recv_clock=None, reconnect_s: float = 2.0,
                  name: str = "retro-tap", max_reconnect_s: float = 60.0,
-                 timeout_s: float | None = None) -> None:
+                 timeout_s: float | None = None,
+                 video_format: str | None = None) -> None:
         self.url = str(url)
         self.on_packet = on_packet
         self.ffmpeg_bin = str(ffmpeg_bin or "ffmpeg")
@@ -1515,12 +1516,16 @@ class FFmpegPacketTap:
         self.max_reconnect_s = max(self.reconnect_s, float(max_reconnect_s))
         self.name = name
         self.timeout_s = timeout_s
+        # V4.10 (AC01): formato Annex-B de salida. H.264 por defecto; para
+        # H.265 configurar video_format="hevc" o RF_HQ_TAP_FORMAT=hevc.
+        self.video_format = video_format
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
         self.stats = {"reinicios": 0, "paquetes": 0, "keyframes": 0,
                       "errores": 0, "ultimo_error": "", "bytes": 0,
-                      "primer_ts": 0.0, "ultimo_ts": 0.0}
+                      "primer_ts": 0.0, "ultimo_ts": 0.0,
+                      "pts_reales": 0, "pts_sinteticos": 0}
         self._stats_t0 = time.monotonic()
         self._base_pts: float | None = None
         self._base_wall: float | None = None
@@ -1532,11 +1537,14 @@ class FFmpegPacketTap:
                "-nostdin"]
         if self.url.lower().startswith("rtsp://"):
             cmd += ["-rtsp_transport", "tcp"]
+        fmt = (self.video_format
+               or __import__("os").environ.get("RF_HQ_TAP_FORMAT", "h264")
+               or "h264")
+        fmt = "hevc" if fmt.lower() in ("h265", "hevc") else "h264"
         # Salida Annex-B cruda: los NVR/RTSP sin PTS fallan al muxear
-        # mpegts ("first pts value must be set"); el parser Annex-B pone
-        # timestamp por llegada y detecta códec/keyframe/params.
-        cmd += ["-i", self.url, "-an", "-c", "copy", "-f", "h264",
-                "pipe:1"]
+        # mpegts ("first pts value must be set"); el parser Annex-B extrae
+        # PES/PTS reales (V4.10 AC01/D03) y detecta códec/keyframe/params.
+        cmd += ["-i", self.url, "-an", "-c", "copy", "-f", fmt, "pipe:1"]
         return cmd
 
     def start(self) -> None:
@@ -1583,7 +1591,6 @@ class FFmpegPacketTap:
     def _procesar(self, parser: AnnexBParser, salida: list[dict]) -> None:
         from motor.core.compressed_ring_buffer import (CodecParams,
                                                        CompressedPacket)
-        base = float(self.recv_clock())
         for i, item in enumerate(salida):
             payload = item.get("data") or b""
             codec = item.get("codec")
@@ -1596,9 +1603,22 @@ class FFmpegPacketTap:
                     actual += p
             if actual:
                 self._params[codec] = actual
-            ts = max(self._last_ts + 0.001 if self._last_ts else base,
-                     base + i * 0.04)
-            self._last_ts = ts
+            # V4.10 (AC01/AC02 / D03): usar el PTS REAL extraído de PES cuando
+            # existe (reloj de captura real, alineado a wall en el primer PTS).
+            # Solo si el paquete no trae PTS se sintetiza un paso de 0.04 s y
+            # se contabiliza como sintético (no se presenta como real).
+            pts_raw = item.get("pts")
+            try:
+                pts = float(pts_raw) if pts_raw is not None else None
+            except (TypeError, ValueError):
+                pts = None
+            ts = self._ts_para(pts)
+            if pts is not None:
+                self.stats["pts_reales"] = int(
+                    self.stats.get("pts_reales", 0)) + 1
+            else:
+                self.stats["pts_sinteticos"] = int(
+                    self.stats.get("pts_sinteticos", 0)) + 1
             kf = bool(item.get("keyframe"))
             pkt = CompressedPacket(seq=0, ts=ts, data=payload,
                                    keyframe=kf, codec=codec)

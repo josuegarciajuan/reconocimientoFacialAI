@@ -206,6 +206,11 @@ class HistoryConfig:
     max_queue: int = 64
     decode_timeout_s: float = 20.0
     post_wait_max_s: float = 4.0
+    # V4.10 (AC06): extrapolación máxima (s) de la trayectoria al tiempo del
+    # frame histórico. Más allá se rechaza (bounded extrapolation).
+    association_max_extrap_s: float = 2.0
+    # V4.10 (AC05): TTL de la caché NEGATIVA de geometría (reintenta calibrar).
+    geometry_negative_ttl_s: float = 60.0
 
     @classmethod
     def from_env(cls, *, cameras: int = 0) -> "HistoryConfig":
@@ -527,15 +532,24 @@ def cv2_perspective(points, H):
 
 
 class GeometryStore:
-    """Caché de calibración estable por cámara; se invalida si cambia el perfil."""
+    """Caché de calibración estable por cámara; se invalida si cambia el perfil.
 
-    def __init__(self, *, calibration_fn=None, clock=None):
+    V4.10 (AC05): la caché NEGATIVA (calibración fallida) ya NO es permanente:
+    tiene TTL (``negative_ttl_s``) y se reintenta la calibración al expirar.
+    Además se invalida por perfil/resolución (key_base) y por reconexión
+    (``invalidate`` llamado desde ``notify_reconnect``).
+    """
+
+    def __init__(self, *, calibration_fn=None, clock=None,
+                 negative_ttl_s: float = 60.0):
         self._lock = threading.RLock()
         self._cache: dict[str, dict] = {}
         self.calibration_fn = calibration_fn
         self.clock = clock or time.time
+        self.negative_ttl_s = max(0.0, float(negative_ttl_s))
         self.calibrados = 0
         self.invalidaciones = 0
+        self.negative_retries = 0
 
     def get(self, camera_id: str, sub_size, main_size, *,
             sub_jpeg: bytes | None = None, main_jpeg: bytes | None = None,
@@ -547,10 +561,20 @@ class GeometryStore:
             cur = self._cache.get(cid)
             if cur is not None:
                 if cur.get("key_base") == key_base:
-                    return cur.get("geometry")
-                # Cambió resolución/crop/perfil → invalidar.
-                self._cache.pop(cid, None)
-                self.invalidaciones += 1
+                    geom0 = cur.get("geometry")
+                    if geom0 is not None:
+                        return geom0
+                    # Caché negativa con TTL: reintentar tras expirar.
+                    age = float(self.clock()) - float(cur.get("ts") or 0.0)
+                    if age < self.negative_ttl_s:
+                        return None
+                    self._cache.pop(cid, None)
+                    self.invalidaciones += 1
+                    self.negative_retries += 1
+                else:
+                    # Cambió resolución/crop/perfil → invalidar.
+                    self._cache.pop(cid, None)
+                    self.invalidaciones += 1
         fn = self.calibration_fn or calibrar_geometria
         try:
             geom = fn(sub_size, main_size, sub_jpeg=sub_jpeg,
@@ -590,6 +614,8 @@ class GeometryStore:
                 "camaras_en_cache": len(self._cache),
                 "calibrados": self.calibrados,
                 "invalidaciones": self.invalidaciones,
+                "negative_retries": self.negative_retries,
+                "negative_ttl_s": self.negative_ttl_s,
                 "keys": {cid: (v.get("geometry") or {}).get("key")
                          for cid, v in self._cache.items()},
             }
@@ -614,9 +640,49 @@ def _iou(a, b) -> float:
     return (inter / denom) if denom > 0 else 0.0
 
 
+def interpolar_roi(samples, t: float, *,
+                   max_extrap_s: float = 2.0) -> tuple | None:
+    """V4.10 (AC06): ROI normalizada en el instante ``t`` interpolando la
+    trayectoria (``TrackSample``).
+
+    - Interpolación lineal entre muestras que rodean ``t``.
+    - Extrapolación ACOTADA: antes de la primera / después de la última muestra
+      solo hasta ``max_extrap_s``; si no, devuelve ``None`` (sin cobertura
+      temporal -> no se asocia: nunca se inventa la posición de otra persona).
+    """
+    ss = sorted((s for s in (samples or []) if s is not None),
+                key=lambda s: float(s.ts))
+    if not ss:
+        return None
+    t = float(t)
+    if len(ss) == 1:
+        if abs(t - float(ss[0].ts)) > max_extrap_s:
+            return None
+        return tuple(float(v) for v in ss[0].bbox_norm)
+    if t <= float(ss[0].ts):
+        if (float(ss[0].ts) - t) > max_extrap_s:
+            return None
+        return tuple(float(v) for v in ss[0].bbox_norm)
+    if t >= float(ss[-1].ts):
+        if (t - float(ss[-1].ts)) > max_extrap_s:
+            return None
+        return tuple(float(v) for v in ss[-1].bbox_norm)
+    for a, b in zip(ss, ss[1:]):
+        ta, tb = float(a.ts), float(b.ts)
+        if ta <= t <= tb:
+            if tb - ta <= 1e-9:
+                return tuple(float(v) for v in b.bbox_norm)
+            w = (t - ta) / (tb - ta)
+            return tuple(
+                float(a.bbox_norm[i]) * (1.0 - w) + float(b.bbox_norm[i]) * w
+                for i in range(4))
+    return tuple(float(v) for v in ss[-1].bbox_norm)
+
+
 def asociar_cara(pass_req: PassRequest, faces: list, main_size,
                  geometry: dict | None, *, require_geometry: bool = True,
-                 iou_min: float = 0.05) -> dict:
+                 iou_min: float = 0.05, t: float | None = None,
+                 max_extrap_s: float = 2.0) -> dict:
     """Asocia las caras del frame principal al pase de forma inequívoca.
 
     - 0 caras → state="none" (face_not_found), no confirma.
@@ -630,7 +696,23 @@ def asociar_cara(pass_req: PassRequest, faces: list, main_size,
         return {"state": "none", "face_index": None, "method": "",
                 "error_px": None, "candidates": 0,
                 "reason": "face_not_found", "mapped_roi": None}
-    roi = pass_req.roi_norm
+    # V4.10 (AC06): si hay tiempo del frame y trayectoria, interpolar la ROI
+    # al instante histórico con extrapolación acotada (nunca la última muestra
+    # fija como si valiera para cualquier instante). Sin cobertura temporal ->
+    # unknown (no se asocia a otra persona).
+    track_used = False
+    roi = None
+    if t is not None and pass_req.samples:
+        roi = interpolar_roi(pass_req.samples, t,
+                             max_extrap_s=max_extrap_s)
+        if roi is None:
+            return {"state": "unknown", "face_index": None, "method": "",
+                    "error_px": None, "candidates": len(faces),
+                    "reason": "track_sin_cobertura_temporal",
+                    "mapped_roi": None}
+        track_used = True
+    if roi is None:
+        roi = pass_req.roi_norm
     if roi is None and pass_req.samples:
         roi = pass_req.samples[-1].bbox_norm
     if roi is None:
@@ -681,14 +763,17 @@ def asociar_cara(pass_req: PassRequest, faces: list, main_size,
     if len(hits) == 1:
         return {"state": "unique", "face_index": hits[0], "method": method,
                 "error_px": geometry.get("error_px"), "candidates": len(hits),
-                "reason": "ok", "mapped_roi": list(mapped)}
+                "reason": "ok", "mapped_roi": list(mapped),
+                "track_interpolated": bool(track_used)}
     if len(hits) == 0:
         return {"state": "none", "face_index": None, "method": method,
                 "error_px": geometry.get("error_px"), "candidates": 0,
-                "reason": "face_not_found", "mapped_roi": list(mapped)}
+                "reason": "face_not_found", "mapped_roi": list(mapped),
+                "track_interpolated": bool(track_used)}
     return {"state": "ambiguous", "face_index": None, "method": method,
             "error_px": geometry.get("error_px"), "candidates": len(hits),
-            "reason": "multiples_caras_en_roi", "mapped_roi": list(mapped)}
+            "reason": "multiples_caras_en_roi", "mapped_roi": list(mapped),
+            "track_interpolated": bool(track_used)}
 
 
 # ---------------------------------------------------------------------------
@@ -867,7 +952,10 @@ class MainHistoryService:
         self._analyzer = analyzer
         self.clock = clock
         self.mono = mono
-        self.geometry = geometry or GeometryStore(clock=clock)
+        self.geometry = geometry or GeometryStore(
+            clock=clock,
+            negative_ttl_s=float(getattr(
+                cfg, "geometry_negative_ttl_s", 60.0)))
         self.presupuesto = presupuesto
         self.owner_id = owner_id or f"hq-history:{os.getpid()}"
         self.logger = logger
@@ -1186,6 +1274,12 @@ class MainHistoryService:
         productivo desde ``CameraWorker`` (contador real de reconexiones).
         """
         cid = str(camera_id)
+        # V4.10 (AC05): la reconexión puede cambiar el encuadre/resolución
+        # efectiva -> invalidar la geometría calibrada de esa cámara.
+        try:
+            self.geometry.invalidate(cid)
+        except Exception:  # noqa: BLE001
+            pass
         src = self.jpeg_sources.get(cid)
         if src is None:
             return
@@ -1366,11 +1460,28 @@ class MainHistoryService:
                        float(self.cfg.post_wait_max_s))
             if wait > 0:
                 self._wait_until(float(self.clock()) + wait)
-        snap = ring.snapshot_decodificable_detalle(
-            w_start, w_end, margen_s=max(1.0, float(self.cfg.pre_s)))
+        # V4.10 (AC03): reintentar `waiting_tail` (la cola aún no alcanza t1)
+        # en vez de descartar el pase; espera acotada por post_wait_max_s
+        # (0 => sin espera/reintentos, comportamiento histórico de tests).
+        _budget = float(getattr(self.cfg, "post_wait_max_s", 0.0) or 0.0)
+        _max_attempts = 3 if _budget > 0 else 1
+        snap = {"ok": False, "motivo": "snapshot_fail"}
+        for _i in range(_max_attempts):
+            snap = ring.snapshot_decodificable_detalle(
+                w_start, w_end, margen_s=max(1.0, float(self.cfg.pre_s)))
+            if snap.get("ok"):
+                break
+            if str(snap.get("motivo")) != "waiting_tail":
+                break
+            if _i >= _max_attempts - 1 or self._stop.is_set():
+                break
+            self.counters["hq_waiting_tail_retries"] = int(
+                self.counters.get("hq_waiting_tail_retries", 0)) + 1
+            self._wait_until(float(self.clock()) + min(0.5, _budget))
         if not snap.get("ok"):
-            self._note_missing(str(snap.get("motivo") or "snapshot_fail"), cid)
-            self._note_motive(f"snapshot:{snap.get('motivo')}")
+            motivo = str(snap.get("motivo") or "snapshot_fail")
+            self._note_missing(motivo, cid)
+            self._note_motive(f"snapshot:{motivo}")
             return
         with self._lock:
             self._cam(cid)["ventanas_ok"] += 1
@@ -1537,7 +1648,10 @@ class MainHistoryService:
                         cid_key, sub_size, main_size, **gkw)
                 assoc = asociar_cara(
                     req, faces, main_size, geometry,
-                    require_geometry=bool(self.cfg.require_geometry))
+                    require_geometry=bool(self.cfg.require_geometry),
+                    t=ts,
+                    max_extrap_s=float(getattr(
+                        self.cfg, "association_max_extrap_s", 2.0)))
                 state = assoc.get("state")
                 if state == "none":
                     continue

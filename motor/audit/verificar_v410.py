@@ -51,6 +51,8 @@ _ESSENTIAL_TESTS = (
     "motor/tests/test_v410_hq_windows.py",
     "motor/tests/test_v410_identity_integrity.py",
     "motor/tests/test_v410_hq_confirm_worker.py",
+    "motor/tests/test_v410_ac_cierre.py",
+    "motor/tests/test_v410_sensibilidad.py",
     "motor/tests/test_v410_verificador.py",
 )
 
