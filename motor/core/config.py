@@ -375,6 +375,14 @@ class Config:
     hq_keepalive_s: float = 20.0              # RF_HQ_KEEPALIVE_S
     hq_open_timeout_ms: int = 8000            # RF_HQ_OPEN_TIMEOUT_MS
     hq_max_crop_side: float = 640.0           # RF_HQ_MAX_CROP_SIDE (coste de inferencia)
+    # V4.9: captura HQ HISTÓRICA (búfer comprimido del stream principal).
+    hq_history_enabled: bool = False          # RF_HQ_HISTORY
+    hq_history_window_s: float = 45.0         # RF_HQ_HISTORY_WINDOW_S (min 30)
+    hq_history_max_window_s: float = 60.0     # RF_HQ_HISTORY_MAX_WINDOW_S
+    hq_history_post_s: float = 2.5            # RF_HQ_HISTORY_POST_S
+    hq_history_clock_tol_s: float = 0.9       # RF_HQ_HISTORY_CLOCK_TOL_S
+    hq_history_max_age_s: float = 120.0       # RF_HQ_HISTORY_MAX_AGE_S
+    hq_history_require_geometry: bool = True  # RF_HQ_HISTORY_REQUIRE_GEOMETRY
     # V4/S09: recuperación retrospectiva HQ (imágenes anteriores al disparo).
     retro_max_age_s: float = 60.0             # RF_F4_RETRO_MAX_AGE_S
     retro_jpeg_q: int = 92                    # RF_F4_RETRO_JPEG_Q
@@ -1365,6 +1373,24 @@ class Config:
             ruta, "RF_HQ_OPEN_TIMEOUT_MS", cfg.hq_open_timeout_ms)
         cfg.hq_max_crop_side = get_float(
             ruta, "RF_HQ_MAX_CROP_SIDE", cfg.hq_max_crop_side)
+        # V4.9: flags HQ histórico (precedencia entorno > .env > default).
+        cfg.hq_history_enabled = _env_pref_bool(
+            ruta, "RF_HQ_HISTORY", cfg.hq_history_enabled)
+        cfg.hq_history_window_s = max(30.0, _env_pref_float(
+            ruta, "RF_HQ_HISTORY_WINDOW_S", cfg.hq_history_window_s))
+        cfg.hq_history_max_window_s = max(
+            cfg.hq_history_window_s, _env_pref_float(
+                ruta, "RF_HQ_HISTORY_MAX_WINDOW_S",
+                cfg.hq_history_max_window_s))
+        cfg.hq_history_post_s = _env_pref_float(
+            ruta, "RF_HQ_HISTORY_POST_S", cfg.hq_history_post_s)
+        cfg.hq_history_clock_tol_s = _env_pref_float(
+            ruta, "RF_HQ_HISTORY_CLOCK_TOL_S", cfg.hq_history_clock_tol_s)
+        cfg.hq_history_max_age_s = _env_pref_float(
+            ruta, "RF_HQ_HISTORY_MAX_AGE_S", cfg.hq_history_max_age_s)
+        cfg.hq_history_require_geometry = _env_pref_bool(
+            ruta, "RF_HQ_HISTORY_REQUIRE_GEOMETRY",
+            cfg.hq_history_require_geometry)
         # V4/S01: SOLO la familia RF_RESCUE se resuelve con precedencia
         # entorno de proceso (Environment= de systemd) > `.env` > default.
         # El resto de flags conserva la lectura histórica de `.env`.

@@ -303,9 +303,12 @@ def test_B02_consumidor_real_rechaza_sin_fuente_y_confirma_con_fuente(tmp_path):
         "ok": True, "sha256": "abc123", "size": 1000, "ts": 99.9,
         "clock_domain": "captura"}
     w._handle(_cand(), img, face, 0, hq_confirm=dict(ctx))
-    assert int(w.hq_assist_requests) >= 2
+    # V4.9: hq_assist_requests cuenta SOLO intentos reales de identidad (justo
+    # antes de confirm_with_hq); un rechazo temporal previo NO es un request.
+    # La expectativa V4.7 `>= 2` (y `rejected == 1` por el temporal) codificaba
+    # la semántica anterior y se corrige aquí.
+    assert int(w.hq_assist_requests) >= 1
     assert int(w.hq_assist_temporal_rejected) == 1
-    assert int(w.hq_assist_rejected) == 1  # solo el rechazo temporal inicial
     # La confirmacion llego a evaluarse en identidad (sin rechazo temporal):
     # el servicio la evaluo y el fallo de publicacion (sin sink) la libero.
     assert svc.hq_confirm_temporal_rejected == 0

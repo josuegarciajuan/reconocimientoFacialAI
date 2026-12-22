@@ -117,13 +117,36 @@ def _jpeg_dimensions(path: str) -> tuple[int, int] | None:
 
 
 def readback_evidence(root: str, local, cam, foto_id, *,
-                      sidecar_path: str | None = None,
-                      expected_sha256: str | None = None,
-                      expected_min_bytes: int = 1,
-                      expected_dimensions=None,
-                      final_path: str | None = None,
-                      final_sidecar_path: str | None = None,
-                      require_sidecar: bool = False) -> dict:
+                      retries: int = 0, retry_delay_s: float = 0.05,
+                      **kwargs) -> dict:
+    """V4.9: lectura con reintento acotado para carreras transitorias.
+
+    La ingesta PHP mueve staging→final y escribe el sidecar de forma atómica;
+    durante esa ventana una lectura puede ver temporalmente el JPEG ausente o
+    el sidecar aún no publicado. Se reintenta un número ACOTADO de veces y,
+    si el fallo persiste, se devuelve el fallo definitivo con datos concretos
+    (nunca se oculta). ``attempts`` expone cuántos intentos hubo.
+    """
+    attempts = max(1, int(retries) + 1)
+    last = {"ok": False, "reason": "sin_intento", "attempts": 0}
+    for i in range(attempts):
+        last = _readback_once(root, local, cam, foto_id, **kwargs)
+        last["attempts"] = i + 1
+        if last.get("ok"):
+            return last
+        if i + 1 < attempts:
+            time.sleep(max(0.0, float(retry_delay_s)))
+    return last
+
+
+def _readback_once(root: str, local, cam, foto_id, *,
+                   sidecar_path: str | None = None,
+                   expected_sha256: str | None = None,
+                   expected_min_bytes: int = 1,
+                   expected_dimensions=None,
+                   final_path: str | None = None,
+                   final_sidecar_path: str | None = None,
+                   require_sidecar: bool = False) -> dict:
     """Lee la evidencia definitiva y verifica su correspondencia.
 
     Acepta la ubicacion de staging o la final (post-ingesta). Devuelve dict
@@ -225,6 +248,18 @@ def readback_evidence(root: str, local, cam, foto_id, *,
                         ok_sc = False
                     if "height" in sc and sc.get("height") is None:
                         ok_sc = False
+                    # V4.9: manifest del sidecar (sha256/bytes) contra el JPEG
+                    # realmente almacenado. Solo si el sidecar los declara.
+                    if sc.get("sha256"):
+                        ok_sc = ok_sc and (
+                            str(sc.get("sha256")).lower()
+                            == str(out.get("sha256") or "").lower())
+                    if sc.get("bytes") is not None:
+                        try:
+                            ok_sc = ok_sc and (
+                                int(sc.get("bytes")) == int(out.get("size") or 0))
+                        except (TypeError, ValueError):
+                            ok_sc = False
                     out["sidecar_ok"] = bool(ok_sc)
                     if not out["sidecar_ok"]:
                         out["reason"] = out["reason"] or "sidecar_incoherente"

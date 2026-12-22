@@ -26,7 +26,9 @@ from __future__ import annotations
 import bisect
 import collections
 import dataclasses
+import functools
 import os
+import threading
 import time
 
 MB = 1024 * 1024
@@ -116,6 +118,22 @@ def estimar_memoria_camara(bitrate_mbps: float = 4.0,
             "bytes": bytes_, "mb": round(bytes_ / 1_000_000.0, 3)}
 
 
+def _locked(fn):
+    """Serializa el acceso al búfer (V4.9): tap + lectores concurrentes.
+
+    ``CompressedRingBuffer`` lo alimenta el hilo del tap y lo leen los
+    servicios de retro/HQ histórico desde otros hilos. Sin protección, una
+    lectura durante un ``append``/``evict`` podía ver índices incoherentes
+    (keyframe sin paquete, eviction a medias). El candado es reentrante
+    porque los métodos públicos se llaman entre sí.
+    """
+    @functools.wraps(fn)
+    def _wrap(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return _wrap
+
+
 @dataclasses.dataclass(frozen=True)
 class CodecParams:
     """Parámetros del códec (extradata SPS/PPS/VPS) necesarios para decodificar."""
@@ -173,6 +191,7 @@ class CompressedRingBuffer:
         max_window_s: float | None = None,
     ) -> None:
         cfg = ventana_por_defecto()
+        self._lock = threading.RLock()
         self.pre_s = max(0.0, float(cfg["pre_s"] if pre_s is None else pre_s))
         self.post_s = max(0.0, float(cfg["post_s"] if post_s is None else post_s))
         base = max(float(cfg["window_s"] if window_s is None else window_s),
@@ -232,8 +251,13 @@ class CompressedRingBuffer:
         self.evicted_bytes = 0
         self.evicted_gops = 0
         self.desplazados_sin_keyframe = 0
+        # V4.9: contadores de snapshots decodificables (HQ histórico).
+        self.snapshots_ok = 0
+        self.snapshots_fail = 0
+        self.ultimo_motivo_snapshot = ""
 
     # -- parámetros/índice ----------------------------------------------
+    @_locked
     def configurar_codec(self, params: CodecParams) -> None:
         if params.codec not in CODECS:
             raise ValueError(f"códec no soportado: {params.codec}")
@@ -248,13 +272,16 @@ class CompressedRingBuffer:
     def __len__(self) -> int:
         return len(self._packets)
 
+    @_locked
     def timestamps(self) -> list[float]:
         return [p.ts for p in self._packets]
 
+    @_locked
     def keyframes(self) -> list[dict]:
         return [{"ts": ts, "seq": seq} for ts, seq in
                 zip(self._keyframe_ts, self._keyframe_seq)]
 
+    @_locked
     def indice(self) -> dict:
         return {
             "packets": len(self._packets),
@@ -265,6 +292,7 @@ class CompressedRingBuffer:
                        if len(self._packets) >= 2 else 0.0),
         }
 
+    @_locked
     def keyframe_anterior(self, ts: float) -> CompressedPacket | None:
         """Keyframe más reciente con ts <= ``ts`` (búsqueda binaria)."""
         if not self._keyframe_ts:
@@ -278,11 +306,13 @@ class CompressedRingBuffer:
                 return p
         return None
 
+    @_locked
     def paquetes_entre(self, t0: float, t1: float) -> list[CompressedPacket]:
         lo, hi = (float(t0), float(t1)) if t0 <= t1 else (float(t1), float(t0))
         return [p for p in self._packets if lo <= p.ts <= hi]
 
     # -- ingreso ---------------------------------------------------------
+    @_locked
     def append(self, packet: CompressedPacket | dict) -> dict:
         """Añade un paquete comprimido; aplica ventana y presupuesto.
 
@@ -389,6 +419,7 @@ class CompressedRingBuffer:
                 "total_bytes": self._bytes}
 
     # -- ventana GOP-aware (F4B-FIX5) ------------------------------------
+    @_locked
     def ventana_efectiva(self) -> float:
         """Ventana de retención: al menos un GOP observado (acotada).
 
@@ -526,6 +557,7 @@ class CompressedRingBuffer:
         return liberado
 
     # -- recuperación ----------------------------------------------------
+    @_locked
     def recover(self, start_ts: float, end_ts: float, *,
                 pre_s: float | None = None, post_s: float | None = None,
                 requiere_keyframe: bool = True) -> dict | None:
@@ -607,6 +639,114 @@ class CompressedRingBuffer:
         """Recupera un pase/evento usando la ventana pre/post configurada."""
         return self.recover(event_start, event_end)
 
+    @_locked
+    def snapshot_decodificable_detalle(
+            self, t0: float, t1: float, *, margen_s: float = 2.0,
+            tol_cobertura_s: float = 1.0,
+            max_gap_s: float | None = None) -> dict:
+        """V4.9: ventana decodificable para la ruta HQ histórica.
+
+        A diferencia de ``recover`` (ventana pre/post de retro), devuelve la
+        ventana EXACTA pedida ``[t0, t1]`` **incluyendo** el keyframe más
+        reciente con ``ts <= t0`` (sin el cual no se puede decodificar) y los
+        paquetes hasta ``t1 + margen_s`` (reordenación/B-frames). Rechaza con
+        motivo exacto si el búfer perdió el inicio, no hay keyframe, no cubre
+        ``t1`` o hay un hueco de captura incompatible. Las referencias a los
+        paquetes son inmutables (``CompressedPacket`` congelado) y se copian
+        fuera del candado.
+        """
+        tf0, tf1 = float(t0), float(t1)
+        if tf1 < tf0:
+            tf0, tf1 = tf1, tf0
+        if not self._packets:
+            self.snapshots_fail += 1
+            self.ultimo_motivo_snapshot = "buffer_vacio"
+            return {"ok": False, "motivo": "buffer_vacio"}
+        if self.codec_params is None:
+            self.snapshots_fail += 1
+            self.ultimo_motivo_snapshot = "sin_parametros_codec"
+            return {"ok": False, "motivo": "sin_parametros_codec"}
+        kf = self.keyframe_anterior(tf0)
+        if kf is None:
+            self.snapshots_fail += 1
+            self.ultimo_motivo_snapshot = "sin_keyframe_previo"
+            return {"ok": False, "motivo": "sin_keyframe_previo",
+                    "oldest_ts": float(self._packets[0].ts),
+                    "requested": {"start": tf0, "end": tf1}}
+        lista = list(self._packets)
+        idx_kf = None
+        for i, p in enumerate(lista):
+            if p.seq == kf.seq:
+                idx_kf = i
+                break
+        if idx_kf is None:
+            self.snapshots_fail += 1
+            self.ultimo_motivo_snapshot = "keyframe_no_retenido"
+            return {"ok": False, "motivo": "keyframe_no_retenido"}
+        fin = tf1 + max(0.0, float(margen_s))
+        cand = []
+        for p in lista[idx_kf:]:
+            if p.ts <= fin + 1e-9:
+                cand.append(p)
+            else:
+                break
+        if not cand:
+            self.snapshots_fail += 1
+            self.ultimo_motivo_snapshot = "ventana_vacia"
+            return {"ok": False, "motivo": "ventana_vacia"}
+        first_ts = min(p.ts for p in cand)
+        last_ts = max(p.ts for p in cand)
+        if last_ts < tf1 - float(tol_cobertura_s):
+            evicted = self._packets[-1].ts < tf1 - float(tol_cobertura_s)
+            motivo = "ventana_evictada" if evicted else "sin_cobertura_hasta_t1"
+            self.snapshots_fail += 1
+            self.ultimo_motivo_snapshot = motivo
+            return {"ok": False, "motivo": motivo, "last_ts": float(last_ts),
+                    "t1": tf1, "requested": {"start": tf0, "end": tf1}}
+        gap_lim = (float(max_gap_s) if max_gap_s is not None
+                   else max(2.0, self.permitir_reorder_s * 2.0))
+        max_gap = 0.0
+        for a, b in zip(cand, cand[1:]):
+            d = float(b.ts) - float(a.ts)
+            if d > max_gap:
+                max_gap = d
+        if max_gap > gap_lim:
+            self.snapshots_fail += 1
+            self.ultimo_motivo_snapshot = "hueco_captura"
+            return {"ok": False, "motivo": "hueco_captura",
+                    "max_gap_s": round(max_gap, 3),
+                    "requested": {"start": tf0, "end": tf1}}
+        truncado = bool(first_ts > tf0 + 1e-6)
+        self.snapshots_ok += 1
+        self.ultimo_motivo_snapshot = ""
+        return {
+            "ok": True,
+            "motivo": "",
+            "packets": cand,
+            "codec": self.codec,
+            "codec_params": self.codec_params,
+            "keyframe_seq": int(kf.seq),
+            "keyframe_ts": float(kf.ts),
+            "t0": float(first_ts),
+            "t1": float(last_ts),
+            "first_ts": float(first_ts),
+            "last_ts": float(last_ts),
+            "bytes": sum(p.size for p in cand),
+            "packet_count": len(cand),
+            "max_gap_s": round(max_gap, 3),
+            "truncado": truncado,
+            "requested": {"start": tf0, "end": tf1,
+                          "margen_s": float(margen_s)},
+        }
+
+    @_locked
+    def snapshot_decodificable(self, t0: float, t1: float, *,
+                               margen_s: float = 2.0) -> dict | None:
+        """Ventana decodificable ``[t0, t1]`` o ``None`` si no es recuperable."""
+        res = self.snapshot_decodificable_detalle(t0, t1, margen_s=margen_s)
+        return res if res.get("ok") else None
+
+    @_locked
     def es_decodificable(self, seq: int) -> bool:
         """¿El paquete está precedido por su keyframe y hay codec params?"""
         if self.codec_params is None:
@@ -619,6 +759,7 @@ class CompressedRingBuffer:
         return False
 
     # -- liberación/estado ----------------------------------------------
+    @_locked
     def clear(self) -> dict:
         """Liberación determinista de todo el búfer."""
         libres = 0
@@ -637,6 +778,7 @@ class CompressedRingBuffer:
     def release(self) -> dict:
         return self.clear()
 
+    @_locked
     def stats(self) -> dict:
         idx = self.indice()
         util = (round(self._bytes / self.budget_bytes * 100.0, 2)
@@ -665,6 +807,9 @@ class CompressedRingBuffer:
             "evicted_bytes": self.evicted_bytes,
             "evicted_gops": self.evicted_gops,
             "desplazados_sin_keyframe": self.desplazados_sin_keyframe,
+            "snapshots_ok": self.snapshots_ok,
+            "snapshots_fail": self.snapshots_fail,
+            "ultimo_motivo_snapshot": self.ultimo_motivo_snapshot,
             "indice": idx,
             "reservado_f2": self._reservado_f2,
             "presupuesto_f2": self.presupuesto is not None,

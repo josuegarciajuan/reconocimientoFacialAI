@@ -299,9 +299,24 @@ class OptionalWorker:
             return True
         try:
             permite = getattr(gov, "permite_prioridad", None)
-            if callable(permite):
-                return bool(permite(int(msg.priority)))
-            return True
+            if callable(permite) and bool(permite(int(msg.priority))):
+                return True
+            # V4.9 C04: en governor ALTO sostenido el trabajo opcional (AE,
+            # multiescala, mejor foto) se bloqueaba para siempre. Se concede un
+            # goteo ACOTADO (1 tarea por intervalo y kind) mientras el estado
+            # sea ALTO; nunca en CRITICO y sin bajar umbrales de identidad.
+            trickle = getattr(gov, "permite_trickle", None)
+            if callable(trickle):
+                try:
+                    ok = bool(trickle(f"optional:{msg.kind}",
+                                      prioridad=int(msg.priority)))
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if ok:
+                    self.trickle_allowed = int(
+                        getattr(self, "trickle_allowed", 0)) + 1
+                return ok
+            return bool(permite(int(msg.priority))) if callable(permite) else True
         except Exception:  # noqa: BLE001 — ante duda no gastar extra
             return False
 
@@ -374,6 +389,7 @@ class OptionalWorker:
             "inline_mandatory": int(self.inline_mandatory),
             "inline_executed": int(self.inline_executed),
             "executed_by_kind": dict(self.executed_by_kind),
+            "trickle_allowed": int(getattr(self, "trickle_allowed", 0)),
             "priorities": dict(PRIORIDADES_OPCIONAL),
         })
         return q

@@ -51,14 +51,18 @@ $path = $idx_data['entries'][$corr]['path'] ?? '';
 if ($path !== 'admin/fotos_originales/321.jpg') {
     throw new RuntimeException('indice final incorrecto: ' . $path);
 }
-// Sidecar huerfano sin JPEG: se limpia y no se publica nada.
+// Sidecar sin JPEG: V4.9 NO se borra (carrera sidecar-antes-de-JPEG o huefano
+// a archivar con manifest; nunca perderse). No se publica nada.
 @unlink($root . '/admin/fotos_originales/321.jpg');
 file_put_contents($ev . '/solo.jpg.json', '{}');
 if (ingest_photo_original(322, 'solo', '1', '15') !== false) {
     throw new RuntimeException('ingesta acepto un JPEG ausente');
 }
-if (is_file($ev . '/solo.jpg.json')) {
-    throw new RuntimeException('sidecar huerfano sin JPEG no se limpio');
+if (!is_file($ev . '/solo.jpg.json')) {
+    throw new RuntimeException('V4.9: la ingesta borro un sidecar sin JPEG');
+}
+if (is_file($root . '/admin/fotos_originales/322.jpg')) {
+    throw new RuntimeException('ingesta publico un destino sin JPEG');
 }
 
 // Limpieza del temporal.
