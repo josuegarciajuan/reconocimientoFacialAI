@@ -2,6 +2,7 @@
 """RF V4.10 — AC05 (geometría), AC06 (asociación temporal), AC03 (reintento
 waiting_tail) y AC09 (clave idempotente estable)."""
 import dataclasses
+import json
 import time
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from motor.core.hq_history import (
     asociar_cara,
     calibrar_geometria,
     interpolar_roi,
+    puntuar_frame,
 )
 
 
@@ -860,3 +862,188 @@ def test_frescura_por_llegada_no_por_pts_y_salud_no_degradada():
         assert res2["status"] == "rejected_stale_source"
     finally:
         svc.stop()
+
+
+# ---------------------------------------------------------------------------
+# V4.11 — ventana parcial tolerante y trazabilidad por pase
+# ---------------------------------------------------------------------------
+
+def _ring_con_paquetes(tiempos, keyframes):
+    from motor.core.compressed_ring_buffer import (CodecParams,
+                                                   CompressedPacket,
+                                                   CompressedRingBuffer)
+    rb = CompressedRingBuffer(window_s=60.0, max_window_s=60.0, pre_s=0.0,
+                              post_s=0.0, budget_bytes=10_000_000, auto_gop=False)
+    rb.configurar_codec(CodecParams("h264", 640, 360, b"\x00\x00\x00\x01\x67"))
+    for i, t in enumerate(tiempos):
+        rb.append(CompressedPacket(
+            seq=0, ts=float(t), data=b"x" * 50,
+            keyframe=(t in keyframes), codec="h264"))
+    return rb
+
+
+def test_snapshot_parcial_usa_segmento_con_hueco_sin_ocultarlo():
+    rb = _ring_con_paquetes(list(range(100, 106)) + list(range(115, 121)),
+                            {100, 115})
+    strict = rb.snapshot_decodificable_detalle(100.0, 120.0)
+    assert strict["ok"] is False and strict["motivo"] in (
+        "hueco_captura", "capture_gap")
+    par = rb.snapshot_parcial_detalle(100.0, 120.0)
+    assert par["ok"] is True
+    assert par["cobertura"] == "parcial"
+    assert par["motivo_original"] in ("hueco_captura", "capture_gap")
+    assert par["packets"] and par["packets"][0].keyframe is True
+    assert par["huecos"], "el hueco debe quedar registrado"
+
+
+def test_snapshot_parcial_usa_keyframe_posterior_dentro_del_paso():
+    rb = _ring_con_paquetes(list(range(105, 111)), {105})
+    strict = rb.snapshot_decodificable_detalle(100.0, 110.0)
+    assert strict["ok"] is False and strict["motivo"] == "sin_keyframe_previo"
+    par = rb.snapshot_parcial_detalle(100.0, 110.0)
+    assert par["ok"] is True and par["cobertura"] == "parcial"
+    assert par["motivo_original"] == "sin_keyframe_previo"
+    assert par["keyframe_ts"] == 105.0
+
+
+def test_snapshot_parcial_sin_solape_falla_con_motivo():
+    rb = _ring_con_paquetes(list(range(100, 106)), {100})
+    par = rb.snapshot_parcial_detalle(200.0, 210.0)
+    assert par["ok"] is False and par["motivo"] in (
+        "waiting_tail", "head_evicted", "capture_gap")
+
+
+def test_servicio_usa_ventana_parcial_y_lo_registra_en_evidencia():
+    delivered = []
+
+    class _RingParcial(_TsRing):
+        def snapshot_decodificable_detalle(self, t0, t1, **kw):
+            return {"ok": False, "motivo": "sin_keyframe_previo"}
+
+        def snapshot_parcial_detalle(self, t0, t1, **kw):
+            snap = _TsRing.snapshot_decodificable_detalle(self, t0, t1, **kw)
+            snap.update({"cobertura": "parcial",
+                         "motivo_original": "sin_keyframe_previo"})
+            return snap
+
+    svc = _service_for_assoc(delivered)
+    svc.buffers["1"] = _RingParcial(svc.buffers["1"].jpg)
+    try:
+        req = PassRequest(
+            request_id="parcial1", local_id=1, camera_id="1", event_id="e",
+            session_key="1:1:9", track_id="9", first_ts=990.0, last_ts=991.0,
+            frame_idx=1, frame_sha256="h" * 64, frame_bytes=100,
+            ref_size=(64, 48), roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
+        assert svc.submit(req)["admitted"] is True
+        deadline = time.time() + 5.0
+        while not delivered and time.time() < deadline:
+            time.sleep(0.02)
+        assert delivered, "no se entregó con ventana parcial"
+        rq, hf = delivered[0]
+        assert hf.window_coverage == "parcial"
+        assert hf.window_reason == "sin_keyframe_previo"
+        assert int(svc.counters.get("hq_partial_windows", 0)) >= 1
+        tr = {e["request_id"]: e for e in svc.pass_trace("1")}
+        assert tr["parcial1"]["coverage"] == "parcial"
+        assert tr["parcial1"]["outcome"] == "entregado"
+    finally:
+        svc.stop()
+
+
+def test_trazabilidad_por_pase_registra_entrega_y_ack():
+    delivered = []
+    svc = _service_for_assoc(delivered)
+    from motor.core.hq_request_ledger import HQRequestLedger
+    svc.ledger = HQRequestLedger()
+    try:
+        req = PassRequest(
+            request_id="trace1", local_id=1, camera_id="1", event_id="e",
+            session_key="1:1:10", track_id="10", first_ts=990.0, last_ts=991.0,
+            frame_idx=1, frame_sha256="h" * 64, frame_bytes=100,
+            ref_size=(64, 48), roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
+        assert svc.submit(req)["admitted"] is True
+        deadline = time.time() + 5.0
+        while not delivered and time.time() < deadline:
+            time.sleep(0.02)
+        assert svc.ack_request("trace1", ok=True, reason="test")["status"] == "acked"
+        row = svc.pass_trace("1")[-1]
+        assert row["request_id"] == "trace1"
+        assert row["outcome"] == "entregado_confirmado"
+        assert row["candidate_delivered"] is True
+        assert "ack" in row["stages"]
+        # Rechazo terminal: queda trazado con motivo exacto.
+        bad = dataclasses.replace(req, request_id="trace_bad",
+                                  camera_id="X", session_key="1:X:11")
+        res = svc.submit(bad)
+        assert res["admitted"] is False
+        rows = {e["request_id"]: e for e in svc.pass_trace()}
+        assert rows["trace_bad"]["outcome"] == "rechazada"
+        assert rows["trace_bad"]["motivo"] == "rejected_source_unavailable"
+    finally:
+        svc.stop()
+
+
+# ---------------------------------------------------------------------------
+# V4.11 — region nativa (caras pequenas) y seleccion multicriterio
+# ---------------------------------------------------------------------------
+
+def test_busqueda_en_recorte_nativo_de_region_detecta_cara_pequena():
+    import cv2
+    main = np.zeros((100, 200, 3), dtype=np.uint8)
+    main[:, :] = 40
+    main[40:80, 90:130] = 210
+    svc = MainHistoryService(
+        start_worker=False,
+        cfg=HistoryConfig(enabled=True, require_geometry=True))
+    svc._specs["1"] = {"source_profile": "same_framing",
+                       "source_kind": "native_jpeg"}
+    calls = {"full": 0, "crop": 0}
+
+    def analyzer(im):
+        if getattr(im, "shape", (0, 0))[1] >= 200:
+            calls["full"] += 1
+            return []          # la cara pequena no se ve en el frame completo
+        calls["crop"] += 1
+        return [{"bbox": [30, 30, 50, 60], "det_score": 0.9}]
+
+    req = PassRequest(
+        request_id="reg1", local_id=1, camera_id="1", event_id="e",
+        session_key="1:1:7", track_id="7", first_ts=100.0, last_ts=101.0,
+        frame_idx=1, frame_sha256="h" * 64, frame_bytes=100,
+        ref_size=(100, 50), roi_norm=(0.40, 0.30, 0.70, 0.85), samples=(),
+        window_start=99.0, window_end=103.0)
+    try:
+        hf = svc._elegir_mejor(req, [{"ts": 100.0, "frame": main}],
+                               analyzer, "1")
+        assert hf is not None, "la region nativa debio detectar la cara"
+        assert calls["crop"] >= 1 and calls["full"] >= 1
+        assert int(svc.counters.get("hq_region_crop_faces", 0)) >= 1
+        assert hf.face_bbox[0] >= 80  # mapeada a coordenadas del main
+    finally:
+        svc.stop()
+
+
+def test_puntuacion_penaliza_perfil_frente_a_frontal():
+    import cv2
+    img = np.zeros((80, 80, 3), dtype=np.uint8)
+    img[20:60, 20:60] = 120
+    bbox = (20, 20, 60, 60)
+    front = puntuar_frame(img, bbox, det_score=0.9, yaw=0.0, pitch=0.0)
+    side = puntuar_frame(img, bbox, det_score=0.9, yaw=70.0, pitch=0.0)
+    assert front["score"] > side["score"]
+    assert front["pose_factor"] > side["pose_factor"]
+
+
+def test_consultar_pasos_filtra_por_camara_y_tiempo(tmp_path):
+    from motor.audit.consultar_pasos import consultar
+    p = tmp_path / "stream_status.json"
+    p.write_text(json.dumps({"hq_history": {"pass_trace": [
+        {"request_id": "a", "camera_id": "1", "received_at": 100.0,
+         "outcome": "entregado", "coverage": "completa"},
+        {"request_id": "b", "camera_id": "2", "received_at": 200.0,
+         "outcome": "sin_candidato", "coverage": "parcial",
+         "coverage_reason": "sin_keyframe_previo", "motivo": "sin_cara"},
+    ]}}), encoding="utf-8")
+    assert [r["request_id"] for r in consultar(str(p), camera="1")] == ["a"]
+    assert [r["request_id"] for r in consultar(str(p), since=150.0)] == ["b"]
+    assert consultar(str(p), camera="9") == []

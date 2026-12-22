@@ -49,7 +49,7 @@ DEFAULT_MAX_WINDOW_S = 60.0
 DEFAULT_PRE_S = 1.0
 DEFAULT_POST_S = 2.5
 DEFAULT_MAX_DECODE = 2
-DEFAULT_MAX_FRAMES = 24
+DEFAULT_MAX_FRAMES = 120
 DEFAULT_CLOCK_TOL_S = 0.9
 DEFAULT_PER_CAMERA_BUDGET_MB = 64
 
@@ -362,6 +362,10 @@ class HistoryFrame:
     face_bbox: tuple[float, float, float, float] | None = None
     frame_source_kind: str = "native_decoded_frame"
     source_jpeg_sha256: str = ""
+    # V4.11: cobertura de la ventana del bucle comprimido ("completa"/"parcial")
+    # y motivo exacto si fue parcial (hueco/head/keyframe). Nunca se oculta.
+    window_coverage: str = "completa"
+    window_reason: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -404,6 +408,8 @@ class HistoryFrame:
             "score": round(float(self.score), 4),
             "face_bbox": ([float(v) for v in self.face_bbox]
                           if self.face_bbox is not None else None),
+            "window_coverage": str(self.window_coverage or "completa"),
+            "window_reason": str(self.window_reason or ""),
         }
 
 
@@ -944,7 +950,9 @@ def asociar_caras_global(pass_reqs, faces: list, main_size,
 def puntuar_frame(img, face_bbox, *, det_score: float = 0.0,
                   capture_ts: float | None = None,
                   window_start: float | None = None,
-                  window_end: float | None = None) -> dict:
+                  window_end: float | None = None,
+                  yaw: float | None = None,
+                  pitch: float | None = None) -> dict:
     """Puntúa un frame usando PÍXELES REALES del principal (sin derivados).
 
     Factores: tamaño de cara nativo (px), nitidez real (varianza Laplaciana),
@@ -992,11 +1000,19 @@ def puntuar_frame(img, face_bbox, *, det_score: float = 0.0,
         size_factor = math.log1p(max(0.0, face_px)) / math.log1p(256.0)
         sharp_factor = math.log1p(max(0.0, sharp)) / math.log1p(500.0)
         det = max(0.0, min(1.0, float(det_score or 0.0)))
+        # V4.11: pose frontal preferida (perfil reduce calidad del embedding).
+        pose_factor = 1.0
+        try:
+            ang = max(abs(float(yaw or 0.0)), abs(float(pitch or 0.0)))
+            pose_factor = max(0.35, 1.0 - ang / 110.0)
+        except (TypeError, ValueError):
+            pass
         score = (0.5 + size_factor) * (0.5 + sharp_factor) * exp_factor * \
-            (0.5 + det) * tempo
+            (0.5 + det) * tempo * pose_factor
         return {"score": round(score, 4), "face_px": face_px,
                 "sharpness": round(sharp, 3),
                 "exposure": round(exposure, 3),
+                "pose_factor": round(pose_factor, 3),
                 "temporal_s": (round(temporal_s, 3)
                                if temporal_s is not None else None)}
     except Exception:  # noqa: BLE001
@@ -1120,6 +1136,8 @@ class MainHistoryService:
                 self.ledger = HQRequestLedger(
                     str(path), clock=clock, max_retries=2)
         self._delivered_acked: set[str] = set()
+        # V4.11: trazabilidad por pase (embudo y motivo de cada pérdida).
+        self._pass_trace: collections.OrderedDict = collections.OrderedDict()
         self._tail_first_seen: dict[str, float] = {}
         self._tail_attempts: dict[str, int] = {}
         self._tail_requeue: dict[str, tuple] = {}
@@ -1199,6 +1217,62 @@ class MainHistoryService:
 
     def _note_motive(self, motivo: str) -> None:
         self.motives[motivo] = self.motives.get(motivo, 0) + 1
+
+    # -- V4.11: trazabilidad por pase ------------------------------------
+    def _trace_init(self, request_id: str, **kw) -> None:
+        rid = str(request_id)
+        with self._lock:
+            entry = self._pass_trace.get(rid)
+            if entry is None:
+                entry = {
+                    "request_id": rid, "camera_id": "", "event_id": "",
+                    "track_id": "", "first_ts": None, "last_ts": None,
+                    "received_at": float(self.clock()),
+                    "coverage": "pendiente", "coverage_reason": "",
+                    "outcome": "admitida", "motivo": "",
+                    "frames_decoded": 0, "frames_face": 0,
+                    "faces_associated": 0, "candidate_delivered": False,
+                    "ack": None, "score": None, "face_px": None,
+                    "sharpness": None,
+                    "stages": ["admitida"],
+                }
+                self._pass_trace[rid] = entry
+            entry.update(kw)
+            self._pass_trace.move_to_end(rid)
+            while len(self._pass_trace) > 128:
+                self._pass_trace.popitem(last=False)
+
+    def _trace_update(self, request_id: str, stage: str | None = None,
+                      **kw) -> None:
+        rid = str(request_id)
+        with self._lock:
+            entry = self._pass_trace.get(rid)
+            if entry is None:
+                return
+            entry.update(kw)
+            if stage and stage not in entry["stages"]:
+                entry["stages"].append(stage)
+            self._pass_trace.move_to_end(rid)
+
+    def _trace_reject(self, request_id: str, motivo: str, **kw) -> None:
+        self._trace_init(request_id, outcome="rechazada", motivo=str(motivo),
+                         **kw)
+
+    def pass_trace(self, camera_id: str | None = None,
+                   since: float | None = None) -> list:
+        """Lista de pases trazados (filtro opcional por cámara y tiempo)."""
+        with self._lock:
+            rows = [dict(e) for e in self._pass_trace.values()]
+        out = []
+        for r in rows:
+            if camera_id is not None and str(r.get("camera_id")) != str(
+                    camera_id):
+                continue
+            if since is not None and float(r.get("received_at") or 0) < float(
+                    since):
+                continue
+            out.append(r)
+        return out
 
     def _start_worker(self) -> None:
         if self._worker is not None and self._worker.is_alive():
@@ -1518,6 +1592,12 @@ class MainHistoryService:
             # V4.10 (D02.3): sin fuente/servicio para esta cámara -> rechazo de
             # admisión explícito (no se espera identidad a ciegas).
             self._note_missing("rejected_source_unavailable", cid)
+            self._trace_reject(pass_req.request_id,
+                               "rejected_source_unavailable", camera_id=cid,
+                               event_id=str(pass_req.event_id),
+                               track_id=str(pass_req.track_id),
+                               first_ts=float(pass_req.first_ts),
+                               last_ts=float(pass_req.last_ts))
             return {"admitted": False, "status": "rejected_source_unavailable",
                     "request_id": pass_req.request_id}
         ring = self.buffers[cid]
@@ -1540,6 +1620,12 @@ class MainHistoryService:
             # presente; si ya está muy atrás, no hay histórico que esperar.
             if (now - last_ts) > float(self.cfg.window_s):
                 self._note_missing("rejected_without_history", cid)
+                self._trace_reject(pass_req.request_id,
+                                   "rejected_without_history", camera_id=cid,
+                                   event_id=str(pass_req.event_id),
+                                   track_id=str(pass_req.track_id),
+                                   first_ts=float(pass_req.first_ts),
+                                   last_ts=float(pass_req.last_ts))
                 return {"admitted": False,
                         "status": "rejected_without_history",
                         "request_id": pass_req.request_id}
@@ -1549,6 +1635,12 @@ class MainHistoryService:
             w_end = last_ts + float(self.cfg.post_s)
             if oldest is not None and w_end < float(oldest) - 1.0:
                 self._note_missing("rejected_window_expired", cid)
+                self._trace_reject(pass_req.request_id,
+                                   "rejected_window_expired", camera_id=cid,
+                                   event_id=str(pass_req.event_id),
+                                   track_id=str(pass_req.track_id),
+                                   first_ts=float(pass_req.first_ts),
+                                   last_ts=float(pass_req.last_ts))
                 return {"admitted": False,
                         "status": "rejected_window_expired",
                         "request_id": pass_req.request_id}
@@ -1567,6 +1659,12 @@ class MainHistoryService:
                 stale = False
             if stale:
                 self._note_missing("rejected_stale_source", cid)
+                self._trace_reject(pass_req.request_id,
+                                   "rejected_stale_source", camera_id=cid,
+                                   event_id=str(pass_req.event_id),
+                                   track_id=str(pass_req.track_id),
+                                   first_ts=float(pass_req.first_ts),
+                                   last_ts=float(pass_req.last_ts))
                 return {"admitted": False,
                         "status": "rejected_stale_source",
                         "request_id": pass_req.request_id}
@@ -1677,6 +1775,13 @@ class MainHistoryService:
             self.counters["hq_windows_queued"] += 1
             self._reservar_ventana(cid, pass_req.request_id,
                                    req.window_start, req.window_end)
+            self._trace_init(
+                pass_req.request_id, camera_id=cid,
+                event_id=str(pass_req.event_id),
+                track_id=str(pass_req.track_id),
+                first_ts=float(pass_req.first_ts),
+                last_ts=float(pass_req.last_ts))
+            self._trace_update(pass_req.request_id, stage="encolada")
             return {"admitted": True, "status": "queued",
                     "request_id": pass_req.request_id,
                     "window_start": req.window_start,
@@ -1693,6 +1798,12 @@ class MainHistoryService:
             self._ledger_transition(pass_req.request_id, "ERROR",
                                     reason="cola_llena")
             self._note_missing("cola_llena", cid)
+            self._trace_reject(pass_req.request_id, "rejected_cola_llena",
+                               camera_id=cid,
+                               event_id=str(pass_req.event_id),
+                               track_id=str(pass_req.track_id),
+                               first_ts=float(pass_req.first_ts),
+                               last_ts=float(pass_req.last_ts))
             return {"admitted": False, "status": "rejected_cola_llena",
                     "request_id": pass_req.request_id}
 
@@ -1744,8 +1855,12 @@ class MainHistoryService:
             if res.get("status") == "acked":
                 self._delivered_acked.add(rid)
                 self.counters["hq_delivery_acked"] += 1
+                self._trace_update(rid, stage="ack",
+                                   outcome="entregado_confirmado",
+                                   ack="acked", motivo=str(reason or "ok"))
             elif res.get("status") == "duplicate":
                 self.counters["hq_delivery_duplicate"] += 1
+                self._trace_update(rid, ack="duplicate")
             return res
         try:
             res = self.ledger.nack(rid, reason=reason or "nack_consumidor")
@@ -1753,6 +1868,8 @@ class MainHistoryService:
             return {"status": "error", "request_id": rid,
                     "error": f"{type(exc).__name__}: {exc}"}
         self.counters["hq_delivery_nacks"] += 1
+        self._trace_update(rid, stage="nack", ack=str(res.get("status")),
+                           motivo=str(reason or "nack_consumidor"))
         if res.get("status") == "retry_queued":
             with self._lock:
                 still = self._requests.get(rid)
@@ -1992,18 +2109,45 @@ class MainHistoryService:
                     return
             self._tail_first_seen.pop(rid, None)
             self._tail_attempts.pop(rid, None)
+        # V4.11: tolerancia a ventana PARCIAL (hueco/keyframe posterior) solo
+        # cuando el tail ya está presente; se registra cobertura y motivo.
+        if (not snap.get("ok")
+                and str(snap.get("motivo")) != "waiting_tail"
+                and hasattr(ring, "snapshot_parcial_detalle")):
+            try:
+                alt = ring.snapshot_parcial_detalle(
+                    w_start, w_end,
+                    margen_s=max(1.0, float(self.cfg.pre_s)))
+            except Exception:  # noqa: BLE001
+                alt = None
+            if alt and alt.get("ok"):
+                snap = alt
+                self.counters["hq_partial_windows"] += 1
+                self._note_motive("ventana_parcial:"
+                                  + str(alt.get("motivo_original") or
+                                        "sin_detalle"))
         if not snap.get("ok"):
             motivo = str(snap.get("motivo") or "snapshot_fail")
             self._ledger_transition(
                 rid, "EXPIRED" if motivo in ("waiting_tail", "head_evicted",
                                              "head_truncado") else "ERROR",
                 reason=motivo)
+            self._trace_update(rid, stage="sin_ventana",
+                               outcome="sin_ventana", motivo=motivo)
             self._note_missing(motivo, cid)
             self._note_motive(f"snapshot:{motivo}")
             return
         with self._lock:
             self._cam(cid)["ventanas_ok"] += 1
         self.counters["hq_snapshots_ok"] += 1
+        coverage = str(snap.get("cobertura") or "")
+        coverage_reason = str(snap.get("motivo_original") or "")
+        if not coverage:
+            coverage = "parcial" if snap.get("truncado") else "completa"
+            if coverage == "parcial" and not coverage_reason:
+                coverage_reason = "head_truncado"
+        self._trace_update(rid, stage="snapshot_ok", coverage=coverage,
+                           coverage_reason=coverage_reason)
         self._ledger_transition(rid, "SNAPSHOT_RESERVED",
                                 reason="snapshot_ok")
         # Decode acotado por semáforo global (máx simultáneos).
@@ -2035,6 +2179,9 @@ class MainHistoryService:
                 self.counters["hq_decode_timeouts" if motivo == "decode_timeout"
                               else "hq_decode_errors"] += 1
                 self._ledger_transition(rid, "ERROR", reason=motivo)
+                self._trace_update(rid, stage="decode_error",
+                                   outcome="error_decodificacion",
+                                   motivo=motivo)
                 self._note_missing(motivo, cid)
                 self._note_motive(f"{motivo}:{msg[:60]}")
                 return
@@ -2044,6 +2191,9 @@ class MainHistoryService:
         if not frames:
             self._ledger_transition(rid, "REJECTED_NO_FACE",
                                     reason="decode_sin_frames")
+            self._trace_update(rid, stage="sin_frames",
+                               outcome="sin_frames",
+                               motivo="decode_sin_frames")
             self._note_missing("decode_sin_frames", cid)
             return
         # Límite de frames por ventana (muestreo equiespaciado, conservando
@@ -2059,11 +2209,16 @@ class MainHistoryService:
         if not frames:
             self._ledger_transition(rid, "REJECTED_NO_FACE",
                                     reason="frames_fuera_de_ventana")
+            self._trace_update(rid, stage="sin_frames",
+                               outcome="sin_frames",
+                               motivo="frames_fuera_de_ventana")
             self._note_missing("frames_fuera_de_ventana", cid)
             return
         self.counters["hq_frames_decoded"] += len(frames)
         with self._lock:
             self._cam(cid)["frames_decodificados"] += len(frames)
+        self._trace_update(rid, stage="decodificada",
+                           frames_decoded=int(len(frames)))
         self._ledger_transition(rid, "ANALYZED", reason="ventana_decodificada")
         self._last_reject_reason = ""
         mejor = self._elegir_mejor(req, frames, analyzer, cid)
@@ -2073,10 +2228,29 @@ class MainHistoryService:
                       "unknown": "REJECTED_UNKNOWN"}.get(
                           motivo.split(":", 1)[0], "REJECTED_NO_FACE")
             self._ledger_transition(rid, estado, reason=motivo or "sin_cara")
+            self._trace_update(rid, stage="sin_candidato",
+                               outcome="sin_candidato",
+                               motivo=motivo or "sin_cara")
             return
+        if coverage != "completa":
+            try:
+                mejor = dataclasses.replace(
+                    mejor, window_coverage=coverage,
+                    window_reason=coverage_reason)
+            except Exception:  # noqa: BLE001
+                pass
         with self._lock:
             self._cam(cid)["candidatos"] += 1
             self.counters["hq_candidates_delivered"] += 1
+        self._trace_update(
+            rid, stage="candidato", outcome="entregado",
+            candidate_delivered=True, coverage=coverage,
+            coverage_reason=coverage_reason,
+            score=float(getattr(mejor, "score", 0.0) or 0.0),
+            sharpness=((mejor.association or {}).get("score") or {}).get(
+                "sharpness") if isinstance(mejor.association, dict) else None,
+            face_px=((mejor.association or {}).get("score") or {}).get(
+                "face_px") if isinstance(mejor.association, dict) else None)
         # Solo tras el envío real al consumidor se entra en DELIVERING; el
         # estado ACKED exige el ACK confirmado (AC08).
         self._ledger_transition(rid, "DELIVERING", reason="candidato_enviado")
@@ -2085,6 +2259,8 @@ class MainHistoryService:
                 self.on_candidate(req, mejor)
             except Exception as exc:  # noqa: BLE001
                 self._note_motive(f"callback_error:{type(exc).__name__}")
+                self._trace_update(rid, outcome="error_callback",
+                                   motivo=f"callback_error:{type(exc).__name__}")
                 if self.ledger is not None:
                     self.ack_request(rid, ok=False, reason="callback_error")
 
@@ -2167,6 +2343,61 @@ class MainHistoryService:
                 out.append(other)
         return out
 
+    def _analizar_region_nativa(self, analyzer, img, req, geometry, ts,
+                                main_size, sub_size) -> list:
+        """V4.11: detecta sobre el RECORTE NATIVO de la zona del paso.
+
+        Usa el main a resolución nativa (nunca upscaling): mapea la ROI del
+        substream al main, recorta con margen y ejecuta el detector sobre el
+        recorte. Las cajas se devuelven en coordenadas del frame principal.
+        """
+        if geometry is None:
+            return []
+        try:
+            roi = None
+            max_ext = float(getattr(self.cfg, "association_max_extrap_s", 2.0))
+            if req.samples:
+                roi = interpolar_roi(req.samples, ts, max_extrap_s=max_ext)
+            if roi is None:
+                roi = req.roi_norm
+            if roi is None:
+                return []
+            mapped = map_roi_a_main(roi, geometry, sub_size, main_size)
+            if mapped is None:
+                return []
+            mw, mh = float(main_size[0]), float(main_size[1])
+            h, w = img.shape[:2]
+            x1 = max(0.0, float(mapped[0]) * w)
+            y1 = max(0.0, float(mapped[1]) * h)
+            x2 = min(float(w), float(mapped[2]) * w)
+            y2 = min(float(h), float(mapped[3]) * h)
+            bx = max(8.0, (x2 - x1) * 0.30)
+            by = max(8.0, (y2 - y1) * 0.30)
+            px1 = max(0, int(round(x1 - bx)))
+            py1 = max(0, int(round(y1 - by)))
+            px2 = min(int(w), int(round(x2 + bx)))
+            py2 = min(int(h), int(round(y2 + by)))
+            if (px2 - px1) < 24 or (py2 - py1) < 24:
+                return []
+            # Si el recorte ocupa casi todo el frame no aporta nada nuevo.
+            if ((px2 - px1) * (py2 - py1)) > 0.85 * w * h:
+                return []
+            crop = img[py1:py2, px1:px2]
+            self.counters["hq_region_crop_calls"] += 1
+            _st, crops = self._run_analyzer(analyzer, crop)
+            out = []
+            for f in crops:
+                fd = _face_dict(f)
+                bb = fd.get("bbox") or [0, 0, 0, 0]
+                out.append({**fd, "bbox": [
+                    float(bb[0]) + px1, float(bb[1]) + py1,
+                    float(bb[2]) + px1, float(bb[3]) + py1]})
+            if out:
+                self.counters["hq_region_crop_faces"] += len(out)
+            return out
+        except Exception:  # noqa: BLE001 — nunca rompe el análisis
+            return []
+
     def _elegir_mejor(self, req: PassRequest, frames: list, analyzer,
                       cid: str) -> HistoryFrame | None:
         cid_key = str(req.camera_id)
@@ -2185,12 +2416,8 @@ class MainHistoryService:
                     main_size = (int(shape[1]), int(shape[0]))
                 else:
                     main_size = req.ref_size or (0, 0)
-                status, faces = self._run_analyzer(analyzer, img)
-                if faces:
-                    self.counters["hq_frames_face_detected"] += 1
-                    with self._lock:
-                        self._cam(cid_key)["caras_detectadas"] += 1
                 sub_size = req.ref_size or main_size
+                # Geometría primero (para el recorte nativo por región).
                 geometry = None
                 if req.ref_size is not None and main_size != (0, 0):
                     with self._lock:
@@ -2219,6 +2446,33 @@ class MainHistoryService:
                         gkw["main_jpeg"] = mjpg
                     geometry = self.geometry.get(
                         cid_key, sub_size, main_size, **gkw)
+                status, faces = self._run_analyzer(analyzer, img)
+                # V4.11: segunda búsqueda en el recorte NATIVO de la zona del
+                # paso (caras pequeñas/lejanas que el frame completo no ve).
+                region_faces = self._analizar_region_nativa(
+                    analyzer, img, req, geometry, ts, main_size, sub_size)
+                if region_faces:
+                    if not faces:
+                        faces = region_faces
+                    else:
+                        merged = list(faces)
+                        for rf in region_faces:
+                            rb = _face_dict(rf).get("bbox")
+                            if not rb:
+                                continue
+                            dup = False
+                            for ex in merged:
+                                eb = _face_dict(ex).get("bbox")
+                                if eb and _iou(rb, eb) >= 0.3:
+                                    dup = True
+                                    break
+                            if not dup:
+                                merged.append(rf)
+                        faces = merged
+                if faces:
+                    self.counters["hq_frames_face_detected"] += 1
+                    with self._lock:
+                        self._cam(cid_key)["caras_detectadas"] += 1
                 # AC06: asociación 1:1 GLOBAL del frame. Si otra pista activa
                 # de la misma cámara compite por la misma cara o cruza su
                 # trayectoria, ambas quedan ambiguas (nunca gana el orden).
@@ -2268,7 +2522,8 @@ class MainHistoryService:
                 score_info = puntuar_frame(
                     img, bbox, det_score=fdict.get("det_score", 0.0),
                     capture_ts=ts, window_start=req.window_start,
-                    window_end=req.window_end)
+                    window_end=req.window_end,
+                    yaw=fdict.get("yaw"), pitch=fdict.get("pitch"))
                 self.counters["hq_frames_associated"] += 1
                 with self._lock:
                     self._cam(cid_key)["asociadas"] += 1
@@ -2429,6 +2684,13 @@ class MainHistoryService:
                            else {"enabled": False}),
                 "ledger_accounting": (self.ledger.accounting()
                                       if self.ledger is not None else None),
+                "pass_trace": self.pass_trace()[-64:],
+                "pass_outcomes": dict(collections.Counter(
+                    e.get("outcome", "") for e in
+                    self._pass_trace.values())),
+                "pass_coverages": dict(collections.Counter(
+                    e.get("coverage", "") for e in
+                    self._pass_trace.values())),
                 "jpeg_sources": {
                     cid: src.stats()
                     for cid, src in self.jpeg_sources.items()
