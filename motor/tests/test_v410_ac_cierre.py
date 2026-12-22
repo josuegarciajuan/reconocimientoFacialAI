@@ -54,7 +54,7 @@ def test_asociar_cara_usa_trayectoria_en_t_no_ultima_muestra():
     samples = (TrackSample(100.0, (0.1, 0.1, 0.2, 0.2), 0.9, 1),
                TrackSample(110.0, (0.5, 0.1, 0.6, 0.2), 0.9, 2))
     req = _req(samples=samples, roi_norm=(0.1, 0.1, 0.2, 0.2))
-    geom = calibrar_geometria((100, 100), (100, 100))
+    geom = calibrar_geometria((100, 100), (100, 100), source_profile="same_framing")
     # Cara en la posición interpolada a t=105 (0.3..0.4 -> px 30..40).
     faces = [{"bbox": [32, 12, 38, 18]}]
     # Con t=105: trayectoria -> unique.
@@ -69,7 +69,7 @@ def test_asociar_cara_usa_trayectoria_en_t_no_ultima_muestra():
 def test_asociar_cara_rechaza_sin_cobertura_temporal():
     samples = (TrackSample(100.0, (0.1, 0.1, 0.2, 0.2), 0.9, 1),)
     req = _req(samples=samples)
-    geom = calibrar_geometria((100, 100), (100, 100))
+    geom = calibrar_geometria((100, 100), (100, 100), source_profile="same_framing")
     faces = [{"bbox": [12, 12, 18, 18]}]
     a = asociar_cara(req, faces, (100, 100), geom, t=110.0,
                      max_extrap_s=2.0)
@@ -82,7 +82,7 @@ def test_asociacion_no_intercambia_personas_simultaneas():
     samples_a = (TrackSample(100.0, (0.1, 0.1, 0.2, 0.2), 0.9, 1),
                  TrackSample(110.0, (0.1, 0.1, 0.2, 0.2), 0.9, 2))
     req_a = _req(samples=samples_a, roi_norm=(0.1, 0.1, 0.2, 0.2))
-    geom = calibrar_geometria((100, 100), (100, 100))
+    geom = calibrar_geometria((100, 100), (100, 100), source_profile="same_framing")
     # Cara de B (derecha) en el instante del pase de A -> NO se asocia a A.
     faces_b = [{"bbox": [72, 12, 88, 28]}]
     a = asociar_cara(req_a, faces_b, (100, 100), geom, t=105.0)
@@ -220,14 +220,15 @@ def test_waiting_tail_reintenta_y_entrega():
 class _OkRing(_FakeRing):
     def snapshot_decodificable_detalle(self, t0, t1, **kw):
         self.calls += 1
+        ts = float(t0)
         return {
             "ok": True, "motivo": "", "codec": "mjpeg",
-            "jpeg_frames": [{"jpeg": self.jpg, "capture_ts": 990.0,
+            "jpeg_frames": [{"jpeg": self.jpg, "capture_ts": ts,
                              "sequence": 1, "clock_uncertainty_s": 0.2,
                              "source_kind": "native_source_jpeg",
                              "source_epoch": 1}],
-            "keyframe_seq": 1, "keyframe_ts": 990.0, "source_epoch": 1,
-            "first_ts": 990.0, "last_ts": 990.0, "packet_count": 1,
+            "keyframe_seq": 1, "keyframe_ts": ts, "source_epoch": 1,
+            "first_ts": ts, "last_ts": ts, "packet_count": 1,
             "max_gap_s": 0.0, "truncado": False,
         }
 
@@ -255,10 +256,13 @@ def test_cola_drena_todas_las_solicitudes():
         svc.buffers["1"] = _OkRing(jpg)
         N = 6
         for i in range(N):
+            # Ventanas secuenciales (no simultáneas): el objeto de esta prueba
+            # es el drenaje de la cola, no la asociación global 1:1 (AC06).
+            base = 990.0 + i * 10.0
             req = PassRequest(
                 request_id=f"r{i}", local_id=1, camera_id="1",
                 event_id=f"e{i}", session_key=f"1:1:{i}", track_id=str(i),
-                first_ts=990.0, last_ts=991.0, frame_idx=1,
+                first_ts=base, last_ts=base + 1.0, frame_idx=1,
                 frame_sha256="h" * 64, frame_bytes=100, ref_size=(64, 48),
                 roi_norm=(0.1, 0.1, 0.8, 0.8), samples=())
             assert svc.submit(req)["admitted"] is True
@@ -334,3 +338,101 @@ def test_clave_idempotente_hq_history_estable_entre_frame_idx():
     # La ruta live conserva la clave por frame_idx (comportamiento previo).
     kl = _key("e1", "1:1:7", "x", 5, "hq")
     assert kl == "e1:5:1:1:7"
+
+
+# ---------------------------------------------------------------------------
+# AC06/AC08 — integración en el servicio: 1:1 global y extensión reencolada
+# ---------------------------------------------------------------------------
+
+class _TsRing:
+    """Ring de prueba que devuelve un frame en el inicio de la ventana."""
+
+    def __init__(self, jpg):
+        self.jpg = jpg
+
+    def indice(self):
+        return {"packets": 10, "first_ts": 0.0, "last_ts": 1e9,
+                "span_s": 1e9, "bytes": 100, "entries": 10, "epoch": 1}
+
+    def snapshot_decodificable_detalle(self, t0, t1, **kw):
+        ts = float(t0)
+        return {
+            "ok": True, "motivo": "", "codec": "mjpeg",
+            "jpeg_frames": [{"jpeg": self.jpg, "capture_ts": ts,
+                             "sequence": 1, "clock_uncertainty_s": 0.2,
+                             "source_kind": "native_source_jpeg",
+                             "source_epoch": 1}],
+            "keyframe_seq": 1, "keyframe_ts": ts, "source_epoch": 1,
+            "first_ts": ts, "last_ts": ts, "packet_count": 1,
+            "max_gap_s": 0.0, "truncado": False,
+        }
+
+
+def _service_for_assoc(delivered):
+    img = _img()
+    jpg = _jpeg(img)
+    face = {"bbox": [20, 10, 40, 30], "det_score": 0.9}
+    t0 = time.time()
+    clk = lambda: 1000.0 + (time.time() - t0)
+    cfg = HistoryConfig(enabled=True, window_s=45.0, max_window_s=60.0,
+                        pre_s=1.0, post_s=2.5, max_decode=1, max_frames=24,
+                        clock_tol_s=0.9, require_geometry=False,
+                        post_wait_max_s=0.0, max_queue=16)
+    svc = MainHistoryService(
+        on_candidate=lambda req, hf: delivered.append((req.request_id, hf)),
+        decoder=lambda *a, **k: [], analyzer=lambda im: [face],
+        clock=clk, cfg=cfg, start_worker=True)
+    svc.start([{"camera_id": "1", "local_id": 1, "url": "http://b/c/1",
+                "source_profile": "same_framing"}])
+    svc.buffers["1"] = _TsRing(jpg)
+    return svc
+
+
+def test_dos_pistas_simultaneas_una_cara_no_se_confirman():
+    delivered = []
+    svc = _service_for_assoc(delivered)
+    try:
+        for name in ("A", "B"):
+            req = PassRequest(
+                request_id=name, local_id=1, camera_id="1", event_id=name,
+                session_key=f"1:1:{name}", track_id=name,
+                first_ts=990.0, last_ts=991.0, frame_idx=1,
+                frame_sha256="h" * 64, frame_bytes=100, ref_size=(64, 48),
+                roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
+            assert svc.submit(req)["admitted"] is True
+        deadline = time.time() + 5.0
+        while time.time() < deadline and svc._queue.qsize() > 0:
+            time.sleep(0.02)
+        time.sleep(0.3)
+        assert delivered == [], "la misma cara no puede confirmar dos pistas"
+        assert int(svc.counters.get("hq_association_ambiguous", 0)) >= 2
+    finally:
+        svc.stop()
+
+
+def test_extension_se_reencola_y_procesa():
+    delivered = []
+    svc = _service_for_assoc(delivered)
+    try:
+        base = dict(
+            request_id="ext1", local_id=1, camera_id="1", event_id="e",
+            session_key="1:1:7", track_id="7", frame_idx=1,
+            frame_sha256="h" * 64, frame_bytes=100, ref_size=(64, 48),
+            roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
+        first = PassRequest(first_ts=990.0, last_ts=991.0, **base)
+        assert svc.submit(first)["status"] == "queued"
+        deadline = time.time() + 5.0
+        while not delivered and time.time() < deadline:
+            time.sleep(0.02)
+        assert len(delivered) == 1
+        ext = PassRequest(first_ts=990.0, last_ts=996.0, **base)
+        res = svc.submit(ext)
+        assert res["admitted"] is True and res["status"] == "extended"
+        deadline = time.time() + 5.0
+        while len(delivered) < 2 and time.time() < deadline:
+            time.sleep(0.02)
+        assert len(delivered) == 2, "la extensión debe procesarse (revisión nueva)"
+        assert int(svc.counters.get("hq_windows_extended", 0)) >= 1
+        assert int(svc.counters.get("hq_windows_requeued", 0)) >= 1
+    finally:
+        svc.stop()

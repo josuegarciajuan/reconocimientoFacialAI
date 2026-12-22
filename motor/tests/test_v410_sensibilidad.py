@@ -41,6 +41,9 @@ def _elegir(analyzer):
     svc = MainHistoryService(start_worker=False,
                              cfg=HistoryConfig(enabled=True,
                                                require_geometry=True))
+    # Capability declarada: la cámara de la prueba comparte encuadre sub/main.
+    svc._specs["15"] = {"source_profile": "same_framing",
+                        "source_kind": "native_jpeg"}
     frames = [{"ts": 100.5, "frame": _img()}]
     return svc._elegir_mejor(_req_roi(), frames, analyzer, "15")
 

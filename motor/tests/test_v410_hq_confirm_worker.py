@@ -46,8 +46,8 @@ def _worker(rois_seen, face):
     def _decode(jpg):
         return cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
 
-    def _detect(img, camera_id, roi=None):
-        rois_seen.append(roi)
+    def _detect(img, camera_id, roi=None, *, zones=True):
+        rois_seen.append((roi, zones))
         # Simula la realidad: la cara está en el recorte COMPLETO. Si se limita
         # por el ROI del frame origen (coordenadas que no corresponden al
         # recorte), la región queda fuera y NO se detecta cara.
@@ -82,8 +82,10 @@ def test_hq_confirm_detecta_sin_roi_origen():
         hq_context={"source_kind": "hq_history", "crop_roi": (0.55, 0.55, 0.95, 0.95),
                     "association": {"state": "unique", "method": "scale"}})
     w._process_candidate(cand)
-    # La detección se hizo sobre el recorte completo (roi=None) -> cara.
-    assert rois and all(r is None for r in rois), rois
+    # La detección se hizo sobre el recorte completo (roi=None) y SIN zonas
+    # aprendidas del frame completo -> cara.
+    assert rois and all(r is None for r, _z in rois), rois
+    assert all(z is False for _r, z in rois), rois
     assert int(getattr(w, "hq_faces", 0)) >= 1
 
 
@@ -99,4 +101,5 @@ def test_deteccion_ordinaria_conserva_roi():
         quality=0.5, motion_ratio=0.1, priority=1,
         reasons=("motion",), source="stream", roi=(0.2, 0.2, 0.6, 0.6))
     w._process_candidate(cand)
-    assert rois and rois[0] == (0.2, 0.2, 0.6, 0.6)
+    assert rois and rois[0][0] == (0.2, 0.2, 0.6, 0.6)
+    assert rois[0][1] is True  # la ruta ordinaria conserva las zonas

@@ -262,7 +262,9 @@ def test_A3_pase_hace_20s_se_recupera_del_buffer_sin_rtsp_nueva():
         return [_face()]  # bbox en main dentro de la ROI mapeada
 
     specs = [{"camera_id": "15", "local_id": 1,
-              "url": "rtsp://h/stream?channel=1&subtype=1"}]
+              "url": "rtsp://h/stream?channel=1&subtype=1",
+              "same_framing": True,
+              "same_framing_basis": "mismo_canal_prueba"}]
     svc, taps, _t, delivered = _make_service(
         None, specs=specs, decoder=_decoder, analyzer=_analyzer,
         clock=lambda: t["now"])
@@ -364,7 +366,7 @@ def test_B1_asociacion_unique_ambiguo_unknown():
         session_key="1:15:7", track_id="7", first_ts=100.0, last_ts=101.0,
         frame_idx=1, frame_sha256="h", frame_bytes=10, ref_size=(64, 48),
         roi_norm=(0.2, 0.2, 0.4, 0.4), samples=())
-    geom = calibrar_geometria((64, 48), (128, 96))
+    geom = calibrar_geometria((64, 48), (128, 96), source_profile="same_framing")
     assert geom is not None and geom["method"] == "scale"
     main = (128, 96)
     # Un face mapeado dentro de la ROI -> unique.
@@ -393,7 +395,7 @@ def test_B1_asociacion_unique_ambiguo_unknown():
 
 def test_B2_geometria_distinta_resolucion_y_crop():
     # Escala distinta 704x576 -> 1408x1152 (mismo aspecto): ROI se duplica.
-    g = calibrar_geometria((704, 576), (1408, 1152))
+    g = calibrar_geometria((704, 576), (1408, 1152), source_profile="same_framing")
     mapped = map_roi_a_main((0.25, 0.5, 0.5, 0.75), g, (704, 576),
                             (1408, 1152))
     assert mapped == pytest.approx((0.25, 0.5, 0.5, 0.75), abs=1e-6)
@@ -560,7 +562,9 @@ def test_C3_e2e_historico_confirma_y_persiste_en_ledger(tmp_path):
         return [_face()]
 
     specs = [{"camera_id": "15", "local_id": 1,
-              "url": "rtsp://h/stream?channel=1&subtype=1"}]
+              "url": "rtsp://h/stream?channel=1&subtype=1",
+              "same_framing": True,
+              "same_framing_basis": "mismo_canal_prueba"}]
     hsvc, _taps, _t, delivered = _make_service(
         None, specs=specs, decoder=_decoder, analyzer=_analyzer,
         clock=lambda: t["now"])

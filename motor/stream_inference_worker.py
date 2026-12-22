@@ -3323,8 +3323,13 @@ class InferenceWorker:
                         # `_select_hq_face` con `crop_roi`.
                         _det_roi = (None if es_hq_confirm
                                     else getattr(candidate, "roi", None))
-                        faces = self._detect(img, candidate.camera_id,
-                                             roi=_det_roi)
+                        # AC07/AC05: el recorte HQ vive en su PROPIO espacio de
+                        # coordenadas. No se le aplican las zonas aprendidas
+                        # del frame completo (ROI distinta) ni se registran
+                        # sus caras en ese modelo (contaminaría el aprendizaje).
+                        faces = self._detect(
+                            img, candidate.camera_id, roi=_det_roi,
+                            zones=not es_hq_confirm)
                         # V4/S12: la detección adicional (F7) es SIEMPRE camino
                         # C opcional; B solo hace la detección inicial y decide
                         # si quedan regiones pendientes con indicios. Una cara
@@ -3913,15 +3918,15 @@ class InferenceWorker:
             out.extend(self._map_face(f, x1, y1, canal) for f in faces)
         return out
 
-    def _detect(self, img, camera_id: str, roi=None) -> list:
+    def _detect(self, img, camera_id: str, roi=None, *, zones=True) -> list:
         """Wrapper con perfilado por etapa de ``_detect_impl``."""
         marca = self._stage_t0()
         try:
-            return self._detect_impl(img, camera_id, roi=roi)
+            return self._detect_impl(img, camera_id, roi=roi, zones=zones)
         finally:
             self._stage_t1("face_detect", marca)
 
-    def _detect_impl(self, img, camera_id: str, roi=None) -> list:
+    def _detect_impl(self, img, camera_id: str, roi=None, *, zones=True) -> list:
         """Detección en dos etapas sobre el frame completo (comportamiento
         actual) o, si la cámara tiene zona aprendida ``ready``, sobre un recorte
         NATIVO de la zona (con ampliación) para ver caras pequeñas.
@@ -3930,10 +3935,17 @@ class InferenceWorker:
         usa para limitar la zona y para no quedarse ciego cuando el movimiento
         cae fuera de las zonas aprendidas. Sin zonas listas el resultado es
         EXACTAMENTE el de antes (frame completo 640/1280).
+
+        ``zones=False`` (V4.10 AC07): la imagen es un RECORTE con su propio
+        espacio de coordenadas (p. ej. candidato histórico HQ). No se aplican
+        ni se aprenden zonas del frame completo.
         """
         cam = str(camera_id)
         n = self._detect_calls.get(cam, 0) + 1
         self._detect_calls[cam] = n
+
+        if not zones:
+            return self._two_stage(img, cam)
 
         cfg = self.cfg
         enabled = bool(getattr(cfg, "facezone_enabled", True))

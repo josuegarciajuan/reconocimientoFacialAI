@@ -919,6 +919,66 @@ class StreamRunner:
             return {"admitted": False,
                     "status": f"rejected_error:{type(exc).__name__}"}
 
+    def _request_hq_for_presence(self, candidate) -> int:
+        """V4.10 (AC11): pide HQ por PRESENCIA/región, sin cara previa.
+
+        Una pista corporal (o un ROI de movimiento con señal plausible) basta
+        para solicitar la ventana histórica del main. No depende de que el
+        substream haya detectado una cara y no afirma que una ampliación sea
+        píxel nativo. Devuelve cuántas solicitudes fueron admitidas.
+        """
+        if str(getattr(self, "mode", "authority")) != "authority":
+            return 0
+        if getattr(self, "hq_history_service", None) is None:
+            return 0
+        try:
+            from motor.core.presence_hq import build_presence_hq_requests
+        except Exception:  # noqa: BLE001
+            return 0
+        frame = None
+        try:
+            frame = self._buffer_for(candidate)
+        except Exception:  # noqa: BLE001
+            frame = None
+        jpeg = getattr(frame, "jpeg", b"") or b""
+        if not jpeg:
+            return 0
+        orig = getattr(frame, "original_size", None)
+        ref_size = None
+        if orig:
+            try:
+                ref_size = (int(orig[0]), int(orig[1]))
+            except (TypeError, ValueError, IndexError):
+                ref_size = None
+        try:
+            plans = build_presence_hq_requests(
+                candidate, jpeg=jpeg, ref_size=ref_size,
+                request_wall=time.time())
+        except Exception:  # noqa: BLE001
+            plans = []
+        counts = getattr(self, "_hq_presence_counts", None)
+        if not isinstance(counts, dict):
+            counts = self._hq_presence_counts = {
+                "requests": 0, "admitted": 0, "rejected": 0}
+        admitted_n = 0
+        for plan in plans:
+            counts["requests"] = int(counts.get("requests", 0)) + 1
+            try:
+                res = self._hq_history_request(plan.request)
+            except Exception:  # noqa: BLE001
+                res = None
+            ok = False
+            if isinstance(res, dict):
+                status = str(res.get("status") or "")
+                ok = (res.get("admitted") is not False
+                      and status in ("queued", "extended", "deduplicated"))
+            if ok:
+                admitted_n += 1
+                counts["admitted"] = int(counts.get("admitted", 0)) + 1
+            else:
+                counts["rejected"] = int(counts.get("rejected", 0)) + 1
+        return admitted_n
+
     def _on_hq_history_resolved(self, pass_req, history_frame) -> None:
         """Entrega UN candidato hq_confirm histórico por pase al worker."""
         cid = str(getattr(pass_req, "camera_id", ""))
@@ -2469,6 +2529,14 @@ class StreamRunner:
             pass
         if (self._es_primer_candidato(candidate)):
             self._retro_on_event(candidate)
+        # V4.10 (AC11): presencia/región solicita HQ histórico aunque no haya
+        # cara previa en el substream (personas estáticas/sentadas).
+        try:
+            if getattr(candidate, "body_tracks", ()) or getattr(
+                    candidate, "roi", None) is not None:
+                self._request_hq_for_presence(candidate)
+        except Exception:  # noqa: BLE001
+            pass
         res = self.supervisor.submit(worker, candidate)
         name = getattr(res, "value", str(res))
         if name == "accepted":
@@ -3274,6 +3342,7 @@ class StreamRunner:
             "hq_history": ({
                 **self.hq_history_service.stats(),
                 "delivered": dict(getattr(self, "_hq_history_counts", {})),
+                "presence": dict(getattr(self, "_hq_presence_counts", {})),
                 "live_skipped": int(getattr(self, "_hq_live_skipped", 0)),
             } if getattr(self, "hq_history_service", None) is not None
                 else {"enabled": False,

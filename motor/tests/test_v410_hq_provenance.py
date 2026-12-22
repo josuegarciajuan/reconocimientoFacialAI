@@ -42,6 +42,9 @@ def _analyzer(img):
 def _pick(frames):
     svc = MainHistoryService(start_worker=False,
                              cfg=HistoryConfig(enabled=True))
+    # Capability declarada: la cámara de la prueba comparte encuadre sub/main.
+    svc._specs["15"] = {"source_profile": "same_framing",
+                        "source_kind": "native_jpeg"}
     return svc._elegir_mejor(_req(), frames, _analyzer, "15")
 
 
