@@ -347,10 +347,14 @@ class HistoryFrame:
     treatment: str = "original"
     score: float = 0.0
     face_bbox: tuple[float, float, float, float] | None = None
+    frame_source_kind: str = "native_decoded_frame"
+    source_jpeg_sha256: str = ""
 
     def to_dict(self) -> dict:
         return {
             "source_kind": "hq_history",
+            "frame_source_kind": self.frame_source_kind,
+            "source_jpeg_sha256": self.source_jpeg_sha256,
             "camera_id": self.camera_id,
             "local_id": int(self.local_id),
             "capture_ts": float(self.capture_ts),
@@ -875,6 +879,7 @@ class MainHistoryService:
         self._lock = threading.RLock()
         self.buffers: dict[str, object] = {}
         self.taps: dict[str, object] = {}
+        self.jpeg_sources: dict[str, object] = {}
         self._specs: dict[str, dict] = {}
         self._requests: dict[str, PassRequest] = {}
         self._session_to_req: dict[str, str] = {}
@@ -978,6 +983,27 @@ class MainHistoryService:
 
     def _alta_camara(self, cid, local_id, url, budget_bytes,
                      CompressedRingBuffer, CodecParams, main_url) -> None:
+        from motor.core.history_source import (NativeJpegHistorySource,
+                                               source_kind_for_url)
+        kind = source_kind_for_url(url)
+        self._specs[cid] = {"local_id": int(local_id), "url": url,
+                            "source_kind": kind}
+        st = self._cam(cid)
+        st["source_kind"] = kind
+        if kind == "native_jpeg":
+            # V4.10 (D02): HTTP MJPEG. Búfer de JPEG nativos alimentado por la
+            # MISMA conexión existente (CameraWorker.process_frame ->
+            # ingest_jpeg). No se abre tap comprimido ni conexión nueva; se
+            # conserva la resolución nativa disponible.
+            src = NativeJpegHistorySource(
+                camera_id=cid, local_id=int(local_id),
+                window_s=self.cfg.window_s, budget_bytes=budget_bytes,
+                clock=self.clock, mono=self.mono)
+            self.buffers[cid] = src
+            self.jpeg_sources[cid] = src
+            st["sin_tap"] = False
+            self._note_motive("fuente:native_jpeg")
+            return
         main = main_url(url)
         ring = self._ring_factory(
             window_s=self.cfg.window_s, max_window_s=self.cfg.max_window_s,
@@ -1028,6 +1054,7 @@ class MainHistoryService:
             self._note_motive(f"tap_error:{type(exc).__name__}")
 
     def _bajar_camara(self, cid: str) -> None:
+        self.jpeg_sources.pop(cid, None)
         tap = self.taps.pop(cid, None)
         if tap is not None:
             try:
@@ -1120,13 +1147,45 @@ class MainHistoryService:
             self._note_motive(f"append_error:{type(exc).__name__}")
             return {"ok": False, "motivo": f"error:{type(exc).__name__}"}
 
+    # -- ingreso de JPEG nativos (fuente MJPEG; NUNCA abre conexión) -----
+    def ingest_jpeg(self, camera_id: str, jpeg: bytes, capture_ts: float,
+                    **kw) -> dict:
+        """Alimenta el búfer JPEG de una fuente MJPEG con un frame ya capturado.
+
+        Lo llama la ruta de captura existente (misma conexión del bridge); si
+        la cámara no es una fuente JPEG, se ignora sin error.
+        """
+        cid = str(camera_id)
+        src = self.jpeg_sources.get(cid)
+        if src is None:
+            return {"ok": False, "motivo": "no_es_fuente_jpeg"}
+        try:
+            res = src.append_jpeg(jpeg, capture_ts, **kw)
+        except Exception as exc:  # noqa: BLE001 — aislado por cámara
+            self._note_motive(f"jpeg_append_error:{type(exc).__name__}")
+            return {"ok": False, "motivo": f"error:{type(exc).__name__}"}
+        if res.get("ok"):
+            with self._lock:
+                st = self._cam(cid)
+                st["paquetes"] += 1
+                idx = src.indice()
+                st["buffer_oldest"] = idx.get("first_ts")
+                st["buffer_last"] = idx.get("last_ts")
+                st["buffer_span_s"] = idx.get("span_s")
+                st["buffer_bytes"] = idx.get("bytes", 0)
+                st["ultimo_paquet_ts"] = float(capture_ts)
+                st["ultimo_paquet_wall"] = float(self.clock())
+        return res
+
     # -- admisión de peticiones -----------------------------------------
     def submit(self, pass_req: PassRequest, *, analyzer=None) -> dict:
         """Admite (dedupe/extiende) una ventana histórica; no bloquea."""
         cid = str(pass_req.camera_id)
         if cid not in self.buffers:
-            self._note_missing("sin_tap", cid)
-            return {"admitted": False, "status": "rejected_sin_tap",
+            # V4.10 (D02.3): sin fuente/servicio para esta cámara -> rechazo de
+            # admisión explícito (no se espera identidad a ciegas).
+            self._note_missing("rejected_source_unavailable", cid)
+            return {"admitted": False, "status": "rejected_source_unavailable",
                     "request_id": pass_req.request_id}
         ring = self.buffers[cid]
         now = float(self.clock())
@@ -1135,8 +1194,36 @@ class MainHistoryService:
         try:
             idx = ring.indice()
             oldest = idx.get("first_ts")
+            latest = idx.get("last_ts")
+            n_pkts = int(idx.get("packets") or 0)
         except Exception:  # noqa: BLE001
-            oldest = None
+            oldest = latest = None
+            n_pkts = 0
+        # Admisión por estado REAL de la fuente (no sólo `camera_id in buffers`):
+        # una solicitud imposible se rechaza/resuelve, no expira en silencio.
+        stale_s = max(2.0 * float(self.cfg.window_s), self.cfg.window_s + 10.0)
+        if n_pkts == 0:
+            # Fuente aún calentando: sólo tiene sentido si la ventana roza el
+            # presente; si ya está muy atrás, no hay histórico que esperar.
+            if (now - last_ts) > float(self.cfg.window_s):
+                self._note_missing("rejected_without_history", cid)
+                return {"admitted": False,
+                        "status": "rejected_without_history",
+                        "request_id": pass_req.request_id}
+            self._note_missing("waiting_source_warmup", cid)
+            self._note_motive("admit:warmup")
+        else:
+            w_end = last_ts + float(self.cfg.post_s)
+            if oldest is not None and w_end < float(oldest) - 1.0:
+                self._note_missing("rejected_window_expired", cid)
+                return {"admitted": False,
+                        "status": "rejected_window_expired",
+                        "request_id": pass_req.request_id}
+            if latest is not None and (now - float(latest)) > stale_s:
+                self._note_missing("rejected_stale_source", cid)
+                return {"admitted": False,
+                        "status": "rejected_stale_source",
+                        "request_id": pass_req.request_id}
         w_start = first_ts - float(self.cfg.pre_s)
         if oldest is not None:
             w_start = max(float(oldest), w_start)
@@ -1276,10 +1363,20 @@ class MainHistoryService:
             self._note_missing("decode_saturado", cid)
             return
         try:
-            dec = self._decoder_default()
             try:
-                frames = dec(snap, w_start, w_end,
-                             timeout_s=float(self.cfg.decode_timeout_s))
+                if snap.get("jpeg_frames") is not None:
+                    # V4.10 (D02): fuente MJPEG -> decodificar JPEG nativos.
+                    jdec = getattr(self, "_jpeg_decoder", None)
+                    if jdec is None:
+                        from motor.core.hq_frame_provider import (
+                            decodificar_ventana_jpeg)
+                        jdec = decodificar_ventana_jpeg
+                    frames = jdec(snap, w_start, w_end,
+                                  timeout_s=float(self.cfg.decode_timeout_s))
+                else:
+                    dec = self._decoder_default()
+                    frames = dec(snap, w_start, w_end,
+                                 timeout_s=float(self.cfg.decode_timeout_s))
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
                 motivo = ("decode_timeout" if "timeout" in msg.lower()
@@ -1531,6 +1628,10 @@ class MainHistoryService:
             treatment="original",
             score=float(best_score),
             face_bbox=tuple(float(v) for v in best["face"]["bbox"]),
+            frame_source_kind=str(frame.get("source_kind")
+                                  or "native_decoded_frame"),
+            source_jpeg_sha256=(hashlib.sha256(frame["jpeg_original"]).hexdigest()
+                                if frame.get("jpeg_original") else ""),
         )
 
     # -- estado ----------------------------------------------------------
@@ -1556,5 +1657,9 @@ class MainHistoryService:
                 "window_missing": dict(self.window_missing),
                 "motives": dict(self.motives),
                 "geometry": self.geometry.stats(),
+                "jpeg_sources": {
+                    cid: src.stats()
+                    for cid, src in self.jpeg_sources.items()
+                },
                 "por_camara": {k: dict(v) for k, v in self.por_camara.items()},
             }

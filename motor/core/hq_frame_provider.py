@@ -2416,3 +2416,65 @@ def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
             item["pts_presentacion"] = float(pts_pres[k])
         out.append(item)
     return out
+
+
+def decodificar_ventana_jpeg(pkg: dict, t0: float, t1: float, *,
+                             timeout_s: float = 20.0) -> list[dict]:
+    """RF V4.10 — Decodifica una ventana de JPEG nativos (fuente MJPEG).
+
+    Cada entrada de ``pkg["jpeg_frames"]`` ya es un JPEG nativo recibido del
+    bridge; se decodifica a ndarray (sin recodificar el original) y se conserva
+    ``jpeg_original`` + su hash para la procedencia. La procedencia temporal
+    usa la secuencia real de la fuente como ``keyframe_seq`` (no se inventa).
+    """
+    entries = pkg.get("jpeg_frames") or []
+    if not entries:
+        return []
+    out: list[dict] = []
+    try:
+        import cv2
+        import numpy as np
+    except Exception:  # noqa: BLE001
+        cv2 = None
+        np = None
+    for e in entries:
+        jpeg = e.get("jpeg") if isinstance(e, dict) else getattr(e, "jpeg", None)
+        if not jpeg:
+            continue
+        ts = float(e.get("capture_ts") if isinstance(e, dict)
+                   else getattr(e, "capture_ts", 0.0) or 0.0)
+        seq = e.get("sequence") if isinstance(e, dict) else getattr(
+            e, "sequence", None)
+        unc = e.get("clock_uncertainty_s") if isinstance(e, dict) else getattr(
+            e, "clock_uncertainty_s", None)
+        frame = None
+        if cv2 is not None and np is not None:
+            try:
+                arr = cv2.imdecode(np.frombuffer(jpeg, np.uint8),
+                                   cv2.IMREAD_COLOR)
+                if arr is not None:
+                    frame = arr
+            except Exception:  # noqa: BLE001
+                frame = None
+        if frame is None:
+            # JPEG no decodificable -> se descarta (no se inventa frame).
+            continue
+        item = {
+            "ts": float(ts),
+            "frame": frame,
+            "jpeg_original": bytes(jpeg),
+            "incertidumbre_s": float(unc) if unc is not None else 0.5,
+            "reloj": "fuente_mjpeg",
+            "pts_presentacion": None,
+            "keyframe_seq": (int(seq) if seq is not None else None),
+            "packet_seq": None,
+            "packet_seq_range": ([int(seq), int(seq)] if seq is not None
+                                 else None),
+            "codec": "mjpeg",
+            "source_kind": "native_source_jpeg",
+            "source_epoch": (int(e.get("source_epoch"))
+                             if isinstance(e, dict)
+                             and e.get("source_epoch") is not None else None),
+        }
+        out.append(item)
+    return out

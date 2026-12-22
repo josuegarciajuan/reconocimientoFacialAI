@@ -434,6 +434,15 @@ class CameraWorker:
         self.last_frame_ts = ts
         if frame is not None:
             self.last_frame = frame
+            # V4.10 (D02): hook opcional para alimentar el búfer histórico HQ
+            # de fuentes JPEG/MJPEG que reutiliza ESTA misma conexión.
+            if not corrupt:
+                _cb = getattr(self, "on_frame_raw", None)
+                if callable(_cb):
+                    try:
+                        _cb(frame, ts)
+                    except Exception:  # noqa: BLE001 — nunca rompe la captura
+                        pass
         remote = motion_info if isinstance(motion_info, dict) else None
         if remote is not None and remote.get("suppressed"):
             self.frames += 1
