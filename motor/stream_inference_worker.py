@@ -7104,7 +7104,11 @@ class InferenceWorker:
                 # V4/S04/S09: el diferido y la recuperación retrospectiva
                 # publican como tardíos (conservan su ts histórico, evitan la
                 # guarda de orden y son idempotentes por clave de sesión).
-                "late": (self._is_deferred_mode() or source_c == "retro"),
+                # V4.10: la evidencia recuperada de un pase HQ histórico es
+                # tardía por definición (ts anterior al último publicado): debe
+                # saltar la guarda de orden para poder publicarse y verificarse.
+                "late": (self._is_deferred_mode() or source_c == "retro"
+                         or bool(hq_hist_req_id)),
             }
             try:
                 pub_ctx.update(_evidence_provenance_fields(
