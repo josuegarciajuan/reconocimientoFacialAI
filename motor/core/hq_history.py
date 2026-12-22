@@ -1891,6 +1891,10 @@ class MainHistoryService:
                     # La ventana ya no está en uso: liberar la reserva.
                     self._liberar_ventana(_cid, rid)
                 if late is not None:
+                    with self._lock:
+                        # Sigue "en cola" (reprogramado): evita duplicados si
+                        # llega una extensión mientras espera el tail.
+                        self._enqueued.add(rid)
                     delayed.append((float(late[0]), rid, late[1]))
                     delayed.sort(key=lambda item: float(item[0]))
                 if requeue_job is not None:
@@ -2384,6 +2388,8 @@ class MainHistoryService:
                 "taps": len(self.taps),
                 "buffers": len(self.buffers),
                 "queue_depth": self._queue.qsize(),
+                "pending_work": len(self._enqueued),
+                "pending_deferred": len(self._tail_requeue),
                 "counters": c,
                 "window_missing": dict(self.window_missing),
                 "motives": dict(self.motives),

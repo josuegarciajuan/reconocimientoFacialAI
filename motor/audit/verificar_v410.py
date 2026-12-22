@@ -252,23 +252,6 @@ def _check_entorno(path: str, status: dict | None, *, now: float,
     else:
         add("candidato_consumido", INSUFFICIENT,
             f"delivered={delivered} sin consumo/accepted")
-    # Evaluación biométrica REAL.
-    if assist_req > 0:
-        add("evaluacion_biometrica", PASS, f"assist_requests={assist_req}")
-    elif delivered > 0:
-        add("evaluacion_biometrica", INSUFFICIENT,
-            "candidatos sin evaluación biométrica")
-    else:
-        add("evaluacion_biometrica", INSUFFICIENT, "sin evidencia")
-    # Confirmación positiva + persistencia final.
-    if confirmed > 0:
-        add("confirmacion_positiva", PASS, f"confirmed={confirmed}")
-    else:
-        add("confirmacion_positiva", INSUFFICIENT,
-            f"sin confirmación positiva (confirmed=0, rejected="
-            f"{_int(hq_assist.get('rejected'))})")
-    ev_ok = _int((inf.get("evidence_readback") or {}).get("ok"))
-    spool_applied = _int((status.get("spool") or {}).get("applied"))
     # AC10/AC14: contadores globales positivos no acreditan que confirmación,
     # ledger, PHP/BD y readback pertenezcan al MISMO recorrido. Sólo pasa un
     # recibo correlacionado, completo y de la generación observada.
@@ -288,6 +271,28 @@ def _check_entorno(path: str, status: dict | None, *, now: float,
                    for k in required_receipt):
             continue
         valid_receipts.append(receipt)
+    # Evaluación biométrica REAL: intento HQ clásico o recibo correlacionado
+    # de un recorrido histórico confirmado (fallback normal sin sesión previa).
+    if assist_req > 0 or valid_receipts:
+        add("evaluacion_biometrica", PASS,
+            f"assist_requests={assist_req} "
+            f"recibos_correlacionados={len(valid_receipts)}")
+    elif delivered > 0:
+        add("evaluacion_biometrica", INSUFFICIENT,
+            "candidatos sin evaluación biométrica")
+    else:
+        add("evaluacion_biometrica", INSUFFICIENT, "sin evidencia")
+    # Confirmación positiva + persistencia final.
+    if confirmed > 0 or valid_receipts:
+        add("confirmacion_positiva", PASS,
+            f"confirmed={confirmed} "
+            f"recibos_correlacionados={len(valid_receipts)}")
+    else:
+        add("confirmacion_positiva", INSUFFICIENT,
+            f"sin confirmación positiva (confirmed=0, rejected="
+            f"{_int(hq_assist.get('rejected'))})")
+    ev_ok = _int((inf.get("evidence_readback") or {}).get("ok"))
+    spool_applied = _int((status.get("spool") or {}).get("applied"))
     if valid_receipts:
         add("persistencia_final", PASS,
             f"recibos_correlacionados={len(valid_receipts)} "
@@ -301,12 +306,17 @@ def _check_entorno(path: str, status: dict | None, *, now: float,
             f"spool_applied={spool_applied})")
 
     # 6) contabilidad por cohorte: únicas == pendientes + terminales
-    pending = _int(hq.get("queue_depth"))
+    if hq.get("pending_work") is not None:
+        pending = _int(hq.get("pending_work"))
+    else:
+        pending = (_int(hq.get("queue_depth"))
+                   + _int(hq.get("pending_deferred")))
     wm = hq.get("window_missing") or {}
+    # Los rechazos (rejected_*) SON terminales; solo el calentamiento de fuente
+    # sigue pendiente. Se cuentan ambos lados para no dejar solicitudes sueltas.
     terminal_missing = sum(
         _int(v) for k, v in wm.items()
-        if not (str(k).startswith("rejected_")
-                or str(k) == "waiting_source_warmup"))
+        if str(k) != "waiting_source_warmup")
     terminales = delivered + terminal_missing
     unexplained = reqs - (pending + terminales)
     if reqs <= 0:
