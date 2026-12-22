@@ -96,6 +96,20 @@ Environment=RF_F4_RETRO_CAMERAS_FORZAR=0
 # V4.3/T09(a): presupuesto global (sin listas): max 2 taps/demux y max 2 decodes
 Environment=RF_F4_RETRO_MAX_TAPS=2
 Environment=RF_F4_RETRO_MAX_DECODE=2
+# V4.9: captura HQ HISTÓRICA — búfer comprimido del stream principal para
+# TODAS las cámaras del inventario dinámico (política única, sin listas).
+Environment=RF_HQ_HISTORY=1
+Environment=RF_HQ_HISTORY_WINDOW_S=45.0
+Environment=RF_HQ_HISTORY_MAX_WINDOW_S=60.0
+Environment=RF_HQ_HISTORY_POST_S=2.5
+Environment=RF_HQ_HISTORY_MAX_DECODE=2
+Environment=RF_HQ_HISTORY_BUDGET_MB=1536
+Environment=RF_HQ_HISTORY_MAX_FRAMES=24
+Environment=RF_HQ_HISTORY_CLOCK_TOL_S=0.9
+Environment=RF_HQ_HISTORY_TAP_RECONNECT_S=2.0
+Environment=RF_HQ_HISTORY_REQUIRE_GEOMETRY=1
+Environment=RF_HQ_HISTORY_SHADOW=0
+Environment=RF_HQ_HISTORY_MAX_AGE_S=120
 Environment=RF_RESOURCE_BUFFER_MB=512
 Environment=RF_RESOURCE_DECODED_MB=2048
 Environment=RF_RESOURCE_CANDIDATES_MB=512

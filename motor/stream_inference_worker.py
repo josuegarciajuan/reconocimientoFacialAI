@@ -789,6 +789,7 @@ class InferenceWorker:
         candidates_path=None,
         profile_ms=None,
         on_sin_identidad=None,
+        on_hq_history_request=None,
         on_retro_feedback=None,
         stage_profiler=None,
         resource_governor=None,
@@ -866,6 +867,12 @@ class InferenceWorker:
         # Spec 50, Fase 2: aviso al runner para pedir captura HQ cuando una
         # cara cae por calidad (disparo reactivo). Opcional.
         self.on_sin_identidad = on_sin_identidad
+        # V4.9: ruta HQ HISTÓRICA (búfer comprimido del main). Recibe un
+        # PassRequest INMUTABLE y devuelve el estado de admisión; si está
+        # presente, sustituye a la apertura de main bajo demanda.
+        self.on_hq_history_request = on_hq_history_request
+        # Trayectoria reciente por pase (session_key) para el PassRequest.
+        self._hq_trajectory = collections.OrderedDict()
         self.on_retro_feedback = on_retro_feedback
         # Frescura: un fotograma que ya no representa el presente no se infiere.
         # 0 desactiva la guarda (tests con timestamps históricos).
@@ -3205,6 +3212,20 @@ class InferenceWorker:
                 except Exception:  # noqa: BLE001
                     _retro_age = 60.0
                 _max_age = max(_max_age, _retro_age) if _max_age > 0 else _retro_age
+            if es_hq_confirm:
+                # V4.9: el fotograma HQ histórico se recupera del intervalo del
+                # pase (puede tener 20-30 s o más); se le da su propio TTL en
+                # lugar de la frescura en vivo del substream.
+                _hqctx = getattr(candidate, "hq_context", None)
+                if isinstance(_hqctx, dict) and str(
+                        _hqctx.get("source_kind") or "") == "hq_history":
+                    try:
+                        _hist_age = float(getattr(
+                            self.cfg, "hq_history_max_age_s", 120.0) or 120.0)
+                    except Exception:  # noqa: BLE001
+                        _hist_age = 120.0
+                    _max_age = (max(_max_age, _hist_age)
+                                if _max_age > 0 else _hist_age)
             if (not deferred and _max_age > 0.0
                     and frame_age > _max_age):
                 outcome = AttemptResult.STALE
@@ -3345,10 +3366,23 @@ class InferenceWorker:
                         hq_face_idx = self._select_hq_face(faces, hq_ctx, img)
                         if hq_face_idx is None:
                             hq_ambiguous = True
-                            self.hq_assist_requests = int(
-                                getattr(self, "hq_assist_requests", 0)) + 1
-                            self.hq_assist_rejected = int(
-                                getattr(self, "hq_assist_rejected", 0)) + 1
+                            # V4.9: una selección vacía NO es un intento de
+                            # identidad; no incrementa hq_assist_requests ni
+                            # hq_assist_rejected (solo se cuenta la selección
+                            # fallida con su motivo).
+                            self.hq_selection_failed = int(
+                                getattr(self, "hq_selection_failed", 0)) + 1
+                            reasons = getattr(
+                                self, "hq_selection_reasons", None)
+                            if reasons is None:
+                                reasons = self.hq_selection_reasons = {}
+                            if not getattr(faces, "__len__", lambda: 0)():
+                                rkey = "sin_caras_en_hq"
+                            elif getattr(faces, "__len__", lambda: 0)() > 1:
+                                rkey = "multiples_caras_en_hq"
+                            else:
+                                rkey = "sin_correspondencia"
+                            reasons[rkey] = int(reasons.get(rkey, 0)) + 1
                             faces = []
                     for idx, face in enumerate(faces):
                         if hq_ctx is not None and idx == hq_face_idx:
@@ -5770,6 +5804,22 @@ class InferenceWorker:
         una sola cara se acepta salvo contradicción explícita; con varias se
         exige que exactamente una caiga en la región mapeada.
         """
+        if isinstance(hq_ctx, dict) and str(
+                hq_ctx.get("source_kind") or "") == "hq_history":
+            # V4.9: el frame entregado es un recorte NATIVO alrededor de la cara
+            # ya asociada de forma única por MainHistoryService (geometría +
+            # tiempo validados en el servicio). Se exige exactamente una cara
+            # detectada en ese recorte; con >1 no se confirma.
+            if len(faces) == 1:
+                self.hq_select_ok = int(getattr(self, "hq_select_ok", 0)) + 1
+                return 0
+            if len(faces) > 1:
+                self.hq_select_multi = int(
+                    getattr(self, "hq_select_multi", 0)) + 1
+            else:
+                self.hq_select_miss = int(
+                    getattr(self, "hq_select_miss", 0)) + 1
+            return None
         if not faces:
             return None
         if len(faces) == 1:
@@ -5870,7 +5920,9 @@ class InferenceWorker:
             wait_s = float(getattr(cfg, "hq_assist_wait_birth_s", 0.0) or 0.0)
             if wait_s <= 0:
                 return
-            if isinstance(admitted, str) and admitted in ("started", "active"):
+            if isinstance(admitted, str) and admitted in (
+                    "started", "active", "queued", "extended",
+                    "deduplicated"):
                 now = time.monotonic()
                 pend = getattr(self, "_hq_identity_pending", None)
                 if pend is None:
@@ -5985,6 +6037,107 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             return None
 
+    def _hq_history_clock_tol(self) -> float:
+        try:
+            v = getattr(self.cfg, "hq_history_clock_tol_s", None)
+            if v is not None:
+                return max(0.05, float(v))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from motor.core.hq_history import HistoryConfig
+            return float(HistoryConfig.from_env().clock_tol_s)
+        except Exception:  # noqa: BLE001
+            return 0.9
+
+    def _hq_history_temporal_state(self, candidate, hq_ctx):
+        """V4.9: correspondencia temporal del HQ HISTÓRICO (ventana del pase).
+
+        A diferencia del HQ `live` legado (fotograma principal RECIENTE), aquí
+        el fotograma se recupera del búfer del intervalo EXACTO del pase. Se
+        exige: coherencia de pase (request_id/event_id/session_key/track_id),
+        captura dentro de la ventana con tolerancia, incertidumbre de reloj
+        acotada, asociación ÚNICA con geometría válida y trazabilidad real del
+        fotograma (keyframe/paquete + sha256/bytes recuperables del búfer).
+        Cualquier `unknown`/`incompatible` rechaza sin mutar identidad.
+        """
+        try:
+            req_id = str(hq_ctx.get("request_id") or "").strip()
+            event_id = str(hq_ctx.get("event_id") or "").strip()
+            session_key = str(hq_ctx.get("session_key") or "").strip()
+            track_id = str(hq_ctx.get("track_id") or "").strip()
+            if not req_id or not event_id or not session_key or not track_id:
+                return ("unknown", "hq_history_metadatos_incompletos")
+            if event_id != str(getattr(candidate, "event_id", "") or ""):
+                return ("incompatible", "evento_hq_distinto")
+            w_start = hq_ctx.get("window_start")
+            w_end = hq_ctx.get("window_end")
+            cap = hq_ctx.get("capture_ts")
+            if w_start is None or w_end is None or cap is None:
+                return ("unknown", "ventana_o_captura_ausente")
+            try:
+                w_start, w_end, cap = float(w_start), float(w_end), float(cap)
+            except (TypeError, ValueError):
+                return ("unknown", "ventana_invalida")
+            if w_end < w_start:
+                return ("incompatible", "ventana_invertida")
+            tol = self._hq_history_clock_tol()
+            if cap < w_start - tol or cap > w_end + tol:
+                return ("incompatible", "frames_fuera_de_ventana")
+            try:
+                unc = float(hq_ctx.get("clock_uncertainty_s", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                unc = 0.0
+            if unc > tol:
+                return ("unknown", "reloj_incierto")
+            assoc = hq_ctx.get("association")
+            if not isinstance(assoc, dict):
+                return ("unknown", "asociacion_ausente")
+            st = str(assoc.get("state") or "")
+            if st != "unique":
+                return ("incompatible",
+                        f"asociacion_{st or 'desconocida'}")
+            method = str(assoc.get("method") or "").strip()
+            if not method:
+                return ("unknown", "geometria_desconocida")
+            if not bool(hq_ctx.get("hq_active")):
+                return ("unknown", "hq_no_activo")
+            # Trazabilidad real del fotograma principal (hash/tamaño).
+            frame_id = str(hq_ctx.get("frame_id")
+                           or getattr(candidate, "candidate_id", "")
+                           or "").strip()
+            if not frame_id:
+                return ("unknown", "sin_frame_id_hq")
+            frame_sha = str(hq_ctx.get("frame_sha256") or "").strip()
+            try:
+                frame_bytes = int(hq_ctx.get("frame_bytes") or 0)
+            except (TypeError, ValueError):
+                frame_bytes = 0
+            if not frame_sha or frame_bytes <= 0:
+                return ("unknown", "sin_huella_original")
+            if hq_ctx.get("keyframe_seq") is None:
+                return ("unknown", "sin_keyframe_trazable")
+            frame_idx = hq_ctx.get("frame_idx")
+            if frame_idx is None:
+                frame_idx = getattr(candidate, "frame_idx", None)
+            res = self._resolve_original_frame(
+                getattr(candidate, "local_id", 0),
+                getattr(candidate, "camera_id", ""), frame_id, frame_idx)
+            if not res or not bool(res.get("ok")):
+                return ("unknown", "fotograma_original_no_recuperable")
+            r_sha = str(res.get("sha256") or "").strip()
+            try:
+                r_size = int(res.get("size") or 0)
+            except (TypeError, ValueError):
+                r_size = 0
+            if not r_sha or r_size <= 0:
+                return ("unknown", "fotograma_original_incompleto")
+            if r_sha != frame_sha or r_size != frame_bytes:
+                return ("incompatible", "huella_o_tamano_no_coincide")
+            return ("demonstrated", "ok")
+        except Exception:  # noqa: BLE001
+            return ("unknown", "error")
+
     def _hq_temporal_state(self, candidate, hq_ctx):
         """V4.7 B02: correspondencia temporal REAL del pase HQ.
 
@@ -5999,6 +6152,8 @@ class InferenceWorker:
         try:
             if not isinstance(hq_ctx, dict):
                 return ("unknown", "sin_contexto")
+            if str(hq_ctx.get("source_kind") or "") == "hq_history":
+                return self._hq_history_temporal_state(candidate, hq_ctx)
             src_ts = hq_ctx.get("ts")
             if src_ts is None:
                 src_ts = hq_ctx.get("trigger_ts")
@@ -6090,28 +6245,50 @@ class InferenceWorker:
             return ("unknown", "error")
 
 
+    def _record_hq_sample(self, session_key: str, ts: float, roi_norm,
+                          det_score: float, frame_idx: int) -> tuple:
+        """Guarda la muestra de trayectoria del pase (inmutable, acotada)."""
+        from motor.core.hq_history import TrackSample
+        traj = getattr(self, "_hq_trajectory", None)
+        if not isinstance(traj, dict):
+            traj = self._hq_trajectory = collections.OrderedDict()
+        key = str(session_key)
+        lst = list(traj.get(key, ()))
+        if roi_norm is not None:
+            try:
+                lst.append(TrackSample(
+                    ts=float(ts),
+                    bbox_norm=tuple(float(v) for v in roi_norm),
+                    det_score=float(det_score or 0.0),
+                    frame_idx=int(frame_idx or 0)))
+            except (TypeError, ValueError):
+                pass
+        if len(lst) > 64:
+            lst = lst[-64:]
+        traj[key] = tuple(lst)
+        while len(traj) > 512:
+            try:
+                traj.popitem(last=False)
+            except KeyError:
+                break
+        return tuple(lst)
+
     def _maybe_request_hq(self, candidate, img, bbox, session_key, obs, ts,
                           hq_confirm=None) -> None:
-        """V4.8 C01: UNICO punto de disparo HQ para toda cara procesable.
+        """V4.9: disparo HQ único — ruta HISTÓRICA (búfer del main) o legado.
 
-        Antes `on_sin_identidad()` solo se invocaba en `_publish_sin_rostro`
-        (descartes/diferidos/sin rostro): la ruta normal (MATCH, PROVISIONAL,
-        REINFORCE) nunca enviaba contexto y las sesiones HQ abiertas desde
-        `_on_candidate` (context=None) generaban fotogramas sin contexto
-        (context_absent=100 %, hq_assist_requests=0). Ahora el disparo ocurre
-        una sola vez por cara, en `_handle`, con contexto normalizado y
-        trazabilidad real del fotograma original, sin duplicar peticiones ni
-        mezclar cámaras/eventos (los candidatos `hq`/`hq_confirm` no vuelven a
-        pedir HQ).
+        Sustituye la apertura de una sesión RTSP principal por una petición
+        de VENTANA HISTÓRICA inmutable (`PassRequest`) al servicio compartido
+        del runner. Si `on_hq_history_request` no está cableado, cae a la ruta
+        legada `on_sin_identidad` (compatibilidad de pruebas/despliegue).
+        Los candidatos `hq`/`hq_confirm` nunca vuelven a pedir HQ (sin bucles).
         """
-        if self.on_sin_identidad is None:
+        if self.on_sin_identidad is None and self.on_hq_history_request is None:
             return
         src = str(getattr(candidate, "source", "") or "")
         if hq_confirm is not None or src in ("hq", "hq_confirm"):
             return
-        # V4.6 A13/F04: el contrato de ROI con el gestor HQ es NORMALIZADO
-        # 0..1 (no bbox en píxeles). Se normaliza aquí y se conserva el bbox
-        # en píxeles solo como metadato.
+        # V4.6 A13/F04: el contrato de ROI es NORMALIZADO 0..1.
         ref_size = (list(img.shape[1::-1])
                     if getattr(img, "shape", None) is not None
                     and len(img.shape) >= 2 else None)
@@ -6126,8 +6303,7 @@ class InferenceWorker:
             except (TypeError, ValueError):
                 nbytes = 0
         # V4.7 B02: la trazabilidad NO se auto-declara. Se recupera el
-        # fotograma ORIGINAL de la fuente real (buffer/retro) y solo si se
-        # obtiene se marca recuperable con su huella y tamaño reales.
+        # fotograma ORIGINAL de la fuente real (buffer/retro).
         hq_fid = str(getattr(candidate, "candidate_id", "")
                      or f"{candidate.event_id}:{candidate.frame_idx}")
         hq_fidx = int(getattr(candidate, "frame_idx", 0) or 0)
@@ -6144,10 +6320,75 @@ class InferenceWorker:
             src_ok = bool(src_sha and src_size > 0)
         else:
             src_sha, src_size, src_clock, src_ok = "", 0, "", False
+
+        cam_id = str(getattr(candidate, "camera_id", "") or "")
+        event_id = str(getattr(candidate, "event_id", "") or "")
+        local_id = int(getattr(candidate, "local_id", 0) or 0)
+        skey = str(session_key or "")
+        det_score = float(getattr(obs, "det_score", 0.0) or 0.0)
+        samples = self._record_hq_sample(skey, ts, roi_norm, det_score,
+                                         hq_fidx)
+
+        if callable(self.on_hq_history_request):
+            # V4.9: ruta histórica — petición INMUTABLE por pase.
+            from motor.core.hq_history import PassRequest
+            track_id = skey.rsplit(":", 1)[-1] if skey else ""
+            last_ts = float(ts)
+            first_ts = float(samples[0].ts) if samples else last_ts
+            if samples and (last_ts - first_ts) > 60.0:
+                first_ts = last_ts
+            request_id = f"{local_id}:{cam_id}:{event_id}:{skey}"
+            try:
+                pass_req = PassRequest(
+                    request_id=request_id, local_id=local_id,
+                    camera_id=cam_id, event_id=event_id, session_key=skey,
+                    track_id=track_id, first_ts=first_ts, last_ts=last_ts,
+                    frame_idx=hq_fidx, frame_sha256=src_sha,
+                    frame_bytes=int(src_size),
+                    ref_size=(tuple(int(v) for v in ref_size)
+                              if ref_size else None),
+                    roi_norm=(tuple(roi_norm)
+                              if roi_norm is not None else None),
+                    samples=samples, source="analysis",
+                    request_wall=time.time())
+            except Exception:  # noqa: BLE001
+                pass_req = None
+            if pass_req is not None:
+                try:
+                    admitted = self.on_hq_history_request(pass_req)
+                except Exception:  # noqa: BLE001
+                    admitted = None
+                status = None
+                if isinstance(admitted, dict):
+                    status = str(admitted.get("status") or "")
+                    if admitted.get("admitted") is False:
+                        status = status or "rejected"
+                elif admitted is not None:
+                    status = str(admitted)
+                self.hq_history_requests = int(
+                    getattr(self, "hq_history_requests", 0)) + 1
+                acc = status in ("queued", "extended", "deduplicated",
+                                 "started", "active")
+                if acc:
+                    self.hq_history_admitted = int(
+                        getattr(self, "hq_history_admitted", 0)) + 1
+                else:
+                    self.hq_history_rejected = int(
+                        getattr(self, "hq_history_rejected", 0)) + 1
+                    reasons = getattr(self, "hq_history_reject_reasons", None)
+                    if reasons is None:
+                        reasons = self.hq_history_reject_reasons = {}
+                    rk = status or "sin_respuesta"
+                    reasons[rk] = int(reasons.get(rk, 0)) + 1
+                self._hq_note_request(skey, obs, status if acc else "rejected")
+                return
+
+        if self.on_sin_identidad is None:
+            return
         ctx_hq = {
-            "camera_id": str(getattr(candidate, "camera_id", "")),
-            "event_id": str(getattr(candidate, "event_id", "") or ""),
-            "session_key": str(session_key or ""),
+            "camera_id": cam_id,
+            "event_id": event_id,
+            "session_key": skey,
             "frame_idx": hq_fidx,
             "ts": float(ts),
             "bbox": (list(bbox) if bbox is not None else None),
@@ -6162,14 +6403,12 @@ class InferenceWorker:
         admitted = None
         try:
             admitted = self.on_sin_identidad(
-                str(getattr(candidate, "camera_id", "")), roi_norm,
-                context=ctx_hq)
+                cam_id, roi_norm, context=ctx_hq)
         except TypeError:
-            admitted = self.on_sin_identidad(
-                str(getattr(candidate, "camera_id", "")), roi_norm)
-        # V4.4 U03.03: solo una petición ADMITIDA habilita el diferimiento del
-        # nacimiento (plazo monotónico acotado).
-        self._hq_note_request(session_key, obs, admitted)
+            admitted = self.on_sin_identidad(cam_id, roi_norm)
+        # V4.4 U03.03: solo una petición ADMITIDA habilita el diferimiento
+        # del nacimiento (plazo monotónico acotado).
+        self._hq_note_request(skey, obs, admitted)
 
     def _handle(self, candidate, img, face, idx: int,
                 hq_confirm: dict | None = None) -> None:
@@ -6414,13 +6653,13 @@ class InferenceWorker:
                 # Solo confirma o refuerza una sesión existente con persona;
                 # idempotente; nunca nace por HQ; la decisión se aplica con el
                 # escritor único y solo entonces se cuenta confirmada.
-                self.hq_assist_requests = int(
-                    getattr(self, "hq_assist_requests", 0)) + 1
+                # V4.9: hq_assist_requests es SOLO un intento REAL de
+                # identidad (justo antes de confirm_with_hq). Un rechazo de
+                # guarda previa (oferta/temporal/selección) se cuenta en su
+                # contador específico y NO como request.
                 if not self._hq_assist_allowed(hq_confirm):
                     # RF_HQ_ASSIST_REQUIRE_HQ_OFFER: sin oferta HQ activa no se
                     # confirma (ni se muta identidad).
-                    self.hq_assist_rejected = int(
-                        getattr(self, "hq_assist_rejected", 0)) + 1
                     self.hq_assist_not_allowed = int(
                         getattr(self, "hq_assist_not_allowed", 0)) + 1
                     return
@@ -6437,10 +6676,15 @@ class InferenceWorker:
                     tc = self._hq_temporal_counts = {}
                 tc[temporal_state] = int(tc.get(temporal_state, 0)) + 1
                 if temporal_state != "demonstrated":
-                    self.hq_assist_rejected = int(
-                        getattr(self, "hq_assist_rejected", 0)) + 1
+                    # Rechazo previo al intento de identidad: contador
+                    # específico (no es un request real).
                     self.hq_assist_temporal_rejected = int(
                         getattr(self, "hq_assist_temporal_rejected", 0)) + 1
+                    reasons = getattr(self, "hq_temporal_reasons", None)
+                    if reasons is None:
+                        reasons = self.hq_temporal_reasons = {}
+                    rk = f"{temporal_state}:{temporal_reason}"
+                    reasons[rk] = int(reasons.get(rk, 0)) + 1
                     hq_idem_key = None
                     return
                 # V4.6 F05/A06: la ruta PRODUCTIVA aporta TODOS los metadatos
@@ -6459,6 +6703,26 @@ class InferenceWorker:
                     "generation": str(getattr(self, "generation", "") or ""),
                     "event_id": str(getattr(candidate, "event_id", "") or ""),
                 }
+                # V4.9: procedencia HQ histórica (si aplica) en la evidencia.
+                try:
+                    if str(hq_confirm.get("source_kind") or "") == "hq_history":
+                        meta_hq.update({
+                            "hq_source_kind": "hq_history",
+                            "request_id": hq_confirm.get("request_id"),
+                            "window_start": hq_confirm.get("window_start"),
+                            "window_end": hq_confirm.get("window_end"),
+                            "capture_ts": hq_confirm.get("capture_ts"),
+                            "keyframe_seq": hq_confirm.get("keyframe_seq"),
+                            "packet_seq": hq_confirm.get("packet_seq"),
+                            "codec": hq_confirm.get("codec"),
+                            "association": hq_confirm.get("association"),
+                            "clock_uncertainty_s": hq_confirm.get(
+                                "clock_uncertainty_s"),
+                        })
+                except Exception:  # noqa: BLE001
+                    pass
+                self.hq_assist_requests = int(
+                    getattr(self, "hq_assist_requests", 0)) + 1
                 res = self.identity.confirm_with_hq(
                     obs, session_key=session_key,
                     event_id=str(getattr(candidate, "event_id", "") or ""),
@@ -7108,13 +7372,16 @@ class InferenceWorker:
                         exp_dims = (int(fs[1]), int(fs[0]))
                 except (TypeError, ValueError):
                     exp_dims = None
+            # V4.9: reintento acotado para carreras staging→final (nunca oculta
+            # un fallo definitivo: se conserva el motivo concreto).
             res = er.readback_evidence(
                 str(root), local, cam, foto_id,
-                sidecar_path=sc if os.path.isfile(sc) else None,
+                sidecar_path=None,
                 expected_sha256=exp_sha,
                 expected_min_bytes=exp_min,
                 expected_dimensions=exp_dims,
-                require_sidecar=True)
+                require_sidecar=True,
+                retries=3, retry_delay_s=0.05)
             if res.get("ok"):
                 self.evidence_readback_ok = int(
                     getattr(self, "evidence_readback_ok", 0)) + 1
@@ -7124,6 +7391,15 @@ class InferenceWorker:
                 self._last_evidence_readback_fail = {
                     "local": local, "camera_id": cam, "foto_id": foto_id,
                     "why": res.get("reason") or "no_encontrada_o_incoherente",
+                    "attempts": res.get("attempts"),
+                    "path": res.get("path"),
+                    "size": res.get("size"),
+                    "dimensions": res.get("dimensions"),
+                    "expected_dimensions": (list(exp_dims)
+                                            if exp_dims else None),
+                    "sha256": res.get("sha256"),
+                    "expected_sha256": exp_sha,
+                    "sidecar_ok": res.get("sidecar_ok"),
                 }
         except Exception:  # noqa: BLE001
             self.evidence_readback_fail = int(
@@ -8313,6 +8589,21 @@ class InferenceWorker:
                 "select_multi": int(getattr(self, "hq_select_multi", 0)),
                 "not_allowed": int(getattr(self, "hq_assist_not_allowed", 0)),
                 "trickle": int(getattr(self, "rescue_governor_trickle", 0)),
+                # V4.9: embudo separado de la ruta histórica y motivos.
+                "history_requests": int(getattr(
+                    self, "hq_history_requests", 0)),
+                "history_admitted": int(getattr(
+                    self, "hq_history_admitted", 0)),
+                "history_rejected": int(getattr(
+                    self, "hq_history_rejected", 0)),
+                "history_reject_reasons": dict(getattr(
+                    self, "hq_history_reject_reasons", {}) or {}),
+                "selection_failed": int(getattr(
+                    self, "hq_selection_failed", 0)),
+                "selection_reasons": dict(getattr(
+                    self, "hq_selection_reasons", {}) or {}),
+                "temporal_reasons": dict(getattr(
+                    self, "hq_temporal_reasons", {}) or {}),
             },
             # V4.6 F09/F10: lectura de evidencia final (ok/fail observables).
             "evidence_readback": {

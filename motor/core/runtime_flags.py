@@ -78,6 +78,24 @@ def effective_flags(config=None, extra: dict | None = None) -> dict:
         flags["best_photo_v3"] = int(bool(best_photo_enabled()))
     except Exception:  # noqa: BLE001
         pass
+    # V4.9: flags de captura HQ histórica (config efectiva del proceso).
+    try:
+        from motor.core.config import Config as _CfgHQ
+        cfg_h = config if config is not None else _CfgHQ()
+        flags["hq_history"] = int(bool(
+            getattr(cfg_h, "hq_history_enabled", False)))
+        flags["hq_history_window_s"] = int(float(
+            getattr(cfg_h, "hq_history_window_s", 45.0) or 45.0))
+        flags["hq_history_max_window_s"] = int(float(
+            getattr(cfg_h, "hq_history_max_window_s", 60.0) or 60.0))
+        flags["hq_history_post_s"] = int(float(
+            getattr(cfg_h, "hq_history_post_s", 2.5) or 2.5))
+        flags["hq_history_clock_tol_s"] = int(float(
+            getattr(cfg_h, "hq_history_clock_tol_s", 0.9) or 0.9))
+        flags["hq_history_require_geometry"] = int(bool(
+            getattr(cfg_h, "hq_history_require_geometry", True)))
+    except Exception:  # noqa: BLE001
+        pass
     for k, v in (extra or {}).items():
         key = str(k)
         if key.startswith("RF_"):

@@ -746,7 +746,195 @@ class StreamRunner:
         self.events_kept = 0
         self.started_at = 0.0
         self._retro_taps: dict = {}
+        # V4.9: servicio único de captura HQ HISTÓRICA (búfer main comprimido).
+        self.hq_history_service = None
+        self._hq_history_counts = {"delivered": 0, "accepted": 0, "other": 0}
+        self._hq_history_seen: dict = {}
+        self._hq_history_seq = 0
+        self._hq_history_init_error = ""
+        self._iniciar_hq_history(specs)
         self._iniciar_retro_taps(specs)
+
+    # -- V4.9: captura HQ histórica -------------------------------------
+    def _iniciar_hq_history(self, specs) -> None:
+        """Crea el servicio único de captura HQ histórica para TODO el inventario.
+
+        Política común (sin listas de cámaras/pilotos/A-B): cada cámara con
+        stream principal RTSP recibe un tap comprimido + búfer circular. Si el
+        flag no está activo no se abre ningún recurso (rollback limpio).
+        """
+        self.hq_history_service = None
+        try:
+            from motor.core.hq_history import (
+                HistoryConfig, MainHistoryService, history_enabled)
+            if not history_enabled():
+                return
+            cfg = HistoryConfig.from_env(cameras=len(specs or []))
+            svc = MainHistoryService(
+                on_candidate=self._on_hq_history_resolved,
+                cfg=cfg,
+                presupuesto=getattr(self, "resource_budget", None),
+                owner_id=f"hqhist:{self.instance}:{os.getpid()}",
+                clock=time.time,
+                logger=getattr(self, "_logger", None),
+                sub_jpeg_provider=self._hq_history_sub_jpeg)
+            svc._analyzer = self._hq_history_analyzer
+            info = svc.start(specs)
+            self.hq_history_service = svc
+            self._hq_history_start_info = info
+            # Compartir los búferes con RetroRecoveryService: una sola
+            # conexión RTSP principal por cámara (nunca dos taps).
+            retro = getattr(self, "retro_service", None)
+            if retro is not None:
+                try:
+                    retro.buffers = svc.buffers
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001 — nunca rompe la captura
+            self.hq_history_service = None
+            self._hq_history_init_error = f"{type(exc).__name__}: {exc}"
+
+    def _hq_history_sub_jpeg(self, camera_id, ts):
+        """JPEG reciente del substream más cercano a `ts` (calibración geom.)."""
+        rt = self._runtime_for(str(camera_id))
+        if rt is None or getattr(rt, "buffer", None) is None:
+            return None
+        try:
+            fs = rt.buffer.frames_between(float(ts) - 1.0, float(ts) + 1.0)
+            if not fs:
+                return None
+            best = min(fs, key=lambda f: abs(
+                float(getattr(f, "frame_ts", 0.0) or 0.0) - float(ts)))
+            return getattr(best, "jpeg", None)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _hq_history_analyzer(self, img):
+        """Analizador REAL (modelo compartido del worker) para frames del main."""
+        w = getattr(self, "inference_worker", None)
+        if w is None:
+            return []
+        try:
+            ds = int(getattr(w, "det_size_high", 1280) or 1280)
+            faces = w._analyze_generic(img, ds, 0.3)
+            return list(faces or [])
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _hq_history_request(self, pass_req):
+        """Callback del worker: admite una petición histórica inmutable."""
+        svc = getattr(self, "hq_history_service", None)
+        if svc is None:
+            return {"admitted": False, "status": "rejected_sin_servicio"}
+        if str(getattr(self, "mode", "authority")) != "authority":
+            return {"admitted": False, "status": "rejected_modo"}
+        try:
+            return svc.submit(pass_req)
+        except Exception as exc:  # noqa: BLE001
+            return {"admitted": False,
+                    "status": f"rejected_error:{type(exc).__name__}"}
+
+    def _on_hq_history_resolved(self, pass_req, history_frame) -> None:
+        """Entrega UN candidato hq_confirm histórico por pase al worker."""
+        cid = str(getattr(pass_req, "camera_id", ""))
+        rt = self._runtime_for(cid)
+        if rt is None:
+            self._hq_history_counts["other"] = int(
+                getattr(self, "_hq_history_counts", {}).get("other", 0)) + 1
+            return
+        jpeg = getattr(history_frame, "jpeg", b"") or b""
+        if not jpeg:
+            self._hq_history_counts["other"] = int(
+                getattr(self, "_hq_history_counts", {}).get("other", 0)) + 1
+            return
+        rid = str(getattr(pass_req, "request_id", "") or "")
+        # Un único candidato final por pase (idempotente por request_id).
+        seen = getattr(self, "_hq_history_seen", None)
+        if seen is None:
+            seen = self._hq_history_seen = {}
+        if rid in seen:
+            self._hq_history_counts["other"] = int(
+                self._hq_history_counts.get("other", 0)) + 1
+            return
+        seen[rid] = time.time()
+        if len(seen) > 4096:
+            try:
+                seen.pop(next(iter(seen)))
+            except StopIteration:
+                pass
+        self._hq_history_seq = int(getattr(self, "_hq_history_seq", 0)) + 1
+        idx = 2_000_000 + self._hq_history_seq
+        ts = float(getattr(history_frame, "capture_ts", time.time())
+                   or time.time())
+        try:
+            rt.buffer.push(idx, ts, jpeg, quality=0.0, motion_ratio=0.0)
+            rt.buffer.pin(idx)
+        except Exception:  # noqa: BLE001
+            self._hq_history_counts["other"] = int(
+                self._hq_history_counts.get("other", 0)) + 1
+            return
+        candidate_id = f"hqhist-{cid}-{self._hq_history_seq}"
+        try:
+            hist = history_frame.to_dict()
+        except Exception:  # noqa: BLE001
+            hist = {}
+        hq_confirm = dict(hist)
+        hq_confirm.update({
+            "source_kind": "hq_history",
+            "hq_active": True,
+            "camera_id": cid,
+            "local_id": int(getattr(pass_req, "local_id", 0) or 0),
+            "event_id": str(getattr(pass_req, "event_id", "") or ""),
+            "session_key": str(getattr(pass_req, "session_key", "") or ""),
+            "track_id": str(getattr(pass_req, "track_id", "") or ""),
+            "request_id": rid,
+            "frame_id": candidate_id,
+            "frame_idx": idx,
+            "frame_sha256": str(getattr(history_frame, "sha256", "") or ""),
+            "frame_bytes": len(jpeg),
+            "ts": ts,
+            "capture_ts": ts,
+            "bbox": (list(pass_req.roi_norm) if pass_req.roi_norm else None),
+            "ref_size": ([int(v) for v in
+                          getattr(history_frame, "source_size", ())][:2]
+                         or None),
+        })
+        cand = FrameCandidate(
+            candidate_id=candidate_id,
+            event_id=str(getattr(pass_req, "event_id", "") or ""),
+            local_id=int(getattr(pass_req, "local_id", 0) or 0),
+            camera_id=cid,
+            frame_idx=idx,
+            frame_ts=ts,
+            bucket_idx=0,
+            quality=0.0,
+            motion_ratio=0.0,
+            priority=(2 if getattr(self, "broker_v2", False)
+                      else int(CandidatePriority.QUALITY_IMPROVEMENT)),
+            keep_evidence=False,
+            reasons=("hq", "hq_confirm"),
+            roi=(tuple(history_frame.crop_roi)
+                 if getattr(history_frame, "crop_roi", None) else None),
+            source="hq_confirm",
+            hq_context=hq_confirm,
+        )
+        try:
+            res = self.supervisor.submit(rt.worker, cand)
+            name = getattr(res, "value", str(res))
+        except Exception:  # noqa: BLE001
+            name = "error"
+        self._hq_history_counts["delivered"] = int(
+            self._hq_history_counts.get("delivered", 0)) + 1
+        if name == "accepted":
+            self._hq_history_counts["accepted"] = int(
+                self._hq_history_counts.get("accepted", 0)) + 1
+        else:
+            self._hq_history_counts["other"] = int(
+                self._hq_history_counts.get("other", 0)) + 1
+            try:
+                rt.buffer.unpin(idx)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _iniciar_retro_taps(self, specs) -> None:
         """Conecta la fuente REAL de paquetes comprimidos (ffmpeg demux).
@@ -757,6 +945,44 @@ class StreamRunner:
         """
         svc = getattr(self, "retro_service", None)
         if svc is None:
+            return
+        hist = getattr(self, "hq_history_service", None)
+        if hist is not None:
+            # V4.9: se comparte el búfer/tap del servicio HQ histórico; NUNCA
+            # se abre un segundo FFmpegPacketTap sobre la misma cámara y el
+            # tope RF_F4_RETRO_MAX_TAPS no aplica a la captura HQ histórica.
+            try:
+                svc.buffers = hist.buffers
+            except Exception:  # noqa: BLE001
+                pass
+            if svc.decoder is None:
+                try:
+                    _max_dec = max(1, int(os.environ.get(
+                        "RF_F4_RETRO_MAX_DECODE") or 2))
+                except (TypeError, ValueError):
+                    _max_dec = 2
+                try:
+                    _to = max(1.0, float(os.environ.get(
+                        "RF_F4_RETRO_DECODE_TIMEOUT_S") or 30.0))
+                except (TypeError, ValueError):
+                    _to = 30.0
+                sem = getattr(self, "_retro_decode_sem", None)
+                if sem is None:
+                    sem = self._retro_decode_sem = \
+                        threading.BoundedSemaphore(_max_dec)
+
+                def _decode_limitado(pkg, t0, t1, _t=_to, _sem=sem):
+                    if not _sem.acquire(timeout=max(5.0, _t)):
+                        return None
+                    try:
+                        from motor.core.hq_frame_provider import \
+                            decodificar_ventana_ffmpeg
+                        return decodificar_ventana_ffmpeg(
+                            pkg, t0, t1, timeout_s=_t)
+                    finally:
+                        _sem.release()
+
+                svc.decoder = _decode_limitado
             return
         if not (getattr(svc, "global_activo", False)
                 or getattr(svc, "camaras_activas", None)):
@@ -1645,6 +1871,7 @@ class StreamRunner:
                            int(getattr(cfg, "det_size", 1280))),
             on_face_found=self._mark_face,
             on_sin_identidad=lambda cam, roi=None, context=None: self._hq_request(cam, roi, context=context),
+            on_hq_history_request=self._hq_history_request,
             on_retro_feedback=self._retro_feedback,
             facezones_for=zones_for, facezones_save=zones_save,
             max_frame_age_s=self.max_frame_age_s,
@@ -1837,6 +2064,12 @@ class StreamRunner:
         """
         try:
             if self.mode != "authority":
+                return
+            if getattr(self, "hq_history_service", None) is not None:
+                # V4.9: la ruta normal usa el servicio HQ histórico (búfer del
+                # main). No se abre ninguna sesión RTSP principal bajo demanda.
+                self._hq_live_skipped = int(
+                    getattr(self, "_hq_live_skipped", 0)) + 1
                 return
             rt = self._runtime_for(camera_id)
             if rt is None:
@@ -2344,6 +2577,12 @@ class StreamRunner:
                 except Exception:  # noqa: BLE001
                     pass
             try:
+                hist = getattr(self, "hq_history_service", None)
+                if hist is not None:
+                    hist.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 self.close_retro()
             except Exception:  # noqa: BLE001
                 pass
@@ -2739,6 +2978,13 @@ class StreamRunner:
                 "RF_HQ_ASSIST_REQUIRE_HQ_OFFER": ("bool", True),
                 "RF_HQ_ASSIST_REQUIRE_SAME_TRACK": ("bool", True),
                 "RF_HQ_ASSIST_SHADOW": ("bool", False),
+                # V4.9: flags de captura HQ histórica efectivos en el proceso.
+                "RF_HQ_HISTORY": ("bool", False),
+                "RF_HQ_HISTORY_WINDOW_S": ("float", 45.0),
+                "RF_HQ_HISTORY_MAX_WINDOW_S": ("float", 60.0),
+                "RF_HQ_HISTORY_POST_S": ("float", 2.5),
+                "RF_HQ_HISTORY_REQUIRE_GEOMETRY": ("bool", True),
+                "RF_HQ_HISTORY_SHADOW": ("bool", False),
             }
             for key, (kind, default) in others.items():
                 out[key] = describe_pref(None, key, kind, default)
@@ -2919,6 +3165,16 @@ class StreamRunner:
             # librería) en cada snapshot de estado (cada 15 s por proceso).
             "threads": self._thread_limits_status(),
             "resources": self._resource_status(),
+            # V4.9: embudo completo de la captura HQ histórica (por cámara y
+            # global) — taps/ventanas/frames/caras/asociadas/candidatos.
+            "hq_history": ({
+                **self.hq_history_service.stats(),
+                "delivered": dict(getattr(self, "_hq_history_counts", {})),
+                "live_skipped": int(getattr(self, "_hq_live_skipped", 0)),
+            } if getattr(self, "hq_history_service", None) is not None
+                else {"enabled": False,
+                      "init_error": getattr(self, "_hq_history_init_error", ""),
+                      "live_skipped": int(getattr(self, "_hq_live_skipped", 0))}),
             "retro": ({
                 "enabled": True,
                 **self.retro_service.stats(),
