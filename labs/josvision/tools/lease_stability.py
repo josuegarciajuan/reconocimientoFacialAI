@@ -174,13 +174,16 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
             return {**metrics, "passed": False, "reasons": ["lease_create_failed"]}
         lease_id = lease["lease_id"]
         runtime_id = lease["runtime_id"]
+        # El WebSocket JVR1 vive en el TransportServer (puerto autorizado por el
+        # servicio), no en el puerto HTTP de la API loopback.
+        ws_port = int((lease.get("transport") or {}).get("port") or manager.transport.port)
 
         def connect():
             _, tk = call("POST", f"/v1/leases/{lease_id}/ticket", {})
             tr = (tk.get("transport") or {})
             q = urllib.parse.urlencode({"channel": tr.get("channel"),
                                         "mode": "video", "token": tr.get("ticket")})
-            return _WS(port, "/ws?" + q)
+            return _WS(ws_port, "/ws?" + q)
 
         ws = connect()
         frames = 0
@@ -190,6 +193,7 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
         reconnects = 0
         last_seq = None
         seq_regressions = 0
+        internal_ages_ms: list[float] = []
         runtime_counts: list[int] = []
         lease_counts: list[int] = []
         rss_samples: list[int] = []
@@ -204,6 +208,10 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
             if msg is not None:
                 frames += 1
                 frame = msg.get("frame") or {}
+                t_recv = frame.get("t_recv_us")
+                t_pub = msg.get("t_pub_us")
+                if isinstance(t_recv, (int, float)) and isinstance(t_pub, (int, float)):
+                    internal_ages_ms.append(max(0.0, (t_pub - t_recv) / 1000.0))
                 seq = frame.get("seq")
                 if isinstance(seq, int):
                     if last_seq is not None and seq < last_seq:
@@ -253,6 +261,10 @@ def run_stability(seconds: float = 600.0, *, reconnect_every_s: float = 30.0,
             "frames_received": frames,
             "avg_fps": round(frames / elapsed, 2) if elapsed > 0 else 0.0,
             "max_gap_s": round(max_gap, 3),
+            "internal_age_max_ms": round(max(internal_ages_ms), 2) if internal_ages_ms else None,
+            "internal_age_p95_ms": (
+                round(sorted(internal_ages_ms)[max(0, int(len(internal_ages_ms) * 0.95) - 1)], 2)
+                if internal_ages_ms else None),
             "freezes_over_threshold": freezes,
             "reconnects": reconnects,
             "seq_regressions": seq_regressions,
