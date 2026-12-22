@@ -2447,6 +2447,8 @@ def decodificar_ventana_jpeg(pkg: dict, t0: float, t1: float, *,
             e, "sequence", None)
         unc = e.get("clock_uncertainty_s") if isinstance(e, dict) else getattr(
             e, "clock_uncertainty_s", None)
+        src_kind = (e.get("source_kind") if isinstance(e, dict) else None) \
+            or getattr(e, "jpeg_source_kind", None) or "native_source_jpeg"
         frame = None
         if cv2 is not None and np is not None:
             try:
@@ -2463,7 +2465,9 @@ def decodificar_ventana_jpeg(pkg: dict, t0: float, t1: float, *,
             "ts": float(ts),
             "frame": frame,
             "jpeg_original": bytes(jpeg),
-            "incertidumbre_s": float(unc) if unc is not None else 0.5,
+            # V4.10 (AC02): no inventar 0.5 s como certeza; propagar la
+            # incertidumbre REAL medida (None si desconocida).
+            "incertidumbre_s": (float(unc) if unc is not None else None),
             "reloj": "fuente_mjpeg",
             "pts_presentacion": None,
             "keyframe_seq": (int(seq) if seq is not None else None),
@@ -2471,7 +2475,7 @@ def decodificar_ventana_jpeg(pkg: dict, t0: float, t1: float, *,
             "packet_seq_range": ([int(seq), int(seq)] if seq is not None
                                  else None),
             "codec": "mjpeg",
-            "source_kind": "native_source_jpeg",
+            "source_kind": str(src_kind),
             "source_epoch": (int(e.get("source_epoch"))
                              if isinstance(e, dict)
                              and e.get("source_epoch") is not None else None),

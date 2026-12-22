@@ -794,6 +794,16 @@ class StreamRunner:
             self.hq_history_service = None
             self._hq_history_init_error = f"{type(exc).__name__}: {exc}"
 
+    def _hq_history_reconnect(self, camera_id):
+        """Propaga la reconexión de captura a la fuente histórica (AC02/C)."""
+        svc = getattr(self, "hq_history_service", None)
+        if svc is None:
+            return
+        try:
+            svc.notify_reconnect(str(camera_id))
+        except Exception:  # noqa: BLE001 — nunca rompe la captura
+            return
+
     def _hq_history_ingest_frame(self, camera_id, frame, ts):
         """Alimenta el búfer JPEG histórico con un frame de la conexión ya abierta.
 
@@ -818,8 +828,17 @@ class StreamRunner:
                                    [cv2.IMWRITE_JPEG_QUALITY, q])
             if not ok:
                 return
+            # V4.10 (AC01/A): el capturador usa cv2.VideoCapture, que DECODIFICA
+            # el MJPEG a ndarray; los bytes originales del bridge NO están
+            # accesibles por esa vía. Por tanto estos bytes son RECODIFICADOS:
+            # se etiqueta como tal (nunca "native_source_jpeg") y se documenta
+            # el motivo. La incertidumbre temporal se MIDE en la fuente
+            # (None aquí = derivar del intervalo real; nunca 0.5 fijo).
             svc.ingest_jpeg(str(camera_id), buf.tobytes(), float(ts),
-                            clock_domain="capture", clock_uncertainty_s=0.5)
+                            clock_domain="capture",
+                            clock_uncertainty_s=None,
+                            reencoded=True,
+                            jpeg_source_kind="reencoded_ndarray_jpeg")
         except Exception:  # noqa: BLE001 — nunca rompe la captura
             return
 
@@ -1396,6 +1415,10 @@ class StreamRunner:
             # reutilizando ESTA conexión (sin abrir una segunda).
             worker.on_frame_raw = lambda frame, _ts, _cam=spec.camera_id: \
                 self._hq_history_ingest_frame(_cam, frame, _ts)
+            # V4.10 (AC02/C): la reconexión real de captura abre nueva época en
+            # la fuente histórica (no se mezclan épocas en un snapshot).
+            worker.on_capture_reconnect = lambda _n=0, _cam=spec.camera_id: \
+                self._hq_history_reconnect(_cam)
             if prof_on:
                 worker.motion = _MotionPerfilado(worker.motion, prof)
         finally:

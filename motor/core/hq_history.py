@@ -1177,6 +1177,23 @@ class MainHistoryService:
                 st["ultimo_paquet_wall"] = float(self.clock())
         return res
 
+    # -- reconexión de la fuente ----------------------------------------
+    def notify_reconnect(self, camera_id: str) -> None:
+        """Avisa de que la conexión de la cámara se reconectó.
+
+        V4.10 (AC02/C): incrementa la época de la fuente JPEG/MJPEG para que
+        los snapshots no mezclen paquetes de dos épocas. Se conecta al ciclo
+        productivo desde ``CameraWorker`` (contador real de reconexiones).
+        """
+        cid = str(camera_id)
+        src = self.jpeg_sources.get(cid)
+        if src is None:
+            return
+        try:
+            src.reconectar()
+        except Exception as exc:  # noqa: BLE001 — aislado por cámara
+            self._note_motive(f"reconnect_error:{type(exc).__name__}")
+
     # -- admisión de peticiones -----------------------------------------
     def submit(self, pass_req: PassRequest, *, analyzer=None) -> dict:
         """Admite (dedupe/extiende) una ventana histórica; no bloquea."""

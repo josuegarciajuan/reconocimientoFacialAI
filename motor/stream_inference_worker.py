@@ -3312,8 +3312,19 @@ class InferenceWorker:
                     phase = "detect"
                     t_det_mono = time.perf_counter()
                     try:
+                        # V4.10 (AC07): el candidato `hq_confirm` YA ES el
+                        # recorte del ROI (`HistoryFrame.jpeg` = crop). Aplicar
+                        # aquí `candidate.roi` (coordenadas del frame ORIGEN)
+                        # sobre el recorte ya recortado desplazaba la región de
+                        # detección y la cara quedaba fuera -> "sin_caras_en_hq"
+                        # (0 evaluaciones biométricas aunque el supervisor
+                        # aceptara el candidato). Se detecta sobre el recorte
+                        # completo; el mapeo al frame origen lo hace
+                        # `_select_hq_face` con `crop_roi`.
+                        _det_roi = (None if es_hq_confirm
+                                    else getattr(candidate, "roi", None))
                         faces = self._detect(img, candidate.camera_id,
-                                             roi=getattr(candidate, "roi", None))
+                                             roi=_det_roi)
                         # V4/S12: la detección adicional (F7) es SIEMPRE camino
                         # C opcional; B solo hace la detección inicial y decide
                         # si quedan regiones pendientes con indicios. Una cara
