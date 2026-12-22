@@ -12,6 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 APACHE = Path("/etc/apache2")
 INCLUDE = "IncludeOptional /etc/apache2/conf-available/rf-ojos-public.conf"
 VHOSTS = [APACHE / "sites-available/josue.ink.conf", APACHE / "sites-available/josue.ink-le-ssl.conf"]
+PANELS = APACHE / "sites-available/panels-internal.conf"
 
 
 def backup(path: Path) -> None:
@@ -34,6 +35,33 @@ def ensure_include(path: Path) -> None:
     print(f"[ojos] include añadido a {path}")
 
 
+def ensure_ws_proxy(path: Path, anchor: str, upstream: str) -> None:
+    """Añade el ProxyPass específico de /rf/lab/ws con upgrade=websocket.
+
+    El proxy genérico /rf o /rf/lab no reenvía `Upgrade: websocket`; sin esta
+    regla el navegador recibe 426 y el WebSocket JVR1 cierra con el código
+    1006. Debe ir antes del ProxyPass genérico (coincidencia más larga).
+    """
+    if not path.exists():
+        return
+    text = path.read_text()
+    needle = f"    ProxyPass /rf/lab/ws {upstream} upgrade=websocket"
+    if needle in text:
+        return
+    if anchor not in text:
+        raise SystemExit(f"no encuentro ancla {anchor!r} en {path}")
+    backup(path)
+    block = (
+        "    # WebSocket JVR1 del laboratorio JosVision: el proxy genérico no\n"
+        "    # reenvía Upgrade: websocket (426/1006).\n"
+        f"{needle}\n"
+        f"    ProxyPassReverse /rf/lab/ws {upstream}\n\n"
+    )
+    text = text.replace(anchor, block + anchor, 1)
+    path.write_text(text)
+    print(f"[ojos] WebSocket /rf/lab/ws añadido a {path}")
+
+
 def main() -> int:
     if os.geteuid() != 0:
         raise SystemExit("ejecuta como root")
@@ -47,6 +75,10 @@ def main() -> int:
         if not vhost.exists():
             raise SystemExit(f"falta {vhost}")
         ensure_include(vhost)
+        ensure_ws_proxy(vhost, "    ProxyPass /rf http://127.0.0.1:8099/rf",
+                        "http://127.0.0.1:8099/rf/lab/ws")
+    ensure_ws_proxy(PANELS, "    ProxyPass /rf/lab http://127.0.0.1:8790/rf/lab",
+                    "http://127.0.0.1:8790/rf/lab/ws")
     link = APACHE / "sites-enabled/rf-ojos-internal.conf"
     if not link.exists():
         link.symlink_to("../sites-available/rf-ojos-internal.conf")
