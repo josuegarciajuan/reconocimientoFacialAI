@@ -365,6 +365,35 @@ async function analyze(){
   cal.phase='done';
   $('start').disabled=!$('cam-select').value;
 }
+function latencyListHtml(pairs){
+  const lats=pairs.map(p=>p[1]-p[0]).filter(v=>Number.isFinite(v)).sort((a,b)=>a-b);
+  if(!lats.length)return '';
+  let body='';
+  if(lats.length<=48){
+    body=lats.map(v=>v.toFixed(1)).join(', ')+' ms';
+  }else{
+    const min=lats[0],max=lats[lats.length-1],med=median(lats);
+    body='min '+min.toFixed(1)+' ms · mediana '+med.toFixed(1)+' ms · max '+max.toFixed(1)+' ms ('+lats.length+' medidas)';
+  }
+  return '<div class="notice"><b>Latencias medidas ('+lats.length+')</b><div class="mono small">'+esc(body)+'</div></div>';
+}
+function metricsHtml(calObj,missed,refresh){
+  let h='<div class="row"><div><div class="muted small">p50</div><div class="big">'+esc(calObj.p50_ms)+' ms</div></div>'+
+    '<div><div class="muted small">p95</div><div class="big">'+esc(calObj.p95_ms)+' ms</div></div>'+
+    '<div><div class="muted small">p99</div><div class="big">'+esc(calObj.p99_ms)+' ms</div></div>'+
+    '<div><div class="muted small">incertidumbre</div><div class="big">'+esc(calObj.uncertainty_ms)+' ms</div></div></div>';
+  h+='<div class="notice">Muestras válidas: <b>'+esc(calObj.samples)+'</b> · perdidas: <b>'+esc(missed)+'</b> · refresco medido: <b>'+esc(refresh)+' ms</b></div>';
+  return h;
+}
+function internalHtml(internal){
+  if(!internal)return '';
+  const known=internal.timing_known?'sí':'no';
+  return '<div class="notice"><b>Motor (interno)</b><div class="mono small">'+
+    'p50 '+esc(internal.p50_ms)+' ms · p95 '+esc(internal.p95_ms)+' ms · p99 '+esc(internal.p99_ms)+' ms<br>'+
+    'FPS entrada '+esc(internal.input_fps)+' · FPS analizada '+esc(internal.analyzed_fps)+
+    ' · muestras '+esc(internal.samples)+' · duración '+esc(internal.duration_s)+' s · timing_known: '+esc(known)+
+    '</div></div>';
+}
 function renderResult(res,pairs,refresh,server,error){
   const box=$('result');
   const valid=pairs.length;
@@ -375,16 +404,20 @@ function renderResult(res,pairs,refresh,server,error){
   if(server&&server.ok&&calObj){
     ok=true;
     h+='<div class="row"><span class="pill ok">ACEPTADA</span><span class="pill">método '+esc(calObj.method||'screen_loopback_flash')+'</span></div>';
-    h+='<div class="row"><div><div class="muted small">p50</div><div class="big">'+esc(calObj.p50_ms)+' ms</div></div>'+
-       '<div><div class="muted small">p95</div><div class="big">'+esc(calObj.p95_ms)+' ms</div></div>'+
-       '<div><div class="muted small">p99</div><div class="big">'+esc(calObj.p99_ms)+' ms</div></div>'+
-       '<div><div class="muted small">incertidumbre</div><div class="big">'+esc(calObj.uncertainty_ms)+' ms</div></div></div>';
-    h+='<div class="notice ok">Muestras válidas: <b>'+esc(calObj.samples)+'</b> · perdidas: <b>'+esc(missed)+'</b> · refresco medido: <b>'+esc(refresh)+' ms</b></div>';
+    h+=metricsHtml(calObj,missed,refresh);
+  }else if(server&&server.ok===false&&calObj){
+    reasons=(server.reasons&&server.reasons.length)?server.reasons:
+      ((server.validation&&server.validation.reasons)||[]);
+    h+='<div class="row"><span class="pill bad">NO ACEPTADA</span><span class="pill">método '+esc(calObj.method||'screen_loopback_flash')+'</span></div>';
+    if(reasons.length)h+='<div class="notice bad"><b>Razones:</b> '+esc(reasons.join(' · '))+'</div>';
+    h+=metricsHtml(calObj,missed,refresh);
+    h+=latencyListHtml(pairs);
   }else{
     reasons=(server&&server.error&&server.error.message)?[server.error.message]:(error?[error]:[]);
     h+='<div class="row"><span class="pill bad">NO ACEPTADA</span></div>';
     if(reasons.length)h+='<div class="notice bad">'+esc(reasons.join(' · '))+'</div>';
   }
+  if(server&&server.internal)h+=internalHtml(server.internal);
   h+='<div class="notice">Pares válidos: <b>'+esc(valid)+'</b> / destellos: <b>'+esc(cal.flashes.length)+'</b> · perdidos: <b>'+esc(missed)+'</b> · frames JVR1: <b>'+esc(cal.frames)+'</b> · refresco: <b>'+esc(refresh)+' ms</b></div>';
   if(valid<20)h+='<div class="notice warn">Menos de 20 pares válidos: repite la calibración apuntando la cámara solo a la zona de destellos, sin reflejos ni movimiento.</div>';
   h+='<div class="row"><button class="btn" id="res-close">Cerrar</button></div>';

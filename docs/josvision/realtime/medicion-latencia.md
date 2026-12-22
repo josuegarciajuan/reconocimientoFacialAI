@@ -80,6 +80,18 @@ válidos**.
 - Los percentiles p50/p95/p99 usan rango más cercano (igual que `summarize`) y se
   someten a los mismos umbrales del perfil que la calibración externa.
 
+Cuando la validación contra el perfil rechaza la calibración (p. ej.
+`physical_p95_exceeds_profile` / `physical_p99_exceeds_profile`), el endpoint
+`POST /rf/lab/api/realtime/sessions/<sid>/calibration` responde **HTTP 200** con
+`ok: false`, `reasons`, la calibración medida (`p50_ms`/`p95_ms`/`p99_ms`) y el bloque
+`internal` con las métricas internas del motor (p50/p95/p99, FPS de entrada/analizada,
+muestras, duración y `timing_known`). La página `/rf/lab/calibrate` muestra igualmente
+esos números, la lista de latencias medidas y las razones del rechazo para poder estudiar
+el fallo. Toda calibración (aceptada o rechazada) se guarda como evidencia en
+`calibration_attempts` del estado del laboratorio (lista acotada a 100 entradas, con
+p50/p95/p99, muestras, incertidumbre, refresco, método, motivo y `ok`); solo las
+aceptadas se persisten además en `calibrations` y se adjuntan a la sesión.
+
 Pruebas: `tests/test_cor01_validacion.py` y `tests/test_labui_calibration.py`
 (aceptación/rechazo del método, percentiles, persistencia e inyección por sesión, y
 regla de cobertura de `source_timing_unknown`).
