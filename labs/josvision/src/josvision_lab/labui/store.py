@@ -74,6 +74,7 @@ class LabStore:
             "decisions": [],
             "invalidations": {},
             "calibrations": [],
+            "calibration_attempts": [],
         }
 
     def _load(self) -> dict:
@@ -86,10 +87,13 @@ class LabStore:
             raise LabError("STATE_INVALID", f"No se puede leer el estado del laboratorio: {exc}", 500)
         if data.get("schema") != SCHEMA:
             raise LabError("STATE_SCHEMA", "Versión de estado del laboratorio no soportada", 500)
-        for key in ("gates", "attempts", "decisions", "invalidations", "calibrations"):
+        for key in ("gates", "attempts", "decisions", "invalidations",
+                    "calibrations", "calibration_attempts"):
             data.setdefault(key, {} if key in ("gates", "invalidations") else [])
         if not isinstance(data.get("calibrations"), list):
             data["calibrations"] = []
+        if not isinstance(data.get("calibration_attempts"), list):
+            data["calibration_attempts"] = []
         return data
 
     def _save(self) -> None:
@@ -250,6 +254,8 @@ class LabStore:
             "failure": failure,
             "attempts": list(reversed(self._state["attempts"][-80:])),
             "decisions": list(reversed(self._state["decisions"][-80:])),
+            "calibration_attempts": list(
+                reversed((self._state.get("calibration_attempts") or [])[-100:])),
             "catalog_counts": {
                 "cards": len(CARDS),
                 "gates": len([g for g in GATES if not g.get("technical")]),
@@ -501,6 +507,38 @@ class LabStore:
             self._state["calibrations"] = rows[-100:]
             self._save()
             return dict(calibration)
+
+    def record_calibration_attempt(self, calibration: dict, *, camera: dict,
+                                   profile: dict, revision: str, ok: bool,
+                                   reasons: list | None = None) -> dict:
+        """Persiste SIEMPRE el resumen de una calibracion (aceptada o rechazada).
+
+        Sirve como evidencia de estudio: guarda los percentiles medidos aunque la
+        validacion contra el perfil haya rechazado la calibracion.
+        """
+        cal = calibration if isinstance(calibration, dict) else {}
+        row = {
+            "at": _now_iso(),
+            "ok": bool(ok),
+            "reasons": [str(r) for r in (reasons or [])],
+            "camera": dict(camera or {}),
+            "profile": dict(profile or {}),
+            "revision": str(revision or ""),
+            "p50_ms": cal.get("p50_ms"),
+            "p95_ms": cal.get("p95_ms"),
+            "p99_ms": cal.get("p99_ms"),
+            "samples": cal.get("samples"),
+            "uncertainty_ms": cal.get("uncertainty_ms"),
+            "display_refresh_ms": cal.get("display_refresh_ms"),
+            "method": cal.get("method"),
+        }
+        with self._lock:
+            self._reload_if_changed()
+            rows = list(self._state.get("calibration_attempts") or [])
+            rows.append(row)
+            self._state["calibration_attempts"] = rows[-100:]
+            self._save()
+            return dict(row)
 
     @staticmethod
     def _calibration_matches(cal: dict, *, camera: dict, profile: dict, revision: str) -> bool:

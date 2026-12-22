@@ -370,15 +370,41 @@ class _Handler(BaseHTTPRequestHandler):
                     raise LabError("CALIBRATION_INVALID", str(exc), 400)
                 result = validate_physical_calibration(
                     cal, camera=camera, profile=profile, expected_revision=revision)
+                metrics = record.get("metrics") or {}
+                internal = {
+                    "p50_ms": metrics.get("p50_ms"),
+                    "p95_ms": metrics.get("p95_ms"),
+                    "p99_ms": metrics.get("p99_ms"),
+                    "input_fps": metrics.get("input_fps"),
+                    "analyzed_fps": metrics.get("analyzed_fps"),
+                    "samples": metrics.get("samples"),
+                    "duration_s": metrics.get("duration_s", record.get("duration_s")),
+                    "timing_known": bool(record.get("timing_known")),
+                }
+                app.store.record_calibration_attempt(
+                    cal, camera=camera, profile=profile, revision=revision,
+                    ok=bool(result["ok"]), reasons=list(result["reasons"]))
                 if not result["ok"]:
-                    raise LabError(
-                        "CALIBRATION_INVALID",
-                        "Calibración física inválida: " + ", ".join(result["reasons"]),
-                        400)
-                app.store.record_calibration(
-                    cal, camera=camera, profile=profile, revision=revision)
-                app.realtime.attach_physical_calibration(sid, cal)
-                self._json(200, {"ok": True, "calibration": cal, "validation": result})
+                    # Rechazo de validacion fisica: HTTP 200 con evidencia medida
+                    # para poder estudiar el fallo (p50/p95/p99 y metricas internas).
+                    self._json(200, {
+                        "ok": False,
+                        "reasons": list(result["reasons"]),
+                        "calibration": cal,
+                        "validation": result,
+                        "internal": internal,
+                    })
+                else:
+                    app.store.record_calibration(
+                        cal, camera=camera, profile=profile, revision=revision)
+                    app.realtime.attach_physical_calibration(sid, cal)
+                    self._json(200, {
+                        "ok": True,
+                        "reasons": [],
+                        "calibration": cal,
+                        "validation": result,
+                        "internal": internal,
+                    })
             elif path.startswith(PREFIX + "/api/realtime/sessions/") and path.endswith("/ticket"):
                 sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/ticket")].strip("/")
                 out = app.realtime.renew_ticket(sid)

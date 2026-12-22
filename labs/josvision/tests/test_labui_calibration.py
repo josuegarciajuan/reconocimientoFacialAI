@@ -184,10 +184,93 @@ def test_http_calibration_endpoint_errors(tmp_path):
         url = srv.url + f"/api/realtime/sessions/{rec['session_id']}/calibration"
         code, err = _post_error(url, {"pairs": _pairs(n=19), "display_refresh_ms": 16.0})
         assert code == 400 and err == "CALIBRATION_INVALID"
-        code, err = _post_error(url, {"pairs": _pairs(), "display_refresh_ms": 2.0})
-        assert code == 400 and err == "CALIBRATION_INVALID"
-        code, err = _post_error(url, {"pairs": _pairs(lat=150.0), "display_refresh_ms": 16.0})
-        assert code == 400 and err == "CALIBRATION_INVALID"
+        # rechazos de validacion fisica ya no son 400: 200 ok:false con evidencia
+        code, resp = _post(url, {"pairs": _pairs(), "display_refresh_ms": 2.0})
+        assert code == 200 and resp["ok"] is False
+        assert "physical_display_refresh_invalid" in resp["reasons"]
+        code, resp = _post(url, {"pairs": _pairs(lat=150.0), "display_refresh_ms": 16.0})
+        assert code == 200 and resp["ok"] is False
+    finally:
+        srv.stop()
+
+
+def test_http_calibration_rejected_returns_200_with_metrics_and_records_attempt(tmp_path):
+    srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=None)
+    srv.start()
+    try:
+        rec = srv.app.registry.register({
+            "camera": dict(CAM), "profile": dict(PROFILE), "revision": REV,
+            "timing_known": False,
+            "metrics": {
+                "samples": 60, "p50_ms": 45.0, "p95_ms": 180.0, "p99_ms": 260.0,
+                "input_fps": 30.0, "analyzed_fps": 28.0, "duration_s": 30.0},
+        })
+        sid = rec["session_id"]
+        code, resp = _post(srv.url + f"/api/realtime/sessions/{sid}/calibration", {
+            "pairs": _pairs(lat=160.0, n=30), "display_refresh_ms": 16.0,
+            "operator_reference": "ui-rechazo"})
+        assert code == 200
+        assert resp["ok"] is False
+        assert "physical_p95_exceeds_profile" in resp["reasons"]
+        assert "physical_p99_exceeds_profile" in resp["reasons"]
+        cal = resp["calibration"]
+        assert cal["method"] == "screen_loopback_flash"
+        assert cal["p50_ms"] == 160.0
+        assert cal["p95_ms"] == 160.0
+        assert cal["p99_ms"] == 160.0
+        internal = resp["internal"]
+        assert internal["p50_ms"] == 45.0
+        assert internal["p95_ms"] == 180.0
+        assert internal["p99_ms"] == 260.0
+        assert internal["input_fps"] == 30.0
+        assert internal["analyzed_fps"] == 28.0
+        assert internal["samples"] == 60
+        assert internal["duration_s"] == 30.0
+        assert internal["timing_known"] is False
+        # se persiste como intento de calibracion aunque no se acepte
+        state = json.loads(open(default_state_path(str(tmp_path)), encoding="utf-8").read())
+        assert state["calibrations"] == []
+        assert len(state["calibration_attempts"]) == 1
+        row = state["calibration_attempts"][0]
+        assert row["ok"] is False
+        assert row["reasons"] == resp["reasons"]
+        assert row["camera"]["id"] == CAM["id"]
+        assert row["profile"]["id"] == PROFILE["id"]
+        assert row["revision"] == REV
+        assert row["p50_ms"] == 160.0 and row["p95_ms"] == 160.0 and row["p99_ms"] == 160.0
+        assert row["samples"] == 30
+        assert row["display_refresh_ms"] == 16.0
+        assert row["method"] == "screen_loopback_flash"
+        # status() tambien lo expone
+        _, raw_status = _get(srv.url + "/api/status")
+        status = json.loads(raw_status)
+        assert status["calibration_attempts"][0]["ok"] is False
+    finally:
+        srv.stop()
+
+
+def test_http_calibration_accepted_persists_calibrations_and_attempts(tmp_path):
+    srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=None)
+    srv.start()
+    try:
+        rec = srv.app.registry.register(
+            {"camera": dict(CAM), "profile": dict(PROFILE), "revision": REV})
+        sid = rec["session_id"]
+        code, resp = _post(srv.url + f"/api/realtime/sessions/{sid}/calibration", {
+            "pairs": _pairs(lat=40.0, n=30), "display_refresh_ms": 16.0,
+            "operator_reference": "ui-ok"})
+        assert code == 200 and resp["ok"] is True
+        assert resp["reasons"] == []
+        assert "internal" in resp
+        state = json.loads(open(default_state_path(str(tmp_path)), encoding="utf-8").read())
+        assert len(state["calibrations"]) == 1
+        assert len(state["calibration_attempts"]) == 1
+        row = state["calibration_attempts"][0]
+        assert row["ok"] is True and row["reasons"] == []
+        assert row["p95_ms"] == 40.0
+        _, raw_status = _get(srv.url + "/api/status")
+        status = json.loads(raw_status)
+        assert status["calibration_attempts"][0]["ok"] is True
     finally:
         srv.stop()
 
@@ -203,6 +286,11 @@ def test_calibrate_page_and_lat01_link(tmp_path):
         assert "JVBench.normalizeCameras" in page
         assert "screen_loopback_flash" in page
         assert "createImageBitmap" in page and "createElement('canvas')" in page
+        # la UI muestra metricas y razones tambien cuando el servidor rechaza (ok:false)
+        assert "server.ok===false" in page
+        assert "Razones:" in page
+        assert "p50" in page and "internalHtml" in page
+        assert "Latencias medidas" in page
         assert 'src="http' not in page and 'href="http' not in page
         code, lab = _get(srv.url)
         assert code == 200
