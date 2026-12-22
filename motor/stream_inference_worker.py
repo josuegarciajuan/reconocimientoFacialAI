@@ -7614,9 +7614,73 @@ class InferenceWorker:
                     "expected_sha256": exp_sha,
                     "sidecar_ok": res.get("sidecar_ok"),
                 }
+            # V4.10: los recibos emitidos antes de la ingesta PHP quedan en
+            # staging; reconciliar contra final_index/readback final.
+            try:
+                self._reconcile_hq_receipts(root)
+            except Exception:  # noqa: BLE001
+                pass
         except Exception:  # noqa: BLE001
             self.evidence_readback_fail = int(
                 getattr(self, "evidence_readback_fail", 0)) + 1
+
+    def _reconcile_hq_receipts(self, root: str) -> int:
+        """Eleva recibos staging a definitivos cuando la ingesta final existe."""
+        lst = getattr(self, "_hq_e2e_receipts", None)
+        if not isinstance(lst, list) or not lst:
+            return 0
+        from motor.core import evidence_readback as er
+        upgraded = 0
+        for rec in list(lst):
+            if not isinstance(rec, dict) or rec.get("php_ingested"):
+                continue
+            corr = str(rec.get("correlation_id") or "")
+            if not corr:
+                continue
+            try:
+                fin = er.find_final_evidence(str(root), corr)
+            except Exception:  # noqa: BLE001
+                fin = None
+            if not fin:
+                continue
+            _jpg, _sc, info = fin
+            try:
+                res = er.readback_evidence(
+                    str(root), rec.get("local_id"), rec.get("camera_id"), corr,
+                    expected_sha256=rec.get("sha256") or None,
+                    require_sidecar=True, retries=0)
+            except Exception:  # noqa: BLE001
+                continue
+            if not (res.get("ok") and res.get("location") == "final"):
+                continue
+            try:
+                db_row = int(info.get("foto_id"))
+            except (TypeError, ValueError):
+                db_row = None
+            if not db_row:
+                continue
+            rec.update({
+                "php_ingested": True,
+                "db_row": db_row,
+                "location": "final",
+                "readback_ok": True,
+                "sha256": str(res.get("sha256") or rec.get("sha256") or ""),
+                "ts": float(self.clock()),
+            })
+            upgraded += 1
+            self._diag_bump("hq_receipts_upgraded_final")
+            try:
+                import json as _json
+                path = os.path.join(str(root), "motor", "logs",
+                                    "hq_e2e_receipts.jsonl")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(_json.dumps(rec, ensure_ascii=False,
+                                         separators=(",", ":")) + "\n")
+                    fh.flush()
+            except OSError:
+                pass
+        return upgraded
 
     def _append_hq_e2e_receipt(self, ctx: dict, res: dict,
                                root: str) -> None:
@@ -8900,7 +8964,7 @@ class InferenceWorker:
                     "hq_hist_pub_person", "hq_hist_pub_no_person",
                     "hq_hist_readback", "hq_hist_readback_ok",
                     "hq_receipt_skip_noconf", "hq_receipt_skip_norid",
-                    "hq_receipts_emitted")
+                    "hq_receipts_emitted", "hq_receipts_upgraded_final")
             },
             # V4/S09: consumo/inferencia/comparación/mejora retro HQ real.
             "retro": {
