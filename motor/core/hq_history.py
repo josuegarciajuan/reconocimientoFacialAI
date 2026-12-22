@@ -1534,7 +1534,13 @@ class MainHistoryService:
                         prev, last_ts=max(prev.last_ts, req.last_ts),
                         window_start=min(float(prev.window_start or w_start),
                                          w_start),
-                        window_end=float(req.window_end))
+                        window_end=float(req.window_end),
+                        samples=tuple(list(prev.samples or ())
+                                      + list(req.samples or ()))[-64:],
+                        roi_norm=(req.roi_norm
+                                  if req.roi_norm is not None
+                                  else prev.roi_norm),
+                        frame_idx=(req.frame_idx or prev.frame_idx))
                     self._requests[prev.request_id] = merged
                     self.counters["hq_windows_extended"] += 1
                     if self.ledger is not None:
@@ -1562,7 +1568,12 @@ class MainHistoryService:
                         window_start=min(float(prev2.window_start or w_start),
                                          w_start),
                         window_end=max(float(prev2.window_end or w_end),
-                                       w_end))
+                                       w_end),
+                        samples=tuple(list(prev2.samples or ())
+                                      + list(req.samples or ()))[-64:],
+                        roi_norm=(req.roi_norm
+                                  if req.roi_norm is not None
+                                  else prev2.roi_norm))
                     self._requests[existing_id] = merged
                     self.counters["hq_windows_extended"] += 1
                     if self.ledger is not None:

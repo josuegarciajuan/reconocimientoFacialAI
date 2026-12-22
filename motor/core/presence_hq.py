@@ -71,10 +71,10 @@ def build_presence_hq_requests(candidate, *, jpeg: bytes,
         track_id = _stable_region_id(region, index)
         roi = tuple(float(v) for v in region.bbox)
         trigger = f"presence_{region.kind}"
-        stable = hashlib.sha256(
-            f"{local_id}:{camera_id}:{event_id}:{track_id}:{frame_ts:.6f}:"
-            f"{frame_sha}".encode("utf-8")).hexdigest()[:24]
-        request_id = f"presence:{local_id}:{camera_id}:{stable}"
+        # Petición ESTABLE por pista/cámara: los fotogramas sucesivos de la
+        # misma persona extienden la MISMA ventana (no crean peticiones
+        # simultáneas que compitan entre sí en la asociación 1:1).
+        request_id = f"presence:{local_id}:{camera_id}:{track_id}"
         session_key = f"{local_id}:{camera_id}:presence:{track_id}"
         req = PassRequest(
             request_id=request_id,
