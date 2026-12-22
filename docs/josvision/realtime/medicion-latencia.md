@@ -60,6 +60,30 @@ mejorar percentiles. Si los relojes no son comparables ⇒ `UNKNOWN`.
 Pruebas sintéticas: 100 eventos con retraso conocido recuperados (T-RT09-14); 2 perdidos
 declarados (T-RT09-15); relojes no comparables ⇒ `UNKNOWN`; detección de destellos.
 
+### 4.1 Método `screen_loopback_flash` (bucle con una sola pantalla)
+
+Alternativa sin cámara externa de alta velocidad: una sola pantalla muestra una zona
+negra casi a pantalla completa que se pone blanca 300 ms cada 2000 ms (serie de **24
+destellos**, ≈ 48 s). La cámara del laboratorio apunta **solo** a esa zona y el visor
+JVR1 se decodifica en un canvas *offscreen* (nunca se muestra en pantalla, para evitar
+realimentación). Cada destello se empareja con el flanco de subida de luma observado en
+`[t_flash, t_flash + 1500 ms]`; `latencia = t_seen − t_flash`. Se descartan pares con
+relojes no finitos o latencia fuera de `[0, 5000] ms`, y se exige **≥ 20 destellos
+válidos**.
+
+- `method="screen_loopback_flash"`, `source="screen_loopback_measurement"`.
+- `uncertainty_ms = display_refresh_ms` (periodo de refresco medido por `p95` de los
+  deltas de `requestAnimationFrame`), nunca menor que el refresco de pantalla.
+- `display_refresh_ms` debe ser finito en `[4, 100] ms`; si no,
+  `physical_display_refresh_invalid`. `uncertainty_ms < display_refresh_ms` ⇒
+  `physical_uncertainty_invalid`.
+- Los percentiles p50/p95/p99 usan rango más cercano (igual que `summarize`) y se
+  someten a los mismos umbrales del perfil que la calibración externa.
+
+Pruebas: `tests/test_cor01_validacion.py` y `tests/test_labui_calibration.py`
+(aceptación/rechazo del método, percentiles, persistencia e inyección por sesión, y
+regla de cobertura de `source_timing_unknown`).
+
 ## 5. Inyección de retraso (T-RT00-03, medido)
 
 `synthetic` con `origin_lag_us` = 50/100/250/500/1000 ms; `source_age p95` medido:

@@ -64,3 +64,10 @@ Reglas:
 
 Perfil usado por LAT-01: `GENERAL_REALTIME` (general-realtime/1), replicado en
 `bench.js` como `GENERAL_REALTIME_PROFILE` para que la UI aplique los mismos umbrales.
+
+**Regla de cobertura de timing (LAT-01):** una calibración física válida (externa o
+`screen_loopback_flash`) cubre `source_timing_unknown` (`timing_known=false`). En
+`validate_lat01_attempt`, si el perfil declara no satisfecho **solo** por
+`source_timing_unknown` / `not_measured:source_timing_known` y la calibración física es
+válida, el intento puede ser elegible; cualquier razón no-timing del veredicto sigue
+bloqueando (`profile_not_satisfied`).

@@ -15,9 +15,13 @@ from datetime import datetime, timezone
 from .catalog import CARDS, GATES, card_map, cards_by_gate, public_card, public_gates
 
 try:  # import relativo al paquete cuando se usa como ``josvision_lab.labui.store``
-    from ..realtime import validate_lat01_attempt
+    from ..realtime import (
+        _finite, validate_lat01_attempt, validate_physical_calibration,
+    )
 except ImportError:  # pragma: no cover - import directo raro
-    from josvision_lab.realtime import validate_lat01_attempt
+    from josvision_lab.realtime import (
+        _finite, validate_lat01_attempt, validate_physical_calibration,
+    )
 
 SCHEMA = "josvision.lab-state/1"
 STATE_FILENAME = "lab-state.json"
@@ -69,6 +73,7 @@ class LabStore:
             "attempts": [],
             "decisions": [],
             "invalidations": {},
+            "calibrations": [],
         }
 
     def _load(self) -> dict:
@@ -81,8 +86,10 @@ class LabStore:
             raise LabError("STATE_INVALID", f"No se puede leer el estado del laboratorio: {exc}", 500)
         if data.get("schema") != SCHEMA:
             raise LabError("STATE_SCHEMA", "Versión de estado del laboratorio no soportada", 500)
-        for key in ("gates", "attempts", "decisions", "invalidations"):
+        for key in ("gates", "attempts", "decisions", "invalidations", "calibrations"):
             data.setdefault(key, {} if key in ("gates", "invalidations") else [])
+        if not isinstance(data.get("calibrations"), list):
+            data["calibrations"] = []
         return data
 
     def _save(self) -> None:
@@ -473,6 +480,64 @@ class LabStore:
             self._save()
             return attempt
 
+    # ------------------------------------------------- calibraciones fisicas
+    def record_calibration(self, calibration: dict, *, camera: dict, profile: dict,
+                           revision: str) -> dict:
+        """Valida con ``validate_physical_calibration`` y persiste la calibracion."""
+        if not isinstance(calibration, dict):
+            raise LabError("CALIBRATION_INVALID", "La calibración debe ser un objeto", 400)
+        result = validate_physical_calibration(
+            calibration, camera=camera or {}, profile=profile or {},
+            expected_revision=str(revision or ""))
+        if not result["ok"]:
+            raise LabError(
+                "CALIBRATION_INVALID",
+                "Calibración física inválida: " + ", ".join(result["reasons"]),
+                400)
+        with self._lock:
+            self._reload_if_changed()
+            rows = list(self._state.get("calibrations") or [])
+            rows.append(dict(calibration))
+            self._state["calibrations"] = rows[-100:]
+            self._save()
+            return dict(calibration)
+
+    @staticmethod
+    def _calibration_matches(cal: dict, *, camera: dict, profile: dict, revision: str) -> bool:
+        if not isinstance(cal, dict):
+            return False
+        cam = camera or {}
+        prof = profile or {}
+        cal_cam = cal.get("camera") or {}
+        if not str(cal_cam.get("id") or "") or not all(
+                str(cal_cam.get(k, "")) == str(cam.get(k, ""))
+                for k in ("source", "instance", "id")):
+            return False
+        cal_prof = cal.get("profile") or {}
+        if (str(cal_prof.get("id", "")) != str(prof.get("id", ""))
+                or str(cal_prof.get("version", "")) != str(prof.get("version", ""))):
+            return False
+        return str(cal.get("revision", "")) == str(revision or "")
+
+    def latest_calibration(self, *, camera: dict, profile: dict,
+                           revision: str) -> dict | None:
+        """Calibracion valida mas reciente que coincide en camara, perfil y revision."""
+        with self._lock:
+            self._reload_if_changed()
+            for cal in reversed(self._state.get("calibrations") or []):
+                if not self._calibration_matches(
+                        cal, camera=camera, profile=profile, revision=revision):
+                    continue
+                result = validate_physical_calibration(
+                    cal, camera=camera or {}, profile=profile or {},
+                    expected_revision=str(revision or ""))
+                profile_complete = _finite((profile or {}).get("max_p95_ms"))
+                if result["ok"] or (
+                        not profile_complete
+                        and result["reasons"] == ["physical_profile_threshold_unknown"]):
+                    return dict(cal)
+            return None
+
     def _validate_lat01(self, *, outcome: str, mode: str, camera_ref: dict | None,
                         ready: dict, runtime_session_id: str | None):
         """Validacion autoritativa de LAT-01 en el servidor (RT-10).
@@ -505,6 +570,21 @@ class LabStore:
             raise LabError("RUNTIME_SESSION_UNKNOWN",
                            "La sesion de runtime no existe en este servidor", 404)
         summary = self.runtime.summary(runtime_session_id)
+        # Si la sesion no trae su propia calibracion fisica valida, se inyecta (en
+        # una COPIA, sin mutar el registro) la calibracion persistida mas reciente
+        # que coincida exactamente en camara, perfil y revision.
+        own = validate_physical_calibration(
+            record.get("physical_latency"), camera=record.get("camera") or {},
+            profile=record.get("profile") or {},
+            expected_revision=str(record.get("revision") or ""))
+        if not own["ok"]:
+            inherited = self.latest_calibration(
+                camera=record.get("camera") or {},
+                profile=record.get("profile") or {},
+                revision=str(record.get("revision") or ""))
+            if inherited is not None:
+                record = dict(record)
+                record["physical_latency"] = inherited
         validation = validate_lat01_attempt(record, expected_revision=ready["revision"],
                                             camera_ref=camera_ref)
         return validation, summary

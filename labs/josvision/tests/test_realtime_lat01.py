@@ -232,7 +232,10 @@ def test_simulated_provider_and_unknown_timing_prevent_realtime_aptitude(tmp_pat
     _to_gl(store)
     for patch, reason in (
         ({"provider": {"name": "simulated-pose", "is_real": False}}, "provider_not_real"),
-        ({"timing_known": False}, "source_timing_unknown"),
+        # Una calibracion fisica valida cubre source_timing_unknown; para seguir
+        # comprobando el rechazo por timing desconocido se quita la calibracion.
+        ({"timing_known": False, "physical_latency": {"status": "SIN MEDIR"}},
+         "source_timing_unknown"),
         ({"diagnostics": {"confirmed": ["INFERENCE_TOO_SLOW"], "suspected": []}},
          "diagnostics_blocking"),
         ({"coverage_state": "INSUFFICIENT_COVERAGE"}, "coverage_not_ok"),

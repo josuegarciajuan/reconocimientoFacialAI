@@ -45,6 +45,8 @@ LAT01_MIN_DURATION_S = 10.0
 PHYS_MIN_SAMPLES = 20
 PHYS_MAX_AGE_DAYS = 90.0
 REAL_SOURCE_KINDS = {"mjpeg_http", "rtsp", "rtsp_ffmpeg", "usb", "file_video", "snapshot"}
+# Unicas razones del veredicto de perfil que una calibracion fisica valida cubre.
+TIMING_ONLY_VERDICT_REASONS = {"source_timing_unknown", "not_measured:source_timing_known"}
 BLOCKING_DIAGNOSTICS = {
     "SOURCE_FPS_TOO_LOW", "SOURCE_STALLED", "INFERENCE_TOO_SLOW", "INFERENCE_OVERLOAD",
     "TRANSPORT_TOO_SLOW", "RENDER_TOO_SLOW", "FRAME_RESULT_MISMATCH",
@@ -96,7 +98,23 @@ def _parse_iso(ts) -> Optional[float]:
 # Calibracion fisica externa (integrada, no fabricada)
 # --------------------------------------------------------------------------
 
-PHYSICAL_CALIBRATION_METHODS = ("flash_external_camera", "external_high_speed_camera")
+PHYSICAL_CALIBRATION_METHODS = (
+    "flash_external_camera", "external_high_speed_camera", "screen_loopback_flash",
+)
+SCREEN_LOOPBACK_METHOD = "screen_loopback_flash"
+SCREEN_LOOPBACK_SOURCE = "screen_loopback_measurement"
+EXTERNAL_CALIBRATION_SOURCE = "external_calibration"
+DISPLAY_REFRESH_MIN_MS = 4.0
+DISPLAY_REFRESH_MAX_MS = 100.0
+SCREEN_LOOPBACK_MAX_LATENCY_MS = 5000.0
+
+
+def _percentile_nearest(sorted_values: list[float], p: float) -> float:
+    """Percentil por rango mas cercano (misma convencion que diagnostics.summarize)."""
+    p = min(100.0, max(0.0, float(p)))
+    i = math.ceil((p / 100.0) * len(sorted_values)) - 1
+    i = min(len(sorted_values) - 1, max(0, i))
+    return sorted_values[i]
 
 
 def make_physical_calibration(*, camera: dict, profile: dict, revision: str,
@@ -104,17 +122,20 @@ def make_physical_calibration(*, camera: dict, profile: dict, revision: str,
                               samples: int, uncertainty_ms: float,
                               method: str = "flash_external_camera",
                               calibrated_at: Optional[str] = None,
-                              operator_reference: str = "") -> dict:
-    """Construye (en pruebas/fixtures) una evidencia de calibracion FISICA externa.
+                              operator_reference: str = "",
+                              display_refresh_ms: Optional[float] = None,
+                              source: str = EXTERNAL_CALIBRATION_SOURCE) -> dict:
+    """Construye (en pruebas/fixtures) una evidencia de calibracion FISICA.
 
-    No la invoca el codigo de produccion: un resultado fisico real solo puede
-    venir de la medicion externa del usuario. Se incluye un sello de integridad
-    sobre los campos para detectar alteraciones.
+    La calibracion externa (camara de alta velocidad) usa ``source``
+    ``external_calibration``; el metodo en bucle con la propia pantalla usa
+    ``screen_loopback_flash`` / ``screen_loopback_measurement``. Se incluye un
+    sello de integridad sobre los campos para detectar alteraciones.
     """
     body = {
         "schema": "josvision.physical-calibration/1",
         "status": "measured",
-        "source": "external_calibration",
+        "source": str(source or EXTERNAL_CALIBRATION_SOURCE),
         "method": method,
         "camera": {k: str((camera or {}).get(k, "")) for k in ("source", "instance", "id")},
         "profile": {"id": str((profile or {}).get("id", "")),
@@ -122,6 +143,7 @@ def make_physical_calibration(*, camera: dict, profile: dict, revision: str,
         "revision": str(revision or ""),
         "p50_ms": p50_ms, "p95_ms": p95_ms, "p99_ms": p99_ms,
         "samples": samples, "uncertainty_ms": uncertainty_ms,
+        "display_refresh_ms": display_refresh_ms,
         "calibrated_at": calibrated_at or _now_iso(),
         "operator_reference": str(operator_reference or ""),
         "browser_confirmation_is_not_physical": True,
@@ -130,20 +152,80 @@ def make_physical_calibration(*, camera: dict, profile: dict, revision: str,
     return body
 
 
+def make_screen_loopback_calibration(
+        pairs_ms: list[tuple[float, float]], *, camera: dict, profile: dict,
+        revision: str, display_refresh_ms: float,
+        operator_reference: str = "", calibrated_at: Optional[str] = None) -> dict:
+    """Construye la calibracion fisica ``screen_loopback_flash`` desde pares
+    ``(t_flash_ms, t_seen_ms)`` medidos en bucle con una sola pantalla.
+
+    Cada latencia es ``t_seen_ms - t_flash_ms``. Los pares con relojes no finitos
+    o latencia fuera de ``[0, 5000] ms`` se descartan y se cuentan; si quedan
+    menos de ``PHYS_MIN_SAMPLES`` (20) validos se lanza ``ValueError``.
+    """
+    refresh = _num(display_refresh_ms)
+    if refresh is None:
+        raise ValueError("display_refresh_ms debe ser un numero finito")
+    if not isinstance(pairs_ms, (list, tuple)):
+        raise ValueError("pairs_ms debe ser una lista de pares (t_flash_ms, t_seen_ms)")
+    lats: list[float] = []
+    invalid = 0
+    for pair in pairs_ms:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            invalid += 1
+            continue
+        t_flash = _num(pair[0])
+        t_seen = _num(pair[1])
+        if t_flash is None or t_seen is None:
+            invalid += 1
+            continue
+        lat = t_seen - t_flash
+        if not math.isfinite(lat) or lat < 0 or lat > SCREEN_LOOPBACK_MAX_LATENCY_MS:
+            invalid += 1
+            continue
+        lats.append(float(lat))
+    if len(lats) < PHYS_MIN_SAMPLES:
+        raise ValueError(
+            f"pares validos insuficientes: {len(lats)} validos, {invalid} invalidos "
+            f"(minimo {PHYS_MIN_SAMPLES})")
+    lats.sort()
+    p50 = round(_percentile_nearest(lats, 50), 3)
+    p95 = round(_percentile_nearest(lats, 95), 3)
+    p99 = round(_percentile_nearest(lats, 99), 3)
+    uncertainty_ms = max(float(refresh), 0.0)
+    return make_physical_calibration(
+        camera=camera, profile=profile, revision=revision,
+        p50_ms=p50, p95_ms=p95, p99_ms=p99, samples=len(lats),
+        uncertainty_ms=uncertainty_ms, method=SCREEN_LOOPBACK_METHOD,
+        calibrated_at=calibrated_at, operator_reference=operator_reference,
+        display_refresh_ms=float(refresh), source=SCREEN_LOOPBACK_SOURCE,
+    )
+
+
 def validate_physical_calibration(cal: Optional[dict], *, camera: dict,
                                   profile: dict, expected_revision: str,
                                   now_s: Optional[float] = None) -> dict:
     """Valida una calibracion fisica contra camara, perfil, revision y umbrales.
+
+    Metodos externos exigen ``source=external_calibration``; el metodo en bucle
+    ``screen_loopback_flash`` exige ``source=screen_loopback_measurement``,
+    ``display_refresh_ms`` finito en ``[4, 100]`` e ``uncertainty_ms`` al menos
+    el periodo de refresco de la pantalla.
 
     Devuelve ``{"ok": bool, "reasons": [...], "p95_ms": float|None}``.
     """
     reasons: list[str] = []
     if not isinstance(cal, dict) or cal.get("status") != "measured":
         return {"ok": False, "reasons": ["physical_latency_not_measured"], "p95_ms": None}
-    if cal.get("source") != "external_calibration":
-        reasons.append("physical_latency_not_external")
-    if cal.get("method") not in PHYSICAL_CALIBRATION_METHODS:
+    method = cal.get("method")
+    source = cal.get("source")
+    if method not in PHYSICAL_CALIBRATION_METHODS:
         reasons.append("physical_method_invalid")
+    if method == SCREEN_LOOPBACK_METHOD:
+        if source != SCREEN_LOOPBACK_SOURCE:
+            reasons.append("physical_latency_not_external")
+    elif source != EXTERNAL_CALIBRATION_SOURCE:
+        reasons.append("physical_latency_not_external")
     # integridad
     integrity = cal.get("integrity")
     if not isinstance(integrity, dict) or integrity.get("alg") != "sha256":
@@ -177,6 +259,13 @@ def validate_physical_calibration(cal: Optional[dict], *, camera: dict,
         reasons.append("physical_p50_invalid")
     if unc is None or unc < 0:
         reasons.append("physical_uncertainty_invalid")
+    if method == SCREEN_LOOPBACK_METHOD:
+        refresh = _num(cal.get("display_refresh_ms"))
+        if refresh is None or refresh < DISPLAY_REFRESH_MIN_MS or refresh > DISPLAY_REFRESH_MAX_MS:
+            reasons.append("physical_display_refresh_invalid")
+        elif unc is not None and unc >= 0 and unc < refresh:
+            if "physical_uncertainty_invalid" not in reasons:
+                reasons.append("physical_uncertainty_invalid")
     if samples is None or samples < PHYS_MIN_SAMPLES:
         reasons.append("physical_samples_insufficient")
     if p50 is not None and p95 is not None and p99 is not None and not (p50 <= p95 <= p99):
@@ -420,8 +509,30 @@ def validate_lat01_attempt(record: Optional[dict], *, expected_revision: str,
         and (min_quality is None or (quality is not None and quality >= min_quality))
     )
     check("profile_thresholds", thr_ok, "profile_thresholds_not_met")
-    # si el perfil declara no satisfecho, no se acepta aunque los numeros parezcan OK
-    check("profile_declared", bool(metrics.get("profile_satisfied")),
+
+    # calibracion fisica valida (externa o en bucle con una sola pantalla)
+    # (T-COR01-13..T-COR01-19, 23, 28, 29). Se calcula ANTES de los checks de
+    # timing/perfil porque una calibracion fisica valida cubre source_timing_unknown.
+    phys = record.get("physical_latency")
+    cal = validate_physical_calibration(phys, camera=cam, profile=profile,
+                                        expected_revision=str(record.get("revision") or ""))
+    checks["physical_latency"] = cal["ok"]
+    if not cal["ok"]:
+        for r in cal["reasons"]:
+            if r not in reasons:
+                reasons.append(r)
+
+    # si el perfil declara no satisfecho, no se acepta aunque los numeros parezcan OK;
+    # excepcion: veredicto cuyas UNICAS razones son de timing y hay calibracion fisica valida.
+    verdict = record.get("profile_verdict")
+    verdict_reasons = verdict.get("reasons") if isinstance(verdict, dict) else None
+    timing_only_verdict = (
+        isinstance(verdict_reasons, list) and len(verdict_reasons) > 0
+        and all(isinstance(r, str) and r in TIMING_ONLY_VERDICT_REASONS
+                for r in verdict_reasons)
+    )
+    profile_covered = bool(cal["ok"]) and timing_only_verdict
+    check("profile_declared", bool(metrics.get("profile_satisfied")) or profile_covered,
           "profile_not_satisfied")
     # coherencia entre el veredicto declarado y las metricas recalculadas
     check("profile_consistent",
@@ -435,17 +546,11 @@ def validate_lat01_attempt(record: Optional[dict], *, expected_revision: str,
     if blocking:
         reasons.append("diagnostics_blocking")
     check("coverage", record.get("coverage_state") == "OK", "coverage_not_ok")
-    check("timing_known", bool(record.get("timing_known")), "source_timing_unknown")
-
-    # calibracion fisica externa dentro de umbral (T-COR01-13..T-COR01-19, 23, 28, 29)
-    phys = record.get("physical_latency")
-    cal = validate_physical_calibration(phys, camera=cam, profile=profile,
-                                        expected_revision=str(record.get("revision") or ""))
-    checks["physical_latency"] = cal["ok"]
-    if not cal["ok"]:
-        for r in cal["reasons"]:
-            if r not in reasons:
-                reasons.append(r)
+    timing_covered = bool(cal["ok"]) and (
+        not bool(record.get("timing_known")) or timing_only_verdict)
+    checks["timing_covered_by_calibration"] = timing_covered  # informativo, no bloquea
+    check("timing_known", bool(record.get("timing_known")) or bool(cal["ok"]),
+          "source_timing_unknown")
 
     return {
         "eligible": not reasons,
@@ -859,6 +964,7 @@ class RuntimeService:
             "diagnostics": status.get("diagnostics") or {},
             "coverage_state": status.get("coverage_state"),
             "timing_known": status.get("timing_known"),
+            "profile_verdict": status.get("verdict"),
             "presentation": status.get("presentation") or {},
             "counts": status.get("counts") or {},
             "duration_s": status.get("duration_s"),
@@ -944,6 +1050,7 @@ __all__ = [
     "LAT01_MIN_SAMPLES", "LAT01_MIN_PRESENTED", "LAT01_MIN_DURATION_S",
     "BLOCKING_DIAGNOSTICS", "CameraResolver", "CameraSourceError",
     "ProviderNotAvailableError",
-    "make_physical_calibration", "validate_physical_calibration",
-    "PHYS_MIN_SAMPLES",
+    "make_physical_calibration", "make_screen_loopback_calibration",
+    "validate_physical_calibration", "PHYSICAL_CALIBRATION_METHODS",
+    "PHYS_MIN_SAMPLES", "TIMING_ONLY_VERDICT_REASONS",
 ]
