@@ -6552,6 +6552,7 @@ class InferenceWorker:
                 hq_confirm: dict | None = None) -> None:
         # AC10/AC14: estado de confirmación HQ para el recibo correlacionado.
         hq_status_local = ""
+        hq_hist_req_id = ""
         # A3: "embed" cubre la preparación de la observación (embedding ya
         # calculado por el detector + calidad/nitidez/pose de la cara).
         t_embed = self._prof_t0()
@@ -6791,6 +6792,7 @@ class InferenceWorker:
             if (isinstance(hq_confirm, dict)
                     and str(hq_confirm.get("source_kind") or "")
                     == "hq_history"):
+                hq_hist_req_id = str(hq_confirm.get("request_id") or "")
                 # V4.10 (AC11): si la sesión original ya no existe (captura por
                 # presencia sin cara previa, o sesión cerrada tras vencer el
                 # plazo), el hallazgo histórico se procesa como observación
@@ -7053,10 +7055,19 @@ class InferenceWorker:
             pub_ctx = {
                 "hq_idem_key": hq_idem_key,
                 "hq_request_id": (str(hq_confirm.get("request_id") or "")
-                                  if isinstance(hq_confirm, dict) else ""),
-                "hq_source_kind": (str(hq_confirm.get("source_kind") or "")
-                                   if isinstance(hq_confirm, dict) else ""),
-                "hq_confirmed": bool(hq_status_local == "confirmed"),
+                                  if isinstance(hq_confirm, dict)
+                                  else hq_hist_req_id),
+                "hq_source_kind": (
+                    "hq_history" if hq_hist_req_id else
+                    (str(hq_confirm.get("source_kind") or "")
+                     if isinstance(hq_confirm, dict) else "")),
+                "hq_confirmed": bool(
+                    hq_status_local == "confirmed"
+                    or (hq_hist_req_id and person)),
+                "hq_confirmation_path": (
+                    "hq_confirm" if hq_status_local == "confirmed" else
+                    ("historical_fallback_normal"
+                     if (hq_hist_req_id and person) else "")),
                 "crop": crop, "frame": frame_ev, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
                 "ts": ts, "bbox": bbox, "frame_idx": frame_idx,
@@ -7613,6 +7624,8 @@ class InferenceWorker:
             "generation": str(getattr(self, "generation", "") or ""),
             "confirmed": True,
             "ledger_applied": True,
+            "confirmation_path": str(
+                ctx.get("hq_confirmation_path") or "hq_confirm"),
             "jpeg_published": bool(res.get("exists")),
             "sidecar_published": bool(res.get("sidecar_ok")),
             "php_ingested": bool(info.get("path")),
