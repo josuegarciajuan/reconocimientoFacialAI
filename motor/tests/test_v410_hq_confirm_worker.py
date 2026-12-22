@@ -103,3 +103,24 @@ def test_deteccion_ordinaria_conserva_roi():
     w._process_candidate(cand)
     assert rois and rois[0][0] == (0.2, 0.2, 0.6, 0.6)
     assert rois[0][1] is True  # la ruta ordinaria conserva las zonas
+
+
+def test_hq_crop_fallback_pasada_alta_si_baja_vacia():
+    """AC07/AC11: recorte HQ sin cara en 640 -> intenta 1280 antes de vacío."""
+    cfg = Config()
+    w = InferenceWorker(
+        broker=SimpleNamespace(pending=lambda: 0,
+                               pending_by_camera=lambda: {}, stats=lambda: {}),
+        supervisor=SimpleNamespace(complete_with=lambda *a, **k: None),
+        buffer_for=lambda c: SimpleNamespace(jpeg=_jpeg_bytes()),
+        release=lambda *a: None, store=None, cfg=cfg, sink=None, identity=None,
+        review_root="/tmp", local_id=1, generation="g1", clock=lambda: 100.0)
+    face = SimpleNamespace(bbox=(10, 10, 40, 40), det_score=0.9,
+                           embedding=np.zeros(4, dtype=np.float32), pose=None)
+    low, high = [], []
+    w.analyze_low = lambda img: (low.append(1) or [])
+    w.analyze_high = lambda img: (high.append(1) or [face])
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    faces = w._detect(img, "1", zones=False)
+    assert len(low) == 1 and len(high) == 1
+    assert faces and faces[0] is face
