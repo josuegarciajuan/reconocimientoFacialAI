@@ -165,3 +165,21 @@ def test_rejected_delivery_does_not_mark_seen_and_allows_retry():
     # 3er aviso del mismo pase ya aceptado -> no duplica entrega.
     r._on_hq_history_resolved(req, _hf())
     assert len(sup.subs) == 2
+
+
+def test_hq_confirm_usa_event_id_historico_propio_y_broker_lo_acepta():
+    """AC07/AC14: el evento original cerrado no bloquea el pase histórico."""
+    from motor.core.inference_broker import CandidateBroker, SubmitResult
+    sup = _Sup([])
+    r, _buf = _runner(sup)
+    req = _req()
+    b = CandidateBroker(max_frame_age_s=30.0, priority_v2=True)
+    # El evento original ya está cerrado/terminal en el broker.
+    b.close_event(str(req.event_id))
+    r._on_hq_history_resolved(req, _hf())
+    cand = sup.subs[0]
+    assert cand.event_id != req.event_id
+    assert cand.event_id.startswith("hqhist:")
+    assert cand.hq_context["event_id"] == cand.event_id
+    assert cand.hq_context["origin_event_id"] == req.event_id
+    assert b.submit(cand) is SubmitResult.ACCEPTED
