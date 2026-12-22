@@ -397,7 +397,13 @@ class Connection:
         buf = bytearray()
         try:
             while not self._stop.is_set():
-                chunk = self.sock.recv(4096)
+                try:
+                    chunk = self.sock.recv(4096)
+                except (socket.timeout, TimeoutError):
+                    # Timeout de lectura (compartido con el plazo de envio):
+                    # un consumidor que solo recibe puede estar callado mas de
+                    # stall_timeout_s sin que sea un consumidor bloqueado.
+                    continue
                 if not chunk:
                     break
                 buf += chunk
@@ -406,8 +412,6 @@ class Connection:
                     if consumed <= 0:
                         break
                     del buf[:consumed]
-        except (socket.timeout, TimeoutError):
-            pass
         except OSError:
             pass
         finally:

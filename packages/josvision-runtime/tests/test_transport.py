@@ -365,6 +365,24 @@ def test_repeated_open_close_leaves_no_leaked_sockets():
         srv.stop()
 
 
+def test_receive_only_consumer_is_not_closed_by_read_timeout():
+    """Un consumidor que solo recibe no debe cerrarse por silencio de lectura."""
+    srv = TransportServer(secret="", stall_timeout_s=0.25).start()
+    try:
+        c = WSClient(srv.port, "/ws?channel=lab:c1&mode=video")
+        assert c.ok
+        assert wait(lambda: srv.status()["connections"] == 1)
+        time.sleep(0.9)  # > stall_timeout_s sin que el cliente envie nada
+        assert srv.status()["connections"] == 1, (
+            "el servidor cerro a un consumidor que solo estaba recibiendo")
+        srv.publish_frame("lab:c1", {"type": "frame", "seq": 1}, b"x")
+        msg = c.recv_message(timeout=2.0)
+        assert msg is not None and msg[0] == "binary" and msg[1]["seq"] == 1
+        c.close()
+    finally:
+        srv.stop()
+
+
 def test_diagnostics_consumer_does_not_change_publish_rate():
     """T-RT06-12."""
     srv = TransportServer(secret="").start()
