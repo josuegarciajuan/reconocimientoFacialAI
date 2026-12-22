@@ -309,6 +309,31 @@ class HQRequestLedger:
             self._save_locked()
             return st.to_dict()
 
+    def expire_stale(self, *, reason: str = "reinicio") -> int:
+        """Marca EXPIRED las peticiones no terminales de una ejecución previa.
+
+        Tras un reinicio no existen los ``PassRequest`` en memoria necesarios
+        para resolverlas; dejarlas ``QUEUED`` para siempre rompería la
+        contabilidad y la idempotencia. Es un terminal único y durable.
+        """
+        changed = 0
+        now = float(self.clock())
+        with self._lock:
+            for rid, st in self._reqs.items():
+                if st.state in TERMINALS:
+                    continue
+                st.state = EXPIRED
+                st.reason = str(reason or "reinicio")
+                st.updated_at = now
+                if rid not in self._terminal_order:
+                    self._terminal_order.append(rid)
+                changed += 1
+            if changed:
+                self.transitions += changed
+                self._trim_terminal_locked()
+                self._save_locked()
+        return changed
+
     def _trim_terminal_locked(self) -> None:
         while len(self._terminal_order) > self.max_terminal:
             old = self._terminal_order.pop(0)

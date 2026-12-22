@@ -1102,6 +1102,13 @@ class MainHistoryService:
                 self.ledger = HQRequestLedger(
                     str(path), clock=clock, max_retries=2)
         self._delivered_acked: set[str] = set()
+        if self.ledger is not None:
+            # AC08/AC09: las peticiones no terminales de una generación previa
+            # no tienen PassRequest en memoria -> se cierran como EXPIRED.
+            try:
+                self.ledger.expire_stale(reason="reinicio_servicio")
+            except Exception:  # noqa: BLE001
+                pass
         self.on_candidate = on_candidate
         self._decoder = decoder
         self._analyzer = analyzer

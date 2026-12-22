@@ -950,6 +950,26 @@ class StreamRunner:
         jpeg = getattr(frame, "jpeg", b"") or b""
         if not jpeg:
             return 0
+        # Throttle por cámara: no inundar la cola histórica con una petición
+        # por fotograma de una persona presente (AC12/operación real).
+        try:
+            interval = float(os.environ.get(
+                "RF_HQ_PRESENCE_MIN_INTERVAL_S") or 2.0)
+        except (TypeError, ValueError):
+            interval = 2.0
+        cid = str(getattr(candidate, "camera_id", "") or "")
+        now_mono = time.monotonic()
+        last_map = getattr(self, "_hq_presence_last_mono", None)
+        if not isinstance(last_map, dict):
+            last_map = self._hq_presence_last_mono = {}
+        counts = getattr(self, "_hq_presence_counts", None)
+        if interval > 0.0 and cid and (
+                now_mono - float(last_map.get(cid, 0.0) or 0.0)) < interval:
+            if isinstance(counts, dict):
+                counts["throttled"] = int(counts.get("throttled", 0)) + 1
+            return 0
+        if cid:
+            last_map[cid] = now_mono
         orig = getattr(frame, "original_size", None)
         ref_size = None
         if orig:
