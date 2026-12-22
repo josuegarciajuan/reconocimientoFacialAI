@@ -197,6 +197,14 @@ class CameraRuntime:
         }
 
 
+class _PendingAcquisition:
+    __slots__ = ("event", "error")
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.error: Optional[BaseException] = None
+
+
 class CameraRuntimePool:
     """Coleccion de ``CameraRuntime`` indexada por clave de camara y sesion."""
 
@@ -208,6 +216,9 @@ class CameraRuntimePool:
         self._lock = threading.RLock()
         self._by_key: dict[tuple, CameraRuntime] = {}
         self._by_session: dict[str, CameraRuntime] = {}
+        # Single-flight por clave: garantiza exactamente un runtime bajo
+        # peticiones concurrentes sin mantener el lock durante la creacion.
+        self._acquisitions: dict[tuple, _PendingAcquisition] = {}
         self._transport_getter = transport_getter
         self.consumers_ttl_s = consumers_ttl_s
         self.startup_ttl_s = startup_ttl_s
@@ -240,6 +251,68 @@ class CameraRuntimePool:
             self._by_key[runtime.key] = runtime
             self._by_session[runtime.session_id] = runtime
         return runtime
+
+    def acquire_or_create(self, key: tuple,
+                          factory: Callable[[], CameraRuntime]) -> CameraRuntime:
+        """Adquiere el runtime existente o lo crea de forma atomica.
+
+        Varias peticiones concurrentes con la misma ``key`` ejecutan ``factory``
+        una sola vez. El lock NO se mantiene durante ``factory`` ni durante
+        ``runtime.start()`` (operaciones lentas); solo se serializa el registro.
+        Si la creacion falla no queda entrada parcial ni runtime huerfano.
+        """
+        key = tuple(key)
+        while True:
+            with self._lock:
+                rt = self._by_key.get(key)
+                if rt is not None and not rt.closed:
+                    return rt
+                pending = self._acquisitions.get(key)
+                if pending is None:
+                    pending = _PendingAcquisition()
+                    self._acquisitions[key] = pending
+                    creator = True
+                else:
+                    creator = False
+            if creator:
+                runtime: Optional[CameraRuntime] = None
+                try:
+                    runtime = factory()
+                    runtime.start()
+                except BaseException as exc:  # noqa: BLE001
+                    with self._lock:
+                        if self._acquisitions.get(key) is pending:
+                            self._acquisitions.pop(key, None)
+                        pending.error = exc
+                        pending.event.set()
+                    if runtime is not None:
+                        try:
+                            runtime.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raise
+                with self._lock:
+                    existing = self._by_key.get(key)
+                    if existing is not None and not existing.closed \
+                            and existing is not runtime:
+                        self._acquisitions.pop(key, None)
+                        pending.event.set()
+                        try:
+                            runtime.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return existing
+                    self._by_key[key] = runtime
+                    self._by_session[runtime.session_id] = runtime
+                    self._acquisitions.pop(key, None)
+                    pending.event.set()
+                return runtime
+            # Espera concurrente: no mantiene el lock mientras espera.
+            pending.event.wait()
+            if pending.error is not None:
+                # El creador fallo: este peticionario lo reintenta (y si vuelve
+                # a fallar, propagara su propio error sin dejar estado parcial).
+                continue
 
     def remove(self, session_id: str) -> Optional[CameraRuntime]:
         sid = str(session_id)

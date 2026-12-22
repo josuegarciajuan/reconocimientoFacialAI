@@ -1,23 +1,36 @@
-"""Gestor de sesiones autonomo del runtime (servicio rf-josvision-runtime).
+"""Gestor de runtimes y leases del servicio autonomo ``rf-josvision-runtime``.
 
 Un unico proceso atiende VARIAS sesiones de camara creadas dinamicamente (no
-una camara fija por proceso). Arranca SIN abrir camaras: solo crea sesiones
-cuando se piden por la API loopback. Estados independientes y honestos:
+una camara fija por proceso). Arranca SIN abrir camaras: solo crea runtimes
+cuando se piden por la API loopback.
 
-* service_active       - el proceso responde
-* provider_real_available - el proveedor real puede usarse (dependencias)
-* model_configured / model_present / model_hash_ok / model_loaded
-* source_connected     - por sesion (una fuente stopped no es vigente)
+Modelo:
+
+* **Runtime** (``CameraRuntime``): un motor por clave generica
+  ``(scope, instance, camera_id, source_kind, provider, profile)``. Es el unico
+  propietario de la fuente, la captura, el planificador, el proveedor/engine y
+  el transporte JVR1.
+* **Lease**: cada consumidor recibe su propia lease sobre un runtime
+  compartido. ``runtime_id`` identifica el motor y ``lease_id`` al consumidor.
+  Cerrar/expirar una lease no afecta a las demas; el runtime se cierra cuando
+  desaparece su ultima lease.
 
 API loopback (solo 127.0.0.1):
-  GET  /healthz            servicio vivo
-  GET  /readyz             listo para aceptar sesiones con proveedor real
-  GET  /status             estados + sesiones + catalogo de camaras (sin URLs)
-  POST /sessions           {camera:{source,instance,id,name}, profile, provider}
-  GET  /sessions/<id>      resumen de la sesion
-  DELETE /sessions/<id>    cerrar sesion
-El WebSocket JVR1 de cada sesion lo sirve el ``TransportServer`` interno; la
-respuesta de creacion incluye puerto/canal/token HMAC de esa sesion.
+  GET  /healthz                          servicio vivo
+  GET  /readyz                           listo para aceptar sesiones con proveedor real
+  GET  /status                           estados + runtimes + leases (sin URLs/secretos)
+  POST /v1/leases                        crear lease (adquisicion atomica)
+  GET  /v1/leases                        leases activas + puerto de transporte
+  GET  /v1/leases/<lease_id>             lease + estado/metricas del runtime
+  POST /v1/leases/<lease_id>/heartbeat   renovar lease y ticket
+  POST /v1/leases/<lease_id>/ticket      emitir ticket HMAC nuevo
+  DELETE /v1/leases/<lease_id>           liberar lease (idempotente)
+  GET  /v1/runtimes/<runtime_id>         estado/metricas del runtime
+
+Adaptadores de compatibilidad (mapean explicitamente a leases):
+  POST   /sessions             -> POST   /v1/leases
+  GET    /sessions/<id>        -> GET    /v1/leases/<id>
+  DELETE /sessions/<id>        -> DELETE /v1/leases/<id>
 """
 from __future__ import annotations
 
@@ -31,16 +44,18 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional
+from typing import Callable, Optional
 
 from .camera_runtime import (
     CameraRuntime, CameraRuntimePool, canonical_provider_name, make_runtime_key,
 )
 from .cameras import CameraResolver, CameraSourceError
-from .engine import EngineConfig, RealtimeEngine
 from .inference import (
     POSE_LANDMARKER_LITE_SHA256, ProviderUnavailableError, SimulatedPoseProvider,
     build_provider, provider_catalog,
+)
+from .leases import (
+    DEFAULT_GRACE_S, DEFAULT_HEARTBEAT_INTERVAL_S, DEFAULT_LEASE_TTL_S, LeaseManager,
 )
 from .profiles import DEFAULT_PROFILES, get_profile, profile_summary
 from .revision import RuntimeMarker, write_marker
@@ -72,7 +87,13 @@ class SessionManager:
     def __init__(self, *, model_path: Optional[str], revision: str = "",
                  transport_secret: Optional[str] = None,
                  resolver: Optional[CameraResolver] = None,
-                 revision_marker: Optional[dict] = None):
+                 revision_marker: Optional[dict] = None,
+                 lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+                 lease_heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
+                 lease_grace_s: float = DEFAULT_GRACE_S,
+                 lease_sweep_interval_s: float = 0.5,
+                 clock_s: Optional[Callable[[], float]] = None,
+                 start_reaper: bool = True):
         self.model_path = model_path
         self.revision_marker = revision_marker or {}
         # La revision anunciada es la CARGADA al arrancar (capturada una vez), no
@@ -83,15 +104,26 @@ class SessionManager:
             os.environ.get("JOSVISION_RUNTIME_TOKEN", "") or uuid.uuid4().hex)
         self._signing_key = shared_key
         self._token_window_s = 300
+        self._clock_s = clock_s or time.time
         self.transport = TransportServer(host="127.0.0.1", port=0, secret=shared_key,
                                          token_window_s=self._token_window_s,
-                                         health_provider=self.readiness)
+                                         health_provider=self.readiness,
+                                         time_s=self._clock_s)
         self.transport.start()
         self._lock = threading.RLock()
-        self._sessions: dict[str, dict] = {}
-        # Un unico motor por camara (clave generica), compartido por sesiones.
+        self._started_at = self._clock_s()
+        # Un unico motor por clave generica, compartido por leases.
         self._pool = CameraRuntimePool()
-        self._started_at = time.time()
+        self._leases = LeaseManager(
+            pool=self._pool,
+            ttl_s=lease_ttl_s,
+            heartbeat_interval_s=lease_heartbeat_interval_s,
+            grace_s=lease_grace_s,
+            clock_s=self._clock_s,
+            sweep_interval_s=lease_sweep_interval_s,
+        )
+        if start_reaper:
+            self._leases.start_reaper()
 
     # -- estado --------------------------------------------------------------
     def providers(self) -> list[dict]:
@@ -141,53 +173,278 @@ class SessionManager:
             "cameras_configured": bool(self.resolver.configured()),
         }
 
-    def status(self) -> dict:
-        with self._lock:
-            sessions = [{
-                "session_id": sid, "camera": info["camera"], "profile_id": info["profile_id"],
-                "provider": info["provider"].get("name"), "provider_real": bool(info["provider"].get("is_real")),
-                "source_kind": info["source_kind"], "source_real": info["source_real"],
-                "source_state": self._source_state(info),
-                "channel": info["channel"], "closed": bool(info.get("closed")),
-            } for sid, info in self._sessions.items()]
+    def _lease_view(self, lease) -> dict:
+        runtime = self._pool.get(lease.runtime_id)
         return {
-            "schema": "josvision.runtime-service/1",
+            "lease_id": lease.lease_id,
+            "runtime_id": lease.runtime_id,
+            "channel": lease.channel,
+            "expires_at_s": lease.expires_at_s,
+            "ttl_s": lease.ttl_s,
+            "heartbeat_interval_s": lease.heartbeat_interval_s,
+            "runtime_present": runtime is not None and not runtime.closed,
+        }
+
+    def status(self) -> dict:
+        leases = [self._lease_view(l) for l in self._leases.leases()]
+        runtimes = []
+        for rt in self._pool.all():
+            if rt.closed:
+                continue
+            runtimes.append({
+                "runtime_id": rt.session_id,
+                "runtime_key": {
+                    "scope": rt.scope, "instance": rt.instance,
+                    "camera_id": rt.camera_id, "source_kind": rt.source_kind,
+                    "provider": rt.provider_info.get("name"),
+                    "profile": rt.profile_id,
+                },
+                "channel": rt.channel,
+                "camera": rt.camera,
+                "source_kind": rt.source_kind,
+                "source_real": bool(rt.source_real),
+                "source_state": self._source_state(rt),
+                "provider": rt.provider_info.get("name"),
+                "profile_id": rt.profile_id,
+                "profile_version": rt.profile_version,
+                "active_leases": len(self._leases.leases_for_runtime(rt.session_id)),
+            })
+        return {
+            "schema": "josvision.runtime-service/2",
             "readiness": self.readiness(),
             "camera_sources": self.resolver.sources(),
             "providers": self.providers(),
             "profiles": [profile_summary(p) for p in DEFAULT_PROFILES.values()],
             "transport": {"connections": self.transport.status()["connections"],
-                          "port": self.transport.port},
-            "sessions": sessions,
+                          "port": self.transport.port, "path": "/ws"},
+            "runtimes": runtimes,
+            "leases": leases,
+            "sessions": leases,  # compat: cada sesion es una lease
+            "lease_policy": {
+                "ttl_s": self._leases.ttl_s,
+                "heartbeat_interval_s": self._leases.heartbeat_interval_s,
+                "grace_s": self._leases.grace_s,
+            },
         }
 
     @staticmethod
-    def _source_state(entry: dict) -> str:
+    def _source_state(runtime_or_entry) -> str:
         try:
-            return str(entry["source"].status().get("state") or "")
+            src = getattr(runtime_or_entry, "source", None)
+            if src is None:
+                src = runtime_or_entry["source"]
+            return str(src.status().get("state") or "")
         except Exception:  # noqa: BLE001
             return ""
 
-    # -- sesiones ------------------------------------------------------------
-    def _session_payload(self, entry: dict) -> dict:
-        client_ticket = make_token(self._signing_key, entry["channel"], time.time(),
-                                   window_s=self._token_window_s)
+    # -- payloads ------------------------------------------------------------
+    def _transport_payload(self, lease, now_s: Optional[float] = None) -> dict:
+        runtime = self._pool.get(lease.runtime_id)
+        channel = lease.channel if runtime is None else runtime.channel
+        now = self._clock_s() if now_s is None else float(now_s)
+        ticket = make_token(self._signing_key, channel, now,
+                            window_s=self._token_window_s)
         return {
-            "session_id": entry["session_id"], "scope": entry["scope"],
-            "source_kind": entry["source_kind"], "source_real": entry["source_real"],
-            "profile_id": entry["profile_id"], "profile_version": entry["profile_version"],
-            "provider": entry["provider"],
-            "transport": {"path": "/ws", "port": self.transport.port,
-                          "channel": entry["channel"], "ticket": client_ticket,
-                          "mode": "video", "protocol": "JVR1"},
+            "path": "/ws", "port": self.transport.port, "channel": channel,
+            "ticket": ticket, "mode": "video", "protocol": "JVR1",
+            "token_window_s": self._token_window_s,
         }
 
-    def start_session(self, body: dict) -> dict:
+    def _runtime_key_public(self, runtime) -> dict:
+        return {
+            "scope": runtime.scope, "instance": runtime.instance,
+            "camera_id": runtime.camera_id, "source_kind": runtime.source_kind,
+            "provider": runtime.provider_info.get("name"),
+            "profile": runtime.profile_id,
+        }
+
+    def _lease_payload(self, lease, runtime, *, include_status: bool = True) -> dict:
+        now = self._clock_s()
+        source_state = self._source_state(runtime)
+        out = {
+            "lease_id": lease.lease_id,
+            "session_id": lease.lease_id,  # compat con clientes que usaban session_id
+            "runtime_id": runtime.session_id,
+            "runtime_key": self._runtime_key_public(runtime),
+            "channel": runtime.channel,
+            "scope": runtime.scope,
+            "camera": runtime.camera,
+            "source_kind": runtime.source_kind,
+            "source_real": bool(runtime.source_real),
+            "profile_id": runtime.profile_id,
+            "profile_version": runtime.profile_version,
+            "provider": runtime.provider_info,
+            "transport": self._transport_payload(lease, now),
+            "heartbeat_interval_s": lease.heartbeat_interval_s,
+            "ttl_s": lease.ttl_s,
+            "expires_at_s": lease.expires_at_s,
+            "runtime": {
+                "runtime_id": runtime.session_id,
+                "state": "running" if not runtime.closed else "closed",
+                "source_state": source_state,
+                "active_leases": len(self._leases.leases_for_runtime(runtime.session_id)),
+            },
+            "source": {
+                "kind": runtime.source_kind,
+                "real": bool(runtime.source_real),
+                "state": source_state,
+            },
+        }
+        if include_status:
+            out["status"] = self.runtime_summary(runtime)
+        return out
+
+    # -- resumen y metricas de un runtime -----------------------------------
+    def _presentation_stats(self, runtime) -> dict:
+        channel = runtime.channel
+        transport = runtime.transport
+        reports: list[dict] = []
+        if transport is not None and channel:
+            try:
+                reports = transport.presentation_reports(channel)
+            except Exception:  # noqa: BLE001
+                reports = []
+        valid = []
+        seen = set()
+        for r in reports:
+            seq = r.get("seq")
+            fid = r.get("frame_id")
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+                continue
+            if not isinstance(fid, str) or not fid:
+                continue
+            key = (seq, fid)
+            if key in seen:
+                continue
+            seen.add(key)
+            t = r.get("_received_s")
+            if not isinstance(t, (int, float)) or isinstance(t, bool):
+                continue
+            valid.append((float(t), seq, fid))
+        valid.sort()
+        visual_fps = None
+        if len(valid) >= 2:
+            span = valid[-1][0] - valid[0][0]
+            if span > 0.05:
+                visual_fps = round((len(valid) - 1) / span, 3)
+        recent = [v for v in valid if v[0] >= valid[-1][0] - 2.0] if valid else []
+        recent_fps = None
+        if len(recent) >= 2 and recent[-1][0] - recent[0][0] > 0.05:
+            recent_fps = round((len(recent) - 1) / (recent[-1][0] - recent[0][0]), 3)
+        last = valid[-1] if valid else None
+        return {
+            "source": "browser_confirmation",
+            "physical": False,
+            "note": "confirmacion del consumidor; no es prueba fisica de encendido de pixeles",
+            "reports": len(reports),
+            "frames_presented": len(valid),
+            "unique_frames": len(seen),
+            "visual_fps": recent_fps if recent_fps is not None else visual_fps,
+            "visual_fps_overall": visual_fps,
+            "last_presented_seq": last[1] if last else None,
+            "last_presented_frame_id": last[2] if last else None,
+            "age_s": (round(self._clock_s() - last[0], 3) if last else None),
+        }
+
+    def _distributed_frames(self, runtime) -> int:
+        transport = runtime.transport
+        channel = runtime.channel
+        if transport is None or not channel:
+            return 0
+        try:
+            stats = transport.channel_stats(channel)
+        except Exception:  # noqa: BLE001
+            return 0
+        return int(sum(int(s.get("video_sent") or 0) for s in stats.get("subscribers") or []))
+
+    def runtime_summary(self, runtime) -> dict:
+        st = runtime.engine.status()
+        proc = st.get("processing") or {}
+        latency = st.get("latency") or {}
+        internal = latency.get("internal") or {}
+        counters = proc.get("counters") or {}
+        presentation = self._presentation_stats(runtime)
+        distributed = self._distributed_frames(runtime)
+        duration_s = max(0.0, self._clock_s() - float(runtime.started_at_s))
+        metrics = {
+            "samples": internal.get("n"),
+            "p50_ms": internal.get("p50"), "p95_ms": internal.get("p95"),
+            "p99_ms": internal.get("p99"), "max_ms": internal.get("max"),
+            "input_fps": proc.get("input_fps"),
+            "analyzed_fps": proc.get("perception_fps"),
+            "visual_fps": presentation.get("visual_fps"),
+            "quality": (st.get("metrics") or {}).get("quality"),
+            "max_age_ms": (st.get("metrics") or {}).get("max_age_ms"),
+            "max_gap_ms": (st.get("metrics") or {}).get("max_gap_ms"),
+            "identity_mismatches": (st.get("synchronization") or {}).get("mismatches"),
+            "expired_used": int((st.get("synchronization") or {}).get("expired") or 0),
+            "profile_satisfied": bool((st.get("verdict") or {}).get("satisfied")),
+            "duration_s": round(duration_s, 2),
+            "presented_frames": presentation.get("frames_presented"),
+            "distributed_frames": distributed,
+        }
+        diag = st.get("diagnostics") or {}
+        source_state = (st.get("source") or {}).get("state")
+        return {
+            "runtime_id": runtime.session_id,
+            "session_id": runtime.session_id,
+            "channel": runtime.channel,
+            "scope": runtime.scope,
+            "instance": runtime.instance,
+            "camera_id": runtime.camera_id,
+            "camera": runtime.camera,
+            "source_kind": runtime.source_kind,
+            "source_real": bool(runtime.source_real),
+            "provider": proc.get("provider") or runtime.provider_info,
+            "profile": st.get("profile") or {"id": runtime.profile_id,
+                                             "version": runtime.profile_version},
+            "profile_id": runtime.profile_id,
+            "profile_version": runtime.profile_version,
+            "revision": runtime.revision or (st.get("engine") or {}).get("revision"),
+            "metrics": metrics,
+            "diagnostics": {
+                "confirmed": diag.get("confirmed") or [],
+                "suspected": diag.get("suspected") or [],
+            },
+            "coverage_state": (st.get("coverage") or {}).get("state"),
+            "timing_known": (st.get("source") or {}).get("timing_known"),
+            "presentation": presentation,
+            "counts": {
+                "frames_published": counters.get("frames_published"),
+                "frames_distributed": distributed,
+                "frames_presented": presentation.get("frames_presented"),
+                "frames_expired": counters.get("frames_expired"),
+                "frames_dropped": counters.get("frames_dropped"),
+                "frames_replaced": counters.get("frames_replaced"),
+                "frames_mismatch": counters.get("frames_mismatch"),
+            },
+            "source_status": st.get("source"),
+            "source_state": source_state,
+            "source_connected": source_state in ("streaming", "connected", "running"),
+            "verdict": st.get("verdict"),
+            "duration_s": round(duration_s, 2),
+            "active_leases": len(self._leases.leases_for_runtime(runtime.session_id)),
+            "closed": bool(runtime.closed),
+        }
+
+    # -- creacion de leases --------------------------------------------------
+    @staticmethod
+    def _normalize_request(body: dict) -> dict:
         camera = body.get("camera") if isinstance(body.get("camera"), dict) else {}
         source_req = body.get("source") if isinstance(body.get("source"), dict) else {}
         profile_id = str(body.get("profile") or "GENERAL_REALTIME")
         provider_kind = str(body.get("provider") or "auto").strip().lower()
-        diagnostic = bool(body.get("diagnostic"))
+        diagnostic = bool(body.get("diagnostic") or source_req.get("diagnostic"))
+        return {"camera": camera, "source_req": source_req, "profile_id": profile_id,
+                "provider_kind": provider_kind, "diagnostic": diagnostic}
+
+    def _prepare(self, body: dict) -> dict:
+        req = self._normalize_request(body)
+        camera = req["camera"]
+        source_req = req["source_req"]
+        profile_id = req["profile_id"]
+        provider_kind = req["provider_kind"]
+        diagnostic = req["diagnostic"]
 
         scope = str(camera.get("source") or "lab")
         instance = str(camera.get("instance") or scope)
@@ -196,6 +453,7 @@ class SessionManager:
             raise ValueError("camera_incomplete: falta id")
 
         synthetic = source_req.get("kind") == "synthetic"
+        resolved = None
         if synthetic:
             if not diagnostic:
                 raise ValueError("synthetic_requires_diagnostic: el banco sintetico exige diagnostic=true")
@@ -208,10 +466,7 @@ class SessionManager:
             source_kind = "mjpeg_http"
 
         is_simulated = provider_kind in ("simulated", "simulated-pose")
-        if is_simulated:
-            if not diagnostic:
-                raise ValueError("simulated_requires_diagnostic: el proveedor simulado exige diagnostic=true")
-        elif provider_kind not in ("auto", "real", "mediapipe"):
+        if not is_simulated and provider_kind not in ("auto", "real", "mediapipe"):
             raise ValueError(f"proveedor desconocido: {provider_kind!r}")
 
         profile = get_profile(profile_id)
@@ -219,117 +474,168 @@ class SessionManager:
         runtime_key = make_runtime_key(
             scope=scope, instance=instance, camera_id=camera_id,
             source_kind=source_kind, provider=provider_name, profile=profile["id"])
-        existing = self._pool.get_by_key(runtime_key)
-        if existing is not None and not existing.closed:
-            with self._lock:
-                entry = self._sessions.get(existing.session_id)
-            if entry is not None and not entry.get("closed"):
-                return self._session_payload(entry)
-
-        if is_simulated:
-            prov = SimulatedPoseProvider()
-            provider_info = prov.info().as_dict()
-        else:
-            prov = build_provider("mediapipe", model_path=self.model_path)
-            provider_info = prov.info().as_dict()
-            if not prov.info().available:
-                raise ProviderRequiredError(
-                    f"mediapipe-pose-server: {prov.info().unavailable_reason or 'no disponible'}")
-
-        session_id = "rts-" + uuid.uuid4().hex[:12]
-        clock = LocalClock()
-        if synthetic:
-            src = open_source("synthetic", scope=scope, camera_id=camera_id,
-                              session_id=session_id, fps=float(source_req.get("fps") or 30),
-                              width=320, height=240, origin="known", clock=clock)
-        else:
-            src = open_source("mjpeg_http", scope=scope, camera_id=camera_id,
-                              session_id=session_id, url=resolved["url"], clock=clock)
-
-        runtime = CameraRuntime.create(
-            key=runtime_key, scope=scope, instance=instance, camera_id=camera_id,
-            camera=dict(camera), source_kind=source_kind, source_real=source_real,
-            source=src, provider=prov, clock=clock, profile=profile,
-            provider_info=provider_info, revision=self.revision,
-            transport=self.transport, revision_marker=self.revision_marker,
-            session_id=session_id)
-        runtime.start()
-        self._pool.register(runtime)
-        entry = {
-            "session_id": session_id, "camera": camera, "scope": scope,
-            "source_kind": source_kind, "source_real": source_real,
-            "provider": provider_info, "profile_id": profile["id"],
-            "profile_version": profile["version"], "channel": runtime.channel,
-            "started_at_s": runtime.started_at_s, "closed": False,
-            "engine": runtime.engine, "source": src, "clock": clock,
-            "revision": self.revision, "runtime": runtime,
-        }
-        with self._lock:
-            self._sessions[session_id] = entry
-        return self._session_payload(entry)
-
-    def summary(self, session_id: str) -> Optional[dict]:
-        with self._lock:
-            entry = self._sessions.get(session_id)
-        if entry is None:
-            return None
-        engine = entry["engine"]
-        st = engine.status()
-        proc = st.get("processing") or {}
-        lat = (st.get("latency") or {}).get("internal") or {}
-        metrics = {
-            "samples": lat.get("n"), "p50_ms": lat.get("p50"), "p95_ms": lat.get("p95"),
-            "p99_ms": lat.get("p99"), "input_fps": proc.get("input_fps"),
-            "analyzed_fps": proc.get("perception_fps"),
-            "profile_satisfied": bool((st.get("verdict") or {}).get("satisfied")),
-            "source_state": self._source_state(entry),
-            "source_connected": self._source_state(entry) in ("streaming", "connected", "running"),
-            "duration_s": round(time.time() - float(entry.get("started_at_s") or time.time()), 2),
-            "counters": proc.get("counters"),
-        }
         return {
-            "session_id": session_id, "camera": entry["camera"],
-            "source_kind": entry["source_kind"], "source_real": entry["source_real"],
-            "provider": proc.get("provider") or entry["provider"],
-            "profile": st.get("profile") or {"id": entry["profile_id"],
-                                             "version": entry["profile_version"]},
-            "revision": entry.get("revision"),
-            "metrics": metrics,
-            "diagnostics": st.get("diagnostics"),
-            "coverage_state": (st.get("coverage") or {}).get("state"),
-            "timing_known": (st.get("source") or {}).get("timing_known"),
-            "closed": bool(entry.get("closed")),
-            "source_status": st.get("source"),
-            "verdict": st.get("verdict"),
+            **req, "scope": scope, "instance": instance, "camera_id": camera_id,
+            "synthetic": synthetic, "resolved": resolved,
+            "source_real": source_real, "source_kind": source_kind,
+            "is_simulated": is_simulated, "profile": profile,
+            "provider_name": provider_name, "runtime_key": runtime_key,
         }
 
-    def stop_session(self, session_id: str) -> bool:
-        with self._lock:
-            entry = self._sessions.get(session_id)
-            if entry is None:
-                return False
-            entry["closed"] = True
-            runtime = entry.get("runtime")
-            engine = entry.get("engine")
-        if runtime is not None:
-            runtime.close()
-            self._pool.remove(session_id)
-        elif engine is not None:
+    def _make_factory(self, prepared: dict) -> Callable[[], CameraRuntime]:
+        scope = prepared["scope"]
+        instance = prepared["instance"]
+        camera_id = prepared["camera_id"]
+        camera = prepared["camera"]
+        source_kind = prepared["source_kind"]
+        source_real = prepared["source_real"]
+        source_req = prepared["source_req"]
+        resolved = prepared["resolved"]
+        profile = prepared["profile"]
+        synthetic = prepared["synthetic"]
+        is_simulated = prepared["is_simulated"]
+
+        def factory() -> CameraRuntime:
+            provider = None
+            source = None
             try:
-                engine.close()
-            except Exception:  # noqa: BLE001
-                pass
+                if is_simulated:
+                    provider = SimulatedPoseProvider()
+                    provider_info = provider.info().as_dict()
+                else:
+                    provider = build_provider("mediapipe", model_path=self.model_path)
+                    provider_info = provider.info().as_dict()
+                    if not provider.info().available:
+                        raise ProviderRequiredError(
+                            f"mediapipe-pose-server: "
+                            f"{provider.info().unavailable_reason or 'no disponible'}")
+                session_id = "rts-" + uuid.uuid4().hex[:12]
+                clock = LocalClock()
+                if synthetic:
+                    source = open_source(
+                        "synthetic", scope=scope, camera_id=camera_id,
+                        session_id=session_id,
+                        fps=float(source_req.get("fps") or 30),
+                        width=int(source_req.get("width") or 320),
+                        height=int(source_req.get("height") or 240),
+                        fmt=str(source_req.get("fmt") or "jpeg"),
+                        origin="known", clock=clock)
+                else:
+                    source = open_source(
+                        "mjpeg_http", scope=scope, camera_id=camera_id,
+                        session_id=session_id, url=resolved["url"], clock=clock)
+                runtime = CameraRuntime.create(
+                    key=prepared["runtime_key"], scope=scope, instance=instance,
+                    camera_id=camera_id, camera=dict(camera),
+                    source_kind=source_kind, source_real=source_real,
+                    source=source, provider=provider, clock=clock, profile=profile,
+                    provider_info=provider_info, revision=self.revision,
+                    transport=self.transport, revision_marker=self.revision_marker,
+                    session_id=session_id)
+                return runtime
+            except BaseException:
+                # Limpieza: no dejar fuente/proveedor huerfanos si la creacion falla.
+                if source is not None:
+                    try:
+                        source.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if provider is not None:
+                    try:
+                        provider.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+
+        return factory
+
+    def create_lease(self, body: dict) -> dict:
+        prepared = self._prepare(body)
+        factory = self._make_factory(prepared)
+        lease, runtime = self._leases.acquire(key=prepared["runtime_key"],
+                                              factory=factory)
+        cam_name = prepared["camera"].get("name")
+        if cam_name:
+            runtime.camera["name"] = cam_name
+        return self._lease_payload(lease, runtime)
+
+    # Compat: el antiguo start_session creaba una sesion; ahora crea una lease.
+    def start_session(self, body: dict) -> dict:
+        payload = self.create_lease(body)
+        return payload
+
+    def get_lease(self, lease_id: str) -> Optional[dict]:
+        lease = self._leases.get(lease_id)
+        if lease is None:
+            return None
+        runtime = self._pool.get(lease.runtime_id)
+        if runtime is None:
+            return {
+                "lease_id": lease.lease_id, "session_id": lease.lease_id,
+                "runtime_id": lease.runtime_id, "channel": lease.channel,
+                "expires_at_s": lease.expires_at_s,
+                "runtime": {"runtime_id": lease.runtime_id, "state": "closed",
+                            "active_leases": 0},
+                "closed": True,
+            }
+        return self._lease_payload(lease, runtime)
+
+    def heartbeat_lease(self, lease_id: str) -> Optional[dict]:
+        lease = self._leases.heartbeat(lease_id)
+        if lease is None:
+            return None
+        runtime = self._pool.get(lease.runtime_id)
+        if runtime is None or runtime.closed:
+            return None
+        payload = self._lease_payload(lease, runtime, include_status=False)
+        payload["ok"] = True
+        payload["renewed"] = True
+        return payload
+
+    def ticket_lease(self, lease_id: str) -> Optional[dict]:
+        lease = self._leases.ticket(lease_id)
+        if lease is None:
+            return None
+        runtime = self._pool.get(lease.runtime_id)
+        if runtime is None or runtime.closed:
+            return None
+        return {
+            "lease_id": lease.lease_id,
+            "runtime_id": lease.runtime_id,
+            "channel": runtime.channel,
+            "expires_at_s": lease.expires_at_s,
+            "transport": self._transport_payload(lease),
+        }
+
+    def release_lease(self, lease_id: str) -> dict:
+        existed = self._leases.get(lease_id) is not None
+        self._leases.release(lease_id)
+        return {"ok": True, "lease_id": lease_id, "released": True,
+                "already_released": not existed}
+
+    # Compat: stop_session libera la lease (idempotente).
+    def stop_session(self, lease_id: str) -> bool:
+        self.release_lease(lease_id)
         return True
 
+    def summary(self, lease_id: str) -> Optional[dict]:
+        data = self.get_lease(lease_id)
+        if data is None:
+            return None
+        status = data.pop("status", None)
+        if status is not None:
+            data.update(status)
+        return data
+
     def stop_all(self) -> None:
+        try:
+            self._leases.stop()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._pool.stop()
         except Exception:  # noqa: BLE001
             pass
-        with self._lock:
-            ids = list(self._sessions)
-        for sid in ids:
-            self.stop_session(sid)
         self.transport.stop()
 
     # -- HTTP ----------------------------------------------------------------
@@ -363,8 +669,11 @@ class SessionManager:
                 except Exception:  # noqa: BLE001
                     return {}
 
+            def _path(self) -> str:
+                return self.path.split("?", 1)[0]
+
             def do_GET(self):
-                path = self.path.split("?", 1)[0]
+                path = self._path()
                 if path == "/healthz":
                     self._json(200, {"ok": True, "service_active": True})
                 elif path == "/readyz":
@@ -372,6 +681,31 @@ class SessionManager:
                     self._json(200 if r["ready"] else 503, r)
                 elif path == "/status":
                     self._json(200, manager.status())
+                elif path == "/v1/leases":
+                    self._json(200, {
+                        "ok": True,
+                        "leases": [manager._lease_view(l) for l in manager._leases.leases()],
+                        "runtimes": [
+                            {"runtime_id": rt.session_id, "channel": rt.channel}
+                            for rt in manager._pool.all() if not rt.closed
+                        ],
+                        "transport": {"port": manager.transport.port,
+                                      "path": "/ws"},
+                    })
+                elif path.startswith("/v1/leases/"):
+                    lease_id = path[len("/v1/leases/"):].strip("/")
+                    out = manager.get_lease(lease_id)
+                    if out is None:
+                        self._json(404, {"error": {"code": "LEASE_UNKNOWN"}})
+                    else:
+                        self._json(200, out)
+                elif path.startswith("/v1/runtimes/"):
+                    rid = path[len("/v1/runtimes/"):].strip("/")
+                    rt = manager._pool.get(rid)
+                    if rt is None:
+                        self._json(404, {"error": {"code": "RUNTIME_UNKNOWN"}})
+                    else:
+                        self._json(200, manager.runtime_summary(rt))
                 elif path.startswith("/sessions/"):
                     sid = path[len("/sessions/"):].strip("/")
                     s = manager.summary(sid)
@@ -383,32 +717,62 @@ class SessionManager:
                     self._json(404, {"error": {"code": "NOT_FOUND"}})
 
             def do_POST(self):
-                path = self.path.split("?", 1)[0]
-                if path == "/sessions":
+                path = self._path()
+                if path.startswith("/v1/leases/") and path.endswith("/heartbeat"):
+                    lease_id = path[len("/v1/leases/"):-len("/heartbeat")].strip("/")
+                    out = manager.heartbeat_lease(lease_id)
+                    if out is None:
+                        self._json(404, {"error": {"code": "LEASE_EXPIRED"}})
+                    else:
+                        self._json(200, out)
+                elif path.startswith("/v1/leases/") and path.endswith("/ticket"):
+                    lease_id = path[len("/v1/leases/"):-len("/ticket")].strip("/")
+                    out = manager.ticket_lease(lease_id)
+                    if out is None:
+                        self._json(404, {"error": {"code": "LEASE_EXPIRED"}})
+                    else:
+                        self._json(200, {**out, "ok": True})
+                elif path.startswith("/v1/leases/"):
+                    self._json(404, {"error": {"code": "NOT_FOUND"}})
+                elif path == "/v1/leases" or path == "/sessions":
                     try:
-                        out = manager.start_session(self._body())
+                        out = manager.create_lease(self._body())
                     except CameraSourceError as exc:
                         self._json(400, {"error": {"code": exc.code, "message": exc.message}})
                     except ProviderRequiredError as exc:
                         self._json(503, {"error": {"code": exc.code, "message": str(exc)}})
                     except ValueError as exc:
-                        self._json(400, {"error": {"code": "CONFIG_INVALID", "message": str(exc)}})
+                        code = ("CAMERA_UNKNOWN" if str(exc).startswith("instance_not_configured")
+                                else "CONFIG_INVALID")
+                        self._json(400, {"error": {"code": code, "message": str(exc)}})
+                    except RuntimeError as exc:
+                        if "CAPACITY_EXCEEDED" in str(exc):
+                            self._json(429, {"error": {"code": "CAPACITY_EXCEEDED",
+                                                       "message": str(exc)}})
+                        else:
+                            self._json(500, {"error": {"code": "INTERNAL",
+                                                       "message": f"{type(exc).__name__}: {exc}"}})
                     except Exception as exc:  # noqa: BLE001
                         self._json(500, {"error": {"code": "INTERNAL",
                                                    "message": f"{type(exc).__name__}: {exc}"}})
                     else:
-                        self._json(200, {"ok": True, "session": out})
+                        if path == "/sessions":
+                            self._json(200, {"ok": True, "session": out})
+                        else:
+                            self._json(200, {**out, "ok": True})
                 else:
                     self._json(404, {"error": {"code": "NOT_FOUND"}})
 
             def do_DELETE(self):
-                path = self.path.split("?", 1)[0]
-                if path.startswith("/sessions/"):
+                path = self._path()
+                if path.startswith("/v1/leases/"):
+                    lease_id = path[len("/v1/leases/"):].strip("/")
+                    out = manager.release_lease(lease_id)
+                    self._json(200, out)
+                elif path.startswith("/sessions/"):
                     sid = path[len("/sessions/"):].strip("/")
-                    if manager.stop_session(sid):
-                        self._json(200, {"ok": True, "stopped": sid})
-                    else:
-                        self._json(404, {"error": {"code": "SESSION_UNKNOWN"}})
+                    manager.release_lease(sid)
+                    self._json(200, {"ok": True, "stopped": sid})
                 else:
                     self._json(404, {"error": {"code": "NOT_FOUND"}})
 
@@ -425,6 +789,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--revision", default=os.environ.get("JOSVISION_RUNTIME_REVISION", ""))
     ap.add_argument("--revision-file", default=os.environ.get("JOSVISION_RUNTIME_REVISION_FILE", ""))
     ap.add_argument("--run-seconds", type=float, default=0.0)
+    ap.add_argument("--lease-ttl", type=float,
+                    default=float(os.environ.get("JOSVISION_LEASE_TTL_S", "6")))
+    ap.add_argument("--lease-heartbeat", type=float,
+                    default=float(os.environ.get("JOSVISION_LEASE_HEARTBEAT_S", "2")))
+    ap.add_argument("--lease-grace", type=float,
+                    default=float(os.environ.get("JOSVISION_LEASE_GRACE_S", "5")))
     args = ap.parse_args(argv)
     if args.host != "127.0.0.1":
         print(json.dumps({"ok": False, "error": "solo loopback"}), file=sys.stderr)
@@ -436,8 +806,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                                        component="josvision-runtime").as_dict()
     except Exception:  # noqa: BLE001
         marker = {}
-    manager = SessionManager(model_path=args.model, revision=args.revision,
-                             revision_marker=marker)
+    manager = SessionManager(
+        model_path=args.model, revision=args.revision, revision_marker=marker,
+        lease_ttl_s=args.lease_ttl, lease_heartbeat_interval_s=args.lease_heartbeat,
+        lease_grace_s=args.lease_grace)
     httpd = manager.make_http("127.0.0.1", args.port)
     ready = manager.readiness()
     if args.revision_file and ready["ready"]:

@@ -22,6 +22,7 @@ from .diagnostics import (
     percentile, slope_per_s, summarize, summarize_diagnostics,
 )
 from .engine import EngineConfig, RealtimeEngine
+from .leases import Lease, LeaseManager
 from .inference import (
     JOINTS, InferenceOutcome, MediaPipePoseProvider, OnnxPoseProvider, PoseOutput,
     ProviderError, ProviderInfo, ProviderUnavailableError, SimulatedPoseProvider,
@@ -68,4 +69,5 @@ __all__ = [
     "evaluate_profile", "validate_profile", "load_profile", "CalibrationAnalyzer",
     "detect_flashes", "RuntimeMarker", "compare_loaded_vs_disk", "git_revision",
     "CameraRuntime", "CameraRuntimePool", "make_runtime_key", "canonical_provider_name",
+    "Lease", "LeaseManager",
 ]
