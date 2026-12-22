@@ -454,6 +454,15 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
         return None
     if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0:
         return None
+    if int(sw) == int(dw) and int(sh) == int(dh):
+        # Misma resolución exacta: la transformación identidad es demostrable
+        # sin asumir encuadre (caso MJPEG nativo / mismo stream sub=main).
+        return {
+            "sx": 1.0, "sy": 1.0, "ox": 0.0, "oy": 0.0,
+            "method": "scale", "validated": True, "error_px": 0.0,
+            "inliers": 0, "key": _geom_key(sub_size, main_size, "scale"),
+            "profile_basis": "misma_resolucion",
+        }
     if (abs(_aspect(sub_size) - _aspect(main_size))
             <= 0.01 * _aspect(main_size)
             and declares_same_framing(source_profile)):
@@ -1235,6 +1244,11 @@ class MainHistoryService:
         from motor.core.history_source import (NativeJpegHistorySource,
                                                source_kind_for_url)
         kind = source_kind_for_url(url)
+        if source_profile is None and kind == "native_jpeg":
+            # Una sola conexión MJPEG alimenta análisis e histórico: el mismo
+            # stream (mismo encuadre) es una capacidad declarada de la fuente.
+            source_profile = {"same_framing": True,
+                              "basis": "fuente_native_jpeg_unica"}
         self._specs[cid] = {"local_id": int(local_id), "url": url,
                             "source_kind": kind,
                             "source_profile": source_profile}
