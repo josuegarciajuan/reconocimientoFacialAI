@@ -124,3 +124,24 @@ def test_hq_crop_fallback_pasada_alta_si_baja_vacia():
     faces = w._detect(img, "1", zones=False)
     assert len(low) == 1 and len(high) == 1
     assert faces and faces[0] is face
+
+
+def test_sesion_con_hq_pendiente_no_se_cierra_por_pista_vencida():
+    """AC08/AC11: la pista/sesión se conserva mientras el pase HQ está pendiente."""
+    face = SimpleNamespace(bbox=(20, 20, 44, 44), det_score=0.95,
+                           embedding=np.zeros(4, dtype=np.float32), pose=None)
+    w = _worker([], face)
+    tid = w._track_for("15", (20, 20, 44, 44), 1, ts=100.0)
+    clave = f"1:15:{tid}"
+    # Sin HQ pendiente, una pista vencida se cierra y se crea otra.
+    tid2 = w._track_for("15", (20, 20, 44, 44), 999, ts=1000.0)
+    assert tid2 != tid
+    # Con HQ pendiente, la pista vencida se conserva hasta consumir/vencer.
+    w._track_for("15", (20, 20, 44, 44), 1, ts=100.0)
+    clave2 = f"1:15:{w._tracks['15'][-1][0]}"
+    w._hq_pending_session_set(clave2)
+    assert w._hq_pending_session_active(clave2) is True
+    tid3 = w._track_for("15", (20, 20, 44, 44), 999, ts=2000.0)
+    assert f"1:15:{tid3}" == clave2
+    w._hq_pending_session_clear(clave2)
+    assert w._hq_pending_session_active(clave2) is False

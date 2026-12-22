@@ -1012,6 +1012,10 @@ class InferenceWorker:
         # y se pisaban. Acotado; nunca espera indefinida.
         self._hq_identity_pending: collections.OrderedDict = (
             collections.OrderedDict())
+        # V4.10: sesiones con pase HQ histórico admitido (se conservan hasta
+        # que el candidato se consume o vence el plazo: el HQ puede tardar
+        # 20-30 s y la pista/sesión no debe cerrarse antes).
+        self._hq_pending_sessions: dict[str, float] = {}
         self._hq_identity_lock = threading.RLock()
         # Contadores terminales de la espera de identidad (V4.5 F02.02).
         self._hq_identity_terminal: dict[str, int] = {}
@@ -1194,6 +1198,8 @@ class InferenceWorker:
                 setattr(self, _n, 0)
         if not hasattr(self, "_hq_identity_pending"):
             self._hq_identity_pending = collections.OrderedDict()
+        if not hasattr(self, "_hq_pending_sessions"):
+            self._hq_pending_sessions = {}
         if not hasattr(self, "_hq_identity_lock"):
             self._hq_identity_lock = threading.RLock()
         if not hasattr(self, "_hq_identity_terminal"):
@@ -3509,12 +3515,16 @@ class InferenceWorker:
         error de detector/decodificación es NACK (reintentable); una
         inferencia real (aunque sin caras) es ACK de entrega procesada.
         """
+        ctx = getattr(candidate, "hq_context", None)
+        if isinstance(ctx, dict):
+            sk = str(ctx.get("session_key") or "")
+            if sk:
+                self._hq_pending_session_clear(sk)
         cb = getattr(self, "on_hq_delivery", None)
         if cb is None:
             return
         if str(getattr(candidate, "source", "") or "") != "hq_confirm":
             return
-        ctx = getattr(candidate, "hq_context", None)
         if not isinstance(ctx, dict):
             return
         rid = str(ctx.get("request_id") or "")
@@ -3546,6 +3556,7 @@ class InferenceWorker:
         en el broker (idempotente) y se suelta la referencia; nunca se llama al
         `release` del worker (eso liberaría un frame del búfer que no es suyo).
         """
+        self._notify_hq_delivery(candidate, outcome)
         broker = getattr(self, "broker", None)
         cid = str(getattr(candidate, "candidate_id", "") or "")
         fn = getattr(broker, "complete_deferred", None)
@@ -4573,12 +4584,24 @@ class InferenceWorker:
         # llegaba otra cara de la cámara: un pase corto podía quedarse sin
         # publicar. `close()` devuelve las decisiones, que se publican al
         # drenar `pending` en el llamador.
-        vivos = [t for t in tracks if _alive(t)]
+        # V4.10: si la pista tiene un pase HQ histórico admitido pendiente, NO
+        # se cierra hasta consumirlo o vencer el plazo (HQ puede tardar >30 s).
+        def _keep(t) -> bool:
+            if _alive(t):
+                return True
+            clave_t = f"{int(self.local_id)}:{camera_id}:{int(t[0])}"
+            return self._hq_pending_session_active(clave_t)
+
+        vivos = [t for t in tracks if _keep(t)]
         if len(vivos) != len(tracks):
-            muertas = [t for t in tracks if not _alive(t)]
+            muertas = [t for t in tracks if not _keep(t)]
             tracks[:] = vivos
             for t in muertas:
                 clave = f"{int(self.local_id)}:{camera_id}:{int(t[0])}"
+                try:
+                    self._hq_pending_session_clear(clave)
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     self.identity.close(clave)
                 except Exception:  # noqa: BLE001 — nunca romper la inferencia
@@ -5975,6 +5998,43 @@ class InferenceWorker:
         except (TypeError, ValueError):
             return 0.0
 
+    def _hq_pending_session_set(self, session_key: str,
+                                seconds: float | None = None) -> None:
+        """Marca una sesión con pase HQ admitido pendiente de consumir."""
+        skey = str(session_key or "")
+        if not skey:
+            return
+        try:
+            if seconds is None:
+                seconds = float(getattr(
+                    self.cfg, "hq_history_window_s", 45.0) or 45.0)
+        except (TypeError, ValueError):
+            seconds = 45.0
+        # El tail RTSP puede tardar ~30 s + decodificación: margen mínimo.
+        deadline = time.monotonic() + max(45.0, float(seconds))
+        d = getattr(self, "_hq_pending_sessions", None)
+        if not isinstance(d, dict):
+            d = self._hq_pending_sessions = {}
+        d[skey] = deadline
+
+    def _hq_pending_session_active(self, session_key: str) -> bool:
+        d = getattr(self, "_hq_pending_sessions", None)
+        if not isinstance(d, dict):
+            return False
+        skey = str(session_key or "")
+        deadline = float(d.get(skey, 0.0) or 0.0)
+        if deadline <= 0.0:
+            return False
+        if time.monotonic() >= deadline:
+            d.pop(skey, None)
+            return False
+        return True
+
+    def _hq_pending_session_clear(self, session_key: str) -> None:
+        d = getattr(self, "_hq_pending_sessions", None)
+        if isinstance(d, dict):
+            d.pop(str(session_key or ""), None)
+
     def _hq_note_request(self, session_key: str, obs, admitted) -> None:
         """Registra una petición HQ ADMITIDA para diferir el nacimiento.
 
@@ -6457,6 +6517,8 @@ class InferenceWorker:
                     rk = status or "sin_respuesta"
                     reasons[rk] = int(reasons.get(rk, 0)) + 1
                 self._hq_note_request(skey, obs, status if acc else "rejected")
+                if acc:
+                    self._hq_pending_session_set(skey)
                 return
 
         if self.on_sin_identidad is None:
@@ -6726,6 +6788,21 @@ class InferenceWorker:
                     size_bytes=int(getattr(img, "nbytes", 0) or 0))
                 
             t_decide = self._prof_t0()
+            if (isinstance(hq_confirm, dict)
+                    and str(hq_confirm.get("source_kind") or "")
+                    == "hq_history"):
+                # V4.10 (AC11): si la sesión original ya no existe (captura por
+                # presencia sin cara previa, o sesión cerrada tras vencer el
+                # plazo), el hallazgo histórico se procesa como observación
+                # normal (match/nacimiento con sus guardas) en vez de
+                # rechazarse por `no_session`.
+                try:
+                    _sk = str(hq_confirm.get("session_key") or "")
+                    _sessions = getattr(self.identity, "_sessions", None)
+                    if isinstance(_sessions, dict) and not _sessions.get(_sk):
+                        hq_confirm = None
+                except Exception:  # noqa: BLE001
+                    pass
             if isinstance(hq_confirm, dict):
                 # V4.6 F03/A04: confirmación HQ DIRECTA (sin modo sombra).
                 # Solo confirma o refuerza una sesión existente con persona;
