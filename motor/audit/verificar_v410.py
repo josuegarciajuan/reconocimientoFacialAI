@@ -265,13 +265,36 @@ def _check_entorno(path: str, status: dict | None, *, now: float,
             f"{_int(hq_assist.get('rejected'))})")
     ev_ok = _int((inf.get("evidence_readback") or {}).get("ok"))
     spool_applied = _int((status.get("spool") or {}).get("applied"))
-    if confirmed > 0 or ev_ok > 0 or spool_applied > 0:
+    # AC10/AC14: contadores globales positivos no acreditan que confirmación,
+    # ledger, PHP/BD y readback pertenezcan al MISMO recorrido. Sólo pasa un
+    # recibo correlacionado, completo y de la generación observada.
+    receipts = inf.get("hq_e2e_receipts") or []
+    required_receipt = (
+        "correlation_id", "request_id", "generation", "confirmed",
+        "ledger_applied", "jpeg_published", "sidecar_published",
+        "php_ingested", "db_row", "readback_ok", "sha256",
+    )
+    valid_receipts = []
+    for receipt in receipts if isinstance(receipts, list) else []:
+        if not isinstance(receipt, dict):
+            continue
+        if str(receipt.get("generation") or "") != str(gen or ""):
+            continue
+        if not all(receipt.get(k) not in (None, "", False, 0)
+                   for k in required_receipt):
+            continue
+        valid_receipts.append(receipt)
+    if valid_receipts:
         add("persistencia_final", PASS,
+            f"recibos_correlacionados={len(valid_receipts)} "
             f"confirmed={confirmed} readback_ok={ev_ok} "
             f"spool_applied={spool_applied}")
     else:
         add("persistencia_final", INSUFFICIENT,
-            "sin evidencia de persistencia final")
+            "sin recibo correlacionado completo de "
+            "confirmacion+ledger+JPEG+sidecar+PHP+BD+readback "
+            f"(confirmed={confirmed} readback_ok={ev_ok} "
+            f"spool_applied={spool_applied})")
 
     # 6) contabilidad por cohorte: únicas == pendientes + terminales
     pending = _int(hq.get("queue_depth"))

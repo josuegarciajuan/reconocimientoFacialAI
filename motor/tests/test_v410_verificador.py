@@ -73,6 +73,19 @@ def _status(tmp_path, name, *, sha=SHA, gen=None, now=None,
                           "direct_confirmed": 0, "rejected": 0,
                           "selection_failed": 0, **(hq_assist or {})},
             "evidence_readback": {"ok": 1, "fail": 0},
+            "hq_e2e_receipts": [{
+                "correlation_id": f"corr-{name}",
+                "request_id": f"req-{name}",
+                "generation": gen or f"gen-{name}",
+                "confirmed": True,
+                "ledger_applied": True,
+                "jpeg_published": True,
+                "sidecar_published": True,
+                "php_ingested": True,
+                "db_row": 1,
+                "readback_ok": True,
+                "sha256": "a" * 64,
+            }],
         },
         "spool": {"applied": 1},
     }
@@ -236,6 +249,33 @@ def test_candidatos_sin_consumo_insuficiente(tmp_path):
     res = verificar(str(run), envs, expected_sha=SHA, now=time.time())
     assert res["resultado"] != PASS
     assert _checks(res)["candidato_consumido"] == INSUFFICIENT
+
+
+def test_contadores_positivos_sin_recibo_correlacionado_no_acreditan_persistencia(
+        tmp_path):
+    run = _run(tmp_path)
+    _matrix(run)
+    envs = _three(tmp_path)
+    for p in envs:
+        d = json.load(open(p))
+        d["inference"]["hq_e2e_receipts"] = []
+        json.dump(d, open(p, "w"))
+    res = verificar(str(run), envs, expected_sha=SHA, now=time.time())
+    assert res["resultado"] == INSUFFICIENT
+    assert _checks(res)["persistencia_final"] == INSUFFICIENT
+
+
+def test_recibo_de_otra_generacion_no_acredita_persistencia(tmp_path):
+    run = _run(tmp_path)
+    _matrix(run)
+    envs = _three(tmp_path)
+    for p in envs:
+        d = json.load(open(p))
+        d["inference"]["hq_e2e_receipts"][0]["generation"] = "vieja"
+        json.dump(d, open(p, "w"))
+    res = verificar(str(run), envs, expected_sha=SHA, now=time.time())
+    assert res["resultado"] == INSUFFICIENT
+    assert _checks(res)["persistencia_final"] == INSUFFICIENT
 
 
 def test_solicitudes_sin_estado_insuficiente(tmp_path):
