@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """RF V4.10 — AC05 (geometría), AC06 (asociación temporal), AC03 (reintento
 waiting_tail) y AC09 (clave idempotente estable)."""
+import dataclasses
 import time
 from types import SimpleNamespace
 
@@ -623,11 +624,15 @@ def test_extension_fusiona_muestras_y_roi():
 
 
 class _AlwaysTailRing:
-    def __init__(self):
+    def __init__(self, clock=None):
         self.calls = 0
+        self._clock = clock or (lambda: 1000.0)
 
     def indice(self):
-        return {"packets": 5, "first_ts": 980.0, "last_ts": 990.0,
+        # last_ts = reloj actual -> sin desfase de tail que amplíe el
+        # presupuesto (la prueba evalua el agotamiento del presupuesto base).
+        last = float(self._clock())
+        return {"packets": 5, "first_ts": last - 10.0, "last_ts": last,
                 "span_s": 10.0, "bytes": 100, "entries": 5, "epoch": 1}
 
     def snapshot_decodificable_detalle(self, t0, t1, **kw):
@@ -650,7 +655,7 @@ def test_waiting_tail_agota_presupuesto_y_expira(tmp_path):
         analyzer=lambda im: [], clock=clk, cfg=cfg, start_worker=True,
         ledger=led)
     svc.start([{"camera_id": "1", "local_id": 1, "url": "http://b/c/1"}])
-    svc.buffers["1"] = _AlwaysTailRing()
+    svc.buffers["1"] = _AlwaysTailRing(clk)
     try:
         req = PassRequest(
             request_id="tail1", local_id=1, camera_id="1", event_id="e",
@@ -814,3 +819,44 @@ def test_reconciliacion_recibo_staging_a_final(tmp_path):
     lines = (tmp_path / "motor" / "logs" /
              "hq_e2e_receipts.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
+
+
+class _OldPtsRing:
+    """Ring vivo por LLEGADA pero con PTS muy atrasado (caso RTSP real)."""
+
+    def indice(self):
+        return {"packets": 5, "first_ts": 0.0, "last_ts": 1.0,
+                "span_s": 1.0, "bytes": 100, "entries": 5, "epoch": 1}
+
+    def snapshot_decodificable_detalle(self, t0, t1, **kw):
+        return {"ok": False, "motivo": "waiting_tail"}
+
+
+def test_frescura_por_llegada_no_por_pts_y_salud_no_degradada():
+    """AC01/AC03: main RTSP con PTS atrasado pero paquetes recientes no es stale."""
+    clk = {"now": 1000.0}
+    svc = MainHistoryService(start_worker=False, clock=lambda: clk["now"],
+                             cfg=HistoryConfig(enabled=True, window_s=45.0,
+                                               post_wait_max_s=0.0))
+    try:
+        svc.start([{"camera_id": "1", "local_id": 1,
+                    "url": "rtsp://h/stream?channel=1&subtype=1"}])
+        svc.buffers["1"] = _OldPtsRing()
+        svc._cam("1")["ultimo_paquet_wall"] = 999.0  # llegada hace 1 s
+        # Salud: no DEGRADED aunque el PTS (1.0) esté 999 s atrás.
+        assert svc._salud_por_camara()["1"] in ("HISTORY_AVAILABLE", "HEALTHY")
+        req = PassRequest(
+            request_id="oldpts", local_id=1, camera_id="1", event_id="e",
+            session_key="1:1:7", track_id="7", first_ts=990.0, last_ts=991.0,
+            frame_idx=1, frame_sha256="h" * 64, frame_bytes=100,
+            ref_size=(64, 48), roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
+        res = svc.submit(req)
+        assert res["admitted"] is True, res
+        # Fuente realmente caída (sin llegadas): sigue rechazándose.
+        svc._cam("1")["ultimo_paquet_wall"] = 500.0
+        req2 = dataclasses.replace(req, request_id="oldpts2",
+                                   session_key="1:1:8")
+        res2 = svc.submit(req2)
+        assert res2["status"] == "rejected_stale_source"
+    finally:
+        svc.stop()
