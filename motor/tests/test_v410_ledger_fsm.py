@@ -127,3 +127,18 @@ def test_revision_obsoleta_se_rechaza(tmp_path):
     led.transition("r1", DELIVERING, revision=2)
     with pytest.raises(InvalidTransition):
         led.ack("r1", revision=1)
+
+
+def test_reinicio_expira_peticiones_no_terminales(tmp_path):
+    led = _ledger(tmp_path)
+    led.admit("old1", window_start=1.0, window_end=2.0)
+    led.admit("old2", window_start=1.0, window_end=2.0)
+    led.transition("old2", DELIVERING)
+    led2 = _ledger(tmp_path)
+    n = led2.expire_stale(reason="reinicio")
+    assert n == 2
+    assert led2.get("old1").state == "EXPIRED"
+    assert led2.get("old2").state == "EXPIRED"
+    assert led2.accounting()["pending"] == 0
+    # Idempotente: una segunda pasada no cambia nada.
+    assert led2.expire_stale(reason="reinicio") == 0

@@ -121,3 +121,23 @@ def test_misma_pista_en_fotogramas_distintos_reutiliza_peticion():
     assert p1.request.request_id == p2.request.request_id
     assert p1.request.session_key == p2.request.session_key
     assert p2.request.last_ts > p1.request.last_ts
+
+
+def test_presencia_throttle_por_camara_no_inunda_la_cola(monkeypatch):
+    import os
+    monkeypatch.setenv("RF_HQ_PRESENCE_MIN_INTERVAL_S", "60")
+    submitted = []
+    runner = StreamRunner.__new__(StreamRunner)
+    runner.mode = "authority"
+    runner.hq_history_service = object()
+    runner._buffer_for = lambda _c: SimpleNamespace(
+        jpeg=b"substream", original_size=(1920, 1080))
+    runner._hq_history_request = lambda req: (
+        submitted.append(req) or {"admitted": True, "status": "queued"})
+    runner._hq_presence_counts = {}
+    cand = _candidate(bodies=({
+        "track_key": "seated", "bbox": [0.25, 0.25, 0.70, 0.98]},))
+    assert runner._request_hq_for_presence(cand) == 1
+    assert runner._request_hq_for_presence(cand) == 0
+    assert len(submitted) == 1
+    assert runner._hq_presence_counts["throttled"] == 1
