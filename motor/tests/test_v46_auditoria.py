@@ -927,7 +927,7 @@ esac
         "hq_assist_shadow=0 merge_singleton_same_cam=0 "
         "multiscale_detect=1 ae_enabled=1 ae=1 ae_shadow=0 retro_buffer=1 "
         "rescue=1 rescue_fusion=1 keep_low_quality=1 "
-        "preserve_native_resolution=1 best_photo_v3=1")
+        "preserve_native_resolution=1 best_photo_v3=1 hq_history=1")
     mmetrics = json.dumps({"age_s": 10.0, "establecimientos": 1, "ok_est": 1})
     (binp / "sshpass").write_text('#!/bin/sh\nshift 2\nexec ssh "$@"\n',
                                    encoding="utf-8")
