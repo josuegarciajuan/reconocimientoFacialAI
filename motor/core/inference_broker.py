@@ -1034,6 +1034,27 @@ class CandidateBroker:
                 self.duplicates += 1
                 self._mark_drop_locked("duplicate", candidate)
                 result = SubmitResult.DUPLICATE
+            elif self._is_historical_source(candidate):
+                # V4.10: HQ/retro históricos son evidencia de un evento ya
+                # cerrado; NO reabren la cohorte original ni se rechazan por
+                # `event_terminal`. Se admiten con su prioridad en la cola.
+                prio_h = self._priority_v2(candidate)
+                if self._make_room_v2_locked(cam, prio_h, evictions,
+                                             affected):
+                    self._seq += 1
+                    track_h = self._track_key_v2(candidate)
+                    item_h = _Queued(prio_h, self._seq, candidate, now,
+                                     False, prio_h, track_h)
+                    heapq.heappush(self._heap, item_h)
+                    self._remember(candidate.candidate_id, now)
+                    self._cid_meta[candidate.candidate_id] = {
+                        "event": ev, "camera": cam, "is_first": False,
+                        "track": track_h, "submitted_at": now,
+                        "historical": True}
+                    self.accepted += 1
+                else:
+                    self._mark_drop_locked("capacity_historical", candidate)
+                    result = SubmitResult.DROPPED
             elif ev and ev in self._terminal_event_set:
                 # Evento ya cerrado/compactado: no se reabre la cohorte.
                 self._mark_drop_locked("event_terminal", candidate)
@@ -1421,9 +1442,10 @@ class CandidateBroker:
                 self._first_ids.pop(cid, None)
                 if meta is not None:
                     ev = str(meta.get("event") or ev)
-                    self._dec_active_locked(ev)
+                    if not meta.get("historical"):
+                        self._dec_active_locked(ev)
             real = self._record_attempt_locked(ev, res, post_failure)
-            if meta is not None:
+            if meta is not None and not meta.get("historical"):
                 if meta.get("is_first"):
                     if real:
                         self.first_candidate_processed += 1

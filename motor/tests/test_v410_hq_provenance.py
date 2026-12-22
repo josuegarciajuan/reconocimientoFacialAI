@@ -167,8 +167,8 @@ def test_rejected_delivery_does_not_mark_seen_and_allows_retry():
     assert len(sup.subs) == 2
 
 
-def test_hq_confirm_usa_event_id_historico_propio_y_broker_lo_acepta():
-    """AC07/AC14: el evento original cerrado no bloquea el pase histórico."""
+def test_hq_confirm_conserva_evento_original_y_broker_acepta_cerrado():
+    """AC07/AC14: el broker admite el histórico aunque su evento esté cerrado."""
     from motor.core.inference_broker import CandidateBroker, SubmitResult
     sup = _Sup([])
     r, _buf = _runner(sup)
@@ -178,8 +178,8 @@ def test_hq_confirm_usa_event_id_historico_propio_y_broker_lo_acepta():
     b.close_event(str(req.event_id))
     r._on_hq_history_resolved(req, _hf())
     cand = sup.subs[0]
-    assert cand.event_id != req.event_id
-    assert cand.event_id.startswith("hqhist:")
-    assert cand.hq_context["event_id"] == cand.event_id
-    assert cand.hq_context["origin_event_id"] == req.event_id
+    # Se conserva el event_id original (coherencia de procedencia/sesión).
+    assert cand.event_id == req.event_id
+    assert cand.hq_context["event_id"] == req.event_id
     assert b.submit(cand) is SubmitResult.ACCEPTED
+    assert b.stats()["dropped_stale"] == 0
