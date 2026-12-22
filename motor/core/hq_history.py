@@ -1594,6 +1594,9 @@ class MainHistoryService:
                             window_end=merged.window_end, camera_id=cid,
                             session_key=str(merged.session_key))
                     self._requeue_extension(prev.request_id, analyzer)
+                    self._reservar_ventana(
+                        cid, prev.request_id, merged.window_start or w_start,
+                        merged.window_end or w_end)
                     return {"admitted": True, "status": "extended",
                             "request_id": prev.request_id,
                             "window_start": merged.window_start,
@@ -1627,6 +1630,9 @@ class MainHistoryService:
                             window_end=merged.window_end, camera_id=cid,
                             session_key=str(merged.session_key))
                     self._requeue_extension(existing_id, analyzer)
+                    self._reservar_ventana(
+                        cid, existing_id, merged.window_start or w_start,
+                        merged.window_end or w_end)
                     return {"admitted": True, "status": "extended",
                             "request_id": existing_id,
                             "window_start": merged.window_start,
@@ -1656,6 +1662,8 @@ class MainHistoryService:
         try:
             self._queue.put_nowait(job)
             self.counters["hq_windows_queued"] += 1
+            self._reservar_ventana(cid, pass_req.request_id,
+                                   req.window_start, req.window_end)
             return {"admitted": True, "status": "queued",
                     "request_id": pass_req.request_id,
                     "window_start": req.window_start,
@@ -1674,6 +1682,26 @@ class MainHistoryService:
             self._note_missing("cola_llena", cid)
             return {"admitted": False, "status": "rejected_cola_llena",
                     "request_id": pass_req.request_id}
+
+    def _reservar_ventana(self, camera_id: str, request_id: str,
+                          w_start: float, w_end: float) -> None:
+        ring = self.buffers.get(str(camera_id))
+        fn = getattr(ring, "reservar_ventana", None)
+        if callable(fn):
+            try:
+                fn(str(request_id), float(w_start), float(w_end),
+                   margen_s=max(1.0, float(self.cfg.pre_s)))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _liberar_ventana(self, camera_id: str, request_id: str) -> None:
+        ring = self.buffers.get(str(camera_id))
+        fn = getattr(ring, "liberar_ventana", None)
+        if callable(fn):
+            try:
+                fn(str(request_id))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _ledger_transition(self, request_id: str, state: str,
                            *, reason: str = "") -> None:
@@ -1847,6 +1875,7 @@ class MainHistoryService:
                 rid = str(req_id)
                 requeue_job = None
                 late = self._tail_requeue.pop(rid, None)
+                terminal_now = False
                 with self._lock:
                     self._enqueued.discard(rid)
                     if rid in self._extension_pending:
@@ -1857,6 +1886,10 @@ class MainHistoryService:
                         self._terminal_requests.add(rid)
                         self._tail_first_seen.pop(rid, None)
                         self._tail_attempts.pop(rid, None)
+                        terminal_now = True
+                if terminal_now:
+                    # La ventana ya no está en uso: liberar la reserva.
+                    self._liberar_ventana(_cid, rid)
                 if late is not None:
                     delayed.append((float(late[0]), rid, late[1]))
                     delayed.sort(key=lambda item: float(item[0]))

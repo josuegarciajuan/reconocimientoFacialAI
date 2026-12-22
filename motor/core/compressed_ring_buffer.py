@@ -259,6 +259,13 @@ class CompressedRingBuffer:
         self.snapshots_ok = 0
         self.snapshots_fail = 0
         self.ultimo_motivo_snapshot = ""
+        # V4.10 (AC03): reservas de ventana (clave -> [t0, t1]). Los paquetes
+        # dentro de una ventana reservada NO se evictan por antigüedad ni por
+        # presupuesto mientras el pase espera tail o se decodifica.
+        self._reservas: dict[str, tuple[float, float]] = {}
+        self.reservas_activas = 0
+        self.reservas_evitadas = 0
+        self.reservas_liberadas = 0
 
     # -- parámetros/índice ----------------------------------------------
     @_locked
@@ -303,6 +310,37 @@ class CompressedRingBuffer:
     def keyframes(self) -> list[dict]:
         return [{"ts": ts, "seq": seq} for ts, seq in
                 zip(self._keyframe_ts, self._keyframe_seq)]
+
+    # -- V4.10 (AC03): reservas de ventana --------------------------------
+    @_locked
+    def reservar_ventana(self, token: str, t0: float, t1: float, *,
+                         margen_s: float = 0.0) -> dict:
+        """Protege ``[t0, t1]`` (+margen) frente a eviction (antigüedad/budget)."""
+        lo = min(float(t0), float(t1)) - max(0.0, float(margen_s))
+        hi = max(float(t0), float(t1)) + max(0.0, float(margen_s))
+        self._reservas[str(token)] = (lo, hi)
+        self.reservas_activas = len(self._reservas)
+        return {"ok": True, "token": str(token), "t0": lo, "t1": hi}
+
+    @_locked
+    def liberar_ventana(self, token: str) -> bool:
+        if str(token) in self._reservas:
+            self._reservas.pop(str(token), None)
+            self.reservas_activas = len(self._reservas)
+            self.reservas_liberadas += 1
+            return True
+        return False
+
+    @_locked
+    def reservas(self) -> dict:
+        return {k: [float(v[0]), float(v[1])]
+                for k, v in self._reservas.items()}
+
+    def _protegido_locked(self, ts: float) -> bool:
+        for lo, hi in self._reservas.values():
+            if lo - 1e-9 <= float(ts) <= hi + 1e-9:
+                return True
+        return False
 
     @_locked
     def indice(self) -> dict:
@@ -508,32 +546,36 @@ class CompressedRingBuffer:
         return pkt
 
     def _evict_oldest_gop(self) -> int:
-        """Evicta el GOP más antiguo completo; devuelve bytes liberados."""
+        """Evicta el GOP más antiguo completo; devuelve bytes liberados.
+
+        V4.10 (AC03): si algún paquete del GOP está en una ventana reservada,
+        no se evicta (se cuenta ``reservas_evitadas``) y se detiene la
+        evicción para no romper el orden ni el GOP.
+        """
         if not self._packets:
             return 0
-        liberado = 0
-        # Si el primero es keyframe, evicta hasta el siguiente keyframe
-        # (exclusivo). Si no, evicta hasta el primer keyframe para restaurar
-        # el invariante.
-        primero = self._packets[0]
-        if primero.keyframe:
-            salir_en_siguiente_keyframe = True
-            n = 0
-            while self._packets:
-                p = self._packets[0]
-                if n > 0 and p.keyframe and salir_en_siguiente_keyframe:
-                    break
-                p = self._pop_packet()
-                liberado += p.size
-                self.evicted_packets += 1
-                n += 1
-                if not p.keyframe and n > 0 and p is primero:
-                    break
+        n = len(self._packets)
+        if self._packets[0].keyframe:
+            end = 1
+            while end < n and not self._packets[end].keyframe:
+                end += 1
         else:
-            while self._packets and not self._packets[0].keyframe:
-                p = self._pop_packet()
-                liberado += p.size
-                self.evicted_packets += 1
+            end = 0
+            while end < n and not self._packets[end].keyframe:
+                end += 1
+        if end <= 0:
+            return 0
+        gop = [self._packets[i] for i in range(end)]
+        if any(self._protegido_locked(p.ts) for p in gop):
+            self.reservas_evitadas += 1
+            return 0
+        liberado = 0
+        for _ in range(end):
+            p = self._pop_packet()
+            if p is None:
+                break
+            liberado += p.size
+            self.evicted_packets += 1
         self.evicted_bytes += liberado
         if liberado:
             self.evicted_gops += 1
@@ -567,6 +609,10 @@ class CompressedRingBuffer:
             if n_gops <= 1:
                 if self.permitir_sobre_presupuesto_un_gop:
                     break
+                if any(self._protegido_locked(p.ts) for p in self._packets):
+                    # Ventana reservada: no se descarta material en uso.
+                    self.reservas_evitadas += 1
+                    break
                 # Un único GOP supera el presupuesto: se descarta completo
                 # (no se deja un GOP parcial/indecodificable).
                 while self._packets:
@@ -576,7 +622,12 @@ class CompressedRingBuffer:
                 self.evicted_bytes += liberado
                 self.evicted_gops += 1
                 break
-            liberado += self._evict_oldest_gop()
+            ev = self._evict_oldest_gop()
+            if ev <= 0:
+                # GOP más antiguo protegido por una reserva: no se puede
+                # seguir evictando sin romper el orden/GOP.
+                break
+            liberado += ev
         return liberado
 
     # -- recuperación ----------------------------------------------------

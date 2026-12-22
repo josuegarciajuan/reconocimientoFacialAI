@@ -314,13 +314,27 @@ class CandidateBroker:
             return 0.0
         return max(0.0, now - ts)
 
+    # V4.10: fuentes HISTÓRICAS por definición (retro, HQ histórico, reproceso).
+    # Su TTL lo controla el servicio/consumidor, no la frescura en vivo del
+    # broker (un pase de hace >30 s es justo el caso de captura HQ histórica).
+    _HISTORICAL_SOURCES = frozenset({
+        "retro", "hq_confirm", "hq_history", "historico", "historical",
+        "reproceso", "reprocesa", "recovery",
+    })
+
+    def _is_historical_source(self, candidate: FrameCandidate) -> bool:
+        src = str(getattr(candidate, "source", "") or "").lower()
+        if src in self._HISTORICAL_SOURCES:
+            return True
+        reasons = getattr(candidate, "reasons", ()) or ()
+        return any(str(r).lower() in ("hq_confirm", "hq_history", "historico")
+                   for r in reasons)
+
     def _is_stale(self, candidate: FrameCandidate, now: float) -> bool:
         if self.max_frame_age_s <= 0.0:
             return False
-        # V4/S09: la recuperación retrospectiva HQ es histórica por definición;
-        # su TTL se controla en el servicio/consumidor (retro_max_age_s), no
-        # por la frescura en vivo del broker.
-        if str(getattr(candidate, "source", "") or "").lower() == "retro":
+        # V4/S09/V4.10: los candidatos históricos no caducan por frescura.
+        if self._is_historical_source(candidate):
             return False
         return self.frame_age_s(candidate, now) > self.max_frame_age_s
 
@@ -596,8 +610,9 @@ class CandidateBroker:
 
     def _is_stale_v2(self, candidate: FrameCandidate, prioridad: int,
                      now: float) -> bool:
-        # V4/S09: la retrospectiva histórica no caduca por frescura del broker.
-        if str(getattr(candidate, "source", "") or "").lower() == "retro":
+        # V4/S09/V4.10: la retrospectiva histórica y el HQ histórico no caducan
+        # por frescura del broker (su TTL lo marca el servicio de origen).
+        if self._is_historical_source(candidate):
             return False
         max_age = self._effective_max_age_v2(candidate, prioridad)
         if max_age <= 0.0:

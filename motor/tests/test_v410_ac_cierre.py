@@ -681,3 +681,92 @@ def test_rtsp_mismo_canal_declara_encuadre_para_geometria():
         assert prof.get("basis", "").startswith("rtsp_mismo_canal")
     finally:
         svc.stop()
+
+
+def test_broker_no_rechaza_historico_por_frescura():
+    """AC07/AC14: un candidato hq_confirm antiguo NO es stale en el broker."""
+    from motor.core.inference_broker import CandidateBroker as InferenceBroker, SubmitResult
+    from motor.core.pipeline_contracts import FrameCandidate
+
+    def _cand(src, cid):
+        return FrameCandidate(
+            candidate_id=cid, event_id="e1", local_id=1, camera_id="1",
+            frame_idx=1, frame_ts=100.0, bucket_idx=0, priority=2,
+            reasons=("hq", "hq_confirm") if src == "hq_confirm" else (),
+            source=src)
+
+    for pv2 in (False, True):
+        b = InferenceBroker(max_frame_age_s=5.0, clock=lambda: 1000.0,
+                            priority_v2=pv2)
+        hist = _cand("hq_confirm", "hist-1")
+        assert b.submit(hist) is SubmitResult.ACCEPTED
+        live = _cand("stream", "live-1")
+        assert b.submit(live) is SubmitResult.STALE
+
+
+def test_ring_reserva_ventana_impide_eviccion_hasta_liberar():
+    """AC03: ventana reservada no se evicta por antigüedad ni presupuesto."""
+    from motor.core.compressed_ring_buffer import (CompressedPacket,
+                                                   CompressedRingBuffer)
+    rb = CompressedRingBuffer(window_s=5.0, max_window_s=5.0, pre_s=0.0,
+                              post_s=0.0, budget_bytes=4000, auto_gop=False)
+    for i in range(6):
+        rb.append(CompressedPacket(
+            seq=0, ts=100.0 + i, data=b"x" * 300,
+            keyframe=(i % 2 == 0), codec="h264"))
+    rb.reservar_ventana("r1", 100.0, 102.0, margen_s=0.5)
+    assert rb.reservas_activas == 1
+    # Más paquetes: la ventana reservada debe permanecer.
+    for i in range(6, 16):
+        rb.append(CompressedPacket(
+            seq=0, ts=100.0 + i, data=b"x" * 300,
+            keyframe=(i % 2 == 0), codec="h264"))
+    primeros = [p.ts for p in rb.paquetes_entre(99.0, 103.0)]
+    assert 100.0 in primeros, "la ventana reservada fue evictada"
+    assert rb.reservas_evitadas >= 1
+    assert rb.liberar_ventana("r1") is True
+    assert rb.reservas_activas == 0
+    # Tras liberar, nuevas entradas vuelven a evictar lo antiguo.
+    for i in range(16, 30):
+        rb.append(CompressedPacket(
+            seq=0, ts=100.0 + i, data=b"x" * 300,
+            keyframe=(i % 2 == 0), codec="h264"))
+    assert rb.indice()["first_ts"] > 100.0
+
+
+def test_servicio_reserva_y_libera_ventana():
+    """AC03/AC08: el pase reserva su ventana y la libera al terminar."""
+    events = []
+
+    class _RingConReserva(_TsRing):
+        def reservar_ventana(self, token, t0, t1, margen_s=0.0):
+            events.append(("reserva", token))
+            return {"ok": True}
+
+        def liberar_ventana(self, token):
+            events.append(("libera", token))
+            return True
+
+    delivered = []
+    svc = _service_for_assoc(delivered)
+    svc.buffers["1"] = _RingConReserva(svc.buffers["1"].jpg)
+    try:
+        req = PassRequest(
+            request_id="resv1", local_id=1, camera_id="1", event_id="e",
+            session_key="1:1:9", track_id="9", first_ts=990.0, last_ts=991.0,
+            frame_idx=1, frame_sha256="h" * 64, frame_bytes=100,
+            ref_size=(64, 48), roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
+        assert svc.submit(req)["admitted"] is True
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st = svc.ledger.get("resv1") if svc.ledger is not None else None
+            if delivered and not svc._enqueued:
+                break
+            time.sleep(0.02)
+        assert delivered, "el pase no se resolvio"
+        assert ("reserva", "resv1") in events
+        assert ("libera", "resv1") in events
+        assert events.index(("reserva", "resv1")) < events.index(
+            ("libera", "resv1"))
+    finally:
+        svc.stop()
