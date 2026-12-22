@@ -973,6 +973,15 @@ class MainHistoryService:
                     width=int(getattr(cp, "width", 0) or 0),
                     height=int(getattr(cp, "height", 0) or 0),
                     extradata=bytes(getattr(cp, "extradata", b"") or b""))
+            # V4.9: adoptar el códec REAL del stream (H.264/H.265) mientras el
+            # búfer esté vacío. Evita rechazar TODOS los paquetes con
+            # `codec_distinto` en cámaras HEVC (detectado en producción).
+            adopt = getattr(ring, "adoptar_codec", None)
+            if callable(adopt) and len(ring) == 0:
+                try:
+                    adopt(codec_val, cp)
+                except Exception:  # noqa: BLE001
+                    pass
             if cp is not None:
                 try:
                     ring.configurar_codec(cp)

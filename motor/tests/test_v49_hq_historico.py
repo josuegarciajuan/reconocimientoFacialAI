@@ -136,6 +136,29 @@ def test_A1_tap_continuo_todo_inventario_sin_lista_ni_max_taps():
         svc.stop()
 
 
+def test_A1c_buffer_adopta_codec_hevc_real():
+    """Una cámara H.265 no debe rechazar todos los paquetes por codec_distinto:
+    el búfer (creado h264) adopta el códec real mientras está vacío."""
+    svc, _taps, _t, _d = _make_service(
+        None, specs=[{"camera_id": "50", "local_id": 1,
+                      "url": "rtsp://h/stream?channel=1&subtype=1"}],
+        decoder=lambda *a, **k: [])
+    try:
+        ring = svc.buffers["50"]
+        assert ring.codec == "h264"
+        pkt = CompressedPacket(0, 100.0, b"x" * 32, keyframe=True, codec="h265")
+        res = svc.on_packet("50", pkt, "h265",
+                            CodecParams("h265", 64, 48, b""))
+        assert res.get("ok") is True
+        assert ring.codec == "h265"
+        assert svc.por_camara["50"]["paquetes"] == 1
+        # Tras haber paquetes no se cambia de códec (no se mezclan).
+        assert ring.adoptar_codec("h264") is False
+        assert ring.codec == "h265"
+    finally:
+        svc.stop()
+
+
 def test_A1b_config_minimo_duro_30s(monkeypatch):
     monkeypatch.setenv("RF_HQ_HISTORY_WINDOW_S", "7")
     cfg = HistoryConfig.from_env(cameras=10)
