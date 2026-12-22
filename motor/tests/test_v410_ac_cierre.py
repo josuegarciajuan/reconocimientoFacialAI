@@ -591,3 +591,32 @@ def test_planificador_justo_no_lo_bloquea_una_camara_ruidosa():
         assert int(svc.counters.get("hq_fair_dispatches", 0)) >= 1
     finally:
         svc.stop()
+
+
+def test_extension_fusiona_muestras_y_roi():
+    delivered = []
+    svc = _service_for_assoc(delivered)
+    try:
+        base = dict(
+            request_id="ext2", local_id=1, camera_id="1", event_id="e",
+            session_key="1:1:8", track_id="8", frame_idx=1,
+            frame_sha256="h" * 64, frame_bytes=100, ref_size=(64, 48),
+            roi_norm=(0.10, 0.10, 0.30, 0.30),
+            samples=(TrackSample(990.0, (0.10, 0.10, 0.30, 0.30), 0.9, 1),))
+        first = PassRequest(first_ts=990.0, last_ts=991.0, **base)
+        assert svc.submit(first)["status"] == "queued"
+        deadline = time.time() + 5.0
+        while not delivered and time.time() < deadline:
+            time.sleep(0.02)
+        second = PassRequest(
+            first_ts=990.0, last_ts=996.0,
+            **{**base, "roi_norm": (0.40, 0.10, 0.60, 0.30),
+               "samples": (TrackSample(996.0, (0.40, 0.10, 0.60, 0.30),
+                                       0.9, 2),)})
+        assert svc.submit(second)["status"] == "extended"
+        merged = svc._requests["ext2"]
+        assert len(merged.samples) == 2
+        assert merged.roi_norm == (0.40, 0.10, 0.60, 0.30)
+        assert merged.window_end >= 996.0
+    finally:
+        svc.stop()

@@ -105,3 +105,19 @@ def test_runner_envia_presencia_estatica_a_historia_sin_esperar_inferencia():
     assert len(submitted) == 1
     assert submitted[0].track_id == "seated"
     assert runner._hq_presence_counts["admitted"] == 1
+
+
+def test_misma_pista_en_fotogramas_distintos_reutiliza_peticion():
+    """La petición de presencia es estable por pista: dos frames de la misma
+    persona extienden la MISMA petición (no compiten entre sí en 1:1)."""
+    body = ({"track_key": "body-9", "bbox": [0.20, 0.15, 0.55, 0.95]},)
+    cand1 = _candidate(bodies=body)
+    cand2 = _candidate(bodies=body)
+    # Mismo track, otro instante/fotograma.
+    import dataclasses
+    cand2 = dataclasses.replace(cand2, frame_ts=1_700_000_101.25, frame_idx=45)
+    p1 = build_presence_hq_requests(cand1, jpeg=b"frame-1")[0]
+    p2 = build_presence_hq_requests(cand2, jpeg=b"frame-2")[0]
+    assert p1.request.request_id == p2.request.request_id
+    assert p1.request.session_key == p2.request.session_key
+    assert p2.request.last_ts > p1.request.last_ts
