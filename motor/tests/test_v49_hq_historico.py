@@ -297,26 +297,30 @@ def test_A3_pase_hace_20s_se_recupera_del_buffer_sin_rtsp_nueva():
 
 
 def test_A4_motivos_exactos_sin_confirmacion_ficticia():
-    # Cámara sin tap (HTTP MJPEG -> no hay búfer decodificable H.264).
+    # V4.10 (D02): HTTP MJPEG ya NO es "sin tap": tiene fuente histórica
+    # nativa de JPEG (NativeJpegHistorySource) seleccionada por capacidades.
     specs = [{"camera_id": "httpcam", "local_id": 1,
               "url": "http://127.0.0.1:8111/camaraip/stream?camera=x"}]
     svc, taps, _t, delivered = _make_service(
         None, specs=specs, decoder=lambda *a, **k: [])
     try:
-        assert len(taps) == 0
-        assert svc.por_camara["httpcam"]["sin_tap"] is True
+        assert len(taps) == 0  # no hay tap comprimido (correcto para MJPEG)
+        assert svc.por_camara["httpcam"]["source_kind"] == "native_jpeg"
+        assert svc.por_camara["httpcam"]["sin_tap"] is False
+        assert "httpcam" in svc.jpeg_sources
         req = PassRequest(
             request_id="r-http", local_id=1, camera_id="httpcam",
             event_id="e", session_key="1:httpcam:1", track_id="1",
             first_ts=100.0, last_ts=101.0, frame_idx=1,
             frame_sha256="h", frame_bytes=10, ref_size=(64, 48),
             roi_norm=(0.1, 0.1, 0.3, 0.3), samples=())
-        svc.submit(req)
-        deadline = time.time() + 3.0
+        # Búfer JPEG vacío y pase antiguo (reloj 1000) -> sin histórico posible.
+        res = svc.submit(req)
+        assert res["admitted"] is False
+        assert res["status"] == "rejected_without_history"
+        deadline = time.time() + 1.0
         while time.time() < deadline and not svc.motives:
             time.sleep(0.02)
-        assert "buffer_vacio" in svc.window_missing or \
-            svc.window_missing.get("sin_tap", 0) >= 1
         assert not delivered
     finally:
         svc.stop()

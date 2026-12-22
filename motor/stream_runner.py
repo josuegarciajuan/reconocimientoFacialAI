@@ -794,6 +794,35 @@ class StreamRunner:
             self.hq_history_service = None
             self._hq_history_init_error = f"{type(exc).__name__}: {exc}"
 
+    def _hq_history_ingest_frame(self, camera_id, frame, ts):
+        """Alimenta el búfer JPEG histórico con un frame de la conexión ya abierta.
+
+        Sólo actúa en cámaras con fuente histórica JPEG (HTTP MJPEG). No abre
+        ninguna conexión nueva ni toca cámaras RTSP (que usan tap comprimido).
+        """
+        svc = getattr(self, "hq_history_service", None)
+        if svc is None:
+            return
+        srcs = getattr(svc, "jpeg_sources", None)
+        if not srcs:
+            return
+        src = srcs.get(str(camera_id))
+        if src is None:
+            return
+        try:
+            if not src.rate_ok(ts):
+                return
+            import cv2
+            q = int(getattr(self._capture_cfg(), "retro_jpeg_q", 92) or 92)
+            ok, buf = cv2.imencode(".jpg", frame,
+                                   [cv2.IMWRITE_JPEG_QUALITY, q])
+            if not ok:
+                return
+            svc.ingest_jpeg(str(camera_id), buf.tobytes(), float(ts),
+                            clock_domain="capture", clock_uncertainty_s=0.5)
+        except Exception:  # noqa: BLE001 — nunca rompe la captura
+            return
+
     def _hq_history_sub_jpeg(self, camera_id, ts):
         """JPEG reciente del substream más cercano a `ts` (calibración geom.)."""
         rt = self._runtime_for(str(camera_id))
@@ -1363,6 +1392,10 @@ class StreamRunner:
                      self._on_crossings(cam, evs, frame, ts))
                     if tracker is not None else None),
             )
+            # V4.10 (D02): alimenta el búfer histórico JPEG de fuentes MJPEG
+            # reutilizando ESTA conexión (sin abrir una segunda).
+            worker.on_frame_raw = lambda frame, _ts, _cam=spec.camera_id: \
+                self._hq_history_ingest_frame(_cam, frame, _ts)
             if prof_on:
                 worker.motion = _MotionPerfilado(worker.motion, prof)
         finally:
