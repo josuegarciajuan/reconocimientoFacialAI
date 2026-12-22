@@ -3973,7 +3973,19 @@ class InferenceWorker:
         self._detect_calls[cam] = n
 
         if not zones:
-            return self._two_stage(img, cam)
+            faces = self._two_stage(img, cam)
+            if not faces:
+                # V4.10 (AC07): recorte HQ aislado. Si la pasada baja (640) no
+                # ve la cara (recorte pequeño/borroso/lejano), se intenta la
+                # pasada ALTA sobre el mismo recorte antes de declarar vacío.
+                try:
+                    self.high_calls += 1
+                    faces = list(self.analyze_high(img) or [])
+                    self._record_effective_sizes_raw(
+                        faces, getattr(img, "shape", None))
+                except Exception:  # noqa: BLE001 — nunca inventar caras
+                    faces = []
+            return faces
 
         cfg = self.cfg
         enabled = bool(getattr(cfg, "facezone_enabled", True))
