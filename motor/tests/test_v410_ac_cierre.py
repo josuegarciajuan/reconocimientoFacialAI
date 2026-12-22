@@ -620,3 +620,64 @@ def test_extension_fusiona_muestras_y_roi():
         assert merged.window_end >= 996.0
     finally:
         svc.stop()
+
+
+class _AlwaysTailRing:
+    def __init__(self):
+        self.calls = 0
+
+    def indice(self):
+        return {"packets": 5, "first_ts": 980.0, "last_ts": 990.0,
+                "span_s": 10.0, "bytes": 100, "entries": 5, "epoch": 1}
+
+    def snapshot_decodificable_detalle(self, t0, t1, **kw):
+        self.calls += 1
+        return {"ok": False, "motivo": "waiting_tail"}
+
+
+def test_waiting_tail_agota_presupuesto_y_expira(tmp_path):
+    from motor.core.hq_request_ledger import HQRequestLedger
+    led = HQRequestLedger(str(tmp_path / "led.json"))
+    t0 = time.time()
+    clk = lambda: 1000.0 + (time.time() - t0)
+    cfg = HistoryConfig(enabled=True, window_s=45.0, max_window_s=60.0,
+                        pre_s=1.0, post_s=2.5, max_decode=1, max_frames=24,
+                        clock_tol_s=0.9, require_geometry=False,
+                        post_wait_max_s=0.0, tail_wait_max_s=0.25,
+                        max_queue=16)
+    svc = MainHistoryService(
+        on_candidate=lambda req, hf: None, decoder=lambda *a, **k: [],
+        analyzer=lambda im: [], clock=clk, cfg=cfg, start_worker=True,
+        ledger=led)
+    svc.start([{"camera_id": "1", "local_id": 1, "url": "http://b/c/1"}])
+    svc.buffers["1"] = _AlwaysTailRing()
+    try:
+        req = PassRequest(
+            request_id="tail1", local_id=1, camera_id="1", event_id="e",
+            session_key="1:1:7", track_id="7", first_ts=990.0, last_ts=991.0,
+            frame_idx=1, frame_sha256="h" * 64, frame_bytes=100,
+            ref_size=(64, 48), roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
+        assert svc.submit(req)["admitted"] is True
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st = led.get("tail1")
+            if st is not None and st.state == "EXPIRED":
+                break
+            time.sleep(0.05)
+        assert led.get("tail1").state == "EXPIRED"
+        assert int(svc.counters.get("hq_waiting_tail_retries", 0)) >= 1
+    finally:
+        svc.stop()
+
+
+def test_rtsp_mismo_canal_declara_encuadre_para_geometria():
+    svc = MainHistoryService(start_worker=False,
+                             cfg=HistoryConfig(enabled=True))
+    try:
+        svc.start([{"camera_id": "c1", "local_id": 1,
+                    "url": "rtsp://h/stream?channel=1&subtype=1"}])
+        prof = svc._specs["c1"].get("source_profile")
+        assert isinstance(prof, dict) and prof.get("same_framing") is True
+        assert prof.get("basis", "").startswith("rtsp_mismo_canal")
+    finally:
+        svc.stop()
