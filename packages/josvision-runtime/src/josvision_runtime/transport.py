@@ -46,6 +46,7 @@ PROTOCOL_VERSION = 1
 CLOSE_TOKEN_EXPIRED = 4001
 CLOSE_SLOW_CONSUMER = 4002
 CLOSE_BAD_REQUEST = 4003
+CLOSE_LEASE_REVOKED = 4004
 
 
 class TransportError(RuntimeError):
@@ -84,21 +85,34 @@ def decode_message(data: bytes) -> tuple[dict, bytes]:
 # Token HMAC con renovacion por ventana deslizante
 # --------------------------------------------------------------------------
 
-def make_token(secret: str, channel: str, now_s: float, window_s: int = TOKEN_WINDOW_S) -> str:
+def _token_material(channel: str, lease_id: str, runtime_id: str, window: int) -> str:
+    """Material firmado del ticket: canal + lease + runtime + ventana temporal.
+
+    Vincular lease y runtime impide reutilizar un ticket valido de una lease para
+    otra lease o para otra conexion, incluso compartiendo channel.
+    """
+    return f"rt:{channel}:{lease_id}:{runtime_id}:{window}"
+
+
+def make_token(secret: str, channel: str, now_s: float, window_s: int = TOKEN_WINDOW_S,
+               *, lease_id: str = "", runtime_id: str = "") -> str:
     window = int(now_s // window_s)
-    return hmac.new(secret.encode("utf-8"), f"rt:{channel}:{window}".encode("utf-8"),
+    material = _token_material(channel, str(lease_id or ""), str(runtime_id or ""), window)
+    return hmac.new(secret.encode("utf-8"), material.encode("utf-8"),
                     hashlib.sha256).hexdigest()
 
 
 def token_valid(secret: str, channel: str, token: Optional[str], now_s: float,
-                window_s: int = TOKEN_WINDOW_S) -> bool:
+                window_s: int = TOKEN_WINDOW_S, *,
+                lease_id: str = "", runtime_id: str = "") -> bool:
     if not secret:
         return True
     if not token:
         return False
     window = int(now_s // window_s)
     for w in (window, window - 1):
-        expected = hmac.new(secret.encode("utf-8"), f"rt:{channel}:{w}".encode("utf-8"),
+        material = _token_material(channel, str(lease_id or ""), str(runtime_id or ""), w)
+        expected = hmac.new(secret.encode("utf-8"), material.encode("utf-8"),
                             hashlib.sha256).hexdigest()
         if hmac.compare_digest(str(token), expected):
             return True
@@ -226,12 +240,15 @@ class Subscriber:
 
 class Connection:
     def __init__(self, sock: socket.socket, peer: tuple, channel: str, mode: str,
-                 token: Optional[str], server: "TransportServer"):
+                 token: Optional[str], server: "TransportServer", *,
+                 lease_id: str = "", runtime_id: str = ""):
         self.sock = sock
         self.peer = peer
         self.channel = channel
         self.mode = mode
         self.token = token
+        self.lease_id = str(lease_id or "")
+        self.runtime_id = str(runtime_id or "")
         self.server = server
         self.subscriber = Subscriber(channel=channel, mode=mode, conn=self)
         self._stop = threading.Event()
@@ -294,7 +311,26 @@ class Connection:
 
     def token_ok(self) -> bool:
         return token_valid(self.server.secret, self.channel, self.token,
-                           self.server.now_s(), self.server.token_window_s)
+                           self.server.now_s(), self.server.token_window_s,
+                           lease_id=self.lease_id, runtime_id=self.runtime_id)
+
+    def lease_ok(self) -> bool:
+        """True si la lease de esta conexion sigue vigente (comprobado sin reaper)."""
+        validator = self.server.lease_validator
+        if validator is None:
+            return True
+        try:
+            return bool(validator(self.channel, self.lease_id, self.runtime_id))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _authorization_ok(self) -> Optional[int]:
+        """Devuelve codigo de cierre si la autorizacion ya no es valida, o None."""
+        if not self.token_ok():
+            return CLOSE_TOKEN_EXPIRED
+        if not self.lease_ok():
+            return CLOSE_LEASE_REVOKED
+        return None
 
     # -- bucle escritor ------------------------------------------------------
     def writer_loop(self) -> None:
@@ -304,12 +340,21 @@ class Connection:
         except OSError:
             return
         while not self._stop.is_set():
-            if not self.token_ok():
-                self.close(CLOSE_TOKEN_EXPIRED, "token_expired")
+            bad = self._authorization_ok()
+            if bad is not None:
+                self.close(bad, "lease_revoked" if bad == CLOSE_LEASE_REVOKED
+                           else "token_expired")
                 return
             batch = self.subscriber.next_batch(timeout_s=0.05)
             if batch is None:
                 break
+            # Revalidar justo antes de enviar: nunca entregar un fotograma a una
+            # lease liberada o expirada aunque el batch ya estuviera preparado.
+            bad = self._authorization_ok()
+            if bad is not None:
+                self.close(bad, "lease_revoked" if bad == CLOSE_LEASE_REVOKED
+                           else "token_expired")
+                return
             video, obs, events, gap, diag = batch
             try:
                 if diag is not None and self.mode == "video":
@@ -456,6 +501,10 @@ class TransportServer:
         self._time_s = time_s or time.time
         self.max_connections = int(max_connections)
         self.health_provider = health_provider
+        # Validador opcional de lease vigente: ``fn(channel, lease_id, runtime_id)``.
+        # Cuando esta definido, el handshake exige lease_id y comprueba la lease
+        # en el momento de conectar y durante toda la conexion.
+        self.lease_validator: Optional[Callable[[str, str, str], bool]] = None
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -498,6 +547,33 @@ class TransportServer:
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
         self._thread = None
+
+    def set_lease_validator(
+            self, validator: Optional[Callable[[str, str, str], bool]]) -> None:
+        self.lease_validator = validator
+
+    def revoke_lease(self, lease_id: str) -> int:
+        """Cierra las conexiones WebSocket asociadas a una lease concreta.
+
+        No afecta a otras leases del mismo channel/runtime. Devuelve cuantas
+        conexiones se cerraron.
+        """
+        lease_id = str(lease_id or "")
+        if not lease_id:
+            return 0
+        with self._lock:
+            targets = [c for c in self._connections if c.lease_id == lease_id]
+        for conn in targets:
+            try:
+                conn.close(CLOSE_LEASE_REVOKED, "lease_revoked")
+            except Exception:  # noqa: BLE001
+                pass
+        return len(targets)
+
+    def connections_for_lease(self, lease_id: str) -> int:
+        lease_id = str(lease_id or "")
+        with self._lock:
+            return sum(1 for c in self._connections if c.lease_id == lease_id)
 
     def now_us(self) -> int:
         return int(self._clock_us())
@@ -598,14 +674,32 @@ class TransportServer:
         channel = (params.get("channel") or [""])[0]
         mode = (params.get("mode") or ["video"])[0]
         token = (params.get("token") or [None])[0]
+        lease_id = (params.get("lease_id") or [""])[0]
+        runtime_id = (params.get("runtime_id") or [""])[0]
         if not channel or mode not in ("video", "observations"):
             self._reject(client, 400, "channel/mode requeridos")
             return
-        if not token_valid(self.secret, channel, token, self.now_s(), self.token_window_s):
+        if self.lease_validator is not None and not lease_id:
+            with self._lock:
+                self._rejected_auth += 1
+            self._reject(client, 403, "lease_id requerido")
+            return
+        if not token_valid(self.secret, channel, token, self.now_s(), self.token_window_s,
+                           lease_id=lease_id, runtime_id=runtime_id):
             with self._lock:
                 self._rejected_auth += 1
             self._reject(client, 403, "token invalido")
             return
+        if self.lease_validator is not None:
+            try:
+                lease_ok = bool(self.lease_validator(channel, lease_id, runtime_id))
+            except Exception:  # noqa: BLE001
+                lease_ok = False
+            if not lease_ok:
+                with self._lock:
+                    self._rejected_auth += 1
+                self._reject(client, 403, "lease inactiva")
+                return
         key = headers.get("sec-websocket-key")
         if not key:
             self._reject(client, 400, "sin Sec-WebSocket-Key")
@@ -618,7 +712,8 @@ class TransportServer:
             if len(self._connections) >= self.max_connections:
                 self._reject(client, 503, "demasiadas conexiones")
                 return
-        conn = Connection(client, peer, channel, mode, token, self)
+        conn = Connection(client, peer, channel, mode, token, self,
+                          lease_id=lease_id, runtime_id=runtime_id)
         with self._lock:
             self._connections.append(conn)
             self._subscribers.setdefault(channel, []).append(conn.subscriber)
@@ -650,6 +745,14 @@ class TransportServer:
                 self._subscribers.pop(conn.channel, None)
 
     # -- publicacion ---------------------------------------------------------
+    @staticmethod
+    def _sub_active(sub: "Subscriber") -> bool:
+        """Solo entrega a suscriptores cuya lease/conexion siga autorizada."""
+        conn = getattr(sub, "conn", None)
+        if conn is None:
+            return True
+        return conn.lease_ok()
+
     def publish_frame(self, channel: str, meta: dict, payload: bytes) -> int:
         """Publica un fotograma (imagen + metadatos en el mismo mensaje)."""
         with self._lock:
@@ -659,6 +762,8 @@ class TransportServer:
         for sub in subs:
             if sub.mode != "video":
                 continue
+            if not self._sub_active(sub):
+                continue
             sub.offer_video(meta, payload)
             n += 1
         return n
@@ -667,25 +772,38 @@ class TransportServer:
         with self._lock:
             subs = list(self._subscribers.get(channel, []))
             self._published_observations += 1
+        n = 0
         for sub in subs:
+            if not self._sub_active(sub):
+                continue
             sub.offer_observation(observation)
-        return len(subs)
+            n += 1
+        return n
 
     def publish_event(self, channel: str, event: dict) -> int:
         with self._lock:
             subs = list(self._subscribers.get(channel, []))
             self._published_events += 1
+        n = 0
         for sub in subs:
+            if not self._sub_active(sub):
+                continue
             sub.offer_event(event)
-        return len(subs)
+            n += 1
+        return n
 
     def publish_diagnostics(self, channel: str, snapshot: dict) -> int:
         with self._lock:
             subs = list(self._subscribers.get(channel, []))
+        n = 0
         for sub in subs:
-            if sub.mode == "video":
-                sub.offer_diagnostics(snapshot)
-        return len(subs)
+            if sub.mode != "video":
+                continue
+            if not self._sub_active(sub):
+                continue
+            sub.offer_diagnostics(snapshot)
+            n += 1
+        return n
 
     # -- diagnostico ---------------------------------------------------------
     def status(self) -> dict:
@@ -702,7 +820,8 @@ class TransportServer:
                 "uptime_s": (self.now_s() - self._started_at_s) if self._started_at_s else 0.0,
                 "subscribers": [
                     {"peer": c.peer[0] if c.peer else None, "channel": c.channel,
-                     "mode": c.mode, "messages": c.sent_messages, "bytes": c.sent_bytes,
+                     "mode": c.mode, "lease_id": c.lease_id, "runtime_id": c.runtime_id,
+                     "messages": c.sent_messages, "bytes": c.sent_bytes,
                      "stats": c.subscriber.stats()}
                     for c in conns
                 ],

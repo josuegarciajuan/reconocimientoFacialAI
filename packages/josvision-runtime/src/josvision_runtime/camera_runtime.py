@@ -90,7 +90,11 @@ class CameraRuntime:
         self.revision = str(revision or "")
         self.transport = transport
         self.started_at_s = time.time()
+        # Estado de ciclo de vida explicito y atomico:
+        #   running -> closing (retirado del pool, sin admision de leases) -> closed
         self.closed = False
+        self.closing = False
+        self._close_started = False
         self.consumers_ttl_s = consumers_ttl_s
         self.startup_ttl_s = startup_ttl_s
         self._started = False
@@ -126,7 +130,7 @@ class CameraRuntime:
     # -- ciclo de vida -------------------------------------------------------
     def start(self) -> "CameraRuntime":
         with self._lock:
-            if self.closed:
+            if self.closed or self.closing:
                 raise RuntimeError("CameraRuntime cerrado")
             if self._started:
                 return self
@@ -134,11 +138,32 @@ class CameraRuntime:
             self._started = True
         return self
 
+    def is_active(self) -> bool:
+        """True si el runtime admite nuevas leases (ni cerrado ni en cierre)."""
+        with self._lock:
+            return not self.closed and not self.closing
+
+    def begin_closing(self) -> bool:
+        """Transicion atomica running -> closing.
+
+        Devuelve True solo al primer llamador; un runtime en cierre o cerrado no
+        puede volver a admitir leases ni ser devuelto por el pool. La decision de
+        retirar un runtime sin leases y esta transicion se toman bajo el mismo
+        lock en ``LeaseManager``.
+        """
+        with self._lock:
+            if self.closed or self.closing:
+                return False
+            self.closing = True
+            return True
+
     def close(self) -> None:
         with self._lock:
-            if self.closed:
+            if self._close_started:
                 return
+            self.closing = True
             self.closed = True
+            self._close_started = True
         try:
             self.engine.close()
         except Exception:  # noqa: BLE001
@@ -194,6 +219,7 @@ class CameraRuntime:
             "profile_id": self.profile_id,
             "profile_version": self.profile_version,
             "closed": bool(self.closed),
+            "closing": bool(self.closing),
         }
 
 
@@ -234,7 +260,7 @@ class CameraRuntimePool:
     def get_by_key(self, key: tuple) -> Optional[CameraRuntime]:
         with self._lock:
             rt = self._by_key.get(tuple(key))
-            if rt is not None and rt.closed:
+            if rt is not None and (rt.closed or rt.closing):
                 return None
             return rt
 
@@ -254,19 +280,24 @@ class CameraRuntimePool:
 
     def acquire_or_create(self, key: tuple,
                           factory: Callable[[], CameraRuntime]) -> CameraRuntime:
-        """Adquiere el runtime existente o lo crea de forma atomica.
+        """Adquiere el runtime existente o lo crea de forma atomica."""
+        runtime, _created = self.acquire_or_create_with_info(key, factory)
+        return runtime
 
-        Varias peticiones concurrentes con la misma ``key`` ejecutan ``factory``
-        una sola vez. El lock NO se mantiene durante ``factory`` ni durante
-        ``runtime.start()`` (operaciones lentas); solo se serializa el registro.
-        Si la creacion falla no queda entrada parcial ni runtime huerfano.
+    def acquire_or_create_with_info(
+            self, key: tuple,
+            factory: Callable[[], CameraRuntime]) -> tuple[CameraRuntime, bool]:
+        """Como ``acquire_or_create`` pero devuelve ``(runtime, created)``.
+
+        Un runtime en estado ``closing`` nunca se devuelve: se retira del pool
+        de forma atomica al iniciar el cierre.
         """
         key = tuple(key)
         while True:
             with self._lock:
                 rt = self._by_key.get(key)
-                if rt is not None and not rt.closed:
-                    return rt
+                if rt is not None and not rt.closed and not rt.closing:
+                    return rt, False
                 pending = self._acquisitions.get(key)
                 if pending is None:
                     pending = _PendingAcquisition()
@@ -291,22 +322,26 @@ class CameraRuntimePool:
                         except Exception:  # noqa: BLE001
                             pass
                     raise
+                stale: Optional[CameraRuntime] = None
                 with self._lock:
                     existing = self._by_key.get(key)
                     if existing is not None and not existing.closed \
-                            and existing is not runtime:
+                            and not existing.closing and existing is not runtime:
                         self._acquisitions.pop(key, None)
                         pending.event.set()
-                        try:
-                            runtime.close()
-                        except Exception:  # noqa: BLE001
-                            pass
-                        return existing
-                    self._by_key[key] = runtime
-                    self._by_session[runtime.session_id] = runtime
-                    self._acquisitions.pop(key, None)
-                    pending.event.set()
-                return runtime
+                        stale = runtime
+                    else:
+                        self._by_key[key] = runtime
+                        self._by_session[runtime.session_id] = runtime
+                        self._acquisitions.pop(key, None)
+                        pending.event.set()
+                if stale is not None:
+                    try:
+                        stale.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return existing, False
+                return runtime, True
             # Espera concurrente: no mantiene el lock mientras espera.
             pending.event.wait()
             if pending.error is not None:
@@ -359,6 +394,7 @@ class CameraRuntimePool:
         with self._lock:
             runtimes = list(self._by_session.values())
         reaped: list[CameraRuntime] = []
+        to_close: list[CameraRuntime] = []
         for rt in runtimes:
             if transport is not None and not rt.closed:
                 try:
@@ -367,15 +403,29 @@ class CameraRuntimePool:
                 except Exception:  # noqa: BLE001
                     subs = 0
                 rt.update_subscribers(subs, now)
-            if rt.should_reap(now):
-                rt.close()
-                self.remove_runtime(rt)
+        for rt in runtimes:
+            with self._lock:
+                if rt.closed or rt.closing:
+                    continue
+                if not rt.should_reap(now):
+                    continue
+                # Retirada atomica: marcar cierre y sacar del pool antes de cerrar
+                # (sin mantener el lock durante runtime.close()).
+                if not rt.begin_closing():
+                    continue
+                if self._by_key.get(rt.key) is rt:
+                    self._by_key.pop(rt.key, None)
+                if self._by_session.get(rt.session_id) is rt:
+                    self._by_session.pop(rt.session_id, None)
                 reaped.append(rt)
-                if self.on_reap is not None:
-                    try:
-                        self.on_reap(rt)
-                    except Exception:  # noqa: BLE001
-                        pass
+                to_close.append(rt)
+        for rt in to_close:
+            rt.close()
+            if self.on_reap is not None:
+                try:
+                    self.on_reap(rt)
+                except Exception:  # noqa: BLE001
+                    pass
         return reaped
 
     def stop(self) -> None:
