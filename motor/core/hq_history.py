@@ -213,6 +213,9 @@ class HistoryConfig:
     geometry_negative_ttl_s: float = 60.0
     # V4.10 (AC08): estado durable de peticiones (FSM/ACK). Vacío = en memoria.
     ledger_path: str = ""
+    # V4.10 (AC03): espera máxima del tail del main (RTSP con retardo de
+    # buffering) antes de expirar la ventana; reintentos no bloqueantes.
+    tail_wait_max_s: float = 30.0
 
     @classmethod
     def from_env(cls, *, cameras: int = 0) -> "HistoryConfig":
@@ -246,6 +249,8 @@ class HistoryConfig:
             post_wait_max_s=max(0.0, _env_float(
                 "RF_HQ_HISTORY_POST_WAIT_MAX_S", 4.0)),
             ledger_path=str(_env("RF_HQ_HISTORY_LEDGER_PATH") or "").strip(),
+            tail_wait_max_s=max(0.0, _env_float(
+                "RF_HQ_HISTORY_TAIL_WAIT_MAX_S", 30.0)),
         )
 
     def budget_por_camara(self, cameras: int) -> int:
@@ -463,6 +468,14 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
             "inliers": 0, "key": _geom_key(sub_size, main_size, "scale"),
             "profile_basis": "misma_resolucion",
         }
+    # Con par de imágenes contemporáneas se intenta primero homografía real
+    # (encuadre/crop distintos o iguales). Si no se valida, solo entonces se
+    # admite escala pura con capacidad declarada y mismo aspect.
+    if sub_jpeg and main_jpeg:
+        g = _calibrar_homografia(sub_size, main_size, sub_jpeg, main_jpeg,
+                                 min_inliers=min_inliers)
+        if g is not None:
+            return g
     if (abs(_aspect(sub_size) - _aspect(main_size))
             <= 0.01 * _aspect(main_size)
             and declares_same_framing(source_profile)):
@@ -474,7 +487,16 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
                               if isinstance(source_profile, dict)
                               else str(source_profile or "same_framing")),
         }
-    if not sub_jpeg or not main_jpeg:
+    return None
+
+
+def _calibrar_homografia(sub_size, main_size, sub_jpeg, main_jpeg, *,
+                         min_inliers: int = 12) -> dict | None:
+    """Homografía validada (inliers distribuidos, error bajo, no degenerada)."""
+    try:
+        sw, sh = float(sub_size[0]), float(sub_size[1])
+        dw, dh = float(main_size[0]), float(main_size[1])
+    except (TypeError, ValueError, IndexError):
         return None
     try:
         import cv2
@@ -506,21 +528,18 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
         inlier_mask = mask.ravel().astype(bool)
         pts = src[inlier_mask].reshape(-1, 2)
         dst_in = dst[inlier_mask].reshape(-1, 2)
-        # Homografía no degenerada: determinante 2x2 finito y no nulo.
         Hf = np.asarray(H, dtype=np.float64)
         if not bool(np.all(np.isfinite(Hf))):
             return None
         det = float(np.linalg.det(Hf[:2, :2]))
         if not math.isfinite(det) or abs(det) < 1e-6:
             return None
-        # Cobertura espacial: los inliers no pueden estar todos en un punto.
         a_bbox = np.ptp(pts, axis=0)
         b_bbox = np.ptp(dst_in, axis=0)
         if (a_bbox[0] < 0.15 * a.shape[1] or a_bbox[1] < 0.15 * a.shape[0]
                 or b_bbox[0] < 0.15 * b.shape[1]
                 or b_bbox[1] < 0.15 * b.shape[0]):
             return None
-        # Error de reproyección de los inliers.
         proj = cv2.perspectiveTransform(
             pts.reshape(-1, 1, 2).astype(np.float64), Hf)
         if proj is None:
@@ -529,7 +548,6 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
             proj.reshape(-1, 2) - dst_in, axis=1)))
         if not math.isfinite(err) or err > 8.0:
             return None
-        # Esquinas de origen deben caer dentro (con margen) del destino.
         corners = np.asarray([[[0.0, 0.0]], [[sw, 0.0]], [[sw, sh]],
                               [[0.0, sh]]], dtype=np.float64)
         pc = cv2.perspectiveTransform(corners, Hf)
@@ -1102,6 +1120,9 @@ class MainHistoryService:
                 self.ledger = HQRequestLedger(
                     str(path), clock=clock, max_retries=2)
         self._delivered_acked: set[str] = set()
+        self._tail_first_seen: dict[str, float] = {}
+        self._tail_attempts: dict[str, int] = {}
+        self._tail_requeue: dict[str, tuple] = {}
         if self.ledger is not None:
             # AC08/AC09: las peticiones no terminales de una generación previa
             # no tienen PassRequest en memoria -> se cierran como EXPIRED.
@@ -1276,6 +1297,23 @@ class MainHistoryService:
             self._note_motive("fuente:native_jpeg")
             return
         main = main_url(url)
+        if source_profile is None and kind == "compressed_rtsp":
+            # Capacidad declarada: substream y main del MISMO canal/perfil de
+            # la misma fuente RTSP (Dahua subtype / Hikvision Channels 101-102).
+            # Si además hay par de imágenes, la homografía se intenta primero.
+            try:
+                from motor.core.hq_capture import url_profile
+                ps = url_profile(url)
+                pm = url_profile(main)
+                if (ps.get("channel") and ps.get("channel") == pm.get("channel")
+                        and ps.get("route") == pm.get("route")
+                        and ps.get("subtype") != pm.get("subtype")):
+                    source_profile = {
+                        "same_framing": True,
+                        "basis": f"rtsp_mismo_canal_{ps.get('route')}",
+                    }
+            except Exception:  # noqa: BLE001
+                pass
         ring = self._ring_factory(
             window_s=self.cfg.window_s, max_window_s=self.cfg.max_window_s,
             pre_s=self.cfg.pre_s, post_s=self.cfg.post_s,
@@ -1773,7 +1811,13 @@ class MainHistoryService:
     def _resolver_loop(self) -> None:
         pending: dict = {}
         rotation: collections.deque = collections.deque()
+        # Trabajos Waiting_tail reprogramados: (mono_due, rid, analyzer).
+        delayed: list[tuple] = []
         while not self._stop.is_set():
+            # Trabajos cuyo retardo ya venció.
+            while delayed and float(delayed[0][0]) <= self.mono():
+                _due, d_rid, d_an = delayed.pop(0)
+                pending[d_rid] = (d_an, self._job_camera(d_rid))
             # Acumular trabajos disponibles sin bloquear.
             while True:
                 try:
@@ -1783,6 +1827,10 @@ class MainHistoryService:
                 rid = str(rid)
                 pending[rid] = (analyzer, self._job_camera(rid))
             if not pending:
+                if delayed:
+                    wait = max(0.01, float(delayed[0][0]) - self.mono())
+                    self._stop.wait(min(wait, 0.25))
+                    continue
                 try:
                     rid, analyzer = self._queue.get(timeout=0.5)
                 except queue.Empty:
@@ -1798,13 +1846,20 @@ class MainHistoryService:
             finally:
                 rid = str(req_id)
                 requeue_job = None
+                late = self._tail_requeue.pop(rid, None)
                 with self._lock:
                     self._enqueued.discard(rid)
                     if rid in self._extension_pending:
                         requeue_job = (rid,
                                        self._extension_pending.pop(rid))
-                    else:
+                        late = None
+                    elif late is None:
                         self._terminal_requests.add(rid)
+                        self._tail_first_seen.pop(rid, None)
+                        self._tail_attempts.pop(rid, None)
+                if late is not None:
+                    delayed.append((float(late[0]), rid, late[1]))
+                    delayed.sort(key=lambda item: float(item[0]))
                 if requeue_job is not None:
                     with self._lock:
                         self._enqueued.add(rid)
@@ -1854,26 +1909,27 @@ class MainHistoryService:
                        float(self.cfg.post_wait_max_s))
             if wait > 0:
                 self._wait_until(float(self.clock()) + wait)
-        # V4.10 (AC03): reintentar `waiting_tail` (la cola aún no alcanza t1)
-        # en vez de descartar el pase; espera acotada por post_wait_max_s
-        # (0 => sin espera/reintentos, comportamiento histórico de tests).
-        _budget = float(getattr(self.cfg, "post_wait_max_s", 0.0) or 0.0)
-        _max_attempts = 3 if _budget > 0 else 1
-        snap = {"ok": False, "motivo": "snapshot_fail"}
-        for _i in range(_max_attempts):
-            snap = ring.snapshot_decodificable_detalle(
-                w_start, w_end, margen_s=max(1.0, float(self.cfg.pre_s)))
-            if snap.get("ok"):
-                break
-            if str(snap.get("motivo")) != "waiting_tail":
-                break
+        # V4.10 (AC03): el `waiting_tail` (la cola aún no alcanza t1) NO se
+        # descarta ni bloquea al resolutor: se reprograma con espera acotada
+        # por tail_wait_max_s (RTSP con retardo de buffering del main).
+        snap = ring.snapshot_decodificable_detalle(
+            w_start, w_end, margen_s=max(1.0, float(self.cfg.pre_s)))
+        if not snap.get("ok") and str(snap.get("motivo")) == "waiting_tail":
             self._ledger_transition(rid, "WAITING_TAIL",
                                     reason="waiting_tail")
-            if _i >= _max_attempts - 1 or self._stop.is_set():
-                break
-            self.counters["hq_waiting_tail_retries"] = int(
-                self.counters.get("hq_waiting_tail_retries", 0)) + 1
-            self._wait_until(float(self.clock()) + min(0.5, _budget))
+            budget = float(getattr(self.cfg, "tail_wait_max_s", 30.0) or 0.0)
+            if budget > 0.0 and not self._stop.is_set():
+                first = self._tail_first_seen.setdefault(rid, self.mono())
+                elapsed = self.mono() - float(first)
+                attempts = int(self._tail_attempts.get(rid, 0))
+                if elapsed < budget and attempts < 120:
+                    self._tail_attempts[rid] = attempts + 1
+                    self.counters["hq_waiting_tail_retries"] = int(
+                        self.counters.get("hq_waiting_tail_retries", 0)) + 1
+                    self._tail_requeue[rid] = (self.mono() + 0.5, analyzer)
+                    return
+            self._tail_first_seen.pop(rid, None)
+            self._tail_attempts.pop(rid, None)
         if not snap.get("ok"):
             motivo = str(snap.get("motivo") or "snapshot_fail")
             self._ledger_transition(
