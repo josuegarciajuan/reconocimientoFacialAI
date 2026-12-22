@@ -826,6 +826,135 @@ class CompressedRingBuffer:
         }
 
     @_locked
+    def snapshot_parcial_detalle(
+            self, t0: float, t1: float, *, margen_s: float = 2.0,
+            tol_cobertura_s: float = 1.0,
+            max_gap_s: float | None = None) -> dict:
+        """V4.11: ventana TOLERANTE con cobertura explícita.
+
+        Se usa cuando el snapshot estricto falla por
+        ``sin_keyframe_previo``/``hueco_captura``/``head_evicted``: elige el
+        mejor segmento continuo decodificable (desde un keyframe retenido)
+        que cubra total o parcialmente ``[t0, t1]``. NUNCA oculta el hueco:
+        devuelve ``cobertura='parcial'`` y ``motivo_original`` con la causa.
+        Sin ningún tramo que solape el paso, falla con motivo exacto.
+        """
+        tf0, tf1 = float(t0), float(t1)
+        if tf1 < tf0:
+            tf0, tf1 = tf1, tf0
+        if not self._packets:
+            return {"ok": False, "motivo": "buffer_vacio"}
+        if self.codec_params is None:
+            return {"ok": False, "motivo": "sin_parametros_codec"}
+        fin = tf1 + max(0.0, float(margen_s))
+        tol = float(tol_cobertura_s)
+        gap_lim = (float(max_gap_s) if max_gap_s is not None
+                   else max(2.0, self.permitir_reorder_s * 2.0))
+        lista = list(self._packets)
+        # Primer keyframe retenido que pueda servir (al anterior a tf0 o, si
+        # el inicio fue desalojado, el primer keyframe DENTRO del paso).
+        kf = self.keyframe_anterior(tf0)
+        motivo_original = ""
+        if kf is None:
+            kf = next((p for p in lista
+                       if p.keyframe and p.ts <= fin + 1e-9), None)
+            motivo_original = "sin_keyframe_previo"
+            if kf is None or kf.ts > tf1 + tol:
+                return {"ok": False, "motivo": "sin_keyframe_previo"}
+        try:
+            idx_kf = next(i for i, p in enumerate(lista) if p.seq == kf.seq)
+        except StopIteration:
+            return {"ok": False, "motivo": "keyframe_no_retenido"}
+        cand = [p for p in lista[idx_kf:] if p.ts <= fin + 1e-9]
+        if not cand:
+            return {"ok": False, "motivo": "ventana_vacia"}
+        # Segmentar por huecos > gap_lim; cada segmento debe empezar en keyframe.
+        raw_segs: list[list] = []
+        cur = [cand[0]]
+        for a, b in zip(cand, cand[1:]):
+            if (float(b.ts) - float(a.ts)) > gap_lim:
+                raw_segs.append(cur)
+                cur = [b]
+            else:
+                cur.append(b)
+        raw_segs.append(cur)
+        segs: list[list] = []
+        gaps: list[dict] = []
+        for i, seg in enumerate(raw_segs):
+            if i > 0:
+                prev = raw_segs[i - 1][-1]
+                gaps.append({"from": round(float(prev.ts), 3),
+                             "to": round(float(seg[0].ts), 3),
+                             "gap_s": round(float(seg[0].ts) - float(prev.ts),
+                                            3)})
+            # Recortar al primer keyframe del segmento (sin él no decodifica).
+            kf_i = next((j for j, p in enumerate(seg) if p.keyframe), None)
+            if kf_i is None:
+                continue
+            segs.append(seg[kf_i:])
+        if not segs:
+            return {"ok": False, "motivo": "sin_keyframe_previo"}
+        best = None
+        best_key = None
+        for seg in segs:
+            s0, s1 = float(seg[0].ts), float(seg[-1].ts)
+            overlap = max(0.0, min(s1, tf1) - max(s0, tf0))
+            cubre = (s0 <= tf0 + tol and s1 >= tf1 - tol)
+            if s1 < tf0 - tol or s0 > tf1 + tol:
+                continue
+            key = (1 if cubre else 0, overlap, s1)
+            if best_key is None or key > best_key:
+                best_key, best = key, seg
+        if best is None:
+            # Ningún tramo solapa el paso pedido: motivo exacto, nunca silencio.
+            tail_ts = float(lista[-1].ts)
+            if tail_ts < tf1 - tol:
+                motivo = "waiting_tail"
+            elif float(lista[0].ts) > tf0 + tol:
+                motivo = "head_evicted"
+            else:
+                motivo = "capture_gap"
+            return {"ok": False, "motivo": motivo,
+                    "oldest_ts": float(lista[0].ts), "tail_ts": tail_ts,
+                    "requested": {"start": tf0, "end": tf1}}
+        s0, s1 = float(best[0].ts), float(best[-1].ts)
+        max_gap = 0.0
+        for a, b in zip(best, best[1:]):
+            d = float(b.ts) - float(a.ts)
+            if d > max_gap:
+                max_gap = d
+        completa = (s0 <= tf0 + tol and s1 >= tf1 - tol
+                    and max_gap <= gap_lim and not motivo_original)
+        motivo_final = motivo_original
+        if not motivo_final:
+            if max_gap > gap_lim or gaps:
+                motivo_final = "hueco_captura"
+            elif s0 > tf0 + tol:
+                motivo_final = "head_truncado"
+            elif s1 < tf1 - tol:
+                motivo_final = "tail_truncado"
+        return {
+            "ok": True,
+            "motivo": "",
+            "cobertura": "completa" if completa else "parcial",
+            "motivo_original": motivo_final,
+            "huecos": gaps,
+            "packets": best,
+            "codec": self.codec,
+            "codec_params": self.codec_params,
+            "keyframe_seq": int(best[0].seq),
+            "keyframe_ts": float(best[0].ts),
+            "t0": s0, "t1": s1,
+            "first_ts": s0, "last_ts": s1,
+            "bytes": sum(p.size for p in best),
+            "packet_count": len(best),
+            "max_gap_s": round(max_gap, 3),
+            "truncado": bool(s0 > tf0 + tol or s1 < tf1 - tol),
+            "requested": {"start": tf0, "end": tf1,
+                          "margen_s": float(margen_s)},
+        }
+
+    @_locked
     def snapshot_decodificable(self, t0: float, t1: float, *,
                                margen_s: float = 2.0) -> dict | None:
         """Ventana decodificable ``[t0, t1]`` o ``None`` si no es recuperable."""
