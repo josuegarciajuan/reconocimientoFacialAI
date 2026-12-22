@@ -810,16 +810,53 @@ class StreamRunner:
             return None
 
     def _hq_history_analyzer(self, img):
-        """Analizador REAL (modelo compartido del worker) para frames del main."""
+        """Analizador REAL (modelo compartido del worker) para frames del main.
+
+        Devuelve un resultado TIPADO (dict con ``status``) que distingue
+        "sin caras" de un fallo de integración. V4.9 hacía
+        ``int(getattr(w, "det_size_high", 1280))`` con ``det_size_high``
+        = ``(1280, 1280)`` -> TypeError, atrapado por ``except Exception:
+        return []``: el detector NUNCA se ejecutaba y toda imagen parecía vacía.
+        """
+        from motor.core.hq_history import (
+            DETECTOR_INTERNAL_ERROR, DETECTOR_INVALID_CONFIG,
+            DETECTOR_INVALID_FRAME, DETECTOR_OK_EMPTY, DETECTOR_OK_FACES,
+            DETECTOR_TIMEOUT, DETECTOR_UNAVAILABLE, InvalidDetectorSize,
+            detector_outcome, detector_size_scalar)
+        t0 = time.time()
         w = getattr(self, "inference_worker", None)
         if w is None:
-            return []
+            return detector_outcome(status=DETECTOR_UNAVAILABLE,
+                                    error="sin inference_worker")
+        if img is None or not hasattr(img, "shape"):
+            return detector_outcome(status=DETECTOR_INVALID_FRAME,
+                                    error="frame_invalido")
         try:
-            ds = int(getattr(w, "det_size_high", 1280) or 1280)
+            ds = detector_size_scalar(getattr(w, "det_size_high", 1280) or 1280)
+        except InvalidDetectorSize as exc:
+            return detector_outcome(status=DETECTOR_INVALID_CONFIG,
+                                    error=str(exc),
+                                    elapsed_s=time.time() - t0)
+        try:
             faces = w._analyze_generic(img, ds, 0.3)
-            return list(faces or [])
-        except Exception:  # noqa: BLE001
-            return []
+        except InvalidDetectorSize as exc:
+            return detector_outcome(status=DETECTOR_INVALID_CONFIG,
+                                    error=str(exc), det_size=(ds, ds),
+                                    elapsed_s=time.time() - t0)
+        except TimeoutError as exc:
+            return detector_outcome(status=DETECTOR_TIMEOUT, error=str(exc),
+                                    det_size=(ds, ds),
+                                    elapsed_s=time.time() - t0)
+        except Exception as exc:  # noqa: BLE001
+            return detector_outcome(
+                status=DETECTOR_INTERNAL_ERROR,
+                error=f"{type(exc).__name__}: {exc}",
+                det_size=(ds, ds), elapsed_s=time.time() - t0)
+        faces_list = list(faces or [])
+        return detector_outcome(
+            faces=faces_list,
+            status=(DETECTOR_OK_FACES if faces_list else DETECTOR_OK_EMPTY),
+            det_size=(ds, ds), elapsed_s=time.time() - t0)
 
     def _hq_history_request(self, pass_req):
         """Callback del worker: admite una petición histórica inmutable."""
@@ -849,6 +886,10 @@ class StreamRunner:
             return
         rid = str(getattr(pass_req, "request_id", "") or "")
         # Un único candidato final por pase (idempotente por request_id).
+        # V4.10 (D05): NO se marca `seen` hasta conocer que el supervisor ACEPTÓ
+        # el candidato. V4.9 lo marcaba antes de submit(), por lo que un rechazo
+        # del broker perdía definitivamente el pase (contador delivered ficticio
+        # y frame fijado). Ahora un rechazo libera el pin y permite reintento.
         seen = getattr(self, "_hq_history_seen", None)
         if seen is None:
             seen = self._hq_history_seen = {}
@@ -856,12 +897,6 @@ class StreamRunner:
             self._hq_history_counts["other"] = int(
                 self._hq_history_counts.get("other", 0)) + 1
             return
-        seen[rid] = time.time()
-        if len(seen) > 4096:
-            try:
-                seen.pop(next(iter(seen)))
-            except StopIteration:
-                pass
         self._hq_history_seq = int(getattr(self, "_hq_history_seq", 0)) + 1
         idx = 2_000_000 + self._hq_history_seq
         ts = float(getattr(history_frame, "capture_ts", time.time())
@@ -918,17 +953,29 @@ class StreamRunner:
             source="hq_confirm",
             hq_context=hq_confirm,
         )
+        # Una entrega que falla en el broker se contabiliza aparte y NO se
+        # marca como entregada (no se pierde el pase; se permite reintento).
+        self._hq_history_counts["attempted"] = int(
+            self._hq_history_counts.get("attempted", 0)) + 1
         try:
             res = self.supervisor.submit(rt.worker, cand)
             name = getattr(res, "value", str(res))
         except Exception:  # noqa: BLE001
             name = "error"
-        self._hq_history_counts["delivered"] = int(
-            self._hq_history_counts.get("delivered", 0)) + 1
         if name == "accepted":
+            seen[rid] = time.time()
+            if len(seen) > 4096:
+                try:
+                    seen.pop(next(iter(seen)))
+                except StopIteration:
+                    pass
+            self._hq_history_counts["delivered"] = int(
+                self._hq_history_counts.get("delivered", 0)) + 1
             self._hq_history_counts["accepted"] = int(
                 self._hq_history_counts.get("accepted", 0)) + 1
         else:
+            self._hq_history_counts["rejected"] = int(
+                self._hq_history_counts.get("rejected", 0)) + 1
             self._hq_history_counts["other"] = int(
                 self._hq_history_counts.get("other", 0)) + 1
             try:
@@ -1896,9 +1943,10 @@ class StreamRunner:
         except Exception:  # noqa: BLE001
             pass
         if client is not None:
+            from motor.core.hq_history import detector_size_scalar
             w = self.inference_worker
             w.analyze_fn_generic = lambda img, ds, ms, c=client: c.analyze(
-                img, det_size=int(ds), min_score=float(ms))
+                img, det_size=detector_size_scalar(ds), min_score=float(ms))
             w.reembed_fn = lambda img, kps, c=client: c.reembed(img, kps)
 
             def _ae_embedding(im, c=client):

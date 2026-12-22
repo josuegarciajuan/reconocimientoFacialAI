@@ -2367,6 +2367,25 @@ def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
     pts_sint = bool(info.get("pts_sinteticos", True))
     normalizado = bool(info.get("normalizado", False))
     repetidos = bool(info.get("repetidos", False))
+    # V4.10 (D08): procedencia REAL del fotograma: keyframe del snapshot que
+    # abre la ventana + rango de paquetes reales usados + codec detectado.
+    # El mapeo paquete↔fotograma no es 1:1 (B-frames/GOP), así que `packet_seq`
+    # queda None por fotograma (nunca se inventa 0) y se conserva el rango.
+    kf_raw = pkg.get("keyframe_seq")
+    try:
+        kf_seq = int(kf_raw) if kf_raw is not None else None
+    except (TypeError, ValueError):
+        kf_seq = None
+    seqs = []
+    for p in packets:
+        s = getattr(p, "seq", None)
+        if s is not None:
+            try:
+                seqs.append(int(s))
+            except (TypeError, ValueError):
+                pass
+    packet_range = ([min(seqs), max(seqs)] if seqs else None)
+    codec_out = "h265" if fmt == "hevc" else "h264"
     out = []
     for k, (jpg, ts) in enumerate(zip(jpegs, tiempos)):
         if not _jpeg_completo(jpg):
@@ -2388,7 +2407,11 @@ def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
                 "incertidumbre_s": incertidumbre,
                 "reloj": reloj, "pts_sinteticos": pts_sint,
                 "pts_normalizados": normalizado,
-                "pts_repetidos": repetidos}
+                "pts_repetidos": repetidos,
+                "keyframe_seq": kf_seq,
+                "packet_seq": None,
+                "packet_seq_range": packet_range,
+                "codec": codec_out}
         if k < len(pts_pres):
             item["pts_presentacion"] = float(pts_pres[k])
         out.append(item)
