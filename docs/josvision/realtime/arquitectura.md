@@ -79,22 +79,59 @@ DISTRIBUCIÓN INDEPENDIENTE   (transport.py: TransportServer, WebSocket binario)
    es una **meta del veredicto**, no un deadline de descarte: un resultado que supera la
    meta p95 sigue siendo válido mientras el fotograma no haya caducado.
 
-### Runtime de cámara compartido (`CameraRuntime`)
+### Runtime de cámara compartido (`CameraRuntime`) y leases
 
-Un único motor (fuente + captura + planificador + proveedor de inferencia) se comparte
-por clave genérica, independiente del modelo de cámara:
+Un único motor (fuente + captura + planificador + proveedor de inferencia + engine +
+canal de transporte) se comparte por clave genérica, independiente del modelo de
+cámara:
 
 ```
 (scope, instance, camera_id, source_kind, provider, profile)
 ```
 
-Pedir de nuevo la misma cámara con el mismo perfil y proveedor reutiliza el runtime
-existente (misma sesión/canal); distintas claves (p. ej. otro perfil) tienen runtimes
-distintos. La clave no incluye el modelo físico de cámara. `CameraRuntimePool` recolecta
-runtimes sin consumidores WS tras un margen (`consumers_ttl_s`/`startup_ttl_s`) para que
-un navegador cerrado sin `DELETE` no deje sesiones abiertas. El cliente reconecta el
-WebSocket JVR1 con ticket renovado (`/api/realtime/sessions/<id>/ticket`) y cierra la
-sesión con `DELETE` keepalive o `sendBeacon` en `pagehide`.
+**Propiedad:** `rf-josvision-runtime` (`SessionManager` + `LeaseManager` +
+`CameraRuntimePool`) es el único propietario de la conexión a la fuente, la captura, el
+scheduler, el proveedor/modelo, el `RealtimeEngine` y el `TransportServer` JVR1. `LabUI`
+(`rf-labui`) es **solo** cliente de la API loopback (leases) y proxy HTTP/WebSocket hacia
+el servicio; no instancia `CameraRuntimePool`, `TransportServer`, fuentes ni MediaPipe.
+
+**Adquisición atómica (`CameraRuntimePool.acquire_or_create`):** single-flight por clave.
+Varias peticiones concurrentes para la misma clave crean exactamente una fuente, un
+proveedor, un engine y un runtime; el lock no se mantiene durante la construcción lenta
+y una creación fallida no deja entrada parcial ni runtime huérfano.
+
+**Leases independientes:** `runtime_id` identifica el motor compartido y `lease_id` a cada
+consumidor. Cada adquisición devuelve una lease distinta; cerrar o expirar una lease no
+interrumpe las demás. El runtime se cierra limpiamente cuando desaparece su última lease
+(con periodo de gracia configurable `grace_s`, por defecto 5 s, para reconexiones). La
+clave no incluye el modelo físico de cámara.
+
+**Servicio autónomo (`rf-josvision-runtime`, `127.0.0.1:8795`):**
+
+```
+POST   /v1/leases                      crear lease (adquisición atómica)
+GET    /v1/leases/<lease_id>           lease + estado/métricas del runtime
+POST   /v1/leases/<lease_id>/heartbeat renovar lease (cada 2 s) y ticket
+POST   /v1/leases/<lease_id>/ticket    ticket HMAC renovable
+DELETE /v1/leases/<lease_id>           liberar lease (idempotente)
+GET    /v1/leases                      leases activas + puerto autorizado de transporte
+GET    /v1/runtimes/<runtime_id>       estado/métricas del runtime
+GET    /healthz /readyz /status
+```
+
+TTL de lease 6 s, heartbeat 2 s (configurables y testeables con reloj inyectable). La
+respuesta de creación incluye `lease_id`, `runtime_id`, `runtime_key` pública segura,
+canal JVR1, ticket renovable y estado del runtime/origen. Los endpoints históricos
+`/sessions` se conservan como adaptadores explícitos a leases (cada POST es una lease
+distinta; `DELETE` solo libera esa lease, sin la semántica destructiva anterior).
+
+**LabUI como cliente/proxy:** `RuntimeService` habla la API de leases en loopback
+(`JOSVISION_RUNTIME_URL`, por defecto `http://127.0.0.1:8795`). El navegador solo ve la
+ruta relativa `/rf/lab/ws`; el proxy de la UI valida que el canal pertenezca a una lease
+vigente y usa exclusivamente el puerto de transporte autorizado reportado por el
+servicio (host loopback fijo, nunca proxy abierto). El cliente reconecta con backoff y
+ticket renovado; si la lease expiró, crea una nueva para la misma cámara; en `pagehide`,
+`beforeunload` o cambio de cámara detiene su heartbeat y libera **solo su lease**.
 3. `associator.submit()` valida en este orden: identidad completa → generación vigente →
    edad/plazo → estado/calidad → capacidades obligatorias → orden (no retrocede).
 4. Un resultado que no corresponde **no consume la espera**; se cuenta `mismatch`.
@@ -124,8 +161,11 @@ packages/josvision-runtime/src/josvision_runtime/
   calibration.py FlashSchedule, detect_flashes, CalibrationAnalyzer
   revision.py    huellas y marcador de revisión cargada
   engine.py      RealtimeEngine + EngineConfig + informe exportable
-  camera_runtime.py CameraRuntime (motor compartido por cámara) + CameraRuntimePool
-  server.py      servicio autónomo opcional (readyz/healthz/WS)
-libs/josvision/src/josvision_lab/realtime.py   RuntimeRegistry, RuntimeService, validate_lat01_attempt
-libs/josvision/src/josvision_lab/versioning.py revisión cargada del laboratorio
+  camera_runtime.py CameraRuntime (motor compartido) + CameraRuntimePool (single-flight)
+  leases.py      LeaseManager (leases independientes, TTL/heartbeat/grace)
+  manager.py     SessionManager: servicio autónomo (API /v1/leases + /sessions adaptador)
+  server.py      arranque CLI del servicio (--manager)
+labs/josvision/src/josvision_lab/realtime.py   RuntimeRegistry, RuntimeService (cliente loopback de leases), validate_lat01_attempt
+labs/josvision/src/josvision_lab/labui/server.py LabUI: proxy HTTP/WS hacia rf-josvision-runtime
+labs/josvision/src/josvision_lab/versioning.py revisión cargada del laboratorio
 ```

@@ -26,6 +26,7 @@ from .store import LabError, LabStore, default_state_path
 from .ui import HTML
 from ..realtime import (
     CameraResolver, ProviderNotAvailableError, RuntimeRegistry, RuntimeService,
+    RuntimeUnavailableError,
 )
 from .. import versioning
 
@@ -93,23 +94,37 @@ class LabApp:
         self.registry = RuntimeRegistry()
         # Revision REALMENTE cargada al arrancar el proceso (no se relee por peticion).
         self.loaded = versioning.capture_loaded(ctx.get("repo_root"))
+        # Cliente loopback del servicio autonomo rf-josvision-runtime. La UI NO
+        # aloja motor, fuentes ni transporte propios: solo consume leases.
         self.realtime = RuntimeService(
             self.registry, repo_root=ctx.get("repo_root"),
             enabled=bool(ctx.get("realtime_enabled")),
             mediapipe_model=ctx.get("mediapipe_model"),
             revision=self.loaded.get("revision") or "",
+            runtime_url=ctx.get("runtime_url"),
         )
         self.store = LabStore(default_state_path(ctx["out_root"]), runtime=self.registry)
 
         # Endpoint WebSocket para el consumidor visual (JVR1) a traves de esta UI.
         # El navegador solo recibe la ruta relativa, el canal y un token HMAC por
-        # sesion; el puerto interno del transporte nunca se expone.
+        # lease; el puerto interno del transporte nunca se expone.
         self.ws_path = "/rf/lab/ws"
 
     def proxy_websocket(self, handler) -> None:
-        port = self.realtime.transport_port
-        if port is None:
-            handler._send(503, b"runtime sin transporte activo", "text/plain; charset=utf-8")
+        from urllib.parse import parse_qs, urlsplit
+        u = urlsplit(handler.path)
+        params = parse_qs(u.query)
+        channel = (params.get("channel") or [""])[0]
+        target = self.realtime.transport_target(channel)
+        if target is None:
+            # Nunca proxy abierto: solo canales vigentes y puerto autorizado.
+            handler._send(403, b"canal sin lease vigente o destino no autorizado",
+                          "text/plain; charset=utf-8")
+            return
+        host, port = target
+        if host != "127.0.0.1" or not isinstance(port, int) or port <= 0:
+            handler._send(403, b"destino de transporte no autorizado",
+                          "text/plain; charset=utf-8")
             return
         upgrade = (handler.headers.get("Upgrade") or "").lower()
         if upgrade != "websocket":
@@ -118,13 +133,13 @@ class LabApp:
         query = ""
         if "?" in handler.path:
             query = handler.path.split("?", 1)[1]
-        target = "/ws" + (("?" + query) if query else "")
-        lines = [f"GET {target} HTTP/1.1"]
+        target_path = "/ws" + (("?" + query) if query else "")
+        lines = [f"GET {target_path} HTTP/1.1"]
         for k, v in handler.headers.items():
             lines.append(f"{k}: {v}")
         raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
         try:
-            upstream = socket.create_connection(("127.0.0.1", port), timeout=5)
+            upstream = socket.create_connection((host, port), timeout=5)
         except OSError:
             handler._send(502, b"transporte no disponible", "text/plain; charset=utf-8")
             return
@@ -317,8 +332,15 @@ class _Handler(BaseHTTPRequestHandler):
                 sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/ticket")].strip("/")
                 out = app.realtime.renew_ticket(sid)
                 if out is None:
-                    raise LabError("SESSION_UNKNOWN", "sesión de runtime desconocida", 404)
+                    raise LabError("SESSION_EXPIRED",
+                                   "lease/sesión de runtime expirada o desconocida", 404)
                 self._json(200, {"ok": True, "transport": out})
+            elif path.startswith(PREFIX + "/api/realtime/sessions/") and path.endswith("/heartbeat"):
+                sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/heartbeat")].strip("/")
+                out = app.realtime.heartbeat(sid)
+                if out is None:
+                    raise LabError("LEASE_EXPIRED", "lease expirada; recrear lease", 404)
+                self._json(200, {"ok": True, "lease": out})
             elif path.startswith(PREFIX + "/api/realtime/sessions/") and path.endswith("/close"):
                 # Cierre idempotente pensado para sendBeacon/pagehide (sin DELETE).
                 sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/close")].strip("/")
@@ -336,6 +358,8 @@ class _Handler(BaseHTTPRequestHandler):
                     raise LabError("REALTIME_DISABLED", str(exc), 409)
                 except ProviderNotAvailableError as exc:
                     raise LabError("PROVIDER_UNAVAILABLE", str(exc), 503)
+                except RuntimeUnavailableError as exc:
+                    raise LabError("RUNTIME_UNAVAILABLE", str(exc), 503)
                 except ValueError as exc:
                     message = str(exc)
                     code = ("CAMERA_UNKNOWN" if message.startswith("instance_not_configured")
@@ -398,7 +422,7 @@ class LabUiServer:
                  camera: str = "0", profile: str = "labs/josvision/profiles/lab01.json",
                  out_root: str = OUT_ROOT_DEFAULT, repo_root: str | None = None,
                  duration_s: float = 10.0, realtime_enabled: bool | None = None,
-                 mediapipe_model: str | None = None):
+                 mediapipe_model: str | None = None, runtime_url: str | None = None):
         if host != "127.0.0.1":
             raise ValueError("la UI de laboratorio solo puede escuchar en 127.0.0.1")
         if realtime_enabled is None:
@@ -419,6 +443,10 @@ class LabUiServer:
             "duration_s": duration_s,
             "realtime_enabled": bool(realtime_enabled),
             "mediapipe_model": mediapipe_model,
+            # Servicio autonomo del runtime (solo loopback). La UI no aloja motor.
+            "runtime_url": (runtime_url if runtime_url is not None
+                            else os.environ.get("JOSVISION_RUNTIME_URL")
+                            or "http://127.0.0.1:8795"),
         }
         self._httpd = ThreadingHTTPServer((host, int(port)), _Handler)
         self._httpd.daemon_threads = True

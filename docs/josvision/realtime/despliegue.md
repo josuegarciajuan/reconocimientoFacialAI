@@ -6,24 +6,27 @@
   captura de cámaras de producción ni activa IA en todas las cámaras.
 - No se usa `motor/venv` para el runtime; los extras pesados viven en un venv propio
   (`josvision-runtime[pose-mediapipe]`) o en un entorno del operador.
-- El laboratorio `rf-labui` sigue siendo una unit propia en `127.0.0.1:8790`.
-- El runtime de laboratorio está **desactivado por defecto**
-  (`Environment=JOSVISION_LABUI_REALTIME=0` en `deploy/labui/rf-labui.service`).
+- El laboratorio `rf-labui` sigue siendo una unit propia en `127.0.0.1:8790`, pero ya
+  **no aloja motor**: es cliente/proxy loopback del servicio autónomo
+  `rf-josvision-runtime` (`127.0.0.1:8795`).
+- El runtime de laboratorio está activado en la unit
+  (`Environment=JOSVISION_LABUI_REALTIME=1` en `deploy/labui/rf-labui.service`) y la UI
+  apunta al servicio con `JOSVISION_RUNTIME_URL` (por defecto `http://127.0.0.1:8795`).
 
 ## 2. Unidades y rutas
 
 | Elemento | Ruta | Notas |
 |---|---|---|
-| Laboratorio visual | `deploy/labui/rf-labui.service` + `deploy/labui/install.sh` | `PYTHONPATH` incluye ahora `packages/josvision-runtime/src`; `JOSVISION_LABUI_REALTIME=0`; `--out-root /var/lib/josvision-labui` persistente |
-| Runtime de laboratorio (opcional) | `deploy/systemd/rf-josvision-runtime.service` + `deploy/runtime/install.sh` | `127.0.0.1:8795`; `CPUQuota=200%`, `MemoryMax=1G`, `TasksMax=64`, `NoNewPrivileges`, `PrivateTmp`; **no** lo instala `deploy_all.sh` |
+| Laboratorio visual | `deploy/labui/rf-labui.service` + `deploy/labui/install.sh` | proxy cliente de leases (`JOSVISION_RUNTIME_URL`); `JOSVISION_LABUI_REALTIME=1`; `--out-root /var/lib/josvision-labui` persistente; sin motor propio |
+| Runtime de laboratorio | `deploy/systemd/rf-josvision-runtime.service` + `deploy/runtime/install.sh` | `127.0.0.1:8795` (`--manager`); `CPUQuota=200%`, `MemoryMax=1G`, `TasksMax=64`, `NoNewPrivileges`, `PrivateTmp`; **propietario único** de fuente/captura/engine/transporte; `deploy_ojos.sh` lo instala/actualiza |
 | Despliegue de instancias | `deploy/deploy_prod.sh` (mail) + `deploy/ojos/deploy_ojos.sh` (ojos) | `deploy_all.sh` encadena ambos; disparado por `workflow_finish` |
 
-## 3. Activación controlada
+## 3. Activación y API de leases
 
 ```bash
 # 1) Verificar sin activar (no toca systemd)
 bash deploy/runtime/install.sh
-# 2) Activar el runtime opcional con venv propio y modelo autorizado
+# 2) Activar el runtime con venv propio y modelo autorizado
 bash deploy/runtime/install.sh --enable \
      --python /root/.venvs/josvision-runtime/bin/python \
      --model labs/josvision/src/josvision_lab/labui-assets/pose_landmarker_lite.task
@@ -32,10 +35,14 @@ bash deploy/runtime/install.sh --enable \
 - `install.sh` comprueba aislamiento (paquete presente, no `motor/venv`), importa el
   núcleo sin extras y, si se pasa `--python`, informa de disponibilidad/hash del
   proveedor real. `--dry-run` muestra lo que haría.
-- El runtime de laboratorio (sesiones de LAT-01) se activa con
-  `JOSVISION_LABUI_REALTIME=1` y, si se quiere proveedor real,
-  `JOSVISION_MEDIAPIPE_MODEL=/ruta/pose_landmarker_lite.task` (drop-in revisado).
-- Sin activar: `POST /rf/lab/api/realtime/sessions` → `409 REALTIME_DISABLED`.
+- El runtime autónomo usa `--manager`: API loopback `/v1/leases` (crear, heartbeat cada
+  2 s, ticket, liberar idempotente) con TTL 6 s y gracia 5 s (`JOSVISION_LEASE_TTL_S`,
+  `JOSVISION_LEASE_HEARTBEAT_S`, `JOSVISION_LEASE_GRACE_S`).
+- LabUI crea/consulta/renueva/cierra leases y proxia `/rf/lab/ws` al transporte
+  autorizado en loopback. Si el servicio no está disponible la UI responde
+  `503 RUNTIME_UNAVAILABLE`; con `JOSVISION_LABUI_REALTIME=0` → `409 REALTIME_DISABLED`.
+- Verificación desplegada: `GET http://127.0.0.1:8795/healthz|readyz|status`; una sesión
+  creada desde LabUI debe aparecer en `/status` de `rf-josvision-runtime` (runtimes/leases).
 
 ## 4. Health check y readiness
 

@@ -10,8 +10,10 @@ Type=simple
 WorkingDirectory=@REPO@
 Environment=PYTHONUNBUFFERED=1
 Environment=JOSVISION_REPO_ROOT=@REPO@
-# Runtime de percepcion ACTIVO: LAT-01 consume el motor del servidor por JVR1.
+# Runtime de percepcion ACTIVO: LabUI es cliente/proxy del servicio autonomo
+# rf-josvision-runtime (API de leases loopback); NO aloja motor propio.
 Environment=JOSVISION_LABUI_REALTIME=1
+Environment=JOSVISION_RUNTIME_URL=http://127.0.0.1:8795
 Environment=JOSVISION_MEDIAPIPE_MODEL=@MODEL@
 Environment=JOSVISION_INSTANCE=ojos
 Environment=LD_LIBRARY_PATH=@EXTRALIBS@

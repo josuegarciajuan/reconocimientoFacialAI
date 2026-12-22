@@ -188,21 +188,27 @@ def _delete(url):
 
 @pytest.fixture()
 def lab_env(tmp_path, monkeypatch):
+    from runtime_harness import ServiceHarness
+    from josvision_runtime.cameras import CameraResolver
     mjpeg = MjpegServer()
     monkeypatch.setenv("JOSVISION_CAMERA_SOURCES", json.dumps({
         "ojos": {"live_base": f"http://127.0.0.1:{mjpeg.port}", "instances": ["ojos"],
                  "cameras": [1]},
         "rf": {"live_base": "http://127.0.0.1:9", "instances": ["laboral"], "cameras": [1]},
     }))
+    # Servicio autonomo real (propietario del motor) + LabUI como cliente/proxy.
+    harness = ServiceHarness(
+        resolver=CameraResolver.from_env(), model_path="/nonexistent/model.task",
+        lease_grace_s=0.0, revision="rev-cor04")
     srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=REPO,
-                      realtime_enabled=True, mediapipe_model="/nonexistent/model.task")
-    srv.app.realtime.resolver = __import__(
-        "josvision_runtime.cameras", fromlist=["CameraResolver"]).CameraResolver.from_env()
+                      realtime_enabled=True, mediapipe_model="/nonexistent/model.task",
+                      runtime_url=harness.url)
     srv.start()
     try:
         yield srv, mjpeg
     finally:
         srv.stop()
+        harness.stop()
         mjpeg.stop()
 
 
@@ -234,7 +240,9 @@ def test_jvr1_session_end_to_end_with_identity_resolution(lab_env):
         assert meta.get("type") == "frame"
         frame = meta["frame"]
         assert frame["camera_id"] == "1" and frame["scope"] == "ojos"
-        assert frame["session_id"] == sid
+        # session_id del frame = runtime_id (motor compartido); sid = lease_id del consumidor.
+        assert frame["session_id"] == sess["runtime_id"]
+        assert sess["lease_id"] == sid and sess["runtime_id"] != sid
         assert frame.get("frame_id") and frame.get("seq") is not None
         assert frame.get("generation") is not None
         assert "t_recv_us" in frame and "t_pub_us" in meta

@@ -315,7 +315,10 @@ def test_realtime_service_rejects_remote_urls():
 
 @pytest.mark.skipif(not os.path.isdir(RUNTIME_SRC), reason="josvision-runtime no disponible")
 def test_labui_synthetic_session_attempt_is_recorded_ineligible_and_acceptance_blocked(tmp_path):
-    srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=REPO, realtime_enabled=True)
+    from runtime_harness import ServiceHarness
+    harness = ServiceHarness(lease_grace_s=0)
+    srv = LabUiServer(port=0, out_root=str(tmp_path), repo_root=REPO,
+                      realtime_enabled=True, runtime_url=harness.url)
     srv.start()
     try:
         _post(srv.url + "/api/gates/G1/ready", {"revision": "rev1", "checks": ["t"]})
@@ -346,6 +349,7 @@ def test_labui_synthetic_session_attempt_is_recorded_ineligible_and_acceptance_b
         assert "token" not in raw and "http://" not in raw
     finally:
         srv.stop()
+        harness.stop()
 
 
 # --------------------------------------------------------------------------
