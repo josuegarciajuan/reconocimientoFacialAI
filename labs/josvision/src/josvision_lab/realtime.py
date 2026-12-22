@@ -472,7 +472,10 @@ class RuntimeService:
                  revision: str = "", allow_loopback_urls: bool = True,
                  resolver: Optional[CameraResolver] = None,
                  allow_explicit_sources: bool = False,
-                 transport_secret: Optional[str] = None):
+                 transport_secret: Optional[str] = None,
+                 token_window_s: Optional[int] = None,
+                 consumers_ttl_s: Optional[float] = None,
+                 startup_ttl_s: Optional[float] = None):
         self.registry = registry
         self.repo_root = repo_root
         self.enabled = bool(enabled)
@@ -488,6 +491,32 @@ class RuntimeService:
                                   if transport_secret is not None
                                   else os.environ.get("JOSVISION_RUNTIME_TOKEN", "")
                                   or uuid.uuid4().hex)
+        if token_window_s is None:
+            try:
+                token_window_s = int(os.environ.get("JOSVISION_WS_TOKEN_WINDOW_S", "300"))
+            except ValueError:
+                token_window_s = 300
+        self._token_window_s = max(30, int(token_window_s))
+        if consumers_ttl_s is None:
+            try:
+                consumers_ttl_s = float(os.environ.get(
+                    "JOSVISION_SESSION_CONSUMERS_TTL_S", "15"))
+            except ValueError:
+                consumers_ttl_s = 15.0
+        if startup_ttl_s is None:
+            try:
+                startup_ttl_s = float(os.environ.get(
+                    "JOSVISION_SESSION_STARTUP_TTL_S", "30"))
+            except ValueError:
+                startup_ttl_s = 30.0
+        self._consumers_ttl_s = consumers_ttl_s if consumers_ttl_s and consumers_ttl_s > 0 else None
+        self._startup_ttl_s = startup_ttl_s if startup_ttl_s and startup_ttl_s > 0 else None
+        from josvision_runtime.camera_runtime import CameraRuntimePool
+        self._pool = CameraRuntimePool(
+            transport_getter=lambda: self._transport,
+            consumers_ttl_s=self._consumers_ttl_s,
+            startup_ttl_s=self._startup_ttl_s,
+            on_reap=self._on_runtime_reaped)
         self._started_at = time.time()
 
     # -- disponibilidad ------------------------------------------------------
@@ -543,8 +572,9 @@ class RuntimeService:
         with self._lock:
             if self._transport is None:
                 from josvision_runtime.transport import TransportServer
-                self._transport = TransportServer(host="127.0.0.1", port=0,
-                                                  secret=self._transport_secret).start()
+                self._transport = TransportServer(
+                    host="127.0.0.1", port=0, secret=self._transport_secret,
+                    token_window_s=self._token_window_s).start()
             return self._transport
 
     @property
@@ -568,7 +598,9 @@ class RuntimeService:
                  "source_real": bool(info.get("source_real")),
                  "provider": (info.get("provider") or {}).get("name"),
                  "provider_real": bool((info.get("provider") or {}).get("is_real")),
-                 "profile": info.get("profile_id"), "closed": bool(info.get("closed"))}
+                 "profile": info.get("profile_id"), "closed": bool(info.get("closed")),
+                 "runtime_key": (info.get("runtime").key
+                                 if info.get("runtime") is not None else None)}
                 for sid, info in self._engines.items()
             ]
         provs = self.providers() if ok else []
@@ -600,6 +632,61 @@ class RuntimeService:
         raise ValueError("solo se admiten URLs locales del laboratorio")
 
     # -- creacion de sesiones ------------------------------------------------
+    def _on_runtime_reaped(self, runtime) -> None:
+        """Un runtime sin consumidores se cerro: se refleja cerrado en la sesion."""
+        with self._lock:
+            entry = self._engines.get(runtime.session_id)
+            if entry is not None:
+                entry["closed"] = True
+        try:
+            self.registry.close(runtime.session_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _entry_from_runtime(self, runtime) -> dict:
+        return {
+            "engine": runtime.engine, "source": runtime.source,
+            "transport": runtime.transport, "runtime": runtime,
+            "revision": runtime.revision,
+            "session_id": runtime.session_id, "scope": runtime.scope,
+            "instance": runtime.instance, "camera": dict(runtime.camera),
+            "source_kind": runtime.source_kind, "source_real": runtime.source_real,
+            "provider": runtime.provider_info, "profile_id": runtime.profile_id,
+            "profile_version": runtime.profile_version, "closed": False,
+            "clock_domain": runtime.clock.domain,
+            "channel": runtime.channel, "started_at_s": runtime.started_at_s,
+        }
+
+    def _session_payload(self, runtime) -> dict:
+        from josvision_runtime.transport import make_token
+        client_ticket = make_token(self._transport_secret, runtime.channel, time.time(),
+                                   window_s=self._token_window_s)
+        return {
+            "session_id": runtime.session_id,
+            "scope": runtime.scope,
+            "source_kind": runtime.source_kind,
+            "source_real": runtime.source_real,
+            "profile_id": runtime.profile_id,
+            "provider": runtime.provider_info,
+            "transport": {"ws_path": "/rf/lab/ws", "channel": runtime.channel,
+                          "ticket": client_ticket, "mode": "video",
+                          "protocol": "JVR1", "token_window_s": self._token_window_s},
+        }
+
+    def renew_ticket(self, session_id: str) -> Optional[dict]:
+        """Emite un ticket HMAC nuevo para una sesion activa (reconexion WS)."""
+        with self._lock:
+            entry = self._engines.get(str(session_id))
+        runtime = entry.get("runtime") if entry is not None else None
+        if runtime is None or runtime.closed or entry.get("closed"):
+            return None
+        from josvision_runtime.transport import make_token
+        ticket = make_token(self._transport_secret, runtime.channel, time.time(),
+                            window_s=self._token_window_s)
+        return {"session_id": runtime.session_id, "channel": runtime.channel,
+                "ticket": ticket, "protocol": "JVR1",
+                "token_window_s": self._token_window_s}
+
     def start_session(self, *, camera: dict, source: dict, profile_id: str = "GENERAL_REALTIME",
                       provider_kind: str = "auto") -> dict:
         """Inicia una sesion real del motor.
@@ -607,6 +694,11 @@ class RuntimeService:
         ``camera``: identidad {source, instance, id, name}. El servidor resuelve
         la fuente. ``source`` solo se admite para pruebas internas explícitas
         (``allow_explicit_sources=True``) o para fuentes sinteticas del banco.
+
+        El motor (fuente + planificador + modelo) se COMPARTE por la clave
+        generica ``(scope, instance, camera_id, source_kind, provider, profile)``:
+        pedir de nuevo la misma camara con el mismo perfil/proveedor reutiliza el
+        runtime existente en vez de abrir otra captura o cargar otro modelo.
         """
         if not self.enabled:
             raise PermissionError("runtime de laboratorio desactivado (JOSVISION_LABUI_REALTIME=1)")
@@ -614,91 +706,100 @@ class RuntimeService:
         if not ok:
             raise RuntimeError(reason)
         from josvision_runtime import (
-            EngineConfig, RealtimeEngine, SimulatedPoseProvider, build_provider, get_profile,
-            open_source,
+            SimulatedPoseProvider, build_provider, get_profile, open_source,
+        )
+        from josvision_runtime.camera_runtime import (
+            CameraRuntime, canonical_provider_name, make_runtime_key,
         )
         from josvision_runtime.sources import LocalClock
-        from josvision_runtime.inference import ProviderUnavailableError
-        from josvision_runtime.transport import make_token
 
         source = source if isinstance(source, dict) else {}
         camera = camera if isinstance(camera, dict) else {}
         kind = str(source.get("kind") or "")
         scope = str(camera.get("source") or "lab")
+        instance = str(camera.get("instance") or scope)
         camera_id = str(camera.get("id") or "")
         if not camera_id:
             raise ValueError("camara sin id")
-        session_id = "rts-" + uuid.uuid4().hex[:12]
-        clock = LocalClock()
+        profile = get_profile(profile_id)
 
-        if kind == "synthetic" and source.get("diagnostic") is True:
-            # Banco de diagnostico explicito: nunca vale como evidencia real.
-            src = open_source("synthetic", scope=scope, camera_id=camera_id, session_id=session_id,
-                              fps=float(source.get("fps") or 30), width=320, height=240,
-                              origin="known", clock=clock)
-            source_real = False
+        # 1) Resolver la fuente (sin abrir conexion) para conocer su tipo.
+        synthetic = kind == "synthetic" and source.get("diagnostic") is True
+        resolved: Optional[dict] = None
+        url = None
+        if synthetic:
             source_kind = "synthetic"
+            source_real = False
         else:
             explicit = bool(source.get("url"))
             if explicit:
                 if not self.allow_explicit_sources:
                     raise ValueError("source_url_not_allowed: el cliente no puede dictar la URL")
-                url = self._validate_local_url(str(source.get("url")), allow_loopback=self.allow_loopback_urls)
+                url = self._validate_local_url(str(source.get("url")),
+                                               allow_loopback=self.allow_loopback_urls)
                 resolved_kind = kind or "mjpeg_http"
                 if resolved_kind not in ("mjpeg_http", "snapshot"):
                     raise ValueError(f"tipo de fuente no admitido: {resolved_kind!r}")
                 resolved = {"kind": resolved_kind, "url": url, "source": scope,
-                            "instance": str(camera.get("instance") or scope),
-                            "camera_id": camera_id}
+                            "instance": instance, "camera_id": camera_id}
             else:
                 try:
                     resolved = self.resolver.resolve(camera)
                 except CameraSourceError as exc:
                     raise ValueError(f"{exc.code}: {exc.message}") from exc
             source_kind = resolved["kind"]
-            if source_kind == "mjpeg_http":
-                src = open_source("mjpeg_http", scope=scope, camera_id=camera_id,
-                                  session_id=session_id, url=resolved["url"], clock=clock)
-            elif source_kind == "snapshot":
-                src = open_source("snapshot", scope=scope, camera_id=camera_id,
-                                  session_id=session_id, url=resolved["url"], clock=clock,
-                                  interval_s=float(source.get("interval_s") or 0.2))
-            else:
+            instance = str(resolved.get("instance") or instance)
+            if source_kind not in ("mjpeg_http", "snapshot"):
                 raise ValueError(f"tipo de fuente no admitido en el laboratorio: {source_kind!r}")
             source_real = True
 
+        # 2) Clave generica de runtime compartido (sin cargar el modelo aun).
+        provider_name = canonical_provider_name(provider_kind)
+        runtime_key = make_runtime_key(
+            scope=scope, instance=instance, camera_id=camera_id,
+            source_kind=source_kind, provider=provider_name, profile=profile["id"])
+        existing = self._pool.get_by_key(runtime_key)
+        if existing is not None and not existing.closed:
+            if camera.get("name"):
+                existing.camera["name"] = camera.get("name")
+            return self._session_payload(existing)
+
+        # 3) Construir proveedor y fuente solo si no habia runtime compartido.
         provider, provider_info = self._build_provider(
             provider_kind, SimulatedPoseProvider, build_provider,
             model_path=self.mediapipe_model, unavailable_cls=ProviderNotAvailableError)
-        profile = get_profile(profile_id)
-        channel = f"{scope}:{camera_id}:{session_id}"
+        session_id = "rts-" + uuid.uuid4().hex[:12]
+        clock = LocalClock()
+        if synthetic:
+            src = open_source("synthetic", scope=scope, camera_id=camera_id,
+                              session_id=session_id,
+                              fps=float(source.get("fps") or 30), width=320, height=240,
+                              origin="known", clock=clock)
+        elif source_kind == "mjpeg_http":
+            src = open_source("mjpeg_http", scope=scope, camera_id=camera_id,
+                              session_id=session_id, url=resolved["url"], clock=clock)
+        else:  # snapshot
+            src = open_source("snapshot", scope=scope, camera_id=camera_id,
+                              session_id=session_id, url=resolved["url"], clock=clock,
+                              interval_s=float(source.get("interval_s") or 0.2))
+
         transport = self._transport_get()
-        config = EngineConfig(scope=scope, session_id=session_id, profile=profile,
-                              workers=1, provider_key=provider_info.get("name", "provider"),
-                              channel=channel, revision=self.revision)
-        engine = RealtimeEngine(src, provider, config=config, clock=clock,
-                                transport=transport)
-        engine.start()
-        client_ticket = make_token(self._transport_secret, channel, time.time())
-        info = {
-            "session_id": session_id, "scope": scope, "camera": dict(camera),
-            "source_kind": source_kind, "source_real": source_real,
-            "provider": provider_info, "profile_id": profile["id"],
-            "profile_version": profile["version"], "closed": False,
-            "clock_domain": clock.domain, "revision": self.revision,
-            "channel": channel, "started_at_s": time.time(),
-        }
+        runtime = CameraRuntime.create(
+            key=runtime_key, scope=scope, instance=instance, camera_id=camera_id,
+            camera=dict(camera), source_kind=source_kind, source_real=source_real,
+            source=src, provider=provider, clock=clock, profile=profile,
+            provider_info=provider_info, revision=self.revision, transport=transport,
+            session_id=session_id,
+            consumers_ttl_s=self._consumers_ttl_s,
+            startup_ttl_s=self._startup_ttl_s)
+        runtime.start()
+        self._pool.register(runtime)
+        self._pool.start_reaper()
+        entry = self._entry_from_runtime(runtime)
         with self._lock:
-            self._engines[session_id] = {"engine": engine, "source": src,
-                                         "transport": transport,
-                                         "revision": self.revision, **info}
+            self._engines[session_id] = entry
         self._publish_snapshot(session_id)
-        return {"session_id": session_id,
-                **{k: info[k] for k in ("scope", "source_kind", "source_real",
-                                        "profile_id", "provider")},
-                "transport": {"ws_path": "/rf/lab/ws", "channel": channel,
-                              "ticket": client_ticket, "mode": "video",
-                              "protocol": "JVR1", "token_window_s": 300}}
+        return self._session_payload(runtime)
 
     @staticmethod
     def _build_provider(provider_kind: str, simulated_cls, build_provider, *,
@@ -880,12 +981,16 @@ class RuntimeService:
             if entry is None:
                 return False
             entry["closed"] = True
+            runtime = entry.get("runtime")
             engine = entry.get("engine")
         try:
             self._publish_snapshot(session_id)
         except Exception:  # noqa: BLE001
             pass
-        if engine is not None:
+        if runtime is not None:
+            runtime.close()
+            self._pool.remove(session_id)
+        elif engine is not None:
             try:
                 engine.close()
             except Exception:  # noqa: BLE001
@@ -894,6 +999,10 @@ class RuntimeService:
         return True
 
     def stop_all(self) -> None:
+        try:
+            self._pool.stop()
+        except Exception:  # noqa: BLE001
+            pass
         with self._lock:
             ids = list(self._engines)
         for sid in ids:

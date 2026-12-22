@@ -75,7 +75,26 @@ DISTRIBUCIÓN INDEPENDIENTE   (transport.py: TransportServer, WebSocket binario)
 1. Cada fotograma tiene `FrameIdentity` con `scope`, `camera_id`, `session_id`,
    `generation`, `seq`, tiempos y relojes (`frame_id = scope:camara:sesion:gN:seq`).
 2. El planificador solo llama a `associator.expect()` al **despachar** la inferencia (no al
-   encolar), con plazo del perfil.
+   encolar), con plazo de caducidad del perfil (`max_age_ms`). El objetivo `max_p95_ms`
+   es una **meta del veredicto**, no un deadline de descarte: un resultado que supera la
+   meta p95 sigue siendo válido mientras el fotograma no haya caducado.
+
+### Runtime de cámara compartido (`CameraRuntime`)
+
+Un único motor (fuente + captura + planificador + proveedor de inferencia) se comparte
+por clave genérica, independiente del modelo de cámara:
+
+```
+(scope, instance, camera_id, source_kind, provider, profile)
+```
+
+Pedir de nuevo la misma cámara con el mismo perfil y proveedor reutiliza el runtime
+existente (misma sesión/canal); distintas claves (p. ej. otro perfil) tienen runtimes
+distintos. La clave no incluye el modelo físico de cámara. `CameraRuntimePool` recolecta
+runtimes sin consumidores WS tras un margen (`consumers_ttl_s`/`startup_ttl_s`) para que
+un navegador cerrado sin `DELETE` no deje sesiones abiertas. El cliente reconecta el
+WebSocket JVR1 con ticket renovado (`/api/realtime/sessions/<id>/ticket`) y cierra la
+sesión con `DELETE` keepalive o `sendBeacon` en `pagehide`.
 3. `associator.submit()` valida en este orden: identidad completa → generación vigente →
    edad/plazo → estado/calidad → capacidades obligatorias → orden (no retrocede).
 4. Un resultado que no corresponde **no consume la espera**; se cuenta `mismatch`.
@@ -105,6 +124,7 @@ packages/josvision-runtime/src/josvision_runtime/
   calibration.py FlashSchedule, detect_flashes, CalibrationAnalyzer
   revision.py    huellas y marcador de revisión cargada
   engine.py      RealtimeEngine + EngineConfig + informe exportable
+  camera_runtime.py CameraRuntime (motor compartido por cámara) + CameraRuntimePool
   server.py      servicio autónomo opcional (readyz/healthz/WS)
 libs/josvision/src/josvision_lab/realtime.py   RuntimeRegistry, RuntimeService, validate_lat01_attempt
 libs/josvision/src/josvision_lab/versioning.py revisión cargada del laboratorio

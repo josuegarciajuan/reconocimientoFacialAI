@@ -313,6 +313,17 @@ class _Handler(BaseHTTPRequestHandler):
                     reason=str(body.get("reason") or ""),
                 )
                 self._json(200, {"ok": True, "ready": ready})
+            elif path.startswith(PREFIX + "/api/realtime/sessions/") and path.endswith("/ticket"):
+                sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/ticket")].strip("/")
+                out = app.realtime.renew_ticket(sid)
+                if out is None:
+                    raise LabError("SESSION_UNKNOWN", "sesión de runtime desconocida", 404)
+                self._json(200, {"ok": True, "transport": out})
+            elif path.startswith(PREFIX + "/api/realtime/sessions/") and path.endswith("/close"):
+                # Cierre idempotente pensado para sendBeacon/pagehide (sin DELETE).
+                sid = path[len(PREFIX + "/api/realtime/sessions/"):-len("/close")].strip("/")
+                app.realtime.stop_session(sid)
+                self._json(200, {"ok": True, "stopped": sid})
             elif path == PREFIX + "/api/realtime/sessions":
                 try:
                     info = app.realtime.start_session(

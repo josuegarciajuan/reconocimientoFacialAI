@@ -96,7 +96,8 @@ const rt={ws:null,sessionId:null,camera:null,provider:null,profile:null,profileI
   runId:0,decoding:false,pending:null,droppedClient:0,framesRecv:0,framesPresented:0,
   presentedSeq:0,analyzedSeq:0,generation:0,lastMsgAt:0,lastMeta:null,lastPose:null,
   recvTimes:[],presentTimes:[],ages:[],inferMs:[],stale:false,error:'',timer:0,
-  statusTimer:0,serverStatus:null,transport:null,lastReport:null};
+  statusTimer:0,serverStatus:null,transport:null,lastReport:null,
+  reconnectTimer:0,reconnectAttempts:0,reconnecting:false};
 const CAMERA_SOURCES=[
   {key:'rf',label:'RF · Laboral',path:'/rf/admin/api_camaras_lab.php'},
   {key:'ojos',label:'Ojos · Personal',path:'/ojos/admin/api_camaras_lab.php'}
@@ -213,27 +214,42 @@ function renderCatalog(){
   }).join('')+'</div>').join('');
   document.querySelectorAll('[data-card]').forEach(el=>el.onclick=()=>openCard(el.dataset.card));
 }
+function deleteSessionKeepalive(sid){
+  if(!sid)return Promise.resolve();
+  try{
+    return fetch('/rf/lab/api/realtime/sessions/'+encodeURIComponent(sid),
+      {method:'DELETE',keepalive:true,cache:'no-store'}).catch(()=>{});
+  }catch(e){return Promise.resolve();}
+}
 function stopRuntime(){
   rt.runId++;
   if(rt.timer){clearInterval(rt.timer);rt.timer=0;}
   if(rt.statusTimer){clearInterval(rt.statusTimer);rt.statusTimer=0;}
+  if(rt.reconnectTimer){clearTimeout(rt.reconnectTimer);rt.reconnectTimer=0;}
+  rt.reconnecting=false;rt.reconnectAttempts=0;
   if(rt.ws){try{rt.ws.onclose=null;rt.ws.onerror=null;rt.ws.onmessage=null;rt.ws.close(1000,'stop');}catch(e){}rt.ws=null;}
-  if(rt.sessionId){try{api('/api/realtime/sessions/'+encodeURIComponent(rt.sessionId),{method:'DELETE'}).catch(()=>{});}catch(e){}rt.sessionId=null;}
+  const sid=rt.sessionId;rt.sessionId=null;
   rt.decoding=false;rt.pending=null;rt.droppedClient=0;rt.framesRecv=0;rt.framesPresented=0;
   rt.presentedSeq=0;rt.analyzedSeq=0;rt.generation=0;rt.lastMsgAt=0;rt.lastMeta=null;rt.lastPose=null;
   rt.recvTimes=[];rt.presentTimes=[];rt.ages=[];rt.inferMs=[];rt.stale=false;rt.error='';rt.serverStatus=null;rt.lastReport=null;rt.transport=null;
   rt.provider=null;rt.profile=null;rt.profileInfo=null;rt.camera=null;
   const fc=$('camf');if(fc){const fx=fc.getContext('2d');if(fx)fx.clearRect(0,0,fc.width,fc.height);}
   const ov=$('ovl');if(ov){const ctx=ov.getContext('2d');if(ctx)ctx.clearRect(0,0,ov.width,ov.height);}
+  if(!sid)return Promise.resolve();
+  try{
+    return fetch('/rf/lab/api/realtime/sessions/'+encodeURIComponent(sid),
+      {method:'DELETE',keepalive:true,cache:'no-store'}).catch(()=>{});
+  }catch(e){return Promise.resolve();}
 }
 function stopBench(){
-  stopRuntime();
+  const cleanup=stopRuntime();
   bench.runId++;
   if(bench.raf)cancelAnimationFrame(bench.raf);bench.raf=0;
   const fc=$('camf');if(fc){const fx=fc.getContext('2d');if(fx)fx.clearRect(0,0,fc.width,fc.height);}
   const ov=$('ovl');if(ov){const ctx=ov.getContext('2d');if(ctx)ctx.clearRect(0,0,ov.width,ov.height);}
   bench.mode=null;bench.camera=null;bench.lastOut='';
   bench.armTracker=null;bench.armState=null;bench.lastReport=null;
+  return cleanup;
 }
 function closeDrawer(){stopBench();lastTest=null;$('drawer').classList.remove('on');$('scrim').classList.remove('on');currentCard=null;if(location.hash)history.replaceState(null,'',location.pathname+location.search);}
 function setBadge(t){const b=$('badge');if(b)b.textContent=t;}
@@ -265,7 +281,7 @@ function jointsToPose(joints){
 async function startCamera(){
   const sel=$('cam-select');const key=sel?sel.value:selectedCameraKey;
   if(!key){const out=$('bench-out');if(out)out.innerHTML='<div class="notice warn">Selecciona primero una cámara del desplegable.</div>';return;}
-  stopBench();const run=rt.runId;
+  await stopBench();const run=rt.runId;
   setBadge('Actualizando catálogo de cámaras…');
   try{
     await loadCameraCatalog();
@@ -320,27 +336,83 @@ async function refreshRuntimeStatus(run){
   if(run!==rt.runId||!rt.sessionId)return;
   try{rt.serverStatus=await api('/api/realtime/sessions/'+encodeURIComponent(rt.sessionId));}catch(e){}
 }
+function runtimeSocketUrl(t){
+  const proto=location.protocol==='https:'?'wss:':'ws:';
+  return proto+'//'+location.host+(t.ws_path||'/rf/lab/ws')+'?channel='+encodeURIComponent(t.channel)+'&mode=video&token='+encodeURIComponent(t.ticket);
+}
 function openRuntimeSocket(run,cam,s){
   const t=s.transport||{};
   if(!t.channel||!t.ticket){stopRuntime();setBadge('Sin transporte');showBenchError(new Error('El servidor no devolvió el canal JVR1 de la sesión.'));return;}
-  const proto=location.protocol==='https:'?'wss:':'ws:';
-  const url=proto+'//'+location.host+(t.ws_path||'/rf/lab/ws')+'?channel='+encodeURIComponent(t.channel)+'&mode=video&token='+encodeURIComponent(t.ticket);
-  const ws=new WebSocket(url);ws.binaryType='arraybuffer';rt.ws=ws;
-  setBadge('Conectando transporte JVR1…');
-  ws.onopen=()=>{if(run!==rt.runId)return;try{ws.send(JSON.stringify({type:'hello'}));}catch(e){}setBadge(cameraBadge(cam)+' · JVR1');};
+  rt.transport=t;
+  const ws=new WebSocket(runtimeSocketUrl(t));ws.binaryType='arraybuffer';rt.ws=ws;
+  setBadge(rt.reconnecting?'Reconectando transporte JVR1…':'Conectando transporte JVR1…');
+  ws.onopen=()=>{if(run!==rt.runId)return;rt.reconnecting=false;rt.reconnectAttempts=0;if(rt.reconnectTimer){clearTimeout(rt.reconnectTimer);rt.reconnectTimer=0;}try{ws.send(JSON.stringify({type:'hello'}));}catch(e){}setBadge(cameraBadge(cam)+' · JVR1');};
   ws.onmessage=(ev)=>{
     if(run!==rt.runId)return;
     if(typeof ev.data==='string')return;
     handleJvr1(ev.data,run);
   };
   ws.onclose=(ev)=>{
-    if(run!==rt.runId)return;
-    markRuntimeDisconnected(run,'Transporte JVR1 cerrado ('+(ev&&ev.code)+' '+(ev&&ev.reason||'')+')');
+    if(run!==rt.runId||rt.ws!==ws)return;
+    rt.ws=null;
+    scheduleRuntimeReconnect(run,cam,'Transporte JVR1 cerrado ('+(ev&&ev.code)+' '+(ev&&ev.reason||'')+')');
   };
-  ws.onerror=()=>{if(run!==rt.runId)return;markRuntimeDisconnected(run,'Error de transporte JVR1');};
+  ws.onerror=()=>{
+    if(run!==rt.runId||rt.ws!==ws)return;
+    rt.ws=null;
+    scheduleRuntimeReconnect(run,cam,'Error de transporte JVR1');
+  };
+}
+function scheduleRuntimeReconnect(run,cam,msg){
+  if(run!==rt.runId)return;
+  if(rt.reconnecting&&rt.reconnectTimer)return;
+  rt.error=msg;rt.stale=true;rt.lastMeta=null;rt.lastPose=null;
+  clearOverlay();renderRuntimeHud(null);
+  const attempt=rt.reconnectAttempts+1;
+  if(attempt>8){markRuntimeDisconnected(run,msg+' · sin recuperación tras reintentos');return;}
+  rt.reconnecting=true;rt.reconnectAttempts=attempt;
+  const delay=Math.min(250*attempt,2500);
+  setBadge('Reconectando JVR1 ('+attempt+'/8)…');
+  if(rt.reconnectTimer)clearTimeout(rt.reconnectTimer);
+  rt.reconnectTimer=setTimeout(()=>{rt.reconnectTimer=0;reconnectRuntimeSocket(run,cam).catch(()=>{});},delay);
+}
+async function reconnectRuntimeSocket(run,cam){
+  if(run!==rt.runId)return;
+  let t=null;
+  if(rt.sessionId){
+    try{
+      const out=await api('/api/realtime/sessions/'+encodeURIComponent(rt.sessionId)+'/ticket',{method:'POST',body:'{}'});
+      t=(out&&out.transport)||null;
+    }catch(e){t=null;}
+  }
+  if(run!==rt.runId)return;
+  if(t&&t.channel&&t.ticket){
+    rt.transport=Object.assign({},rt.transport||{ws_path:'/rf/lab/ws'},t,{ws_path:(rt.transport&&rt.transport.ws_path)||'/rf/lab/ws'});
+    openRuntimeSocket(run,cam,{transport:rt.transport});
+    return;
+  }
+  // La sesion ya no existe en el servidor: se recrea para la misma camara.
+  try{
+    const resp=await api('/api/realtime/sessions',{method:'POST',body:JSON.stringify({
+      camera:{source:cam.source,instance:cam.instance,id:cam.id,name:cam.name},
+      profile:rt.profile||'GENERAL_REALTIME',provider:'auto'})});
+    if(run!==rt.runId)return;
+    const s=resp.session||{};
+    rt.sessionId=s.session_id||null;rt.provider=s.provider||rt.provider;
+    rt.profile=s.profile_id||rt.profile;rt.transport=s.transport||null;
+    if(!rt.transport||!rt.transport.channel||!rt.transport.ticket)throw new Error('sesión sin transporte');
+    rt.generation=0;rt.presentedSeq=0;rt.analyzedSeq=0;
+    openRuntimeSocket(run,cam,{transport:rt.transport});
+  }catch(e){
+    if(run!==rt.runId)return;
+    rt.reconnecting=false;
+    scheduleRuntimeReconnect(run,cam,(e&&e.message)||'No se pudo recuperar la sesión JVR1');
+  }
 }
 function markRuntimeDisconnected(run,msg){
   if(run!==rt.runId)return;
+  rt.reconnecting=false;
+  if(rt.reconnectTimer){clearTimeout(rt.reconnectTimer);rt.reconnectTimer=0;}
   rt.error=msg;rt.stale=true;rt.lastMeta=null;rt.lastPose=null;
   clearOverlay();
   renderRuntimeHud(null);
@@ -667,6 +739,18 @@ async function refresh(){
     const open=$('drawer').classList.contains('on')&&currentCard;if(open)openCard(currentCard.id);
   }catch(e){$('catalog').innerHTML='<div class="notice bad">No se pudo cargar el laboratorio: '+esc(e.message)+'</div>';}
 }
+function beaconCloseSession(){
+  const sid=rt.sessionId;if(!sid)return;
+  try{
+    const url='/rf/lab/api/realtime/sessions/'+encodeURIComponent(sid)+'/close';
+    const blob=new Blob([JSON.stringify({session_id:sid})],{type:'application/json'});
+    if(navigator.sendBeacon)navigator.sendBeacon(url,blob);
+    else deleteSessionKeepalive(sid);
+  }catch(e){}
+  try{if(rt.ws){rt.ws.onclose=null;rt.ws.close(1000,'pagehide');}}catch(e){}
+}
+window.addEventListener('pagehide',beaconCloseSession);
+window.addEventListener('beforeunload',beaconCloseSession);
 $('d-close').onclick=closeDrawer;$('scrim').onclick=closeDrawer;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer();});
 refresh();setInterval(()=>{if(!document.hidden&&!$('drawer').classList.contains('on'))refresh();},4000);
