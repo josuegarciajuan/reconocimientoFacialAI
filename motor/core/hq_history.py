@@ -2070,12 +2070,10 @@ class MainHistoryService:
                         else req.first_ts)
         w_end = float(req.window_end if req.window_end is not None
                       else req.last_ts + self.cfg.post_s)
-        # Esperar el margen posterior si la ventana aún no ha cerrado.
-        if w_end > float(self.clock()):
-            wait = min(float(w_end) - float(self.clock()),
-                       float(self.cfg.post_wait_max_s))
-            if wait > 0:
-                self._wait_until(float(self.clock()) + wait)
+        # V4.11: la espera del margen posterior es NO BLOQUEANTE. Antes se
+        # bloqueaba hasta post_wait_max_s por cada pase (con 50 pases en cola
+        # el resolutor se atascaba). Ahora se intenta el snapshot y, si el
+        # tail aún no alcanza w_end, se reprograma vía waiting_tail.
         # V4.10 (AC03): el `waiting_tail` (la cola aún no alcanza t1) NO se
         # descarta ni bloquea al resolutor: se reprograma con espera acotada
         # por tail_wait_max_s (RTSP con retardo de buffering del main).
