@@ -414,6 +414,16 @@ class CameraWorker:
             self._motion_suppress_until = max(
                 float(getattr(self, "_motion_suppress_until", 0.0) or 0.0),
                 float(ts) + float(getattr(self, "motion_stabilize_s", 0.0)))
+        # V4.10 (AC02/C): propagar la reconexión REAL al ciclo productivo
+        # (fuente histórica JPEG) para que abra una nueva época y los
+        # snapshots no mezclen paquetes de dos conexiones.
+        if recon > prev_recon:
+            _cb = getattr(self, "on_capture_reconnect", None)
+            if callable(_cb):
+                try:
+                    _cb(int(recon - prev_recon))
+                except Exception:  # noqa: BLE001 — nunca rompe la captura
+                    pass
         self._cap_last_decode_errors = decerr
         self._cap_last_reconnects = recon
 

@@ -58,7 +58,11 @@ def _svc(spec, *, clock, analyzer=None, extra_specs=None):
         start_worker=True,
         tap_factory=lambda url, on_packet, name="x": SimpleNamespace(
             start=lambda: taps.append(name), stop=lambda: None))
-    specs = [spec] + list(extra_specs or [])
+    def _decl(d):
+        return ({**d, "same_framing": True,
+                 "same_framing_basis": "perfil_declarado_test"}
+                if isinstance(d, dict) else d)
+    specs = [_decl(spec)] + [_decl(x) for x in (extra_specs or [])]
     svc.start(specs)
     return svc, taps, delivered
 
@@ -131,7 +135,9 @@ def test_jpeg_source_rate_limit_preserva_observaciones():
     assert r3["ok"] is True
 
 
-def test_jpeg_source_reconecta_epoch():
+def test_jpeg_source_reconecta_epoch_no_mezcla():
+    """V4.10 (AC02/C): una reconexión abre nueva época y el snapshot NUNCA
+    mezcla paquetes de dos épocas. (Antes se aceptaba la mezcla.)"""
     src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
                                   clock=lambda: 1000.0)
     src.max_fps = 1000.0
@@ -140,8 +146,127 @@ def test_jpeg_source_reconecta_epoch():
     src.reconectar()
     src.append_jpeg(_jpeg(), 101.0)
     assert src.indice()["epoch"] == ep1 + 1
-    det = src.snapshot_decodificable_detalle(100.0, 101.0)
-    assert det["ok"] is True
+    # Ventana que cruza la reconexión (100 epoch1 + 101 epoch2) -> rechazo.
+    det_mix = src.snapshot_decodificable_detalle(100.0, 101.0)
+    assert det_mix["ok"] is False
+    assert det_mix["motivo"] == "epoch_mixta"
+    # Ventana dentro de una sola época -> ok.
+    det_ok = src.snapshot_decodificable_detalle(101.0, 101.0)
+    assert det_ok["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# AC01/A — original MJPEG: no declarar "nativo" sobre bytes recodificados
+# ---------------------------------------------------------------------------
+
+def test_mjpeg_reencoded_no_se_declara_nativo():
+    src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
+                                  clock=lambda: 1000.0)
+    src.max_fps = 1000.0
+    src.append_jpeg(_jpeg(), 100.0, reencoded=True)
+    src.append_jpeg(_jpeg(), 101.0)
+    d = src.snapshot_decodificable_detalle(100.0, 101.0)
+    assert d["ok"] is True
+    kinds = {f["sequence"]: f["source_kind"] for f in d["jpeg_frames"]}
+    reencoded = [f for f in d["jpeg_frames"] if f.get("reencoded")]
+    natives = [f for f in d["jpeg_frames"] if not f.get("reencoded")]
+    assert len(reencoded) == 1 and reencoded[0]["source_kind"] == \
+        "reencoded_ndarray_jpeg"
+    assert len(natives) == 1 and natives[0]["source_kind"] == \
+        "native_source_jpeg"
+    # El contador global separa nativo vs recodificado (procedencia honesta).
+    st = src.stats()
+    assert st["reencoded"] == 1 and st["native"] == 1
+    assert kinds  # sanity
+
+
+def test_decoder_propaga_source_kind_reencoded():
+    from motor.core.hq_frame_provider import decodificar_ventana_jpeg
+    jpg = _jpeg()
+    pkg = {"jpeg_frames": [{
+        "jpeg": jpg, "capture_ts": 100.0, "sequence": 1,
+        "clock_uncertainty_s": 0.25,
+        "source_kind": "reencoded_ndarray_jpeg", "source_epoch": 2}]}
+    out = decodificar_ventana_jpeg(pkg, 99.0, 101.0)
+    assert out and out[0]["source_kind"] == "reencoded_ndarray_jpeg"
+    assert out[0]["incertidumbre_s"] == 0.25
+
+
+def test_decoder_no_inventa_incertidumbre_ausente():
+    from motor.core.hq_frame_provider import decodificar_ventana_jpeg
+    pkg = {"jpeg_frames": [{
+        "jpeg": _jpeg(), "capture_ts": 100.0, "sequence": 1,
+        "clock_uncertainty_s": None, "source_kind": "native_source_jpeg"}]}
+    out = decodificar_ventana_jpeg(pkg, 99.0, 101.0)
+    assert out and out[0]["incertidumbre_s"] is None
+
+
+# ---------------------------------------------------------------------------
+# AC02/D — incertidumbre MJPEG MEDIDA (no 0.5 fijo)
+# ---------------------------------------------------------------------------
+
+def test_mjpeg_incertidumbre_medida_por_intervalo():
+    """AC02: la CADENCIA entre capturas no es incertidumbre del reloj.
+
+    El intervalo real se publica como ``capture_interval_s``; la incertidumbre
+    permanece ``None`` si no se aporta una medida real (nunca 0.5 inventado).
+    """
+    src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
+                                  clock=lambda: 1000.0)
+    src.max_fps = 1000.0
+    src.append_jpeg(_jpeg(), 100.0)   # sin predecesor -> desconocida
+    src.append_jpeg(_jpeg(), 100.25)  # intervalo real 0.25 s
+    src.append_jpeg(_jpeg(), 100.50)  # intervalo real 0.25 s
+    d = src.snapshot_decodificable_detalle(100.0, 100.5)
+    assert d["ok"] is True
+    unc = [f["clock_uncertainty_s"] for f in d["jpeg_frames"]]
+    intervalos = [f["capture_interval_s"] for f in d["jpeg_frames"]]
+    assert unc == [None, None, None]        # no se inventa certeza
+    assert intervalos[0] is None
+    assert abs(intervalos[1] - 0.25) < 1e-6  # cadencia medida
+    assert abs(intervalos[2] - 0.25) < 1e-6
+    assert all(u != 0.5 for u in unc if u is not None)
+
+
+def test_mjpeg_incertidumbre_explicita_se_conserva():
+    """Solo una incertidumbre aportada por la fuente se publica como tal."""
+    src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
+                                  clock=lambda: 1000.0)
+    src.max_fps = 1000.0
+    src.append_jpeg(_jpeg(), 100.0, clock_uncertainty_s=0.08)
+    src.append_jpeg(_jpeg(), 100.2, clock_uncertainty_s=0.08)
+    d = src.snapshot_decodificable_detalle(100.0, 100.2)
+    assert d["ok"] is True
+    unc = [f["clock_uncertainty_s"] for f in d["jpeg_frames"]]
+    assert all(abs(u - 0.08) < 1e-6 for u in unc)
+
+
+# ---------------------------------------------------------------------------
+# AC03/B — snapshot JPEG aplica huecos e inicio truncado
+# ---------------------------------------------------------------------------
+
+def test_jpeg_snapshot_rechaza_inicio_truncado():
+    src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
+                                  clock=lambda: 1000.0)
+    src.max_fps = 1000.0
+    for i in range(5):
+        src.append_jpeg(_jpeg(), 110.0 + i)   # empieza en 110
+    # Ventana pedida desde 100: inicio no cubierto -> head_evicted.
+    det = src.snapshot_decodificable_detalle(100.0, 114.0)
+    assert det["ok"] is False
+    assert det["motivo"] in ("head_evicted", "head_truncado")
+
+
+def test_jpeg_snapshot_aplica_max_gap():
+    src = NativeJpegHistorySource(camera_id="c1", window_s=45.0,
+                                  clock=lambda: 1000.0)
+    src.max_fps = 1000.0
+    # Hueco interno grande entre 100 y 112 pero cola cubre el final 115.
+    for t in (100.0, 101.0, 112.0, 113.0, 114.0, 115.0):
+        src.append_jpeg(_jpeg(), t)
+    det = src.snapshot_decodificable_detalle(100.0, 115.0, max_gap_s=3.0)
+    assert det["ok"] is False
+    assert det["motivo"] == "hueco_captura"
 
 
 # ---------------------------------------------------------------------------

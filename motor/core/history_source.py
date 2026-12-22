@@ -54,12 +54,15 @@ class JpegHistoryEntry:
     arrival_wall: float
     arrival_mono: float
     clock_domain: str
-    clock_uncertainty_s: float
+    clock_uncertainty_s: float | None
+    capture_interval_s: float | None
     jpeg: bytes
     width: int
     height: int
     sha256: str
     size: int
+    reencoded: bool = False
+    jpeg_source_kind: str = "native_source_jpeg"
 
     def to_dict(self) -> dict:
         return {
@@ -73,11 +76,18 @@ class JpegHistoryEntry:
             "arrival_wall": float(self.arrival_wall),
             "arrival_mono": float(self.arrival_mono),
             "clock_domain": self.clock_domain,
-            "clock_uncertainty_s": float(self.clock_uncertainty_s),
+            "clock_uncertainty_s": (float(self.clock_uncertainty_s)
+                                    if self.clock_uncertainty_s is not None
+                                    else None),
+            "capture_interval_s": (float(self.capture_interval_s)
+                                   if self.capture_interval_s is not None
+                                   else None),
             "width": int(self.width),
             "height": int(self.height),
             "sha256": self.sha256,
             "bytes": int(self.size),
+            "reencoded": bool(self.reencoded),
+            "source_kind": self.jpeg_source_kind,
         }
 
 
@@ -110,8 +120,10 @@ class NativeJpegHistorySource:
         self._epoch = 1
         self._seq = 0
         self._last_capture_ts = 0.0
+        self._has_capture_ts = False
         self._last_accept_mono = 0.0
         self._last_sha = ""
+        self._last_uncertainty_s: float | None = None
         self.started = True
         self.ultimo_motivo_snapshot = ""
         self.snapshots_ok = 0
@@ -121,6 +133,8 @@ class NativeJpegHistorySource:
             "rejected_rate": 0, "evicted": 0, "reconnects": 0,
             "repeated_same_sha": 0, "bytes_current": 0,
             "span_s": 0.0, "width": 0, "height": 0,
+            "reencoded": 0, "native": 0, "uncertainty_measured": 0,
+            "last_uncertainty_s": None,
         }
 
     # -- capacidades -----------------------------------------------------
@@ -176,8 +190,21 @@ class NativeJpegHistorySource:
                     arrival_wall: float | None = None,
                     arrival_mono: float | None = None,
                     clock_domain: str = "capture",
-                    clock_uncertainty_s: float = 0.5,
-                    frame_id: str = "") -> dict:
+                    clock_uncertainty_s: float | None = None,
+                    frame_id: str = "",
+                    reencoded: bool = False,
+                    jpeg_source_kind: str | None = None) -> dict:
+        """Añade un JPEG con procedencia honesta.
+
+        - ``reencoded=True``: los bytes NO son del transporte original (se
+          obtuvieron re-codificando un ndarray ya decodificado, p.ej. por
+          ``cv2.VideoCapture``). Se etiqueta ``reencoded_ndarray_jpeg`` y nunca
+          se declara ``native_source_jpeg``. El consumidor debe conocer que el
+          original del bridge no está accesible por esa vía.
+        - El intervalo entre capturas es CADENCIA, no incertidumbre del reloj.
+          Se conserva en ``capture_interval_s``; si no se suministra una
+          incertidumbre medida, ésta permanece ``None``.
+        """
         with self._lock:
             self.stats_d["received"] += 1
             if not _jpeg_completo(jpeg):
@@ -186,12 +213,21 @@ class NativeJpegHistorySource:
             # Acota tasa por timestamp de CAPTURA (determinista). No elimina
             # observaciones temporales legítimas de una persona inmóvil.
             now_mono = float(self.mono())
-            ts = float(capture_ts)
+            ts_raw = float(capture_ts)
+            ts = ts_raw
             min_dt = 1.0 / self.max_fps
             if (self._last_capture_ts
                     and (ts - self._last_capture_ts) < (min_dt * 0.9)):
                 self.stats_d["rejected_rate"] += 1
                 return {"ok": False, "motivo": "rate_limit"}
+            interval = (round(ts_raw - self._last_capture_ts, 6)
+                        if self._has_capture_ts
+                        and ts_raw > self._last_capture_ts else None)
+            if clock_uncertainty_s is not None:
+                unc: float | None = max(0.0, float(clock_uncertainty_s))
+                self.stats_d["uncertainty_measured"] += 1
+            else:
+                unc = None
             if ts <= self._last_capture_ts:
                 ts = self._last_capture_ts + 1e-4
             dims = _jpeg_dims(jpeg)
@@ -202,6 +238,9 @@ class NativeJpegHistorySource:
                 self.stats_d["repeated_same_sha"] += 1
             self._last_sha = sha
             self._seq += 1
+            kind = (jpeg_source_kind
+                    or ("reencoded_ndarray_jpeg" if reencoded
+                        else "native_source_jpeg"))
             entry = JpegHistoryEntry(
                 source_id=self.source_id, source_epoch=self._epoch,
                 local_id=self.local_id, camera_id=self.camera_id,
@@ -212,16 +251,25 @@ class NativeJpegHistorySource:
                 arrival_mono=float(arrival_mono if arrival_mono is not None
                                    else now_mono),
                 clock_domain=str(clock_domain),
-                clock_uncertainty_s=max(0.0, float(clock_uncertainty_s)),
+                clock_uncertainty_s=unc,
+                capture_interval_s=interval,
                 jpeg=bytes(jpeg), width=w, height=h, sha256=sha,
-                size=len(jpeg))
+                size=len(jpeg), reencoded=bool(reencoded),
+                jpeg_source_kind=kind)
             self._entries.append(entry)
             self._bytes += entry.size
             self._last_capture_ts = ts
+            self._has_capture_ts = True
             self._last_accept_mono = now_mono
+            self._last_uncertainty_s = unc
             self.stats_d["accepted"] += 1
             self.stats_d["width"] = w
             self.stats_d["height"] = h
+            self.stats_d["last_uncertainty_s"] = unc
+            if entry.reencoded:
+                self.stats_d["reencoded"] += 1
+            else:
+                self.stats_d["native"] += 1
             self._evict()
             return {"ok": True, "motivo": "", "sequence": entry.sequence}
 
@@ -319,6 +367,37 @@ class NativeJpegHistorySource:
                 return {"ok": False, "motivo": motivo, "head_ts": head_ts,
                         "tail_ts": tail_ts, "last_ts": last_ts,
                         "requested": {"start": tf0, "end": tf1}}
+            # V4.10 (AC02/C): una ventana NUNCA mezcla épocas de fuente
+            # (reconexión). Si el recorte cruza un cambio de época se rechaza
+            # en lugar de aceptar una mezcla no fiable.
+            epochs = {e.source_epoch for e in cand}
+            if len(epochs) > 1:
+                self.snapshots_fail += 1
+                self.ultimo_motivo_snapshot = "epoch_mixta"
+                return {"ok": False, "motivo": "epoch_mixta",
+                        "epochs": sorted(int(x) for x in epochs),
+                        "requested": {"start": tf0, "end": tf1}}
+            # V4.10 (AC03/B): no devolver éxito si el inicio pedido no está
+            # cubierto (inicio truncado) o si hay un hueco de captura excesivo.
+            if first_ts > tf0 + tol:
+                motivo = ("head_evicted" if head_ts > tf0 + tol
+                          else "head_truncado")
+                self.snapshots_fail += 1
+                self.ultimo_motivo_snapshot = motivo
+                return {"ok": False, "motivo": motivo,
+                        "first_ts": float(first_ts), "head_ts": head_ts,
+                        "requested": {"start": tf0, "end": tf1}}
+            max_gap = max(
+                (b.capture_ts - a.capture_ts)
+                for a, b in zip(cand, cand[1:])) if len(cand) > 1 else 0.0
+            gap_lim = (float(max_gap_s) if max_gap_s is not None
+                       else max(2.0, 4.0 / self.max_fps))
+            if max_gap > gap_lim:
+                self.snapshots_fail += 1
+                self.ultimo_motivo_snapshot = "hueco_captura"
+                return {"ok": False, "motivo": "hueco_captura",
+                        "max_gap_s": round(max_gap, 3),
+                        "requested": {"start": tf0, "end": tf1}}
             self.snapshots_ok += 1
             self.ultimo_motivo_snapshot = ""
             epoch = cand[-1].source_epoch
@@ -337,10 +416,7 @@ class NativeJpegHistorySource:
                 "last_ts": float(last_ts),
                 "bytes": sum(e.size for e in cand),
                 "packet_count": len(cand),
-                "max_gap_s": round(max(
-                    (b.capture_ts - a.capture_ts)
-                    for a, b in zip(cand, cand[1:])) if len(cand) > 1 else 0.0,
-                    3),
+                "max_gap_s": round(max_gap, 3),
                 "truncado": bool(first_ts > tf0 + 1e-6),
                 "requested": {"start": tf0, "end": tf1,
                               "margen_s": float(margen_s)},

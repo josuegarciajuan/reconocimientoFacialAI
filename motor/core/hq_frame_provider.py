@@ -1506,7 +1506,8 @@ class FFmpegPacketTap:
     def __init__(self, url: str, on_packet, *, ffmpeg_bin: str = "ffmpeg",
                  recv_clock=None, reconnect_s: float = 2.0,
                  name: str = "retro-tap", max_reconnect_s: float = 60.0,
-                 timeout_s: float | None = None) -> None:
+                 timeout_s: float | None = None,
+                 video_format: str | None = None) -> None:
         self.url = str(url)
         self.on_packet = on_packet
         self.ffmpeg_bin = str(ffmpeg_bin or "ffmpeg")
@@ -1515,12 +1516,17 @@ class FFmpegPacketTap:
         self.max_reconnect_s = max(self.reconnect_s, float(max_reconnect_s))
         self.name = name
         self.timeout_s = timeout_s
+        # Restricción opcional. Sin ella el códec se detecta en el stream del
+        # demux; nunca se presupone H.264 para una cámara HEVC.
+        self.video_format = video_format
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
+        self._container = None
         self.stats = {"reinicios": 0, "paquetes": 0, "keyframes": 0,
                       "errores": 0, "ultimo_error": "", "bytes": 0,
-                      "primer_ts": 0.0, "ultimo_ts": 0.0}
+                      "primer_ts": 0.0, "ultimo_ts": 0.0,
+                      "pts_reales": 0, "pts_sinteticos": 0}
         self._stats_t0 = time.monotonic()
         self._base_pts: float | None = None
         self._base_wall: float | None = None
@@ -1532,11 +1538,14 @@ class FFmpegPacketTap:
                "-nostdin"]
         if self.url.lower().startswith("rtsp://"):
             cmd += ["-rtsp_transport", "tcp"]
+        fmt = (self.video_format
+               or __import__("os").environ.get("RF_HQ_TAP_FORMAT", "h264")
+               or "h264")
+        fmt = "hevc" if fmt.lower() in ("h265", "hevc") else "h264"
         # Salida Annex-B cruda: los NVR/RTSP sin PTS fallan al muxear
-        # mpegts ("first pts value must be set"); el parser Annex-B pone
-        # timestamp por llegada y detecta códec/keyframe/params.
-        cmd += ["-i", self.url, "-an", "-c", "copy", "-f", "h264",
-                "pipe:1"]
+        # mpegts ("first pts value must be set"); el parser Annex-B extrae
+        # PES/PTS reales (V4.10 AC01/D03) y detecta códec/keyframe/params.
+        cmd += ["-i", self.url, "-an", "-c", "copy", "-f", fmt, "pipe:1"]
         return cmd
 
     def start(self) -> None:
@@ -1549,6 +1558,12 @@ class FFmpegPacketTap:
 
     def stop(self) -> None:
         self._stop.set()
+        container = self._container
+        if container is not None:
+            try:
+                container.close()
+            except Exception:  # noqa: BLE001
+                pass
         proc = self._proc
         if proc is not None:
             try:
@@ -1580,10 +1595,116 @@ class FFmpegPacketTap:
         self._last_ts = ts
         return ts
 
+    @staticmethod
+    def _codec_name(stream) -> str | None:
+        name = str(getattr(getattr(stream, "codec_context", None),
+                           "name", "") or "").lower()
+        if name in ("h264", "avc"):
+            return "h264"
+        if name in ("hevc", "h265"):
+            return "h265"
+        return None
+
+    @staticmethod
+    def _params_annexb(payload: bytes, codec: str) -> bytes:
+        params = []
+        for _pos, _clen, nal in _iter_start_codes(payload):
+            try:
+                _vcl, _kf, is_param = AnnexBParser._vcl_y_kf(nal, codec)
+            except (IndexError, ValueError):
+                continue
+            if is_param and nal not in params:
+                params.append(nal)
+        return b"".join(params)
+
+    def _emit_demux_packet(self, packet, stream, codec: str) -> bool:
+        """Publica el paquete preservando PTS/DTS/time_base del demux."""
+        from motor.core.compressed_ring_buffer import CodecParams, CompressedPacket
+
+        payload = bytes(packet)
+        if not payload:
+            return False
+        if not (payload.startswith(b"\x00\x00\x01")
+                or payload.startswith(b"\x00\x00\x00\x01")):
+            self.stats["errores"] += 1
+            self.stats["ultimo_error"] = "packet_not_annexb"
+            return False
+        tb = getattr(packet, "time_base", None) or getattr(stream, "time_base", None)
+        pts_raw = getattr(packet, "pts", None)
+        dts_raw = getattr(packet, "dts", None)
+        try:
+            pts_s = (float(pts_raw * tb)
+                     if pts_raw is not None and tb is not None else None)
+        except (TypeError, ValueError, OverflowError):
+            pts_s = None
+        ts = self._ts_para(pts_s)
+        keyframe = bool(getattr(packet, "is_keyframe", False))
+        if pts_s is None:
+            self.stats["pts_sinteticos"] += 1
+        else:
+            self.stats["pts_reales"] += 1
+        params_data = self._params_annexb(payload, codec)
+        if params_data:
+            self._params[codec] = params_data
+        context = getattr(stream, "codec_context", None)
+        pkt = CompressedPacket(
+            seq=0, ts=ts, data=payload, keyframe=keyframe, codec=codec,
+            pts=pts_raw, dts=dts_raw, time_base=tb)
+        extradata = self._params.get(codec) or b""
+        params = (CodecParams(
+            codec, int(getattr(context, "width", 0) or 0),
+            int(getattr(context, "height", 0) or 0), extradata)
+                  if extradata else None)
+        self.stats["paquetes"] += 1
+        self.stats["bytes"] += len(payload)
+        if not self.stats["primer_ts"]:
+            self.stats["primer_ts"] = ts
+        self.stats["ultimo_ts"] = ts
+        if keyframe:
+            self.stats["keyframes"] += 1
+        self.on_packet(pkt, codec, params)
+        return True
+
+    def demux_once(self) -> int:
+        """Abre y drena una fuente una vez usando libavformat/PyAV."""
+        import av
+
+        options = {}
+        if self.url.lower().startswith("rtsp://"):
+            options["rtsp_transport"] = "tcp"
+            if self.timeout_s:
+                options["stimeout"] = str(int(float(self.timeout_s) * 1_000_000))
+        container = av.open(self.url, mode="r", options=options)
+        self._container = container
+        count = 0
+        try:
+            streams = [s for s in container.streams if s.type == "video"]
+            if not streams:
+                raise RuntimeError("video_stream_missing")
+            stream = streams[0]
+            codec = self._codec_name(stream)
+            if codec is None:
+                raise RuntimeError("unsupported_video_codec")
+            expected = str(self.video_format or "").lower()
+            if expected:
+                expected = "h265" if expected in ("h265", "hevc") else "h264"
+                if expected != codec:
+                    raise RuntimeError("video_codec_mismatch")
+            for packet in container.demux(stream):
+                if self._stop.is_set():
+                    break
+                if self._emit_demux_packet(packet, stream, codec):
+                    count += 1
+        finally:
+            try:
+                container.close()
+            finally:
+                self._container = None
+        return count
+
     def _procesar(self, parser: AnnexBParser, salida: list[dict]) -> None:
         from motor.core.compressed_ring_buffer import (CodecParams,
                                                        CompressedPacket)
-        base = float(self.recv_clock())
         for i, item in enumerate(salida):
             payload = item.get("data") or b""
             codec = item.get("codec")
@@ -1596,9 +1717,22 @@ class FFmpegPacketTap:
                     actual += p
             if actual:
                 self._params[codec] = actual
-            ts = max(self._last_ts + 0.001 if self._last_ts else base,
-                     base + i * 0.04)
-            self._last_ts = ts
+            # V4.10 (AC01/AC02 / D03): usar el PTS REAL extraído de PES cuando
+            # existe (reloj de captura real, alineado a wall en el primer PTS).
+            # Solo si el paquete no trae PTS se sintetiza un paso de 0.04 s y
+            # se contabiliza como sintético (no se presenta como real).
+            pts_raw = item.get("pts")
+            try:
+                pts = float(pts_raw) if pts_raw is not None else None
+            except (TypeError, ValueError):
+                pts = None
+            ts = self._ts_para(pts)
+            if pts is not None:
+                self.stats["pts_reales"] = int(
+                    self.stats.get("pts_reales", 0)) + 1
+            else:
+                self.stats["pts_sinteticos"] = int(
+                    self.stats.get("pts_sinteticos", 0)) + 1
             kf = bool(item.get("keyframe"))
             pkt = CompressedPacket(seq=0, ts=ts, data=payload,
                                    keyframe=kf, codec=codec)
@@ -1620,43 +1754,23 @@ class FFmpegPacketTap:
     def _loop(self) -> None:
         espera = self.reconnect_s
         while not self._stop.is_set():
-            parser = AnnexBParser()
             self._base_pts = None
             self._base_wall = None
             self._last_ts = 0.0
-            proc = None
             try:
-                proc = subprocess.Popen(
-                    self._cmd(), stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                    bufsize=0)
-                self._proc = proc
-                assert proc.stdout is not None
-                while not self._stop.is_set():
-                    chunk = proc.stdout.read(4096)
-                    if not chunk:
-                        break
-                    salida = parser.feed(chunk)
-                    self._procesar(parser, salida)
-                salida = parser.flush()
-                self._procesar(parser, salida)
+                self.demux_once()
                 if not self._stop.is_set():
                     self.stats["reinicios"] += 1
-                    self.stats["ultimo_error"] = "eof_ffmpeg"
+                    self.stats["ultimo_error"] = "eof_demux"
             except Exception as exc:  # noqa: BLE001 — aislado por cámara
                 self.stats["errores"] += 1
                 self.stats["ultimo_error"] = type(exc).__name__
             finally:
                 try:
-                    if proc is not None:
-                        proc.terminate()
-                        proc.wait(timeout=2)
+                    if self._container is not None:
+                        self._container.close()
                 except Exception:  # noqa: BLE001
-                    try:
-                        if proc is not None:
-                            proc.kill()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    pass
                 self._proc = None
             if self._stop.is_set():
                 break
@@ -2447,6 +2561,8 @@ def decodificar_ventana_jpeg(pkg: dict, t0: float, t1: float, *,
             e, "sequence", None)
         unc = e.get("clock_uncertainty_s") if isinstance(e, dict) else getattr(
             e, "clock_uncertainty_s", None)
+        src_kind = (e.get("source_kind") if isinstance(e, dict) else None) \
+            or getattr(e, "jpeg_source_kind", None) or "native_source_jpeg"
         frame = None
         if cv2 is not None and np is not None:
             try:
@@ -2463,7 +2579,9 @@ def decodificar_ventana_jpeg(pkg: dict, t0: float, t1: float, *,
             "ts": float(ts),
             "frame": frame,
             "jpeg_original": bytes(jpeg),
-            "incertidumbre_s": float(unc) if unc is not None else 0.5,
+            # V4.10 (AC02): no inventar 0.5 s como certeza; propagar la
+            # incertidumbre REAL medida (None si desconocida).
+            "incertidumbre_s": (float(unc) if unc is not None else None),
             "reloj": "fuente_mjpeg",
             "pts_presentacion": None,
             "keyframe_seq": (int(seq) if seq is not None else None),
@@ -2471,7 +2589,7 @@ def decodificar_ventana_jpeg(pkg: dict, t0: float, t1: float, *,
             "packet_seq_range": ([int(seq), int(seq)] if seq is not None
                                  else None),
             "codec": "mjpeg",
-            "source_kind": "native_source_jpeg",
+            "source_kind": str(src_kind),
             "source_epoch": (int(e.get("source_epoch"))
                              if isinstance(e, dict)
                              and e.get("source_epoch") is not None else None),

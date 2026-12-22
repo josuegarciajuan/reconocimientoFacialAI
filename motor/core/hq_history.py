@@ -206,6 +206,13 @@ class HistoryConfig:
     max_queue: int = 64
     decode_timeout_s: float = 20.0
     post_wait_max_s: float = 4.0
+    # V4.10 (AC06): extrapolación máxima (s) de la trayectoria al tiempo del
+    # frame histórico. Más allá se rechaza (bounded extrapolation).
+    association_max_extrap_s: float = 2.0
+    # V4.10 (AC05): TTL de la caché NEGATIVA de geometría (reintenta calibrar).
+    geometry_negative_ttl_s: float = 60.0
+    # V4.10 (AC08): estado durable de peticiones (FSM/ACK). Vacío = en memoria.
+    ledger_path: str = ""
 
     @classmethod
     def from_env(cls, *, cameras: int = 0) -> "HistoryConfig":
@@ -238,6 +245,7 @@ class HistoryConfig:
                 "RF_HQ_HISTORY_DECODE_TIMEOUT_S", 20.0)),
             post_wait_max_s=max(0.0, _env_float(
                 "RF_HQ_HISTORY_POST_WAIT_MAX_S", 4.0)),
+            ledger_path=str(_env("RF_HQ_HISTORY_LEDGER_PATH") or "").strip(),
         )
 
     def budget_por_camara(self, cameras: int) -> int:
@@ -408,14 +416,35 @@ def _geom_key(sub_size, main_size, method: str) -> str:
             f"{int(main_size[0])}x{int(main_size[1])}:{method}")
 
 
+def declares_same_framing(source_profile) -> bool:
+    """¿La fuente DECLARA que substream y main comparten encuadre?
+
+    AC05: el mismo aspect ratio NO demuestra el mismo encuadre (dos streams
+    16:9 pueden tener distinto FOV/crop). Solo se acepta escala pura cuando la
+    fuente/capacidades lo declaran explícitamente con su motivo.
+    """
+    if isinstance(source_profile, dict):
+        return (bool(source_profile.get("same_framing"))
+                and bool(str(source_profile.get("basis") or "").strip()))
+    if isinstance(source_profile, str):
+        return source_profile.strip() in (
+            "same_framing", "same_channel_same_fov")
+    if isinstance(source_profile, (list, tuple, set)):
+        return "same_framing" in {str(v) for v in source_profile}
+    return False
+
+
 def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
                        main_jpeg: bytes | None = None,
+                       source_profile=None,
                        min_inliers: int = 12) -> dict | None:
     """Calibración automática y global sub→main (sin listas de cámaras).
 
-    - Si los encuadres comparten relación de aspecto: escala pura demostrable.
-    - Si difieren y hay par de imágenes con features: homografía validada por
-      inliers (ORB) si OpenCV está disponible; si no cumple, ``None``.
+    - Escala pura: SOLO si la fuente declara que comparte encuadre
+      (``declares_same_framing``). Mismo aspect por sí solo NO basta.
+    - En cualquier otro caso, con un par de imágenes contemporáneas: homografía
+      validada por inliers espacialmente distribuidos, error de reproyección
+      bajo y homografía no degenerada (determinante y área coherentes).
     - Si no hay calibración fiable: ``None`` (el llamador NO inventa ROI).
     """
     try:
@@ -425,11 +454,16 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
         return None
     if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0:
         return None
-    if abs(_aspect(sub_size) - _aspect(main_size)) <= 0.01 * _aspect(main_size):
+    if (abs(_aspect(sub_size) - _aspect(main_size))
+            <= 0.01 * _aspect(main_size)
+            and declares_same_framing(source_profile)):
         return {
             "sx": dw / sw, "sy": dh / sh, "ox": 0.0, "oy": 0.0,
             "method": "scale", "validated": True, "error_px": 0.0,
             "inliers": 0, "key": _geom_key(sub_size, main_size, "scale"),
+            "profile_basis": (source_profile.get("basis")
+                              if isinstance(source_profile, dict)
+                              else str(source_profile or "same_framing")),
         }
     if not sub_jpeg or not main_jpeg:
         return None
@@ -460,18 +494,48 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
         inliers = int(mask.sum())
         if inliers < int(min_inliers):
             return None
+        inlier_mask = mask.ravel().astype(bool)
+        pts = src[inlier_mask].reshape(-1, 2)
+        dst_in = dst[inlier_mask].reshape(-1, 2)
+        # Homografía no degenerada: determinante 2x2 finito y no nulo.
+        Hf = np.asarray(H, dtype=np.float64)
+        if not bool(np.all(np.isfinite(Hf))):
+            return None
+        det = float(np.linalg.det(Hf[:2, :2]))
+        if not math.isfinite(det) or abs(det) < 1e-6:
+            return None
+        # Cobertura espacial: los inliers no pueden estar todos en un punto.
+        a_bbox = np.ptp(pts, axis=0)
+        b_bbox = np.ptp(dst_in, axis=0)
+        if (a_bbox[0] < 0.15 * a.shape[1] or a_bbox[1] < 0.15 * a.shape[0]
+                or b_bbox[0] < 0.15 * b.shape[1]
+                or b_bbox[1] < 0.15 * b.shape[0]):
+            return None
         # Error de reproyección de los inliers.
-        pts = src[mask.ravel().astype(bool)].reshape(-1, 1, 2)
-        proj = cv2.perspectiveTransform(pts, H)
+        proj = cv2.perspectiveTransform(
+            pts.reshape(-1, 1, 2).astype(np.float64), Hf)
+        if proj is None:
+            return None
         err = float(np.mean(np.linalg.norm(
-            proj.reshape(-1, 2) - dst[mask.ravel().astype(bool)].reshape(-1, 2),
-            axis=1)))
+            proj.reshape(-1, 2) - dst_in, axis=1)))
         if not math.isfinite(err) or err > 8.0:
             return None
+        # Esquinas de origen deben caer dentro (con margen) del destino.
+        corners = np.asarray([[[0.0, 0.0]], [[sw, 0.0]], [[sw, sh]],
+                              [[0.0, sh]]], dtype=np.float64)
+        pc = cv2.perspectiveTransform(corners, Hf)
+        if pc is None or not bool(np.all(np.isfinite(pc))):
+            return None
+        pc = pc.reshape(-1, 2)
+        if (pc[:, 0].min() < -0.1 * dw or pc[:, 0].max() > 1.1 * dw
+                or pc[:, 1].min() < -0.1 * dh
+                or pc[:, 1].max() > 1.1 * dh):
+            return None
         return {
-            "homography": H.tolist(), "method": "homography",
+            "homography": Hf.tolist(), "method": "homography",
             "validated": True, "inliers": inliers, "error_px": round(err, 3),
             "key": _geom_key(sub_size, main_size, "homography"),
+            "profile_basis": "homography_validada",
         }
     except Exception:  # noqa: BLE001
         return None
@@ -527,34 +591,62 @@ def cv2_perspective(points, H):
 
 
 class GeometryStore:
-    """Caché de calibración estable por cámara; se invalida si cambia el perfil."""
+    """Caché de calibración estable por cámara; se invalida si cambia el perfil.
 
-    def __init__(self, *, calibration_fn=None, clock=None):
+    V4.10 (AC05): la caché NEGATIVA (calibración fallida) ya NO es permanente:
+    tiene TTL (``negative_ttl_s``) y se reintenta la calibración al expirar.
+    Además se invalida por perfil/resolución (key_base) y por reconexión
+    (``invalidate`` llamado desde ``notify_reconnect``).
+    """
+
+    def __init__(self, *, calibration_fn=None, clock=None,
+                 negative_ttl_s: float = 60.0):
         self._lock = threading.RLock()
         self._cache: dict[str, dict] = {}
         self.calibration_fn = calibration_fn
         self.clock = clock or time.time
+        self.negative_ttl_s = max(0.0, float(negative_ttl_s))
         self.calibrados = 0
         self.invalidaciones = 0
+        self.negative_retries = 0
 
     def get(self, camera_id: str, sub_size, main_size, *,
             sub_jpeg: bytes | None = None, main_jpeg: bytes | None = None,
-            profile_sig: str = "") -> dict | None:
+            profile_sig: str = "", source_profile=None) -> dict | None:
         cid = str(camera_id)
+        proof_sig = ("1" if declares_same_framing(source_profile) else "0")
         key_base = (f"{int(sub_size[0])}x{int(sub_size[1])}->"
-                    f"{int(main_size[0])}x{int(main_size[1])}:{profile_sig}")
+                    f"{int(main_size[0])}x{int(main_size[1])}:"
+                    f"{profile_sig}:{proof_sig}")
         with self._lock:
             cur = self._cache.get(cid)
             if cur is not None:
                 if cur.get("key_base") == key_base:
-                    return cur.get("geometry")
-                # Cambió resolución/crop/perfil → invalidar.
-                self._cache.pop(cid, None)
-                self.invalidaciones += 1
+                    geom0 = cur.get("geometry")
+                    if geom0 is not None:
+                        return geom0
+                    # Caché negativa con TTL: reintentar tras expirar.
+                    age = float(self.clock()) - float(cur.get("ts") or 0.0)
+                    if age < self.negative_ttl_s:
+                        return None
+                    self._cache.pop(cid, None)
+                    self.invalidaciones += 1
+                    self.negative_retries += 1
+                else:
+                    # Cambió resolución/crop/perfil → invalidar.
+                    self._cache.pop(cid, None)
+                    self.invalidaciones += 1
         fn = self.calibration_fn or calibrar_geometria
         try:
             geom = fn(sub_size, main_size, sub_jpeg=sub_jpeg,
-                      main_jpeg=main_jpeg)
+                      main_jpeg=main_jpeg, source_profile=source_profile)
+        except TypeError:
+            # Compatibilidad con calibradores inyectados de firma antigua.
+            try:
+                geom = fn(sub_size, main_size, sub_jpeg=sub_jpeg,
+                          main_jpeg=main_jpeg)
+            except Exception:  # noqa: BLE001
+                geom = None
         except Exception:  # noqa: BLE001
             geom = None
         with self._lock:
@@ -590,6 +682,8 @@ class GeometryStore:
                 "camaras_en_cache": len(self._cache),
                 "calibrados": self.calibrados,
                 "invalidaciones": self.invalidaciones,
+                "negative_retries": self.negative_retries,
+                "negative_ttl_s": self.negative_ttl_s,
                 "keys": {cid: (v.get("geometry") or {}).get("key")
                          for cid, v in self._cache.items()},
             }
@@ -614,9 +708,49 @@ def _iou(a, b) -> float:
     return (inter / denom) if denom > 0 else 0.0
 
 
+def interpolar_roi(samples, t: float, *,
+                   max_extrap_s: float = 2.0) -> tuple | None:
+    """V4.10 (AC06): ROI normalizada en el instante ``t`` interpolando la
+    trayectoria (``TrackSample``).
+
+    - Interpolación lineal entre muestras que rodean ``t``.
+    - Extrapolación ACOTADA: antes de la primera / después de la última muestra
+      solo hasta ``max_extrap_s``; si no, devuelve ``None`` (sin cobertura
+      temporal -> no se asocia: nunca se inventa la posición de otra persona).
+    """
+    ss = sorted((s for s in (samples or []) if s is not None),
+                key=lambda s: float(s.ts))
+    if not ss:
+        return None
+    t = float(t)
+    if len(ss) == 1:
+        if abs(t - float(ss[0].ts)) > max_extrap_s:
+            return None
+        return tuple(float(v) for v in ss[0].bbox_norm)
+    if t <= float(ss[0].ts):
+        if (float(ss[0].ts) - t) > max_extrap_s:
+            return None
+        return tuple(float(v) for v in ss[0].bbox_norm)
+    if t >= float(ss[-1].ts):
+        if (t - float(ss[-1].ts)) > max_extrap_s:
+            return None
+        return tuple(float(v) for v in ss[-1].bbox_norm)
+    for a, b in zip(ss, ss[1:]):
+        ta, tb = float(a.ts), float(b.ts)
+        if ta <= t <= tb:
+            if tb - ta <= 1e-9:
+                return tuple(float(v) for v in b.bbox_norm)
+            w = (t - ta) / (tb - ta)
+            return tuple(
+                float(a.bbox_norm[i]) * (1.0 - w) + float(b.bbox_norm[i]) * w
+                for i in range(4))
+    return tuple(float(v) for v in ss[-1].bbox_norm)
+
+
 def asociar_cara(pass_req: PassRequest, faces: list, main_size,
                  geometry: dict | None, *, require_geometry: bool = True,
-                 iou_min: float = 0.05) -> dict:
+                 iou_min: float = 0.05, t: float | None = None,
+                 max_extrap_s: float = 2.0) -> dict:
     """Asocia las caras del frame principal al pase de forma inequívoca.
 
     - 0 caras → state="none" (face_not_found), no confirma.
@@ -630,7 +764,23 @@ def asociar_cara(pass_req: PassRequest, faces: list, main_size,
         return {"state": "none", "face_index": None, "method": "",
                 "error_px": None, "candidates": 0,
                 "reason": "face_not_found", "mapped_roi": None}
-    roi = pass_req.roi_norm
+    # V4.10 (AC06): si hay tiempo del frame y trayectoria, interpolar la ROI
+    # al instante histórico con extrapolación acotada (nunca la última muestra
+    # fija como si valiera para cualquier instante). Sin cobertura temporal ->
+    # unknown (no se asocia a otra persona).
+    track_used = False
+    roi = None
+    if t is not None and pass_req.samples:
+        roi = interpolar_roi(pass_req.samples, t,
+                             max_extrap_s=max_extrap_s)
+        if roi is None:
+            return {"state": "unknown", "face_index": None, "method": "",
+                    "error_px": None, "candidates": len(faces),
+                    "reason": "track_sin_cobertura_temporal",
+                    "mapped_roi": None}
+        track_used = True
+    if roi is None:
+        roi = pass_req.roi_norm
     if roi is None and pass_req.samples:
         roi = pass_req.samples[-1].bbox_norm
     if roi is None:
@@ -681,14 +831,83 @@ def asociar_cara(pass_req: PassRequest, faces: list, main_size,
     if len(hits) == 1:
         return {"state": "unique", "face_index": hits[0], "method": method,
                 "error_px": geometry.get("error_px"), "candidates": len(hits),
-                "reason": "ok", "mapped_roi": list(mapped)}
+                "reason": "ok", "mapped_roi": list(mapped),
+                "track_interpolated": bool(track_used)}
     if len(hits) == 0:
         return {"state": "none", "face_index": None, "method": method,
                 "error_px": geometry.get("error_px"), "candidates": 0,
-                "reason": "face_not_found", "mapped_roi": list(mapped)}
+                "reason": "face_not_found", "mapped_roi": list(mapped),
+                "track_interpolated": bool(track_used)}
     return {"state": "ambiguous", "face_index": None, "method": method,
             "error_px": geometry.get("error_px"), "candidates": len(hits),
-            "reason": "multiples_caras_en_roi", "mapped_roi": list(mapped)}
+            "reason": "multiples_caras_en_roi", "mapped_roi": list(mapped),
+            "track_interpolated": bool(track_used)}
+
+
+def _track_center_x(req: PassRequest, t: float) -> float | None:
+    roi = interpolar_roi(req.samples, t, max_extrap_s=0.0) if req.samples else \
+        req.roi_norm
+    return ((float(roi[0]) + float(roi[2])) / 2.0) if roi is not None else None
+
+
+def _tracks_cross(a: PassRequest, b: PassRequest) -> bool:
+    """Detecta inversión de orden horizontal dentro del intervalo compartido."""
+    if not a.samples or not b.samples:
+        return False
+    lo = max(float(a.samples[0].ts), float(b.samples[0].ts))
+    hi = min(float(a.samples[-1].ts), float(b.samples[-1].ts))
+    if hi <= lo:
+        return False
+    a0, b0 = _track_center_x(a, lo), _track_center_x(b, lo)
+    a1, b1 = _track_center_x(a, hi), _track_center_x(b, hi)
+    if None in (a0, b0, a1, b1):
+        return False
+    d0, d1 = float(a0) - float(b0), float(a1) - float(b1)
+    return d0 * d1 < 0.0
+
+
+def asociar_caras_global(pass_reqs, faces: list, main_size,
+                         geometry: dict | None, *,
+                         require_geometry: bool = True,
+                         iou_min: float = 0.05, t: float | None = None,
+                         max_extrap_s: float = 2.0) -> dict[str, dict]:
+    """Asociación conservadora uno-a-uno para todas las pistas del frame.
+
+    Primero calcula los candidatos espaciales de cada pista y después valida
+    globalmente que ninguna cara se reutilice. Un cruce de trayectorias o una
+    cara reclamada por varias pistas produce abstención para todas las
+    implicadas: no se resuelve con el orden de llamadas ni con un greedy.
+    """
+    reqs = list(pass_reqs or [])
+    out = {
+        r.request_id: asociar_cara(
+            r, faces, main_size, geometry, require_geometry=require_geometry,
+            iou_min=iou_min, t=t, max_extrap_s=max_extrap_s)
+        for r in reqs
+    }
+    crossed = set()
+    for i, a in enumerate(reqs):
+        for b in reqs[i + 1:]:
+            if _tracks_cross(a, b):
+                crossed.update((a.request_id, b.request_id))
+    for rid in crossed:
+        prev = out[rid]
+        out[rid] = {**prev, "state": "ambiguous", "face_index": None,
+                    "reason": "cruce_trayectorias"}
+
+    owners: dict[int, list[str]] = {}
+    for rid, assoc in out.items():
+        idx = assoc.get("face_index")
+        if assoc.get("state") == "unique" and idx is not None:
+            owners.setdefault(int(idx), []).append(rid)
+    for rids in owners.values():
+        if len(rids) < 2:
+            continue
+        for rid in rids:
+            prev = out[rid]
+            out[rid] = {**prev, "state": "ambiguous", "face_index": None,
+                        "reason": "asignacion_global_ambigua"}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -860,14 +1079,29 @@ class MainHistoryService:
         tap_factory=None,
         ring_factory=None,
         sub_jpeg_provider=None,
+        ledger=None,
+        ledger_path: str | None = None,
     ) -> None:
         self.cfg = cfg or HistoryConfig.from_env()
+        # AC08/AC09: FSM durable de peticiones y ACK real del consumidor.
+        self.ledger = ledger
+        if self.ledger is None:
+            path = ledger_path if ledger_path is not None else getattr(
+                self.cfg, "ledger_path", "")
+            if path:
+                from motor.core.hq_request_ledger import HQRequestLedger
+                self.ledger = HQRequestLedger(
+                    str(path), clock=clock, max_retries=2)
+        self._delivered_acked: set[str] = set()
         self.on_candidate = on_candidate
         self._decoder = decoder
         self._analyzer = analyzer
         self.clock = clock
         self.mono = mono
-        self.geometry = geometry or GeometryStore(clock=clock)
+        self.geometry = geometry or GeometryStore(
+            clock=clock,
+            negative_ttl_s=float(getattr(
+                cfg, "geometry_negative_ttl_s", 60.0)))
         self.presupuesto = presupuesto
         self.owner_id = owner_id or f"hq-history:{os.getpid()}"
         self.logger = logger
@@ -884,6 +1118,11 @@ class MainHistoryService:
         self._requests: dict[str, PassRequest] = {}
         self._session_to_req: dict[str, str] = {}
         self._enqueued: set[str] = set()
+        # AC08: peticiones ya resueltas/terminales. No entran en la asociación
+        # global de frames posteriores ni impiden una extensión que las
+        # reactive (una extensión vuelve a encolar la revisión nueva).
+        self._terminal_requests: set[str] = set()
+        self._extension_pending: dict[str, object] = {}
         self._queue: queue.Queue = queue.Queue(maxsize=int(self.cfg.max_queue))
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
@@ -963,31 +1202,42 @@ class MainHistoryService:
                 cid = str(spec.get("camera_id") or "")
                 local_id = int(spec.get("local_id") or 1)
                 url = str(spec.get("url") or "")
+                source_profile = spec.get("source_profile")
+                if source_profile is None and spec.get("same_framing"):
+                    source_profile = {
+                        "same_framing": True,
+                        "basis": str(spec.get("same_framing_basis")
+                                     or "capacidad_declarada"),
+                    }
             else:
                 cid = str(getattr(spec, "camera_id", "") or "")
                 local_id = int(getattr(spec, "local_id", 1) or 1)
                 url = str(getattr(spec, "url", "") or "")
+                source_profile = getattr(spec, "source_profile", None)
             if not cid or not url:
                 continue
-            nuevos[cid] = (local_id, url)
+            nuevos[cid] = (local_id, url, source_profile)
         with self._lock:
             if not _solo_alta:
                 removidos = [c for c in list(self._specs) if c not in nuevos]
                 for cid in removidos:
                     self._bajar_camara(cid)
-            for cid, (local_id, url) in nuevos.items():
+            for cid, (local_id, url, source_profile) in nuevos.items():
                 if cid in self.buffers:
                     continue
                 self._alta_camara(cid, local_id, url, budget_bytes,
-                                  CompressedRingBuffer, CodecParams, main_url)
+                                  CompressedRingBuffer, CodecParams, main_url,
+                                  source_profile=source_profile)
 
     def _alta_camara(self, cid, local_id, url, budget_bytes,
-                     CompressedRingBuffer, CodecParams, main_url) -> None:
+                     CompressedRingBuffer, CodecParams, main_url,
+                     *, source_profile=None) -> None:
         from motor.core.history_source import (NativeJpegHistorySource,
                                                source_kind_for_url)
         kind = source_kind_for_url(url)
         self._specs[cid] = {"local_id": int(local_id), "url": url,
-                            "source_kind": kind}
+                            "source_kind": kind,
+                            "source_profile": source_profile}
         st = self._cam(cid)
         st["source_kind"] = kind
         if kind == "native_jpeg":
@@ -1022,7 +1272,8 @@ class MainHistoryService:
             reloj=self.clock)
         self.buffers[cid] = ring
         self._specs[cid] = {"local_id": int(local_id), "url": url,
-                            "main_url": main}
+                            "main_url": main, "source_kind": kind,
+                            "source_profile": source_profile}
         if not str(main).lower().startswith("rtsp://"):
             # Fuente no RTSP (p. ej. MJPEG HTTP): no hay tap comprimido H.264
             # aplicable. Se registra el motivo exacto (sin tap) y se conserva
@@ -1177,6 +1428,29 @@ class MainHistoryService:
                 st["ultimo_paquet_wall"] = float(self.clock())
         return res
 
+    # -- reconexión de la fuente ----------------------------------------
+    def notify_reconnect(self, camera_id: str) -> None:
+        """Avisa de que la conexión de la cámara se reconectó.
+
+        V4.10 (AC02/C): incrementa la época de la fuente JPEG/MJPEG para que
+        los snapshots no mezclen paquetes de dos épocas. Se conecta al ciclo
+        productivo desde ``CameraWorker`` (contador real de reconexiones).
+        """
+        cid = str(camera_id)
+        # V4.10 (AC05): la reconexión puede cambiar el encuadre/resolución
+        # efectiva -> invalidar la geometría calibrada de esa cámara.
+        try:
+            self.geometry.invalidate(cid)
+        except Exception:  # noqa: BLE001
+            pass
+        src = self.jpeg_sources.get(cid)
+        if src is None:
+            return
+        try:
+            src.reconectar()
+        except Exception as exc:  # noqa: BLE001 — aislado por cámara
+            self._note_motive(f"reconnect_error:{type(exc).__name__}")
+
     # -- admisión de peticiones -----------------------------------------
     def submit(self, pass_req: PassRequest, *, analyzer=None) -> dict:
         """Admite (dedupe/extiende) una ventana histórica; no bloquea."""
@@ -1249,6 +1523,12 @@ class MainHistoryService:
                         window_end=float(req.window_end))
                     self._requests[prev.request_id] = merged
                     self.counters["hq_windows_extended"] += 1
+                    if self.ledger is not None:
+                        self.ledger.admit(
+                            prev.request_id, window_start=merged.window_start,
+                            window_end=merged.window_end, camera_id=cid,
+                            session_key=str(merged.session_key))
+                    self._requeue_extension(prev.request_id, analyzer)
                     return {"admitted": True, "status": "extended",
                             "request_id": prev.request_id,
                             "window_start": merged.window_start,
@@ -1271,11 +1551,32 @@ class MainHistoryService:
                                        w_end))
                     self._requests[existing_id] = merged
                     self.counters["hq_windows_extended"] += 1
+                    if self.ledger is not None:
+                        self.ledger.admit(
+                            existing_id, window_start=merged.window_start,
+                            window_end=merged.window_end, camera_id=cid,
+                            session_key=str(merged.session_key))
+                    self._requeue_extension(existing_id, analyzer)
                     return {"admitted": True, "status": "extended",
                             "request_id": existing_id,
                             "window_start": merged.window_start,
                             "window_end": merged.window_end}
             # Nueva petición.
+            self._prune_requests_locked(now)
+            if self.ledger is not None:
+                led = self.ledger.admit(
+                    pass_req.request_id, window_start=req.window_start,
+                    window_end=req.window_end, camera_id=cid,
+                    session_key=str(pass_req.session_key))
+                if (led.get("status") == "deduplicated"
+                        and self.ledger.is_terminal(pass_req.request_id)):
+                    # AC09: tras reinicio/reenvío de un pase ya ACKED no se
+                    # vuelve a procesar ni a publicar.
+                    self.counters["hq_windows_deduplicated"] += 1
+                    return {"admitted": True, "status": "deduplicated",
+                            "request_id": pass_req.request_id,
+                            "window_start": req.window_start,
+                            "window_end": req.window_end, "terminal": True}
             self._requests[pass_req.request_id] = req
             self._session_to_req[str(pass_req.session_key)] = \
                 pass_req.request_id
@@ -1292,9 +1593,102 @@ class MainHistoryService:
         except queue.Full:
             with self._lock:
                 self._enqueued.discard(pass_req.request_id)
+                # AC08: una solicitud que no entró en la cola NO queda como
+                # admitida/pendiente huérfana (sesión y request limpias).
+                self._requests.pop(pass_req.request_id, None)
+                if self._session_to_req.get(str(pass_req.session_key)) \
+                        == pass_req.request_id:
+                    self._session_to_req.pop(str(pass_req.session_key), None)
+            self._ledger_transition(pass_req.request_id, "ERROR",
+                                    reason="cola_llena")
             self._note_missing("cola_llena", cid)
             return {"admitted": False, "status": "rejected_cola_llena",
                     "request_id": pass_req.request_id}
+
+    def _ledger_transition(self, request_id: str, state: str,
+                           *, reason: str = "") -> None:
+        if self.ledger is None:
+            return
+        try:
+            self.ledger.transition(str(request_id), state, reason=reason)
+        except Exception:  # noqa: BLE001 — la FSM nunca rompe la captura
+            pass
+
+    def ack_request(self, request_id: str, *, ok: bool = True,
+                    reason: str = "") -> dict:
+        """ACK/NACK real del consumidor sobre una petición histórica (AC08).
+
+        ACK solo es válido tras DELIVERING; NACK vuelve a encolar la petición
+        con reintento acotado. Sin ledger, no inventa un estado.
+        """
+        rid = str(request_id)
+        if self.ledger is None:
+            return {"status": "sin_ledger", "request_id": rid}
+        if ok:
+            try:
+                res = self.ledger.ack(rid, detail=reason)
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "error", "request_id": rid,
+                        "error": f"{type(exc).__name__}: {exc}"}
+            if res.get("status") == "acked":
+                self._delivered_acked.add(rid)
+                self.counters["hq_delivery_acked"] += 1
+            elif res.get("status") == "duplicate":
+                self.counters["hq_delivery_duplicate"] += 1
+            return res
+        try:
+            res = self.ledger.nack(rid, reason=reason or "nack_consumidor")
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "request_id": rid,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        self.counters["hq_delivery_nacks"] += 1
+        if res.get("status") == "retry_queued":
+            with self._lock:
+                still = self._requests.get(rid)
+            if still is not None:
+                self._requeue_extension(rid, None)
+        return res
+
+    def _prune_requests_locked(self, now: float) -> None:
+        """Elimina peticiones terminales antiguas (evita crecimiento infinito).
+
+        Debe llamarse con ``self._lock`` tomado. Las peticiones recientes se
+        conservan para la asociación 1:1 de frames y para extensiones.
+        """
+        retention = max(300.0, 2.0 * float(self.cfg.window_s))
+        for rid in list(self._terminal_requests):
+            r = self._requests.get(rid)
+            if r is None:
+                self._terminal_requests.discard(rid)
+                continue
+            w_end = float(r.window_end if r.window_end is not None
+                          else r.last_ts)
+            if (now - w_end) > retention:
+                self._requests.pop(rid, None)
+                self._terminal_requests.discard(rid)
+                if self._session_to_req.get(str(r.session_key)) == rid:
+                    self._session_to_req.pop(str(r.session_key), None)
+
+    def _requeue_extension(self, request_id: str, analyzer) -> None:
+        """AC08: una extensión de ventana se procesa (no se queda sin cola)."""
+        rid = str(request_id)
+        with self._lock:
+            self._terminal_requests.discard(rid)
+            self._extension_pending[rid] = analyzer or self._analyzer
+            if rid in self._enqueued:
+                # El resolutor está trabajando esta petición: al terminar
+                # verá el pendiente y volverá a encolarla (revisión nueva).
+                self.counters["hq_extension_pending"] += 1
+                return
+            job_analyzer = self._extension_pending.pop(rid)
+            self._enqueued.add(rid)
+        try:
+            self._queue.put_nowait((rid, job_analyzer))
+            self.counters["hq_windows_requeued"] += 1
+        except queue.Full:
+            with self._lock:
+                self._enqueued.discard(rid)
+            self._note_missing("cola_llena_extension")
 
     # -- resolución (worker de fondo) -----------------------------------
     def _wait_until(self, deadline: float) -> None:
@@ -1305,19 +1699,91 @@ class MainHistoryService:
                 return
             self._stop.wait(min(rest, 0.25))
 
+    def _job_camera(self, rid: str) -> str:
+        with self._lock:
+            req = self._requests.get(str(rid))
+        return str(getattr(req, "camera_id", "") or "")
+
+    @staticmethod
+    def _pick_fair(pending, rotation) -> tuple:
+        """Elige el siguiente trabajo por cámara en round-robin (AC12).
+
+        Evita que una cámara ruidosa con muchas peticiones en cola bloquee el
+        servicio de las demás; dentro de cada cámara se conserva el orden FIFO.
+        """
+        # Rotación: las cámaras nuevas se añaden al final; se atiende la
+        # primera cámara de la cola de prioridad que tenga trabajo pendiente.
+        todas = sorted({c for (_an, c) in pending.values()})
+        for cam in todas:
+            if cam not in rotation:
+                rotation.append(cam)
+        present = [c for c in list(rotation) if c in todas]
+        if not present:
+            rid = next(iter(pending))
+            return rid, pending.pop(rid)
+        cam = present[0]
+        rid = None
+        for cand_rid, (_an, c) in pending.items():
+            if c == cam:
+                rid = cand_rid
+                break
+        if rid is None:  # pragma: no cover — defensive
+            rid = next(iter(pending))
+            cam = pending[rid][1]
+        job = pending.pop(rid)
+        try:
+            rotation.remove(cam)
+        except ValueError:
+            pass
+        rotation.append(cam)
+        return rid, job
+
     def _resolver_loop(self) -> None:
+        pending: dict = {}
+        rotation: collections.deque = collections.deque()
         while not self._stop.is_set():
-            try:
-                req_id, analyzer = self._queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
+            # Acumular trabajos disponibles sin bloquear.
+            while True:
+                try:
+                    rid, analyzer = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                rid = str(rid)
+                pending[rid] = (analyzer, self._job_camera(rid))
+            if not pending:
+                try:
+                    rid, analyzer = self._queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                rid = str(rid)
+                pending[rid] = (analyzer, self._job_camera(rid))
+            req_id, (analyzer, _cid) = self._pick_fair(pending, rotation)
+            self.counters["hq_fair_dispatches"] += 1
             try:
                 self._resolver_uno(str(req_id), analyzer)
             except Exception as exc:  # noqa: BLE001 — nunca muere el worker
                 self._note_motive(f"resolver_error:{type(exc).__name__}")
             finally:
+                rid = str(req_id)
+                requeue_job = None
                 with self._lock:
-                    self._enqueued.discard(str(req_id))
+                    self._enqueued.discard(rid)
+                    if rid in self._extension_pending:
+                        requeue_job = (rid,
+                                       self._extension_pending.pop(rid))
+                    else:
+                        self._terminal_requests.add(rid)
+                if requeue_job is not None:
+                    with self._lock:
+                        self._enqueued.add(rid)
+                    try:
+                        self._queue.put_nowait(requeue_job)
+                        self.counters["hq_windows_requeued"] += 1
+                    except queue.Full:
+                        with self._lock:
+                            self._enqueued.discard(rid)
+                            self._terminal_requests.add(rid)
+                        self._note_missing("cola_llena_extension")
 
     def _decoder_default(self):
         if self._decoder is not None:
@@ -1330,13 +1796,20 @@ class MainHistoryService:
         return _dec
 
     def _resolver_uno(self, request_id: str, analyzer) -> None:
+        rid = str(request_id)
         with self._lock:
-            req = self._requests.get(request_id)
+            req = self._requests.get(rid)
         if req is None:
             return
+        if self.ledger is not None:
+            st = self.ledger.get(rid)
+            if st is not None and st.state == "ACKED":
+                # AC09: ya entregado y confirmado; nunca se reprocesa.
+                return
         cid = str(req.camera_id)
         ring = self.buffers.get(cid)
         if ring is None:
+            self._ledger_transition(rid, "ERROR", reason="sin_tap")
             self._note_missing("sin_tap", cid)
             return
         w_start = float(req.window_start if req.window_start is not None
@@ -1349,19 +1822,47 @@ class MainHistoryService:
                        float(self.cfg.post_wait_max_s))
             if wait > 0:
                 self._wait_until(float(self.clock()) + wait)
-        snap = ring.snapshot_decodificable_detalle(
-            w_start, w_end, margen_s=max(1.0, float(self.cfg.pre_s)))
+        # V4.10 (AC03): reintentar `waiting_tail` (la cola aún no alcanza t1)
+        # en vez de descartar el pase; espera acotada por post_wait_max_s
+        # (0 => sin espera/reintentos, comportamiento histórico de tests).
+        _budget = float(getattr(self.cfg, "post_wait_max_s", 0.0) or 0.0)
+        _max_attempts = 3 if _budget > 0 else 1
+        snap = {"ok": False, "motivo": "snapshot_fail"}
+        for _i in range(_max_attempts):
+            snap = ring.snapshot_decodificable_detalle(
+                w_start, w_end, margen_s=max(1.0, float(self.cfg.pre_s)))
+            if snap.get("ok"):
+                break
+            if str(snap.get("motivo")) != "waiting_tail":
+                break
+            self._ledger_transition(rid, "WAITING_TAIL",
+                                    reason="waiting_tail")
+            if _i >= _max_attempts - 1 or self._stop.is_set():
+                break
+            self.counters["hq_waiting_tail_retries"] = int(
+                self.counters.get("hq_waiting_tail_retries", 0)) + 1
+            self._wait_until(float(self.clock()) + min(0.5, _budget))
         if not snap.get("ok"):
-            self._note_missing(str(snap.get("motivo") or "snapshot_fail"), cid)
-            self._note_motive(f"snapshot:{snap.get('motivo')}")
+            motivo = str(snap.get("motivo") or "snapshot_fail")
+            self._ledger_transition(
+                rid, "EXPIRED" if motivo in ("waiting_tail", "head_evicted",
+                                             "head_truncado") else "ERROR",
+                reason=motivo)
+            self._note_missing(motivo, cid)
+            self._note_motive(f"snapshot:{motivo}")
             return
         with self._lock:
             self._cam(cid)["ventanas_ok"] += 1
         self.counters["hq_snapshots_ok"] += 1
+        self._ledger_transition(rid, "SNAPSHOT_RESERVED",
+                                reason="snapshot_ok")
         # Decode acotado por semáforo global (máx simultáneos).
         if not self._decode_sem.acquire(timeout=self.max_decode_wait_s):
+            self._ledger_transition(rid, "EXPIRED",
+                                    reason="decode_saturado")
             self._note_missing("decode_saturado", cid)
             return
+        self._ledger_transition(rid, "DECODING", reason="decode_inicio")
         try:
             try:
                 if snap.get("jpeg_frames") is not None:
@@ -1383,6 +1884,7 @@ class MainHistoryService:
                           else "decode_error")
                 self.counters["hq_decode_timeouts" if motivo == "decode_timeout"
                               else "hq_decode_errors"] += 1
+                self._ledger_transition(rid, "ERROR", reason=motivo)
                 self._note_missing(motivo, cid)
                 self._note_motive(f"{motivo}:{msg[:60]}")
                 return
@@ -1390,6 +1892,8 @@ class MainHistoryService:
             self._decode_sem.release()
         frames = [f for f in (frames or []) if isinstance(f, dict)]
         if not frames:
+            self._ledger_transition(rid, "REJECTED_NO_FACE",
+                                    reason="decode_sin_frames")
             self._note_missing("decode_sin_frames", cid)
             return
         # Límite de frames por ventana (muestreo equiespaciado, conservando
@@ -1403,22 +1907,36 @@ class MainHistoryService:
         frames = [f for f in frames
                   if (w_start - tol) <= float(f.get("ts", 0.0)) <= (w_end + tol)]
         if not frames:
+            self._ledger_transition(rid, "REJECTED_NO_FACE",
+                                    reason="frames_fuera_de_ventana")
             self._note_missing("frames_fuera_de_ventana", cid)
             return
         self.counters["hq_frames_decoded"] += len(frames)
         with self._lock:
             self._cam(cid)["frames_decodificados"] += len(frames)
+        self._ledger_transition(rid, "ANALYZED", reason="ventana_decodificada")
+        self._last_reject_reason = ""
         mejor = self._elegir_mejor(req, frames, analyzer, cid)
         if mejor is None:
+            motivo = str(getattr(self, "_last_reject_reason", "") or "")
+            estado = {"ambiguo": "REJECTED_AMBIGUOUS",
+                      "unknown": "REJECTED_UNKNOWN"}.get(
+                          motivo.split(":", 1)[0], "REJECTED_NO_FACE")
+            self._ledger_transition(rid, estado, reason=motivo or "sin_cara")
             return
         with self._lock:
             self._cam(cid)["candidatos"] += 1
             self.counters["hq_candidates_delivered"] += 1
+        # Solo tras el envío real al consumidor se entra en DELIVERING; el
+        # estado ACKED exige el ACK confirmado (AC08).
+        self._ledger_transition(rid, "DELIVERING", reason="candidato_enviado")
         if callable(self.on_candidate):
             try:
                 self.on_candidate(req, mejor)
             except Exception as exc:  # noqa: BLE001
                 self._note_motive(f"callback_error:{type(exc).__name__}")
+                if self.ledger is not None:
+                    self.ack_request(rid, ok=False, reason="callback_error")
 
     def _run_analyzer(self, analyzer, img) -> tuple[str, list]:
         """Ejecuta el analizador histórico y CLASIFICA el resultado.
@@ -1472,12 +1990,40 @@ class MainHistoryService:
         self.counters["hq_detector_ok_empty"] += 1
         return DETECTOR_OK_EMPTY, []
 
+    def _requests_for_frame(self, req: PassRequest, ts: float) -> list:
+        """Peticiones de la MISMA cámara activas en el instante ``ts``.
+
+        Incluye siempre la petición actual. Excluye terminales para que una
+        pista vieja no bloquee asociaciones nuevas (AC06/AC08).
+        """
+        tol = float(self.cfg.clock_tol_s)
+        out = [req]
+        with self._lock:
+            others = list(self._requests.values())
+        for other in others:
+            if other.request_id == req.request_id:
+                continue
+            if str(other.camera_id) != str(req.camera_id):
+                continue
+            # Se incluyen también las peticiones ya terminales cuyo
+            # intervalo cubre ``ts``: si dos pistas coexistían en ese frame,
+            # la segunda NO puede reclamar la misma cara por resolver
+            # después (un terminal ambiguo no libera la cara).
+            lo = min(float(other.first_ts), float(other.last_ts),
+                     float(other.window_start or other.first_ts)) - tol
+            hi = max(float(other.first_ts), float(other.last_ts),
+                     float(other.window_end or other.last_ts)) + tol
+            if lo <= float(ts) <= hi:
+                out.append(other)
+        return out
+
     def _elegir_mejor(self, req: PassRequest, frames: list, analyzer,
                       cid: str) -> HistoryFrame | None:
         cid_key = str(req.camera_id)
         best = None
         best_score = -1.0
         best_info = None
+        reject_reason = ""
         for f in frames:
             ts = float(f.get("ts", 0.0))
             img = f.get("frame")
@@ -1497,7 +2043,12 @@ class MainHistoryService:
                 sub_size = req.ref_size or main_size
                 geometry = None
                 if req.ref_size is not None and main_size != (0, 0):
-                    gkw = {"profile_sig": getattr(req, "geometry_key", "") or ""}
+                    with self._lock:
+                        spec = dict(self._specs.get(cid_key, {}) or {})
+                    profile_sig = (getattr(req, "geometry_key", "")
+                                   or str(spec.get("source_kind") or ""))
+                    gkw = {"profile_sig": profile_sig,
+                           "source_profile": spec.get("source_profile")}
                     if self.sub_jpeg_provider is not None:
                         sub_jpg = None
                         try:
@@ -1518,9 +2069,27 @@ class MainHistoryService:
                         gkw["main_jpeg"] = mjpg
                     geometry = self.geometry.get(
                         cid_key, sub_size, main_size, **gkw)
-                assoc = asociar_cara(
-                    req, faces, main_size, geometry,
-                    require_geometry=bool(self.cfg.require_geometry))
+                # AC06: asociación 1:1 GLOBAL del frame. Si otra pista activa
+                # de la misma cámara compite por la misma cara o cruza su
+                # trayectoria, ambas quedan ambiguas (nunca gana el orden).
+                reqs_frame = self._requests_for_frame(req, ts)
+                if len(reqs_frame) > 1:
+                    global_assoc = asociar_caras_global(
+                        reqs_frame, faces, main_size, geometry,
+                        require_geometry=bool(self.cfg.require_geometry),
+                        t=ts,
+                        max_extrap_s=float(getattr(
+                            self.cfg, "association_max_extrap_s", 2.0)))
+                    assoc = global_assoc.get(req.request_id) or {
+                        "state": "unknown", "face_index": None,
+                        "reason": "sin_asociacion_global"}
+                else:
+                    assoc = asociar_cara(
+                        req, faces, main_size, geometry,
+                        require_geometry=bool(self.cfg.require_geometry),
+                        t=ts,
+                        max_extrap_s=float(getattr(
+                            self.cfg, "association_max_extrap_s", 2.0)))
                 state = assoc.get("state")
                 if state == "none":
                     continue
@@ -1528,12 +2097,17 @@ class MainHistoryService:
                     self.counters["hq_association_ambiguous"] += 1
                     with self._lock:
                         self._cam(cid_key)["ambiguas"] += 1
+                    if not reject_reason:
+                        reject_reason = "ambiguo:asociacion_ambigua"
                     self._note_motive("asociacion_ambigua")
                     continue
                 if state == "unknown":
                     self.counters["hq_association_unknown"] += 1
                     with self._lock:
                         self._cam(cid_key)["desconocidas"] += 1
+                    if not reject_reason:
+                        reject_reason = (f"unknown:"
+                                         f"{assoc.get('reason')}")
                     self._note_motive(f"asociacion_unknown:"
                                       f"{assoc.get('reason')}")
                     continue
@@ -1562,6 +2136,7 @@ class MainHistoryService:
                 self._note_motive(f"frame_error:{type(exc).__name__}")
                 continue
         if best is None:
+            self._last_reject_reason = reject_reason or "sin_cara"
             self._note_motive("sin_candidato")
             return None
         crop = best["crop"]
@@ -1692,6 +2267,10 @@ class MainHistoryService:
                 "window_missing": dict(self.window_missing),
                 "motives": dict(self.motives),
                 "geometry": self.geometry.stats(),
+                "ledger": (self.ledger.stats() if self.ledger is not None
+                           else {"enabled": False}),
+                "ledger_accounting": (self.ledger.accounting()
+                                      if self.ledger is not None else None),
                 "jpeg_sources": {
                     cid: src.stats()
                     for cid, src in self.jpeg_sources.items()

@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 /** Staging path written by Python before the PHP row exists. */
 function foto_original_staging_path(string $local_id, string $camera_id, string $correlation_id): string
 {
@@ -44,7 +46,7 @@ function foto_original_dimensions(string $path): ?array
 }
 
 /**
- * Registra correlation_id -> ubicacion final de la evidencia (atomico).
+ * Registra correlation_id -> ubicacion final de la evidencia (atómico).
  *
  * V4.9: admite llamarse con el lock del indice ya tomado (`$conBloqueo=false`)
  * para que la ingesta serialice movimiento + sidecar + indice bajo un unico
@@ -53,145 +55,316 @@ function foto_original_dimensions(string $path): ?array
  */
 function foto_original_index_set(string $root, string $correlation_id,
                                  int $foto_id, string $target,
-                                 bool $conBloqueo = true): void
+                                 bool $conBloqueo = true): bool
 {
     $idx = foto_original_index_path($root);
     $dir = dirname($idx);
-    if (!is_dir($dir)) {
-        @mkdir($dir, 0775, true);
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        return false;
     }
     $lock = false;
     if ($conBloqueo) {
         $lock = @fopen($idx . '.lock', 'c');
-        if ($lock !== false) {
-            @flock($lock, LOCK_EX);
+        if ($lock === false) {
+            return false;
+        }
+        if (!@flock($lock, LOCK_EX)) {
+            fclose($lock);
+            return false;
         }
     }
-    $entries = [];
-    if (is_file($idx)) {
-        $data = @json_decode((string)@file_get_contents($idx), true);
-        if (is_array($data) && is_array($data['entries'] ?? null)) {
-            $entries = $data['entries'];
-        }
-    }
-    $rel = ltrim(str_replace(rtrim($root, '/') . '/', '', $target), '/');
-    $entries[$correlation_id] = ['foto_id' => $foto_id, 'path' => $rel];
-    if (count($entries) > 4096) {
-        $entries = array_slice($entries, -4096, null, true);
-    }
-    $tmp = $idx . '.tmp.' . getmypid();
-    @file_put_contents($tmp, json_encode(['entries' => $entries],
-                                         JSON_UNESCAPED_UNICODE));
-    @rename($tmp, $idx);
-    if ($lock !== false) {
-        @flock($lock, LOCK_UN);
-        @fclose($lock);
-    }
-}
-
-/** Publishes the native-resolution frame once `fotos.id` is available. */
-function ingest_photo_original(int $foto_id, string $correlation_id, string $local_id, string $camera_id): bool
-{
     try {
-        $source = foto_original_staging_path($local_id, $camera_id, $correlation_id);
-    } catch (InvalidArgumentException $e) {
-        return false;
-    }
-    if (!is_file($source) || filesize($source) <= 0) {
-        // V4.9: NO se borra el sidecar. Puede ser una carrera sidecar-antes-de-
-        // JPEG (el JPEG llega un instante después) o un huérfano que debe
-        // archivarse con manifest (nunca perderse silenciosamente).
-        return false;
-    }
-    $dir = dirname(foto_original_path($foto_id));
-    if (!is_dir($dir)) {
-        @mkdir($dir, 0755, true);
-    }
-    $target = foto_original_path($foto_id);
-    // V4.9: un único flock del índice serializa movimiento + sidecar + índice
-    // (evita carreras de ingesta concurrente y de actualización de mejor foto).
-    $idx = foto_original_index_path(RUTA_PROYECTO);
-    $lock = @fopen($idx . '.lock', 'c');
-    if ($lock !== false) {
-        @flock($lock, LOCK_EX);
-    }
-    try {
-        $src_sha = @hash_file('sha256', $source);
-        $src_bytes = @filesize($source);
-        if (is_file($target)) {
-            $dst_sha = @hash_file('sha256', $target);
-            if ($dst_sha !== false && $src_sha !== false
-                    && $dst_sha !== $src_sha) {
-                // Nunca sobrescribir un destino con contenido distinto.
+        $entries = [];
+        if (file_exists($idx)) {
+            if (!is_file($idx)) {
                 return false;
             }
-            // Mismo contenido: el destino ya es correcto; consumir staging.
-            @unlink($source);
-        } else {
-            // rename atómico (mismo fs); si falla, copiar a temporal + rename.
-            if (!@rename($source, $target)) {
-                $tmp = $target . '.tmp.' . getmypid();
-                if (!@copy($source, $tmp) || !@rename($tmp, $target)) {
-                    @unlink($tmp);
-                    return false;
-                }
-                @unlink($source);
+            $raw = @file_get_contents($idx);
+            if ($raw === false) {
+                return false;
             }
-            @chmod($target, 0644);
-        }
-        $dims = foto_original_dimensions($target);
-        // Sidecar: staging .jpg.json -> final .json enriquecido con
-        // trazabilidad (correlation_id, foto_id, hash, bytes, dimensiones,
-        // evidence_version). Se publica con write-tmp + rename atómico.
-        $sc_src = $source . '.json';
-        $sc_dst = $target . '.json';
-        $data = [];
-        if (is_file($sc_dst)) {
-            $prev = @json_decode((string)@file_get_contents($sc_dst), true);
-            if (is_array($prev)) {
-                $data = $prev;
+            try {
+                $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            } catch (JsonException) {
+                return false;
             }
-        }
-        if (is_file($sc_src)) {
-            $new = @json_decode((string)@file_get_contents($sc_src), true);
-            if (is_array($new)) {
-                $data = array_merge($data, $new);
+            if (!is_array($data) || !is_array($data['entries'] ?? null)) {
+                return false;
             }
+            $entries = $data['entries'];
         }
-        $data['identificador_unico'] = $correlation_id;
-        $data['correlation_id'] = $correlation_id;
-        $data['foto_id_final'] = $foto_id;
-        if ($src_sha !== false) {
-            $data['sha256'] = $src_sha;
+
+        $rootPrefix = rtrim($root, '/') . '/';
+        if (!str_starts_with($target, $rootPrefix)) {
+            return false;
         }
-        if ($src_bytes !== false) {
-            $data['bytes'] = (int)$src_bytes;
+        $rel = substr($target, strlen($rootPrefix));
+        $expected = ['foto_id' => $foto_id, 'path' => $rel];
+        $entries[$correlation_id] = $expected;
+        if (count($entries) > 4096) {
+            $entries = array_slice($entries, -4096, null, true);
         }
-        if ($dims !== null) {
-            $data['width'] = $dims[0];
-            $data['height'] = $dims[1];
-            $data['dimensions'] = ['width' => $dims[0], 'height' => $dims[1]];
+        try {
+            $encoded = json_encode(
+                ['entries' => $entries],
+                JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE
+            );
+        } catch (JsonException) {
+            return false;
         }
-        if (!isset($data['evidence_version'])) {
-            $data['evidence_version'] = 1;
+        if (!foto_original_atomic_write($idx, $encoded)) {
+            return false;
         }
-        $sc_tmp = $sc_dst . '.tmp.' . getmypid();
-        if (@file_put_contents($sc_tmp, json_encode($data, JSON_UNESCAPED_UNICODE)) !== false
-                && @rename($sc_tmp, $sc_dst)) {
-            @chmod($sc_dst, 0644);
-            if (is_file($sc_src)) {
-                @unlink($sc_src);
-            }
-        } else {
-            @unlink($sc_tmp);
+
+        $readback = @file_get_contents($idx);
+        if ($readback === false) {
+            return false;
         }
-        foto_original_index_set(RUTA_PROYECTO, $correlation_id, $foto_id,
-                                $target, false);
-        return true;
+        try {
+            $verified = json_decode($readback, true, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            return false;
+        }
+        return is_array($verified)
+            && ($verified['entries'][$correlation_id] ?? null) === $expected;
     } finally {
         if ($lock !== false) {
             @flock($lock, LOCK_UN);
-            @fclose($lock);
+            fclose($lock);
         }
+    }
+}
+
+/** Escribe un archivo en el mismo directorio y lo publica mediante rename atómico. */
+function foto_original_atomic_write(string $path, string $contents): bool
+{
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+        return false;
+    }
+    $tmp = @tempnam($dir, '.' . basename($path) . '.tmp.');
+    if ($tmp === false) {
+        return false;
+    }
+    try {
+        $written = @file_put_contents($tmp, $contents, LOCK_EX);
+        if ($written !== strlen($contents)) {
+            return false;
+        }
+        if (function_exists('fsync')) {
+            $handle = @fopen($tmp, 'rb');
+            if ($handle === false) {
+                return false;
+            }
+            $synced = @fsync($handle);
+            fclose($handle);
+            if (!$synced) {
+                return false;
+            }
+        }
+        return @rename($tmp, $path);
+    } finally {
+        if (file_exists($tmp)) {
+            @unlink($tmp);
+        }
+    }
+}
+
+/**
+ * Devuelve metadata leída del JPEG real.
+ *
+ * @return array{sha256: string, bytes: int, width: int, height: int}|null
+ */
+function foto_original_jpeg_metadata(string $path): ?array
+{
+    if (!is_file($path)) {
+        return null;
+    }
+    clearstatcache(true, $path);
+    $bytes = @filesize($path);
+    $sha256 = @hash_file('sha256', $path);
+    $dimensions = foto_original_dimensions($path);
+    if (!is_int($bytes) || $bytes <= 0 || !is_string($sha256)
+            || strlen($sha256) !== 64 || $dimensions === null) {
+        return null;
+    }
+    return [
+        'sha256' => $sha256,
+        'bytes' => $bytes,
+        'width' => $dimensions[0],
+        'height' => $dimensions[1],
+    ];
+}
+
+/** @return array<string, mixed>|null */
+function foto_original_json_read(string $path): ?array
+{
+    if (!is_file($path)) {
+        return null;
+    }
+    $raw = @file_get_contents($path);
+    if ($raw === false) {
+        return null;
+    }
+    try {
+        $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    } catch (JsonException) {
+        return null;
+    }
+    return is_array($data) && !array_is_list($data) ? $data : null;
+}
+
+/** Comprueba que identificadores presentes en el sidecar no contradigan la ingesta. */
+function foto_original_sidecar_matches(array $data, string $correlation_id, int $foto_id): bool
+{
+    foreach (['foto_id', 'identificador_unico', 'correlation_id'] as $field) {
+        if (array_key_exists($field, $data)
+                && (string)$data[$field] !== $correlation_id) {
+            return false;
+        }
+    }
+    return !array_key_exists('foto_id_final', $data)
+        || (int)$data['foto_id_final'] === $foto_id;
+}
+
+/** Publica el frame nativo solo si JPEG, sidecar e índice superan readback. */
+function ingest_photo_original(int $foto_id, string $correlation_id, string $local_id, string $camera_id): bool
+{
+    if ($foto_id <= 0) {
+        return false;
+    }
+    try {
+        $source = foto_original_staging_path($local_id, $camera_id, $correlation_id);
+    } catch (InvalidArgumentException) {
+        return false;
+    }
+    $sourceSidecar = $source . '.json';
+    if (!is_file($source) || !is_file($sourceSidecar)) {
+        // El sidecar puede llegar antes que el JPEG. Ninguna mitad se consume.
+        return false;
+    }
+    $dir = dirname(foto_original_path($foto_id));
+    if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+        return false;
+    }
+    $target = foto_original_path($foto_id);
+    $idx = foto_original_index_path(RUTA_PROYECTO);
+    $indexDir = dirname($idx);
+    if (!is_dir($indexDir) && !@mkdir($indexDir, 0775, true) && !is_dir($indexDir)) {
+        return false;
+    }
+    $lock = @fopen($idx . '.lock', 'c');
+    if ($lock === false) {
+        return false;
+    }
+    if (!@flock($lock, LOCK_EX)) {
+        fclose($lock);
+        return false;
+    }
+    try {
+        // Validar de nuevo bajo lock evita TOCTOU entre la detección y el copy.
+        $sourceMetadata = foto_original_jpeg_metadata($source);
+        $sourceData = foto_original_json_read($sourceSidecar);
+        if ($sourceMetadata === null || $sourceData === null
+                || !foto_original_sidecar_matches(
+                    $sourceData,
+                    $correlation_id,
+                    $foto_id
+                )) {
+            return false;
+        }
+
+        if (is_file($target)) {
+            $targetMetadata = foto_original_jpeg_metadata($target);
+            if ($targetMetadata === null || $targetMetadata !== $sourceMetadata) {
+                return false;
+            }
+        } else {
+            $jpeg = @file_get_contents($source);
+            if ($jpeg === false || strlen($jpeg) !== $sourceMetadata['bytes']
+                    || hash('sha256', $jpeg) !== $sourceMetadata['sha256']
+                    || !foto_original_atomic_write($target, $jpeg)) {
+                return false;
+            }
+            @chmod($target, 0644);
+        }
+
+        $finalMetadata = foto_original_jpeg_metadata($target);
+        if ($finalMetadata === null || $finalMetadata !== $sourceMetadata) {
+            return false;
+        }
+        $sidecarTarget = $target . '.json';
+        $existingData = foto_original_json_read($sidecarTarget);
+        if (is_file($sidecarTarget) && ($existingData === null
+                || !foto_original_sidecar_matches(
+                    $existingData,
+                    $correlation_id,
+                    $foto_id
+                ))) {
+            return false;
+        }
+
+        $data = array_merge($existingData ?? [], $sourceData);
+        $data['identificador_unico'] = $correlation_id;
+        $data['correlation_id'] = $correlation_id;
+        $data['foto_id_final'] = $foto_id;
+        $data['sha256'] = $finalMetadata['sha256'];
+        $data['bytes'] = $finalMetadata['bytes'];
+        $data['width'] = $finalMetadata['width'];
+        $data['height'] = $finalMetadata['height'];
+        $data['dimensions'] = [
+            'width' => $finalMetadata['width'],
+            'height' => $finalMetadata['height'],
+        ];
+        if (!isset($data['evidence_version'])) {
+            $data['evidence_version'] = 1;
+        }
+        try {
+            $encodedSidecar = json_encode(
+                $data,
+                JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE
+            );
+        } catch (JsonException) {
+            return false;
+        }
+        if (!foto_original_atomic_write($sidecarTarget, $encodedSidecar)) {
+            return false;
+        }
+        @chmod($sidecarTarget, 0644);
+
+        $sidecarReadback = foto_original_json_read($sidecarTarget);
+        if ($sidecarReadback === null
+                || ($sidecarReadback['sha256'] ?? null) !== $finalMetadata['sha256']
+                || ($sidecarReadback['bytes'] ?? null) !== $finalMetadata['bytes']
+                || ($sidecarReadback['width'] ?? null) !== $finalMetadata['width']
+                || ($sidecarReadback['height'] ?? null) !== $finalMetadata['height']
+                || ($sidecarReadback['dimensions']['width'] ?? null) !== $finalMetadata['width']
+                || ($sidecarReadback['dimensions']['height'] ?? null) !== $finalMetadata['height']
+                || !foto_original_sidecar_matches(
+                    $sidecarReadback,
+                    $correlation_id,
+                    $foto_id
+                )) {
+            return false;
+        }
+
+        if (!foto_original_index_set(
+            RUTA_PROYECTO,
+            $correlation_id,
+            $foto_id,
+            $target,
+            false
+        )) {
+            return false;
+        }
+
+        // Solo el índice verificado compromete la operación y permite consumir staging.
+        if (!@unlink($sourceSidecar) || !@unlink($source)) {
+            return false;
+        }
+        return true;
+    } finally {
+        @flock($lock, LOCK_UN);
+        fclose($lock);
     }
 }

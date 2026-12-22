@@ -158,7 +158,9 @@ class CompressedPacket:
     data: bytes
     keyframe: bool = False
     codec: str = "h264"
-    dts: float | None = None
+    pts: int | None = None
+    dts: int | None = None
+    time_base: object | None = None
 
     @property
     def size(self) -> int:
@@ -167,7 +169,9 @@ class CompressedPacket:
     def to_dict(self) -> dict:
         return {"seq": int(self.seq), "ts": float(self.ts),
                 "bytes": self.size, "keyframe": bool(self.keyframe),
-                "codec": self.codec}
+                "codec": self.codec, "pts": self.pts, "dts": self.dts,
+                "time_base": (str(self.time_base)
+                              if self.time_base is not None else None)}
 
 
 class CompressedRingBuffer:

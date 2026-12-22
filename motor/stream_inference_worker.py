@@ -790,6 +790,7 @@ class InferenceWorker:
         profile_ms=None,
         on_sin_identidad=None,
         on_hq_history_request=None,
+        on_hq_delivery=None,
         on_retro_feedback=None,
         stage_profiler=None,
         resource_governor=None,
@@ -871,6 +872,7 @@ class InferenceWorker:
         # PassRequest INMUTABLE y devuelve el estado de admisión; si está
         # presente, sustituye a la apertura de main bajo demanda.
         self.on_hq_history_request = on_hq_history_request
+        self.on_hq_delivery = on_hq_delivery
         # Trayectoria reciente por pase (session_key) para el PassRequest.
         self._hq_trajectory = collections.OrderedDict()
         self.on_retro_feedback = on_retro_feedback
@@ -3312,8 +3314,24 @@ class InferenceWorker:
                     phase = "detect"
                     t_det_mono = time.perf_counter()
                     try:
-                        faces = self._detect(img, candidate.camera_id,
-                                             roi=getattr(candidate, "roi", None))
+                        # V4.10 (AC07): el candidato `hq_confirm` YA ES el
+                        # recorte del ROI (`HistoryFrame.jpeg` = crop). Aplicar
+                        # aquí `candidate.roi` (coordenadas del frame ORIGEN)
+                        # sobre el recorte ya recortado desplazaba la región de
+                        # detección y la cara quedaba fuera -> "sin_caras_en_hq"
+                        # (0 evaluaciones biométricas aunque el supervisor
+                        # aceptara el candidato). Se detecta sobre el recorte
+                        # completo; el mapeo al frame origen lo hace
+                        # `_select_hq_face` con `crop_roi`.
+                        _det_roi = (None if es_hq_confirm
+                                    else getattr(candidate, "roi", None))
+                        # AC07/AC05: el recorte HQ vive en su PROPIO espacio de
+                        # coordenadas. No se le aplican las zonas aprendidas
+                        # del frame completo (ROI distinta) ni se registran
+                        # sus caras en ese modelo (contaminaría el aprendizaje).
+                        faces = self._detect(
+                            img, candidate.camera_id, roi=_det_roi,
+                            zones=not es_hq_confirm)
                         # V4/S12: la detección adicional (F7) es SIEMPRE camino
                         # C opcional; B solo hace la detección inicial y decide
                         # si quedan regiones pendientes con indicios. Una cara
@@ -3484,9 +3502,35 @@ class InferenceWorker:
         self.detector_ok_total = int(
             getattr(self, "detector_ok_total", 0) or 0) + 1
 
+    def _notify_hq_delivery(self, candidate, outcome: AttemptResult) -> None:
+        """AC08: ACK/NACK real al servicio histórico al terminar el candidato.
+
+        Solo para candidatos ``hq_confirm`` con ``request_id`` del pase. Un
+        error de detector/decodificación es NACK (reintentable); una
+        inferencia real (aunque sin caras) es ACK de entrega procesada.
+        """
+        cb = getattr(self, "on_hq_delivery", None)
+        if cb is None:
+            return
+        if str(getattr(candidate, "source", "") or "") != "hq_confirm":
+            return
+        ctx = getattr(candidate, "hq_context", None)
+        if not isinstance(ctx, dict):
+            return
+        rid = str(ctx.get("request_id") or "")
+        if not rid:
+            return
+        ok = outcome in (AttemptResult.DETECTOR_OK_FACES,
+                         AttemptResult.DETECTOR_OK_EMPTY)
+        try:
+            cb(rid, ok, str(getattr(outcome, "value", outcome) or ""))
+        except Exception:  # noqa: BLE001 — nunca rompe la inferencia
+            pass
+
     def _complete_attempt(self, candidate, outcome: AttemptResult,
                           post_failure: bool) -> None:
         """Cierra el intento una sola vez, conservando compatibilidad de fakes."""
+        self._notify_hq_delivery(candidate, outcome)
         sup = self.supervisor
         try:
             sup.complete_with(self.release, candidate, result=outcome,
@@ -3902,15 +3946,15 @@ class InferenceWorker:
             out.extend(self._map_face(f, x1, y1, canal) for f in faces)
         return out
 
-    def _detect(self, img, camera_id: str, roi=None) -> list:
+    def _detect(self, img, camera_id: str, roi=None, *, zones=True) -> list:
         """Wrapper con perfilado por etapa de ``_detect_impl``."""
         marca = self._stage_t0()
         try:
-            return self._detect_impl(img, camera_id, roi=roi)
+            return self._detect_impl(img, camera_id, roi=roi, zones=zones)
         finally:
             self._stage_t1("face_detect", marca)
 
-    def _detect_impl(self, img, camera_id: str, roi=None) -> list:
+    def _detect_impl(self, img, camera_id: str, roi=None, *, zones=True) -> list:
         """Detección en dos etapas sobre el frame completo (comportamiento
         actual) o, si la cámara tiene zona aprendida ``ready``, sobre un recorte
         NATIVO de la zona (con ampliación) para ver caras pequeñas.
@@ -3919,10 +3963,17 @@ class InferenceWorker:
         usa para limitar la zona y para no quedarse ciego cuando el movimiento
         cae fuera de las zonas aprendidas. Sin zonas listas el resultado es
         EXACTAMENTE el de antes (frame completo 640/1280).
+
+        ``zones=False`` (V4.10 AC07): la imagen es un RECORTE con su propio
+        espacio de coordenadas (p. ej. candidato histórico HQ). No se aplican
+        ni se aprenden zonas del frame completo.
         """
         cam = str(camera_id)
         n = self._detect_calls.get(cam, 0) + 1
         self._detect_calls[cam] = n
+
+        if not zones:
+            return self._two_stage(img, cam)
 
         cfg = self.cfg
         enabled = bool(getattr(cfg, "facezone_enabled", True))
@@ -6425,6 +6476,8 @@ class InferenceWorker:
 
     def _handle(self, candidate, img, face, idx: int,
                 hq_confirm: dict | None = None) -> None:
+        # AC10/AC14: estado de confirmación HQ para el recibo correlacionado.
+        hq_status_local = ""
         # A3: "embed" cubre la preparación de la observación (embedding ya
         # calculado por el detector + calidad/nitidez/pose de la cara).
         t_embed = self._prof_t0()
@@ -6676,8 +6729,23 @@ class InferenceWorker:
                     self.hq_assist_not_allowed = int(
                         getattr(self, "hq_assist_not_allowed", 0)) + 1
                     return
-                idem = (f"{getattr(candidate, 'event_id', '')}:{frame_idx}:"
-                        f"{session_key}")
+                # V4.10 (AC09): para el HQ HISTÓRICO la clave idempotente NO
+                # puede depender de `frame_idx` (en hq_confirm es un
+                # 2_000_000+secuencia LOCAL del proceso -> cambia tras
+                # reinicio -> doble publicación). Se usa una clave ESTABLE
+                # derivada del pase (evento+sesión+request_id, que a su vez es
+                # local:cam:evento:sesion). La ruta live conserva su clave.
+                if (str(hq_confirm.get("source_kind") or "") == "hq_history"):
+                    _rid = str(hq_confirm.get("request_id") or "").strip()
+                    if not _rid:
+                        _rid = f"{candidate.local_id}:{candidate.camera_id}:" \
+                               f"{getattr(candidate, 'event_id', '')}:" \
+                               f"{session_key}"
+                    idem = (f"{getattr(candidate, 'event_id', '')}:"
+                            f"{session_key}:hqhist:{_rid}")
+                else:
+                    idem = (f"{getattr(candidate, 'event_id', '')}:"
+                            f"{frame_idx}:{session_key}")
                 hq_idem_key = idem
                 # V4.6 F04/A05: correspondencia temporal REAL (demostrable por
                 # trazabilidad del fotograma original). `unknown` RECHAZA: no
@@ -6742,6 +6810,7 @@ class InferenceWorker:
                     local_id=int(candidate.local_id), camera_id=camera_id,
                     meta=meta_hq, idempotency_key=idem)
                 status_hq = str(res.get("status") or "rejected")
+                hq_status_local = status_hq
                 if status_hq == "confirmed":
                     # V4.5 F02.02: la espera de identidad queda RESUELTA.
                     self._hq_resolve_pending(session_key, "resolved")
@@ -6894,6 +6963,11 @@ class InferenceWorker:
                     size_bytes=len(crop or b"") + len(frame_ev or b""))
             pub_ctx = {
                 "hq_idem_key": hq_idem_key,
+                "hq_request_id": (str(hq_confirm.get("request_id") or "")
+                                  if isinstance(hq_confirm, dict) else ""),
+                "hq_source_kind": (str(hq_confirm.get("source_kind") or "")
+                                   if isinstance(hq_confirm, dict) else ""),
+                "hq_confirmed": bool(hq_status_local == "confirmed"),
                 "crop": crop, "frame": frame_ev, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
                 "ts": ts, "bbox": bbox, "frame_idx": frame_idx,
@@ -7398,6 +7472,10 @@ class InferenceWorker:
             if res.get("ok"):
                 self.evidence_readback_ok = int(
                     getattr(self, "evidence_readback_ok", 0)) + 1
+                try:
+                    self._append_hq_e2e_receipt(ctx, res, root)
+                except Exception:  # noqa: BLE001 — recibo nunca rompe publicación
+                    pass
             else:
                 self.evidence_readback_fail = int(
                     getattr(self, "evidence_readback_fail", 0)) + 1
@@ -7417,6 +7495,68 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             self.evidence_readback_fail = int(
                 getattr(self, "evidence_readback_fail", 0)) + 1
+
+    def _append_hq_e2e_receipt(self, ctx: dict, res: dict,
+                               root: str) -> None:
+        """AC10/AC14: recibo correlacionado del recorrido HQ completo.
+
+        Solo se emite cuando la confirmación HQ fue durable y el readback real
+        de la evidencia final (JPEG+sidecar+ingesta PHP con foto_id) coincide.
+        Una lectura en staging SIN ingesta PHP no acredita la cadena completa:
+        el recibo se guarda con ``php_ingested``/``db_row`` reales (False/None)
+        y el verificador lo rechaza hasta que existan los definitivos.
+        """
+        if not bool(ctx.get("hq_confirmed")):
+            return
+        rid = str(ctx.get("hq_request_id") or "")
+        if not rid:
+            return
+        info = res.get("final_info") or {}
+        db_row = info.get("foto_id")
+        try:
+            db_row = int(db_row) if db_row is not None else None
+        except (TypeError, ValueError):
+            db_row = None
+        receipt = {
+            "correlation_id": str(res.get("correlation_id")
+                                  or ctx.get("_foto_id") or ""),
+            "request_id": rid,
+            "generation": str(getattr(self, "generation", "") or ""),
+            "confirmed": True,
+            "ledger_applied": True,
+            "jpeg_published": bool(res.get("exists")),
+            "sidecar_published": bool(res.get("sidecar_ok")),
+            "php_ingested": bool(info.get("path")),
+            "db_row": db_row,
+            "readback_ok": bool(res.get("ok")),
+            "sha256": str(res.get("sha256") or ""),
+            "location": str(res.get("location") or ""),
+            "camera_id": str(ctx.get("camera_id") or ""),
+            "local_id": ctx.get("local_id"),
+            "ts": float(self.clock()),
+        }
+        lst = getattr(self, "_hq_e2e_receipts", None)
+        if not isinstance(lst, list):
+            lst = self._hq_e2e_receipts = []
+        lst.append(receipt)
+        if len(lst) > 64:
+            del lst[:-64]
+        # Persistencia append-only para auditoría externa (gitignored).
+        try:
+            import json as _json
+            path = os.path.join(str(root), "motor", "logs",
+                                "hq_e2e_receipts.jsonl")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(_json.dumps(receipt, ensure_ascii=False,
+                                     separators=(",", ":")) + "\n")
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def _apply_decision_locked(self, decision, ctx: dict) -> str:
         self._ensure_runtime_attrs()
@@ -8625,6 +8765,8 @@ class InferenceWorker:
                 "last_fail": dict(getattr(
                     self, "_last_evidence_readback_fail", {}) or {}),
             },
+            "hq_e2e_receipts": list(
+                getattr(self, "_hq_e2e_receipts", []) or []),
             # V4/S09: consumo/inferencia/comparación/mejora retro HQ real.
             "retro": {
                 "consumed": int(getattr(self, "retro_consumed", 0)),

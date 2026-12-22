@@ -159,6 +159,7 @@ def _readback_once(root: str, local, cam, foto_id, *,
            "sha256": None, "checksum_ok": None, "dimensions_ok": None,
            "sidecar_ok": None, "sidecar_foto_id": None,
            "sidecar_version": None, "dimensions": None, "reason": "",
+           "correlation_id": str(foto_id), "final_info": None,
            "ok": False}
     try:
         p = out["path"]
@@ -178,6 +179,7 @@ def _readback_once(root: str, local, cam, foto_id, *,
                 p, sc_auto, _info = fin
                 out["path"] = p
                 out["location"] = "final"
+                out["final_info"] = dict(_info or {})
         if not os.path.isfile(p):
             out["reason"] = "jpeg_ausente"
             return out
