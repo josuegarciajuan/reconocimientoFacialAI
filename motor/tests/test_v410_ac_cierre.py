@@ -502,3 +502,92 @@ def test_ledger_ack_real_y_reenvio_idempotente(tmp_path):
             svc2.stop()
     finally:
         svc.stop()
+
+
+def test_recibo_hq_correlacionado_exige_ingesta_final(tmp_path):
+    """AC10/AC14: staging no acredita PHP/BD; final con foto_id sí."""
+    from motor.stream_inference_worker import InferenceWorker
+    w = InferenceWorker.__new__(InferenceWorker)
+    w.generation = "gen1"
+    w.clock = lambda: 100.0
+    ctx = {"hq_confirmed": True, "hq_request_id": "r1",
+           "camera_id": "1", "local_id": 1, "_foto_id": "corr1"}
+    base = {"ok": True, "exists": True, "sidecar_ok": True,
+            "correlation_id": "corr1", "sha256": "a" * 64,
+            "location": "staging", "final_info": None}
+    w._append_hq_e2e_receipt(ctx, base, str(tmp_path))
+    r = w._hq_e2e_receipts[-1]
+    assert r["readback_ok"] is True and r["php_ingested"] is False
+    assert r["db_row"] is None
+    final = {**base, "location": "final",
+             "final_info": {"path": "admin/fotos_originales/9.jpg",
+                            "foto_id": 9}}
+    w._append_hq_e2e_receipt(ctx, final, str(tmp_path))
+    r2 = w._hq_e2e_receipts[-1]
+    assert r2["php_ingested"] is True and r2["db_row"] == 9
+    assert r2["generation"] == "gen1" and r2["request_id"] == "r1"
+    lines = (tmp_path / "motor" / "logs" / "hq_e2e_receipts.jsonl") \
+        .read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+
+
+def test_planificador_justo_no_lo_bloquea_una_camara_ruidosa():
+    """AC12: muchas peticiones de A no impiden atender B (round-robin)."""
+    import threading
+    img_a = _img()
+    img_b = np.array(img_a, copy=True)
+    img_b[:, :] = 0
+    img_b[0:20, 0:20] = 250
+    jpg_a, jpg_b = _jpeg(img_a), _jpeg(img_b)
+    seen = []
+    lock = threading.Lock()
+    gate = threading.Event()
+
+    def analyzer(im):
+        color = "B" if float(np.asarray(im).max()) >= 200 else "A"
+        # Mantener el resolutor ocupado mientras se acumula la cola de A y B.
+        gate.wait(timeout=3.0)
+        with lock:
+            seen.append(color)
+        return [{"bbox": [20, 10, 40, 30], "det_score": 0.9}]
+
+    t0 = time.time()
+    clk = lambda: 1000.0 + (time.time() - t0)
+    cfg = HistoryConfig(enabled=True, window_s=45.0, max_window_s=60.0,
+                        pre_s=1.0, post_s=2.5, max_decode=1, max_frames=24,
+                        clock_tol_s=0.9, require_geometry=False,
+                        post_wait_max_s=0.0, max_queue=64)
+    svc = MainHistoryService(
+        on_candidate=lambda req, hf: None, decoder=lambda *a, **k: [],
+        analyzer=analyzer, clock=clk, cfg=cfg, start_worker=False)
+    svc.start([{"camera_id": "A", "local_id": 1, "url": "http://b/a",
+                "source_profile": "same_framing"},
+               {"camera_id": "B", "local_id": 1, "url": "http://b/b",
+                "source_profile": "same_framing"}])
+    svc.buffers["A"] = _TsRing(jpg_a)
+    svc.buffers["B"] = _TsRing(jpg_b)
+    # Pausamos el resolutor hasta tener la cola cargada (A*8 y luego B).
+    svc._start_worker()
+    # El resolutor puede consumir el primero; la cola ya demuestra la equidad:
+    for i in range(8):
+        svc.submit(PassRequest(
+            request_id=f"A{i}", local_id=1, camera_id="A", event_id=f"a{i}",
+            session_key=f"1:A:{i}", track_id=f"a{i}",
+            first_ts=990.0 + i, last_ts=991.0 + i, frame_idx=1,
+            frame_sha256="h" * 64, frame_bytes=100, ref_size=(64, 48),
+            roi_norm=(0.1, 0.1, 0.7, 0.7), samples=()))
+    svc.submit(PassRequest(
+        request_id="B0", local_id=1, camera_id="B", event_id="b0",
+        session_key="1:B:0", track_id="b0", first_ts=990.0, last_ts=991.0,
+        frame_idx=1, frame_sha256="h" * 64, frame_bytes=100,
+        ref_size=(64, 48), roi_norm=(0.1, 0.1, 0.7, 0.7), samples=()))
+    gate.set()
+    try:
+        deadline = time.time() + 5.0
+        while "B" not in seen and time.time() < deadline:
+            time.sleep(0.02)
+        assert "B" in seen, f"B no se atendió (vistos={seen})"
+        assert seen.index("B") <= 3, f"B quedó al final: {seen}"
+        assert int(svc.counters.get("hq_fair_dispatches", 0)) >= 1
+    finally:
+        svc.stop()

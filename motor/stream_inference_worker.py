@@ -6476,6 +6476,8 @@ class InferenceWorker:
 
     def _handle(self, candidate, img, face, idx: int,
                 hq_confirm: dict | None = None) -> None:
+        # AC10/AC14: estado de confirmación HQ para el recibo correlacionado.
+        hq_status_local = ""
         # A3: "embed" cubre la preparación de la observación (embedding ya
         # calculado por el detector + calidad/nitidez/pose de la cara).
         t_embed = self._prof_t0()
@@ -6808,6 +6810,7 @@ class InferenceWorker:
                     local_id=int(candidate.local_id), camera_id=camera_id,
                     meta=meta_hq, idempotency_key=idem)
                 status_hq = str(res.get("status") or "rejected")
+                hq_status_local = status_hq
                 if status_hq == "confirmed":
                     # V4.5 F02.02: la espera de identidad queda RESUELTA.
                     self._hq_resolve_pending(session_key, "resolved")
@@ -6960,6 +6963,11 @@ class InferenceWorker:
                     size_bytes=len(crop or b"") + len(frame_ev or b""))
             pub_ctx = {
                 "hq_idem_key": hq_idem_key,
+                "hq_request_id": (str(hq_confirm.get("request_id") or "")
+                                  if isinstance(hq_confirm, dict) else ""),
+                "hq_source_kind": (str(hq_confirm.get("source_kind") or "")
+                                   if isinstance(hq_confirm, dict) else ""),
+                "hq_confirmed": bool(hq_status_local == "confirmed"),
                 "crop": crop, "frame": frame_ev, "event_id": candidate.event_id,
                 "camera_id": candidate.camera_id, "local_id": candidate.local_id,
                 "ts": ts, "bbox": bbox, "frame_idx": frame_idx,
@@ -7464,6 +7472,10 @@ class InferenceWorker:
             if res.get("ok"):
                 self.evidence_readback_ok = int(
                     getattr(self, "evidence_readback_ok", 0)) + 1
+                try:
+                    self._append_hq_e2e_receipt(ctx, res, root)
+                except Exception:  # noqa: BLE001 — recibo nunca rompe publicación
+                    pass
             else:
                 self.evidence_readback_fail = int(
                     getattr(self, "evidence_readback_fail", 0)) + 1
@@ -7483,6 +7495,68 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             self.evidence_readback_fail = int(
                 getattr(self, "evidence_readback_fail", 0)) + 1
+
+    def _append_hq_e2e_receipt(self, ctx: dict, res: dict,
+                               root: str) -> None:
+        """AC10/AC14: recibo correlacionado del recorrido HQ completo.
+
+        Solo se emite cuando la confirmación HQ fue durable y el readback real
+        de la evidencia final (JPEG+sidecar+ingesta PHP con foto_id) coincide.
+        Una lectura en staging SIN ingesta PHP no acredita la cadena completa:
+        el recibo se guarda con ``php_ingested``/``db_row`` reales (False/None)
+        y el verificador lo rechaza hasta que existan los definitivos.
+        """
+        if not bool(ctx.get("hq_confirmed")):
+            return
+        rid = str(ctx.get("hq_request_id") or "")
+        if not rid:
+            return
+        info = res.get("final_info") or {}
+        db_row = info.get("foto_id")
+        try:
+            db_row = int(db_row) if db_row is not None else None
+        except (TypeError, ValueError):
+            db_row = None
+        receipt = {
+            "correlation_id": str(res.get("correlation_id")
+                                  or ctx.get("_foto_id") or ""),
+            "request_id": rid,
+            "generation": str(getattr(self, "generation", "") or ""),
+            "confirmed": True,
+            "ledger_applied": True,
+            "jpeg_published": bool(res.get("exists")),
+            "sidecar_published": bool(res.get("sidecar_ok")),
+            "php_ingested": bool(info.get("path")),
+            "db_row": db_row,
+            "readback_ok": bool(res.get("ok")),
+            "sha256": str(res.get("sha256") or ""),
+            "location": str(res.get("location") or ""),
+            "camera_id": str(ctx.get("camera_id") or ""),
+            "local_id": ctx.get("local_id"),
+            "ts": float(self.clock()),
+        }
+        lst = getattr(self, "_hq_e2e_receipts", None)
+        if not isinstance(lst, list):
+            lst = self._hq_e2e_receipts = []
+        lst.append(receipt)
+        if len(lst) > 64:
+            del lst[:-64]
+        # Persistencia append-only para auditoría externa (gitignored).
+        try:
+            import json as _json
+            path = os.path.join(str(root), "motor", "logs",
+                                "hq_e2e_receipts.jsonl")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(_json.dumps(receipt, ensure_ascii=False,
+                                     separators=(",", ":")) + "\n")
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def _apply_decision_locked(self, decision, ctx: dict) -> str:
         self._ensure_runtime_attrs()
@@ -8691,6 +8765,8 @@ class InferenceWorker:
                 "last_fail": dict(getattr(
                     self, "_last_evidence_readback_fail", {}) or {}),
             },
+            "hq_e2e_receipts": list(
+                getattr(self, "_hq_e2e_receipts", []) or []),
             # V4/S09: consumo/inferencia/comparación/mejora retro HQ real.
             "retro": {
                 "consumed": int(getattr(self, "retro_consumed", 0)),

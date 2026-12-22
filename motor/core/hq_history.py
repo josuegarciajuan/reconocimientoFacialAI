@@ -1699,12 +1699,66 @@ class MainHistoryService:
                 return
             self._stop.wait(min(rest, 0.25))
 
+    def _job_camera(self, rid: str) -> str:
+        with self._lock:
+            req = self._requests.get(str(rid))
+        return str(getattr(req, "camera_id", "") or "")
+
+    @staticmethod
+    def _pick_fair(pending, rotation) -> tuple:
+        """Elige el siguiente trabajo por cámara en round-robin (AC12).
+
+        Evita que una cámara ruidosa con muchas peticiones en cola bloquee el
+        servicio de las demás; dentro de cada cámara se conserva el orden FIFO.
+        """
+        # Rotación: las cámaras nuevas se añaden al final; se atiende la
+        # primera cámara de la cola de prioridad que tenga trabajo pendiente.
+        todas = sorted({c for (_an, c) in pending.values()})
+        for cam in todas:
+            if cam not in rotation:
+                rotation.append(cam)
+        present = [c for c in list(rotation) if c in todas]
+        if not present:
+            rid = next(iter(pending))
+            return rid, pending.pop(rid)
+        cam = present[0]
+        rid = None
+        for cand_rid, (_an, c) in pending.items():
+            if c == cam:
+                rid = cand_rid
+                break
+        if rid is None:  # pragma: no cover — defensive
+            rid = next(iter(pending))
+            cam = pending[rid][1]
+        job = pending.pop(rid)
+        try:
+            rotation.remove(cam)
+        except ValueError:
+            pass
+        rotation.append(cam)
+        return rid, job
+
     def _resolver_loop(self) -> None:
+        pending: dict = {}
+        rotation: collections.deque = collections.deque()
         while not self._stop.is_set():
-            try:
-                req_id, analyzer = self._queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
+            # Acumular trabajos disponibles sin bloquear.
+            while True:
+                try:
+                    rid, analyzer = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                rid = str(rid)
+                pending[rid] = (analyzer, self._job_camera(rid))
+            if not pending:
+                try:
+                    rid, analyzer = self._queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                rid = str(rid)
+                pending[rid] = (analyzer, self._job_camera(rid))
+            req_id, (analyzer, _cid) = self._pick_fair(pending, rotation)
+            self.counters["hq_fair_dispatches"] += 1
             try:
                 self._resolver_uno(str(req_id), analyzer)
             except Exception as exc:  # noqa: BLE001 — nunca muere el worker
