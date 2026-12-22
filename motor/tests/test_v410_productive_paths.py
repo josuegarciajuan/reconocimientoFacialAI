@@ -202,3 +202,27 @@ def test_hq_confirm_ignora_zonas_y_no_las_aprende(tmp_path):
     assert calls["low"] == 1
     assert calls["save"] == 0
     assert worker._zones_pending.get("1", 0) == 0
+
+
+def test_geometria_misma_resolucion_es_identidad_demostrable():
+    """Mismo tamaño exacto (MJPEG sub=main): escala 1.0 sin asumir encuadre."""
+    g = calibrar_geometria((640, 360), (640, 360))
+    assert g is not None and g["method"] == "scale"
+    assert g["sx"] == 1.0 and g["sy"] == 1.0
+    assert g["profile_basis"] == "misma_resolucion"
+    # Tamaños distintos con igual aspecto siguen exigiendo prueba declarada.
+    assert calibrar_geometria((320, 180), (640, 360)) is None
+
+
+def test_fuente_mjpeg_nativa_declara_mismo_encuadre():
+    from motor.core.hq_history import HistoryConfig, MainHistoryService
+    svc = MainHistoryService(start_worker=False,
+                             cfg=HistoryConfig(enabled=True))
+    svc.start([{"camera_id": "m1", "local_id": 1,
+                "url": "http://bridge:8111/c/1"}])
+    try:
+        prof = svc._specs["m1"].get("source_profile")
+        assert isinstance(prof, dict) and prof.get("same_framing") is True
+        assert prof.get("basis") == "fuente_native_jpeg_unica"
+    finally:
+        svc.stop()
