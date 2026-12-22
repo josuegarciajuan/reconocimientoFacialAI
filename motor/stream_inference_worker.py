@@ -3508,6 +3508,13 @@ class InferenceWorker:
         self.detector_ok_total = int(
             getattr(self, "detector_ok_total", 0) or 0) + 1
 
+    def _diag_bump(self, name: str, n: int = 1) -> None:
+        """Contador ligero de diagnóstico (no altera comportamiento)."""
+        try:
+            setattr(self, str(name), int(getattr(self, str(name), 0)) + int(n))
+        except Exception:  # noqa: BLE001
+            pass
+
     def _notify_hq_delivery(self, candidate, outcome: AttemptResult) -> None:
         """AC08: ACK/NACK real al servicio histórico al terminar el candidato.
 
@@ -6803,6 +6810,7 @@ class InferenceWorker:
                     _sessions = getattr(self.identity, "_sessions", None)
                     if isinstance(_sessions, dict) and not _sessions.get(_sk):
                         hq_confirm = None
+                        self._diag_bump("hq_hist_fallback")
                 except Exception:  # noqa: BLE001
                     pass
             if isinstance(hq_confirm, dict):
@@ -7052,6 +7060,12 @@ class InferenceWorker:
                     local_id=int(getattr(candidate, "local_id", 0) or 0),
                     frame_idx=frame_idx, ts=ts, geometry=geo_b,
                     size_bytes=len(crop or b"") + len(frame_ev or b""))
+            if hq_hist_req_id:
+                self._diag_bump("hq_hist_pub_ctx")
+                if person:
+                    self._diag_bump("hq_hist_pub_person")
+                else:
+                    self._diag_bump("hq_hist_pub_no_person")
             pub_ctx = {
                 "hq_idem_key": hq_idem_key,
                 "hq_request_id": (str(hq_confirm.get("request_id") or "")
@@ -7569,6 +7583,10 @@ class InferenceWorker:
                 expected_dimensions=exp_dims,
                 require_sidecar=True,
                 retries=3, retry_delay_s=0.05)
+            if ctx.get("hq_request_id"):
+                self._diag_bump("hq_hist_readback")
+                if res.get("ok"):
+                    self._diag_bump("hq_hist_readback_ok")
             if res.get("ok"):
                 self.evidence_readback_ok = int(
                     getattr(self, "evidence_readback_ok", 0)) + 1
@@ -7607,9 +7625,11 @@ class InferenceWorker:
         y el verificador lo rechaza hasta que existan los definitivos.
         """
         if not bool(ctx.get("hq_confirmed")):
+            self._diag_bump("hq_receipt_skip_noconf")
             return
         rid = str(ctx.get("hq_request_id") or "")
         if not rid:
+            self._diag_bump("hq_receipt_skip_norid")
             return
         info = res.get("final_info") or {}
         db_row = info.get("foto_id")
@@ -7659,6 +7679,7 @@ class InferenceWorker:
                     pass
         except OSError:
             pass
+        self._diag_bump("hq_receipts_emitted")
 
     def _apply_decision_locked(self, decision, ctx: dict) -> str:
         self._ensure_runtime_attrs()
@@ -8869,6 +8890,14 @@ class InferenceWorker:
             },
             "hq_e2e_receipts": list(
                 getattr(self, "_hq_e2e_receipts", []) or []),
+            "hq_hist_diag": {
+                k: int(getattr(self, k, 0) or 0) for k in (
+                    "hq_hist_fallback", "hq_hist_pub_ctx",
+                    "hq_hist_pub_person", "hq_hist_pub_no_person",
+                    "hq_hist_readback", "hq_hist_readback_ok",
+                    "hq_receipt_skip_noconf", "hq_receipt_skip_norid",
+                    "hq_receipts_emitted")
+            },
             # V4/S09: consumo/inferencia/comparación/mejora retro HQ real.
             "retro": {
                 "consumed": int(getattr(self, "retro_consumed", 0)),
