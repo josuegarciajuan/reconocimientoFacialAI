@@ -496,6 +496,12 @@ class StreamRunner:
         self.crossings_errors = 0
         self.crossings_by_camera: dict[str, int] = {}
         self._cross_lock = threading.Lock()
+        # Flag del barrido de retención en segundo plano (clip-cleanup). Debe
+        # existir desde el arranque: el bucle principal lo lee con acceso
+        # directo (`or self._cleanup_running`) en el cálculo del próximo
+        # barrido y su ausencia provocaba AttributeError ~10 min después de
+        # arrancar → rf-stream en bucle de reinicios (dic-2026, restart 281).
+        self._cleanup_running = False
         self.mode = mode
         self.generation = generation or new_run_generation()
         self.instance = instance
@@ -2778,7 +2784,7 @@ class StreamRunner:
                         pass
                     next_cleanup = time.time() + (
                         60.0 if getattr(self.clip_writer, "last_cleanup_truncated", False)
-                        or self._cleanup_running else 600.0)
+                        or getattr(self, "_cleanup_running", False) else 600.0)
                 time.sleep(0.5)
         finally:
             stop.set()
