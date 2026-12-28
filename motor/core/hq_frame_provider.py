@@ -1752,25 +1752,49 @@ class FFmpegPacketTap:
                 self.stats["errores"] += 1
 
     def _loop(self) -> None:
+        # Producción: demux por SUBPROCESO ffmpeg (copia, sin decode). Un fallo
+        # nativo de libavformat/libavcodec mata solo al hijo ffmpeg, nunca al
+        # proceso principal del stream (PyAV en hilo tumbaba rf-stream por SEGV
+        # en libavformat; ver e3c073d y reinicios del 22-28 dic).
         espera = self.reconnect_s
         while not self._stop.is_set():
+            parser = AnnexBParser()
             self._base_pts = None
             self._base_wall = None
             self._last_ts = 0.0
+            proc = None
             try:
-                self.demux_once()
+                proc = subprocess.Popen(
+                    self._cmd(), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                    bufsize=0)
+                self._proc = proc
+                assert proc.stdout is not None
+                while not self._stop.is_set():
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    salida = parser.feed(chunk)
+                    self._procesar(parser, salida)
+                salida = parser.flush()
+                self._procesar(parser, salida)
                 if not self._stop.is_set():
                     self.stats["reinicios"] += 1
-                    self.stats["ultimo_error"] = "eof_demux"
+                    self.stats["ultimo_error"] = "eof_ffmpeg"
             except Exception as exc:  # noqa: BLE001 — aislado por cámara
                 self.stats["errores"] += 1
                 self.stats["ultimo_error"] = type(exc).__name__
             finally:
                 try:
-                    if self._container is not None:
-                        self._container.close()
+                    if proc is not None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
                 except Exception:  # noqa: BLE001
-                    pass
+                    try:
+                        if proc is not None:
+                            proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
                 self._proc = None
             if self._stop.is_set():
                 break
