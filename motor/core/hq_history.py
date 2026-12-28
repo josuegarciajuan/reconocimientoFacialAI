@@ -482,13 +482,21 @@ def calibrar_geometria(sub_size, main_size, *, sub_jpeg: bytes | None = None,
                                  min_inliers=min_inliers)
         if g is not None:
             return g
-    if (abs(_aspect(sub_size) - _aspect(main_size))
-            <= 0.01 * _aspect(main_size)
-            and declares_same_framing(source_profile)):
+    if declares_same_framing(source_profile):
+        # Misma fuente/canal (mismo campo de visión). Si el aspect coincide es
+        # escala uniforme; si no (p. ej. Dahua substream 704x576 anamórfico vs
+        # main 1920x1080) es escala anisótropa: sx y sy por eje. Antes se
+        # rechazaban estas cámaras por aspect y su HQ quedaba siempre
+        # "geometria_desconocida" (22/22 en oficina, 28-dic).
+        same_aspect = (abs(_aspect(sub_size) - _aspect(main_size))
+                       <= 0.01 * _aspect(main_size))
         return {
             "sx": dw / sw, "sy": dh / sh, "ox": 0.0, "oy": 0.0,
-            "method": "scale", "validated": True, "error_px": 0.0,
-            "inliers": 0, "key": _geom_key(sub_size, main_size, "scale"),
+            "method": "scale" if same_aspect else "scale_anisotropo",
+            "validated": True, "error_px": 0.0,
+            "inliers": 0,
+            "key": _geom_key(sub_size, main_size,
+                             "scale" if same_aspect else "scale_anisotropo"),
             "profile_basis": (source_profile.get("basis")
                               if isinstance(source_profile, dict)
                               else str(source_profile or "same_framing")),
