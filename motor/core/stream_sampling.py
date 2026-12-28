@@ -834,8 +834,23 @@ class AdaptiveMotionDetector:
             frac_base = frac_eff >= (frac_umbral * float(cfg.persist_ratio))
             n_debil = int(frac_base.sum())
             max_frac = float(frac_eff.max())
+            contorno_valido = False
             if (n_debil >= max(3, int(round(frac_eff.size * 0.6)))
                     and max_frac < float(cfg.filtro_global_max_frac)):
+                # T07 nunca puede anular un contorno clásico válido (persona
+                # real, aunque haya cambio de luz difuso en el resto).
+                try:
+                    _cnts = cv2.findContours(
+                        thresh, cv2.RETR_EXTERNAL,
+                        cv2.CHAIN_APPROX_SIMPLE)[-2]
+                    _dc = float(self._dontCare())
+                    contorno_valido = any(
+                        cv2.contourArea(c) >= _dc for c in _cnts)
+                except Exception:  # noqa: BLE001
+                    contorno_valido = False
+            if (n_debil >= max(3, int(round(frac_eff.size * 0.6)))
+                    and max_frac < float(cfg.filtro_global_max_frac)
+                    and not contorno_valido):
                 self.contadores["iluminacion"] += 1
                 self._brusco = False
                 self.ultimo_brusco = False

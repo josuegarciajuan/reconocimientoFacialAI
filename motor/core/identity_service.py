@@ -237,6 +237,8 @@ class Observation:
     embedding: object
     sharpness: float = 0.0
     det_score: float = 1.0
+    # Lado de la cara en píxeles del stream PRINCIPAL (los umbrales de identidad
+    # se calibraron ahí). Si no se conoce la escala, coincide con el de stream.
     face_side: float = 0.0
     pose: str | None = None
     ts: float = 0.0
@@ -288,6 +290,10 @@ class Observation:
     # V4.5 F04/D03: procedencia del pase (para validar operaciones HQ).
     event_id: str = ""
     generation: str = ""
+    # Lado de la cara en píxeles reales del recorte analizado (substream): el
+    # faceness (norma ArcFace) depende de esta resolución, no de la escalada a
+    # px del principal. Al final para no alterar el orden posicional histórico.
+    face_side_stream: float = 0.0
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
@@ -939,6 +945,33 @@ class AutonomousIdentityService:
 
     # -- calidad --------------------------------------------------------
 
+    def min_emb_norm_for(self, obs: Observation) -> float:
+        """Umbral de faceness por banda de tamaño real del recorte.
+
+        La norma de ArcFace baja con la resolución del recorte: un umbral fijo
+        (18,5, calibrado con caras grandes) descarta caras pequeñas genuinas.
+        `identity_min_emb_norm_bands` = "lado_max:umbral,..." por lado en
+        píxeles del STREAM; el último tramo usa `identity_min_emb_norm`.
+        """
+        cfg = self.cfg
+        base = float(getattr(cfg, "identity_min_emb_norm", 0.0) or 0.0)
+        if base <= 0.0:
+            return 0.0
+        bands = str(getattr(cfg, "identity_min_emb_norm_bands", "") or "").strip()
+        if not bands:
+            return base
+        side = float(getattr(obs, "face_side_stream", 0.0) or 0.0)
+        if side <= 0.0:
+            side = float(getattr(obs, "face_side", 0.0) or 0.0)
+        for item in bands.split(","):
+            try:
+                lim, val = item.split(":", 1)
+                if side < float(lim):
+                    return float(val)
+            except (TypeError, ValueError):
+                continue
+        return base
+
     def quality_reject(self, obs: Observation) -> str | None:
         """Motivo de descarte por calidad, o None si la cara es utilizable."""
         cfg = self.cfg
@@ -950,7 +983,7 @@ class AutonomousIdentityService:
             return R_LOW_DET_SCORE
         # Faceness: una nuca/coronilla/cara tapada pasa det_score pero produce
         # un embedding sin identidad que agrupa a personas distintas entre sí.
-        min_norm = float(getattr(cfg, "identity_min_emb_norm", 0.0) or 0.0)
+        min_norm = self.min_emb_norm_for(obs)
         norm = getattr(obs, "emb_norm", None)
         if min_norm > 0 and norm is not None:
             try:
@@ -1045,7 +1078,7 @@ class AutonomousIdentityService:
             states_v3 = bool(getattr(cfg, "evidence_states_v3", False))
             keep_low = bool(getattr(cfg, "keep_low_quality", False)) or states_v3
             min_det = float(getattr(cfg, "identity_min_det_score", 0.55))
-            min_norm = float(getattr(cfg, "identity_min_emb_norm", 0.0) or 0.0)
+            min_norm = self.min_emb_norm_for(obs)
             norm = getattr(obs, "emb_norm", None)
             faceness_ok = True
             if min_norm > 0 and norm is not None:

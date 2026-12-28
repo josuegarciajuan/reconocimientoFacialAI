@@ -6640,11 +6640,25 @@ class InferenceWorker:
         self._prof_t1("embed", t_embed)
 
         ts = float(candidate.frame_ts or self.clock())
+        # El bbox es del frame analizado (substream). Los umbrales de identidad
+        # se calibraron en px del stream principal: se escala el lado y se
+        # conserva el lado real del recorte para el faceness.
+        side_stream = float(side)
+        side_native = side_stream
+        _scale_fn = getattr(self, "native_scale_for", None)
+        if callable(_scale_fn):
+            try:
+                _sc = float(_scale_fn(str(candidate.camera_id)) or 1.0)
+                if 0.0 < _sc and _sc != 1.0:
+                    side_native = side_stream * _sc
+            except Exception:  # noqa: BLE001 — escala best-effort
+                side_native = side_stream
         obs = Observation(
             embedding=embedding,
             sharpness=sharpness,
             det_score=float(getattr(face, "det_score", 1.0) or 0.0),
-            face_side=float(side),
+            face_side=side_native,
+            face_side_stream=side_stream,
             pose=pose_label,
             yaw=yaw,
             pitch=pitch,

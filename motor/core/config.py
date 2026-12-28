@@ -792,6 +792,11 @@ class Config:
     # persona-imán que mezclaba a varias. Medido en producción (mail, 179
     # fotos): caras válidas 19,1-28; nucas/oclusiones/OSD 9,5-18,4. 0 = off.
     identity_min_emb_norm: float = 18.5       # RF_IDENTITY_MIN_EMB_NORM
+    # Umbral de faceness por banda de tamaño REAL del recorte (px del stream):
+    # "lado_max:umbral,..." en orden creciente; fuera de bandas, el base.
+    # Provisional calibrado para caras pequeñas del substream (pendiente de
+    # banco etiquetado): 24 px -> 12, 40 px -> 14, 96 px -> 18.5.
+    identity_min_emb_norm_bands: str = "24:12,40:14,96:18.5"  # RF_IDENTITY_MIN_EMB_NORM_BANDS
     # Coherencia entre observaciones de la MISMA sesión (misma cámara/pista):
     # dos caras compatibles por encima de esto son la misma persona. La
     # comparación se hace contra el CENTROIDE de la sesión, no contra una
@@ -1612,6 +1617,9 @@ class Config:
             ruta, "RF_IDENTITY_MIN_DET_SCORE", cfg.identity_min_det_score)
         cfg.identity_min_emb_norm = get_float(
             ruta, "RF_IDENTITY_MIN_EMB_NORM", cfg.identity_min_emb_norm)
+        cfg.identity_min_emb_norm_bands = str(
+            get(ruta, "RF_IDENTITY_MIN_EMB_NORM_BANDS",
+                cfg.identity_min_emb_norm_bands) or "").strip()
         cfg.identity_session_cos = get_float(
             ruta, "RF_IDENTITY_SESSION_COS", cfg.identity_session_cos)
         cfg.identity_session_ttl_s = get_float(
