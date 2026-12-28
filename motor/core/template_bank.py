@@ -43,7 +43,7 @@ class TemplateBank:
         # Cachés por versión: vectores de evidencia decodificados y vectores
         # de galería ya convertidos (antes se recalculaban por persona y score).
         self._ev_cache_key = None
-        self._ev_cache: dict[str, list[np.ndarray]] = {}
+        self._ev_cache: dict[tuple, list[np.ndarray]] = {}
         self._gal_cache_key = None
         self._gal_cache: dict[tuple, np.ndarray | None] = {}
 
@@ -77,8 +77,16 @@ class TemplateBank:
             self._ev_cache = {}
             self._ev_cache_key = key
         ckey = str(cod)
-        if ckey in self._ev_cache:
-            return self._ev_cache[ckey]
+        params = (
+            float(getattr(self.cfg, "template_bank_min_side", 40.0)),
+            float(getattr(self.cfg, "template_bank_min_norm", 0.0)),
+            float(getattr(self.cfg, "template_bank_min_sharpness", 0.0)),
+            float(getattr(self.cfg, "template_bank_max_age_d", 0.0) or 0.0),
+            int(getattr(self.cfg, "template_bank_max", 32)),
+        )
+        cache_cod = (ckey, params)
+        if cache_cod in self._ev_cache:
+            return self._ev_cache[cache_cod]
         rows = rows_all.get(ckey) or []
         max_n = max(1, int(getattr(self.cfg, "template_bank_max", 32)))
         min_side = float(getattr(self.cfg, "template_bank_min_side", 40.0))
@@ -114,7 +122,7 @@ class TemplateBank:
                     break
             except Exception:  # noqa: BLE001 — una fila rota no rompe el banco
                 continue
-        self._ev_cache[ckey] = out
+        self._ev_cache[cache_cod] = out
         return out
 
     def _gallery_vectors(self, cod: str, pose: str | None) -> np.ndarray | None:

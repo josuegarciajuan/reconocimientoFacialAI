@@ -399,12 +399,47 @@ def _retener_fusion(ruta: str | None, op: str, src: str, dst: str,
         pass
 
 
+def _centroid_pair_cos(store, a: str, b: str) -> float | None:
+    """Coseno entre centroides de dos galerías (None si no se puede medir)."""
+    try:
+        import numpy as np
+        ea = store.person_encodings(a)
+        eb = store.person_encodings(b)
+        if ea is None or eb is None or len(ea) == 0 or len(eb) == 0:
+            return None
+        ca = ea.mean(axis=0)
+        cb = eb.mean(axis=0)
+        na = float(np.linalg.norm(ca))
+        nb = float(np.linalg.norm(cb))
+        if na <= 1e-9 or nb <= 1e-9:
+            return None
+        return float((ca / na) @ (cb / nb))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
-                           a: str, b: str, cfg: Config) -> bool:
-    """¿Hay al menos una cara de calidad suficiente en el par que se fusiona?"""
+                           a: str, b: str, cfg: Config, *,
+                           store=None) -> bool:
+    """¿Hay al menos una cara de calidad suficiente en el par que se fusiona?
+
+    Excepción: si el parecido de centroides del par es fuerte
+    (`consolidate_small_face_cos`, 0,35), se permite fusionar aunque las caras
+    que motivan el enlace sean pequeñas (<40 px). Medido 28-dic: misma persona
+    con caras pequeñas 0,37-0,42; distintas <=0,12.
+    """
     min_side = float(getattr(cfg, "consolidate_min_face_side", 0.0) or 0.0)
     if min_side <= 0:
         return True
+
+    def _strong() -> bool:
+        if store is None:
+            return False
+        thr = float(getattr(cfg, "consolidate_small_face_cos", 0.35) or 0.0)
+        if thr <= 0.0:
+            return False
+        cos = _centroid_pair_cos(store, a, b)
+        return bool(cos is not None and cos >= thr)
     if (bool(getattr(cfg, "merge_side_moving", False))
             and _has_evidence_ledger(ruta, local_id)):
         # V4.4 U04.03: evaluar el lado de la observación que MOTIVA la fusión
@@ -412,7 +447,9 @@ def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
         # del par.
         sm = _moving_evidence_side(ruta, local_id, a)
         if sm is not None:
-            return float(sm) >= min_side
+            if float(sm) >= min_side:
+                return True
+            return _strong()
         # `a` tiene filas pero ninguna con ts usable: no se puede determinar la
         # observación que motiva -> RETENER (no asumir calidad).
         if _evidence_rows(ruta, local_id, a):
@@ -431,15 +468,15 @@ def _merge_face_quality_ok(ruta: str | None, local_id: str | None,
             _retener_fusion(ruta, "merge_quality", str(a), str(b),
                             "evidencia_no_determinable")
             return False
-        return max(sa or 0.0, sb or 0.0) >= min_side
+        return (max(sa or 0.0, sb or 0.0) >= min_side) or _strong()
     sa = _max_evidence_side(ruta, local_id, a)
     sb = _max_evidence_side(ruta, local_id, b)
     # Sin datos de tamaño (instalaciones antiguas/tests) no se bloquea: se
     # conserva el comportamiento previo. Si hay datos y NINGUNA cara del par
-    # llega al mínimo, no se fusiona.
+    # llega al mínimo, se fusiona solo con parecido de centroides fuerte.
     if sa is None and sb is None:
         return True
-    return max(sa or 0.0, sb or 0.0) >= min_side
+    return (max(sa or 0.0, sb or 0.0) >= min_side) or _strong()
 
 
 def _strong_vecs_from_rows(rows: list[dict], cfg: Config) -> list[np.ndarray]:
@@ -1792,7 +1829,8 @@ def sweep_groups(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                 log(f"[consolidar] {op}: {other} co-ocurre con {canon} "
                     f"(personas distintas), no se fusiona")
                 continue
-            if not _merge_face_quality_ok(ruta, local_id, other, canon, cfg):
+            if not _merge_face_quality_ok(ruta, local_id, other, canon, cfg,
+                                          store=store):
                 log(f"[consolidar] {op}: {other} -> {canon} solo tiene caras "
                     f"pequeñas (<{getattr(cfg, 'consolidate_min_face_side', 40)} px); "
                     "no se fusiona")
