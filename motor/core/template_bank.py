@@ -40,6 +40,12 @@ class TemplateBank:
                                  f"{self.local_id}.json")
         self._cache_key = None
         self._rows: dict[str, list[dict]] = {}
+        # Cachés por versión: vectores de evidencia decodificados y vectores
+        # de galería ya convertidos (antes se recalculaban por persona y score).
+        self._ev_cache_key = None
+        self._ev_cache: dict[str, list[np.ndarray]] = {}
+        self._gal_cache_key = None
+        self._gal_cache: dict[tuple, np.ndarray | None] = {}
 
     # -- carga ----------------------------------------------------------
 
@@ -65,7 +71,15 @@ class TemplateBank:
     # -- plantillas -----------------------------------------------------
 
     def _evidence_vectors(self, cod: str) -> list[np.ndarray]:
-        rows = self._rows_current().get(str(cod)) or []
+        rows_all = self._rows_current()
+        key = self._cache_key
+        if key != self._ev_cache_key:
+            self._ev_cache = {}
+            self._ev_cache_key = key
+        ckey = str(cod)
+        if ckey in self._ev_cache:
+            return self._ev_cache[ckey]
+        rows = rows_all.get(ckey) or []
         max_n = max(1, int(getattr(self.cfg, "template_bank_max", 32)))
         min_side = float(getattr(self.cfg, "template_bank_min_side", 40.0))
         min_norm = float(getattr(self.cfg, "template_bank_min_norm", 0.0))
@@ -100,12 +114,25 @@ class TemplateBank:
                     break
             except Exception:  # noqa: BLE001 — una fila rota no rompe el banco
                 continue
+        self._ev_cache[ckey] = out
         return out
 
     def _gallery_vectors(self, cod: str, pose: str | None) -> np.ndarray | None:
+        try:
+            gkey = self.store.version()
+        except Exception:  # noqa: BLE001
+            gkey = None
+        if gkey is not None and gkey != self._gal_cache_key:
+            self._gal_cache = {}
+            self._gal_cache_key = gkey
+        k = (str(cod), pose)
+        if gkey is not None and k in self._gal_cache:
+            return self._gal_cache[k]
         p = self.store.person(cod) or {}
         encs = p.get("encodings") or []
         if not encs:
+            if gkey is not None:
+                self._gal_cache[k] = None
             return None
         E = np.asarray(encs, dtype=np.float32)
         if pose is not None:
@@ -114,6 +141,8 @@ class TemplateBank:
                                for po in poses], dtype=bool)
             if mask.any():
                 E = E[mask]
+        if gkey is not None:
+            self._gal_cache[k] = E
         return E
 
     def templates(self, cod: str, pose: str | None = None) -> np.ndarray | None:

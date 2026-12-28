@@ -6,9 +6,50 @@ más la banda "podría-ser-la-misma" para la cascada de fusión (F3).
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 
 import numpy as np
+
+# Índice de galería cacheado por versión del almacén: evita un os.stat + un
+# np.asarray(lista) por persona y por consulta (coste dominante en _score).
+_GAL_LOCK = threading.Lock()
+_GAL_CACHE: dict = {}
+
+
+def _gallery_build(store):
+    out = []
+    for cod in store.persons():
+        p = store.person(cod)
+        if not p or not p.get("encodings"):
+            continue
+        encs = np.asarray(p["encodings"], dtype=np.float32)
+        quals = np.asarray(p.get("quality") or [0.0] * len(encs),
+                           dtype=np.float32)
+        poses = p.get("poses") or [None] * len(encs)
+        out.append((cod, encs, quals, poses))
+    return out
+
+
+def gallery_entries(store):
+    fn = getattr(store, "version", None)
+    try:
+        ver = fn() if callable(fn) else None
+    except Exception:  # noqa: BLE001
+        ver = None
+    if ver is None:
+        return _gallery_build(store)
+    key = (id(store), ver)
+    with _GAL_LOCK:
+        ent = _GAL_CACHE.get(key)
+        if ent is not None:
+            return ent
+    ent = _gallery_build(store)
+    with _GAL_LOCK:
+        if len(_GAL_CACHE) > 16:
+            _GAL_CACHE.clear()
+        _GAL_CACHE[key] = ent
+    return ent
 
 from .config import Config
 from .store import FaceStore
@@ -140,15 +181,10 @@ def scores_per_person_centroid(query: np.ndarray, store: FaceStore,
     queda invisible en el ranking).
     """
     out: dict[str, float] = {}
-    for cod in store.persons():
-        p = store.person(cod)
-        if not p or not p.get("encodings"):
-            continue
-        encs = np.asarray(p["encodings"], dtype=np.float32)
-        quals = np.asarray(p.get("quality") or [0.0] * len(encs), dtype=np.float32)
+    for cod, encs, quals, poses in gallery_entries(store):
         if cfg.zones_enabled and pose is not None:
-            poses = p.get("poses") or [None] * len(encs)
-            mask = np.asarray([pose_compatible(pose, po) for po in poses], dtype=bool)
+            mask = np.asarray([pose_compatible(pose, po) for po in poses],
+                              dtype=bool)
             if mask.any():
                 out[cod] = centroid_cosine(query, encs[mask], quals[mask])
             else:
@@ -290,10 +326,7 @@ def scores_per_person_topk(query: np.ndarray, store: FaceStore,
                            k: int = 3) -> dict[str, float]:
     """Similitud por persona con la media top-k (en vez del máximo)."""
     out: dict[str, float] = {}
-    for cod in store.persons():
-        g = store.person_encodings(cod)
-        if g is None or len(g) == 0:
-            continue
+    for cod, g, _quals, _poses in gallery_entries(store):
         out[cod] = best_cosine_topk(query, g, k=k)
     return out
 
