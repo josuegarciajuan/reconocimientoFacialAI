@@ -617,6 +617,11 @@ class Config:
     # 30/43/70. Si la mejor evidencia facial del par está por debajo de este
     # lado, la consolidación no fusiona.
     consolidate_min_face_side: float = 40.0  # RF_CONSOLIDATE_MIN_FACE_SIDE
+    # Si el parecido de centroides del par >= este coseno, se permite fusionar
+    # aunque las caras que motivan el enlace sean pequeñas (< min_face_side).
+    # Calibrado 28-dic con grupos etiquetados: misma persona 0,37-0,42;
+    # distintas <=0,12. 0 desactiva la excepción.
+    consolidate_small_face_cos: float = 0.35  # RF_CONSOLIDATE_SMALL_FACE_COS
     consolidate_interval_s: float = 60.0
     # Spec 41: topes de la vista de comparación (galería + evidencia). Sin tope
     # de evidencia, 80 pases de una toma fija dominan la media; sin tope de
@@ -1540,6 +1545,9 @@ class Config:
         cfg.consolidate_min_margin = get_float(ruta, "RF_CONSOLIDATE_MIN_MARGIN", cfg.consolidate_min_margin)
         cfg.consolidate_min_face_side = get_float(
             ruta, "RF_CONSOLIDATE_MIN_FACE_SIDE", cfg.consolidate_min_face_side)
+        cfg.consolidate_small_face_cos = get_float(
+            ruta, "RF_CONSOLIDATE_SMALL_FACE_COS",
+            cfg.consolidate_small_face_cos)
         cfg.consolidation_evidence_max = get_int(
             ruta, "RF_CONSOLIDATION_EVIDENCE_MAX",
             cfg.consolidation_evidence_max)
