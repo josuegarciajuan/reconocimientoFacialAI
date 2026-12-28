@@ -919,6 +919,36 @@ class StreamRunner:
             status=(DETECTOR_OK_FACES if faces_list else DETECTOR_OK_EMPTY),
             det_size=(ds, ds), elapsed_s=time.time() - t0)
 
+    def _native_scale_for(self, camera_id):
+        """Factor stream analizado -> principal (ancho main/ancho stream).
+
+        Los umbrales de identidad (40/96 px) son de la época del stream
+        principal; con el análisis en substream el bbox es más pequeño y hay
+        que expresarlo en px equivalentes del principal. Sin dato verificado:
+        1.0 (no se inventa escala).
+        """
+        cid = str(camera_id or "")
+        for rt in (getattr(self, "runtimes", ()) or ()):
+            try:
+                spec = getattr(rt, "spec", None)
+                cam = str(getattr(spec, "camera_id", "") or "")
+            except Exception:  # noqa: BLE001
+                continue
+            if cam != cid:
+                continue
+            eff = getattr(getattr(rt, "worker", None), "stream_effective", None)
+            if not isinstance(eff, dict):
+                return 1.0
+            try:
+                mw = float(eff.get("main_width") or 0.0)
+                sw = float(eff.get("width") or 0.0)
+            except (TypeError, ValueError):
+                return 1.0
+            if mw > 0.0 and sw > 0.0 and mw != sw:
+                return mw / sw
+            return 1.0
+        return 1.0
+
     def _hq_history_request(self, pass_req):
         """Callback del worker: admite una petición histórica inmutable."""
         svc = getattr(self, "hq_history_service", None)
@@ -2111,6 +2141,11 @@ class StreamRunner:
         # V4.7 B02: fuente real de correspondencia temporal para el worker.
         try:
             self.inference_worker.frame_resolver = self._resolve_original_frame
+        except Exception:  # noqa: BLE001
+            pass
+        # Escala de tamaño de cara: stream analizado (substream) -> principal.
+        try:
+            self.inference_worker.native_scale_for = self._native_scale_for
         except Exception:  # noqa: BLE001
             pass
         if client is not None:

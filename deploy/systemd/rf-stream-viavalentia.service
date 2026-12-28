@@ -140,7 +140,7 @@ Environment=RF_CLIP_RETENTION_DAYS=4
 Environment=RF_CLIP_CLEANUP_MAX_FILES=5000
 Environment=RF_CLIP_CLEANUP_MAX_S=30
 Environment=RF_MOTION_STABILIZE_S=2
-Environment=RF_MOTION_EARLY_MIN_FRAMES=2
+Environment=RF_MOTION_EARLY_MIN_FRAMES=1
 ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --local-name viavalentia --status-file /root/reconocimientoFacial/motor/logs/stream_status_viavalentia.json
 Restart=always
 RestartSec=15
