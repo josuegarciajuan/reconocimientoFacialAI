@@ -126,7 +126,8 @@ class HQRequestLedger:
     """Estado durable de las peticiones históricas (por ``request_id``)."""
 
     def __init__(self, path: str | None = None, *, clock=None,
-                 max_retries: int = 2, max_terminal: int = 2048) -> None:
+                 max_retries: int = 2, max_terminal: int = 2048,
+                 async_save: bool = False, save_interval_s: float = 1.0) -> None:
         self.path = str(path) if path else None
         self.clock = clock or time.time
         self.max_retries = max(0, int(max_retries))
@@ -137,6 +138,19 @@ class HQRequestLedger:
         self.transitions = 0
         self.duplicates = 0
         self.nacks = 0
+        # Escritura diferida (producción): agrupa guardados a <= 1/s para no
+        # serializar el JSON completo + fsync dentro del hilo de captura. La
+        # reentrega es idempotente (clave estable): perder <=1 s en una caída
+        # solo provoca reprocesar, nunca duplicar.
+        self.async_save = bool(async_save and self.path)
+        self.save_interval_s = max(0.1, float(save_interval_s))
+        self._io_lock = threading.Lock()
+        self._dirty = False
+        self._first_dirty_at = 0.0
+        self._wakeup = threading.Event()
+        self._writer: threading.Thread | None = None
+        self.saves = 0
+        self.saves_coalesced = 0
         if self.path:
             self._load()
 
@@ -158,27 +172,83 @@ class HQRequestLedger:
             self._terminal_order = [str(x) for x in order
                                     if str(x) in self._reqs]
 
-    def _save_locked(self) -> None:
-        if not self.path:
-            return
-        directory = os.path.dirname(os.path.abspath(self.path))
-        os.makedirs(directory, exist_ok=True)
-        tmp = f"{self.path}.tmp.{os.getpid()}"
-        payload = {
+    def _snapshot_locked(self) -> dict:
+        return {
             "version": 1,
             "saved_at": float(self.clock()),
             "requests": {rid: st.to_dict()
                          for rid, st in self._reqs.items()},
             "terminal_order": list(self._terminal_order),
         }
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
-            fh.flush()
+
+    def _write_snapshot(self, payload: dict) -> None:
+        with self._io_lock:
+            directory = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(directory, exist_ok=True)
+            tmp = f"{self.path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False,
+                          separators=(",", ":"))
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, self.path)
+            self.saves += 1
+
+    def _writer_loop(self) -> None:
+        while True:
+            self._wakeup.wait(self.save_interval_s)
+            self._wakeup.clear()
+            with self._lock:
+                if not self._dirty:
+                    continue
+                wait_left = (self._first_dirty_at + self.save_interval_s
+                             - self.clock())
+                if wait_left > 0.0:
+                    # Vuelve a despertar cuando venza el intervalo; mientras
+                    # tanto siguen agrupándose transiciones.
+                    self._wakeup.set()
+                    continue
+                payload = self._snapshot_locked()
+                self._dirty = False
+                self._first_dirty_at = 0.0
             try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp, self.path)
+                self._write_snapshot(payload)
+            except Exception:  # noqa: BLE001 — el ledger nunca rompe el motor
+                with self._lock:
+                    if not self._dirty:
+                        self._dirty = True
+                        self._first_dirty_at = self.clock()
+
+    def flush(self) -> None:
+        """Guarda ahora (síncrono). Usado al parar y en pruebas."""
+        if not self.path:
+            return
+        with self._lock:
+            payload = self._snapshot_locked()
+            self._dirty = False
+            self._first_dirty_at = 0.0
+        self._write_snapshot(payload)
+
+    def _save_locked(self) -> None:
+        if not self.path:
+            return
+        if not self.async_save:
+            self._write_snapshot(self._snapshot_locked())
+            return
+        if self._dirty:
+            self.saves_coalesced += 1
+        else:
+            self._first_dirty_at = float(self.clock())
+            self._dirty = True
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(
+                    target=self._writer_loop, name="hq-ledger-writer",
+                    daemon=True)
+                self._writer.start()
+        self._wakeup.set()
 
     # -- consulta --------------------------------------------------------
     def get(self, request_id: str) -> RequestState | None:

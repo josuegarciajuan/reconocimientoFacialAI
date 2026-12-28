@@ -2973,7 +2973,6 @@ class InferenceWorker:
                                 + int(getattr(self, "provisional", 0))
                                 + int(getattr(self, "reinforced", 0)))
                     self._handle(cand, img, face, fidx)
-                    self._drain_pending()
                     despues_ok = (int(getattr(self, "matches", 0))
                                   + int(getattr(self, "provisional", 0))
                                   + int(getattr(self, "reinforced", 0)))
@@ -8812,6 +8811,13 @@ class InferenceWorker:
             "reinforced": self.reinforced,
             "deferred": self.deferred,
             "discarded": self.discarded,
+            # Invariante de no pérdida: toda cara detectada debe tener un
+            # resultado (match/provisional/reinforced/defer/discard). Si es
+            # distinto de 0 hay caras que salieron sin decisión publicada.
+            "outcome_gap": int(self.faces) - (
+                int(self.matches) + int(self.provisional)
+                + int(self.reinforced) + int(self.deferred)
+                + int(self.discarded)),
             "errors": self.errors,
             "low_calls": self.low_calls,
             "high_calls": self.high_calls,

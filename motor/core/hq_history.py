@@ -1134,7 +1134,7 @@ class MainHistoryService:
             if path:
                 from motor.core.hq_request_ledger import HQRequestLedger
                 self.ledger = HQRequestLedger(
-                    str(path), clock=clock, max_retries=2)
+                    str(path), clock=clock, max_retries=2, async_save=True)
         self._delivered_acked: set[str] = set()
         # V4.11: trazabilidad por pase (embudo y motivo de cada pérdida).
         self._pass_trace: collections.OrderedDict = collections.OrderedDict()
@@ -1463,6 +1463,11 @@ class MainHistoryService:
             w.join(timeout=3.0)
         self._worker = None
         self._started = False
+        try:
+            if self.ledger is not None and hasattr(self.ledger, "flush"):
+                self.ledger.flush()
+        except Exception:  # noqa: BLE001
+            pass
 
     def close(self) -> None:
         self.stop()

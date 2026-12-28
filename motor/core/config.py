@@ -794,9 +794,10 @@ class Config:
     identity_min_emb_norm: float = 18.5       # RF_IDENTITY_MIN_EMB_NORM
     # Umbral de faceness por banda de tamaño REAL del recorte (px del stream):
     # "lado_max:umbral,..." en orden creciente; fuera de bandas, el base.
-    # Provisional calibrado para caras pequeñas del substream (pendiente de
-    # banco etiquetado): 24 px -> 12, 40 px -> 14, 96 px -> 18.5.
-    identity_min_emb_norm_bands: str = "24:12,40:14,96:18.5"  # RF_IDENTITY_MIN_EMB_NORM_BANDS
+    # VACÍO por defecto: hasta calibrar con caras etiquetadas se usa el umbral
+    # uniforme 18.5 (spec 33). No fijar bandas "a ojo": bajan dentro del rango
+    # de nucas/postes medido y reintroducirían la persona-imán.
+    identity_min_emb_norm_bands: str = ""  # RF_IDENTITY_MIN_EMB_NORM_BANDS
     # Coherencia entre observaciones de la MISMA sesión (misma cámara/pista):
     # dos caras compatibles por encima de esto son la misma persona. La
     # comparación se hace contra el CENTROIDE de la sesión, no contra una
