@@ -363,6 +363,10 @@ class Config:
     # solo como override de compatibilidad y su default es OFF; cuando esta
     # OFF (default) la confirmacion se aplica directamente.
     hq_assist_shadow: bool = False             # RF_HQ_ASSIST_SHADOW (off)
+    # H2: el HQ (cara del principal, resolución nativa) decide identidad.
+    # off: solo confirma; shadow: cuenta cuántas veces habría decidido;
+    # active: decide como observación normal (puede hacer match o crear).
+    hq_first_mode: str = "off"                 # RF_HQ_FIRST
     # V4.6 F06/A07: margen minimo frente al segundo candidato para confirmar
     # por HQ. Un empate o casi-empate con otra identidad es ambiguo -> rechazo.
     hq_assist_alt_margin: float = 0.05         # RF_HQ_ASSIST_ALT_MARGIN
@@ -1349,6 +1353,9 @@ class Config:
             cfg.hq_assist_require_hq_offer)
         cfg.hq_assist_shadow = _env_pref_bool(
             ruta, "RF_HQ_ASSIST_SHADOW", cfg.hq_assist_shadow)
+        _hqf = str(get(ruta, "RF_HQ_FIRST", cfg.hq_first_mode)
+                   or "off").strip().lower()
+        cfg.hq_first_mode = _hqf if _hqf in ("off", "shadow", "active") else "off"
         cfg.hq_assist_alt_margin = _env_pref_float(
             ruta, "RF_HQ_ASSIST_ALT_MARGIN", cfg.hq_assist_alt_margin)
         cfg.hq_confirm_max_retries = _env_pref_int(
