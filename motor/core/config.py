@@ -1057,10 +1057,6 @@ class Config:
     # para tareas OFFLINE (consolidación/auditoría). Reversible si se libera CPU
     # o se usa un modelo menor.
     stream_vlm_inline: bool = False           # RF_STREAM_VLM_INLINE
-    # Espera máxima del candado de decisión antes de degradar a DEFER (nunca
-    # bloquea el hilo del stream indefinidamente).
-    decision_lock_timeout_s: float = 2.0      # RF_DECISION_LOCK_TIMEOUT_S
-
     # ------------------------------------------------------------------
     # MEJORA DEL CLASIFICADOR (2026-12-10): nacimiento, fusión diferida,
     # banco de plantillas, pureza, calibración y representación.
@@ -1807,8 +1803,6 @@ class Config:
             ruta, "RF_STREAM_VLM_CONFIRM", cfg.stream_vlm_confirm)
         cfg.stream_vlm_inline = get_bool(
             ruta, "RF_STREAM_VLM_INLINE", cfg.stream_vlm_inline)
-        cfg.decision_lock_timeout_s = get_float(
-            ruta, "RF_DECISION_LOCK_TIMEOUT_S", cfg.decision_lock_timeout_s)
         # Invariante anti-inconsistencia (G2): secure SIEMPRE por encima de match.
         # Producción llegó a correr secure=0.45 < match=0.48 (el gate s1<match se
         # ejecuta antes y el suelo seguro no rescataba la banda [0.45, 0.48)).

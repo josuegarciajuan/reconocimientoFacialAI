@@ -2748,10 +2748,8 @@ class InferenceWorker:
                 dlock = getattr(self, "_decision_lock", None)
                 dacq = False
                 if dlock is not None:
-                    try:
-                        dacq = bool(dlock.acquire(timeout=5.0))
-                    except Exception:  # noqa: BLE001
-                        dacq = False
+                    dlock.acquire()
+                    dacq = True
                 try:
                     decision = self._birth_cascade_late(decision, rep)
                 except Exception:  # noqa: BLE001
@@ -2966,10 +2964,8 @@ class InferenceWorker:
         lock = getattr(self, "_decision_lock", None)
         acquired = False
         if lock is not None:
-            try:
-                acquired = lock.acquire(timeout=2.0)
-            except Exception:  # noqa: BLE001
-                acquired = False
+            lock.acquire()
+            acquired = True
         try:
             with (self.usar_camara(cam) if cam else _null_ctx()):
                 for fidx, face in enumerate(faces):
@@ -6726,12 +6722,10 @@ class InferenceWorker:
         # misma persona en paralelo se creaban DOS provisionales. La sección
         # crítica cubre pista -> decisión -> publicación -> admisión; el
         # decode/embedding/encode del crop queda FUERA del candado.
-        locked = self._decision_lock.acquire(timeout=float(
-            getattr(self.cfg, "decision_lock_timeout_s", 2.0)))
-        if not locked:
-            self.deferred += 1
-            self._indirect_reasons_note("lock_timeout")
-            return
+        # La decisión de una cara ya capturada nunca se descarta por esperar
+        # al candado: se espera (backpressure) en lugar de perderla.
+        post_lock_hq: list = []
+        self._decision_lock.acquire()
         try:
             t0 = time.time()
             source_c = str(getattr(candidate, "source", "") or "")
@@ -6772,12 +6766,10 @@ class InferenceWorker:
             # PROVISIONAL, REINFORCE y tambien descartes/diferidos), con
             # contexto de pase y trazabilidad real. Los candidatos HQ ya no
             # vuelven a pedir HQ (sin bucles ni peticiones duplicadas).
-            try:
-                self._maybe_request_hq(
-                    candidate, img, bbox, session_key, obs, ts,
-                    hq_confirm=hq_confirm)
-            except Exception:  # noqa: BLE001 — el HQ nunca rompe la captura
-                pass
+            # La petición HQ (y la escritura de su ledger con fsync) se
+            # ejecuta al soltar el candado de decisión: no debe retenerlo.
+            post_lock_hq.append(
+                (candidate, img, bbox, session_key, obs, ts, hq_confirm))
             if hq_on:
                 try:
                     geo = tuple(float(v) for v in (bbox or ()))
@@ -7137,6 +7129,11 @@ class InferenceWorker:
                 size_bytes=len(crop or b"") + len(frame_ev or b""))
         finally:
             self._decision_lock.release()
+            for _hq_args in post_lock_hq:
+                try:
+                    self._maybe_request_hq(*_hq_args)
+                except Exception:  # noqa: BLE001 — el HQ nunca rompe la captura
+                    pass
 
         # Sesiones caducadas: publicar lo resuelto (nada se pierde).
         self._drain_pending()
@@ -7466,13 +7463,14 @@ class InferenceWorker:
         return bool(getattr(getattr(self, "_tls", None), "deferred_mode", False))
 
     def _acquire_decision(self, timeout: float = 5.0):
+        # `timeout` se conserva por compatibilidad de firma, pero la espera es
+        # bloqueante: una decisión ya iniciada no se pierde ni muta sin candado.
+        del timeout
         dl = getattr(self, "_decision_lock", None)
         if dl is None:
             return None, False
-        try:
-            return dl, bool(dl.acquire(timeout=float(timeout)))
-        except Exception:  # noqa: BLE001
-            return dl, False
+        dl.acquire()
+        return dl, True
 
     @staticmethod
     def _release_decision(dl, held) -> None:
