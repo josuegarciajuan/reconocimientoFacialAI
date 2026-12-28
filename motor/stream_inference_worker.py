@@ -6928,25 +6928,53 @@ class InferenceWorker:
                     self.hq_assist_rejected = int(
                         getattr(self, "hq_assist_rejected", 0)) + 1
                     hq_idem_key = None
-                    return
-                dec = res.get("decision")
-                if dec is None:
-                    # V4.7 B05: sesión ya confirmada/durable sin mejora de
-                    # representante; NO se publica de nuevo y se RESUELVE la
-                    # clave de forma durable (no queda pending para siempre).
-                    self.hq_assist_no_change = int(
-                        getattr(self, "hq_assist_no_change", 0)) + 1
+                    _hq_first = str(getattr(
+                        self.cfg, "hq_first_mode", "off") or "off").lower()
+                    if _hq_first != "active":
+                        if _hq_first == "shadow":
+                            self.hq_first_shadow = int(
+                                getattr(self, "hq_first_shadow", 0)) + 1
+                        return
+                    # H2 active: la cara HQ (principal, nativa) decide como una
+                    # observación normal: puede crear persona o hacer match,
+                    # no solo confirmar a quien ya asignó el substream.
+                    self.hq_first_active = int(
+                        getattr(self, "hq_first_active", 0)) + 1
                     try:
-                        rel = getattr(self.identity,
-                                      "release_hq_confirmation", None)
-                        if callable(rel):
-                            rel(str(idem), applied=True, reason="no_change")
-                    except Exception:  # noqa: BLE001
-                        pass
-                    hq_idem_key = None
-                    return
-                decision = dec
-                person = getattr(dec, "person", None)
+                        _defer_b = self._hq_birth_defer_active(
+                            session_key, obs)
+                        decision = self.identity.decide(
+                            obs, local_id=int(candidate.local_id),
+                            camera_id=camera_id, session_key=session_key,
+                            defer_birth=_defer_b)
+                    except TypeError:
+                        decision = self.identity.decide(
+                            obs, local_id=int(candidate.local_id),
+                            camera_id=camera_id, session_key=session_key)
+                    if str(getattr(decision, "reason", "")) == "hq_birth_wait":
+                        self.birth_deferred_hq = int(
+                            getattr(self, "birth_deferred_hq", 0)) + 1
+                    person = getattr(decision, "person", None)
+                else:
+                    dec = res.get("decision")
+                    if dec is None:
+                        # V4.7 B05: sesión ya confirmada/durable sin mejora de
+                        # representante; NO se publica de nuevo y se RESUELVE la
+                        # clave de forma durable (no queda pending para siempre).
+                        self.hq_assist_no_change = int(
+                            getattr(self, "hq_assist_no_change", 0)) + 1
+                        try:
+                            rel = getattr(self.identity,
+                                          "release_hq_confirmation", None)
+                            if callable(rel):
+                                rel(str(idem), applied=True,
+                                    reason="no_change")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        hq_idem_key = None
+                        return
+                    decision = dec
+                    person = getattr(dec, "person", None)
             else:
                 # V4.4 U03.03/U03.04: el diferimiento de nacimiento se decide
                 # ANTES de crear el código (dentro de identity.decide, sin

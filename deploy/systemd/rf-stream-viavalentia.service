@@ -99,6 +99,7 @@ Environment=RF_F4_RETRO_MAX_DECODE=2
 # V4.9: captura HQ HISTÓRICA — búfer comprimido del stream principal para
 # TODAS las cámaras del inventario dinámico (política única, sin listas).
 Environment=RF_HQ_HISTORY=1
+Environment=RF_HQ_FIRST=shadow
 Environment=RF_HQ_HISTORY_WINDOW_S=45.0
 Environment=RF_HQ_HISTORY_MAX_WINDOW_S=60.0
 Environment=RF_HQ_HISTORY_POST_S=2.5

@@ -110,6 +110,7 @@ Environment=RF_F4_RETRO_MAX_DECODE=2
 # aceptada; activación directa (shadow=0). El presupuesto debe medirse en
 # producción; si no cabe, se declara y se usa búfer respaldado por disco.
 Environment=RF_HQ_HISTORY=1
+Environment=RF_HQ_FIRST=shadow
 Environment=RF_HQ_HISTORY_WINDOW_S=45.0
 Environment=RF_HQ_HISTORY_MAX_WINDOW_S=60.0
 Environment=RF_HQ_HISTORY_POST_S=2.5
