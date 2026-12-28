@@ -3496,6 +3496,63 @@ class StreamRunner:
         }
 
 
+def _stall_dump_loop(runner, local, stop) -> None:
+    """Vuelca pilas con py-spy cuando el latido de la inferencia envejece.
+
+    No toca el proceso (--nonblocking), deja evidencia en motor/logs y como
+    mucho un volcado cada RF_STALL_DUMP_COOLDOWN_S segundos (conserva 5).
+    """
+    try:
+        interval = float(os.environ.get("RF_STALL_DUMP_CHECK_S", "5") or 5)
+        threshold = float(os.environ.get("RF_STALL_DUMP_AGE_S", "30") or 30)
+        cooldown = float(os.environ.get(
+            "RF_STALL_DUMP_COOLDOWN_S", "300") or 300)
+    except (TypeError, ValueError):
+        interval, threshold, cooldown = 5.0, 30.0, 300.0
+    import shutil
+    binp = os.path.join(sys.prefix, "bin", "py-spy")
+    if not os.path.exists(binp):
+        binp = shutil.which("py-spy") or ""
+    if not binp:
+        return
+    outdir = os.path.join(PROYECTO, "motor", "logs")
+    last = 0.0
+    while not stop.wait(interval):
+        try:
+            w = getattr(runner, "inference_worker", None)
+            if w is None:
+                continue
+            hb = float((w.health() or {}).get("heartbeat_age_s") or 0.0)
+            now = time.time()
+            if hb < threshold or (now - last) < cooldown:
+                continue
+            last = now
+            fn = os.path.join(outdir, f"stall_dump_{local}_{int(now)}.txt")
+            res = subprocess.run(
+                [binp, "dump", "--pid", str(os.getpid()), "--nonblocking"],
+                capture_output=True, text=True, timeout=25)
+            os.makedirs(outdir, exist_ok=True)
+            with open(fn, "w", encoding="utf-8") as fh:
+                fh.write(f"heartbeat_age_s={hb}\n")
+                fh.write(res.stdout or "")
+                if res.stderr:
+                    fh.write("\n--- stderr ---\n")
+                    fh.write(res.stderr)
+            try:
+                old = sorted(
+                    (f for f in os.listdir(outdir)
+                     if f.startswith(f"stall_dump_{local}_")),
+                    key=lambda n: os.path.getmtime(os.path.join(outdir, n)))
+                for f in old[:-5]:
+                    os.unlink(os.path.join(outdir, f))
+            except Exception:  # noqa: BLE001
+                pass
+            print(f"[stream] atasco: latido {hb:.1f}s -> {fn}",
+                  file=sys.stderr)
+        except Exception:  # noqa: BLE001 — el vigilante nunca rompe el motor
+            continue
+
+
 def write_status(path: str, status: dict) -> None:
     tmp = path + ".tmp"
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -3704,6 +3761,12 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
+
+    # Vigilante de atascos: si el latido de la inferencia envejece, vuelca las
+    # pilas (py-spy --nonblocking) para diagnosticar candados con evidencia.
+    threading.Thread(target=_stall_dump_loop,
+                     args=(runner, local, stop), daemon=True,
+                     name="stall-dump").start()
 
     # Último estado bueno: al parar NO se recalcula la salud con los hilos ya
     # terminados (eso pintaba un `critical: sin workers` falso que podía hacer
