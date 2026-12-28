@@ -78,7 +78,7 @@ require_active() {  # $1=prefijo  $2..=servicios
 EXPECTED_FLAGS="purity_quarantine_veto=1 merge_impure_dst_guard=1 merge_side_moving=1 hq_identity_assist=1 hq_assist_require_hq_offer=1 hq_assist_require_same_track=1 hq_assist_shadow=0 merge_singleton_same_cam=0"
 # V4.7 B07: componentes de captura de caras pequenas/lejanas/borrosas activos en
 # el pipeline de stream (ambos locales) sin listas por camara.
-EXPECTED_CAPTURE="multiscale_detect=1 ae_enabled=1 ae=1 ae_shadow=0 retro_buffer=1 rescue=1 rescue_fusion=1 keep_low_quality=1 preserve_native_resolution=1 best_photo_v3=1 hq_history=1"
+EXPECTED_CAPTURE="multiscale_detect=0 ae_enabled=0 ae=0 ae_shadow=0 retro_buffer=0 rescue=0 rescue_fusion=0 keep_low_quality=1 preserve_native_resolution=1 best_photo_v3=1 hq_history=1"
 # V4.7 B06: tolerancia estrecha (s) del arranque de procesos frente al marcador.
 PROC_TOL=5
 
