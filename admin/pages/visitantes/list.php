@@ -99,3 +99,48 @@ $js_quote = function ($s) {
     </table>
     </div>
 </div>
+
+<?php
+// P3: caras reales detectadas SIN identificar. Un `sin_rostro` con n_caras>0 es
+// una cara que existe pero no se pudo asignar/crear persona; antes no se veía.
+$si_where = ["a.local_id = ?", "a.estado = 'sin_rostro'", "a.ts_ini >= ?",
+             "a.ts_ini <= ?", "a.n_caras > 0"];
+$si_params = [$local_id, $desde_sql, $hasta_sql];
+if ($camara_filtro > 0) {
+    $si_where[] = "a.camara_id = ?";
+    $si_params[] = (string)$camara_filtro;
+}
+$si_rows = DB::select(
+    "SELECT a.id, a.ts_ini, a.camara_id, a.metodo, ROUND(a.mejor_lado_px) AS lado, "
+    . "(SELECT f.id FROM fotos f WHERE f.avistamiento_id = a.id "
+    . " ORDER BY f.es_portada DESC, f.id ASC LIMIT 1) AS foto_id "
+    . "FROM avistamientos a WHERE " . implode(" AND ", $si_where)
+    . " ORDER BY a.ts_ini DESC LIMIT 60", $si_params);
+if (count($si_rows) > 0): ?>
+<div class="intro-y box p-5 mt-5">
+    <h3 class="text-base font-medium">Caras sin identificar</h3>
+    <p class="text-xs text-gray-600 dark:text-gray-500 mt-1">
+        Presencias con una cara detectada que todavía no tiene persona (aplazadas o descartadas por calidad).
+        Se revisan y se reclasifican solas cuando la galería mejora.
+    </p>
+    <div class="overflow-x-auto mt-3">
+    <table class="table table-report">
+        <thead><tr>
+            <th class="text-center">IMAGEN</th><th>HORA</th><th>CÁMARA</th>
+            <th class="text-center">LADO (PX)</th><th>MOTIVO</th>
+        </tr></thead>
+        <tbody>
+        <?php foreach ($si_rows as $si): ?>
+            <tr>
+                <td class="text-center"><?= $si['foto_id'] ? rf_face_thumb((int)$si['foto_id'], '', 'Cara sin identificar', 'rf-face-thumb--xs') : '<span class="text-xs text-gray-500">—</span>'; ?></td>
+                <td><?= htmlspecialchars((string)$si['ts_ini']); ?></td>
+                <td><?= htmlspecialchars($camaras_por_id[(int)$si['camara_id']] ?? ('cam ' . (int)$si['camara_id'])); ?></td>
+                <td class="text-center"><?= $si['lado'] !== null ? (int)$si['lado'] : '—'; ?></td>
+                <td><?= htmlspecialchars((string)($si['metodo'] ?: '—')); ?></td>
+            </tr>
+        <?php endforeach; ?>
+        </tbody>
+    </table>
+    </div>
+</div>
+<?php endif; ?>
