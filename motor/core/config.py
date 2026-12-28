@@ -901,7 +901,9 @@ class Config:
     # solo con N observaciones coherentes y score de consenso se asigna; una
     # sola cara pequeña nunca basta (era la fuente de infiltraciones).
     identity_small_face_consensus_obs: int = 3      # RF_SMALL_FACE_CONSENSUS_OBS
-    identity_small_face_consensus_threshold: float = 0.42  # RF_SMALL_FACE_CONSENSUS_COS
+    # 28-dic: misma persona con caras pequeñas (centroide del pase) da 0,37-0,42
+    # y personas distintas <=0,12. 0,42 bloqueaba matches correctos.
+    identity_small_face_consensus_threshold: float = 0.35  # RF_SMALL_FACE_CONSENSUS_COS
     # Resolución tardía de caras >= match_min_side: si el score no es seguro,
     # exige también consenso de la pista (evita late_match de un solo frame).
     identity_late_min_obs: int = 2            # RF_IDENTITY_LATE_MIN_OBS
