@@ -1,5 +1,5 @@
 [Unit]
-Description=RF Stream — captura y analisis en directo (shadow por defecto)
+Description=RF Stream — captura y analisis en directo (authority)
 After=network.target mysql.service
 Wants=mysql.service
 # Tope de reintentos por ventana para no entrar en bucle ante un fallo real.
@@ -12,11 +12,11 @@ StartLimitBurst=10
 [Service]
 Type=simple
 WorkingDirectory=/root/reconocimientoFacial
-# El .env puede fijar RF_STREAM_MODE=authority; si no, arranca en shadow.
+# Modo real por defecto (authority); .env puede sobrescribirlo si hiciera falta.
 EnvironmentFile=-/root/reconocimientoFacial/.env
 Environment=PYTHONPATH=/root/reconocimientoFacial
 # El .env manda sobre estas líneas (systemd aplica EnvironmentFile después).
-Environment=RF_STREAM_MODE=shadow
+Environment=RF_STREAM_MODE=authority
 # Topes de hilos: 11 capturas + 3 inferencias con los pools por defecto
 # (ONNX intra-op = cores físicos por sesión, OpenCV y BLAS propios) dejaban el
 # proceso en ~550 % CPU con PSI alto y robaban turno a la inferencia.
@@ -110,7 +110,7 @@ Environment=RF_F4_RETRO_MAX_DECODE=2
 # aceptada; activación directa (shadow=0). El presupuesto debe medirse en
 # producción; si no cabe, se declara y se usa búfer respaldado por disco.
 Environment=RF_HQ_HISTORY=1
-Environment=RF_HQ_FIRST=shadow
+Environment=RF_HQ_FIRST=active
 Environment=RF_HQ_HISTORY_WINDOW_S=45.0
 Environment=RF_HQ_HISTORY_MAX_WINDOW_S=60.0
 Environment=RF_HQ_HISTORY_POST_S=2.5
