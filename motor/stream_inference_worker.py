@@ -1001,6 +1001,11 @@ class InferenceWorker:
         # A3: candado de decisión (3 hilos comparten worker y servicio).
         self._decision_lock = threading.RLock()
         self.lock_wait_s = 0.0
+        # Tiempo que se retiene el candado de decisión (diagnóstico de atascos).
+        self._decision_hold_ms: list = []
+        # Un solo hilo líder ejecuta identity.tick() por intervalo.
+        self._tick_leader_lock = threading.Lock()
+        self._tick_leader_last = 0.0
         self.hq_assist_requests = 0
         self.hq_assist_confirmed = 0
         self.hq_assist_rejected = 0
@@ -6739,6 +6744,7 @@ class InferenceWorker:
         # al candado: se espera (backpressure) en lugar de perderla.
         post_lock_hq: list = []
         self._decision_lock.acquire()
+        t_hold = time.monotonic()
         try:
             t0 = time.time()
             source_c = str(getattr(candidate, "source", "") or "")
@@ -7170,6 +7176,14 @@ class InferenceWorker:
                 size_bytes=len(crop or b"") + len(frame_ev or b""))
         finally:
             self._decision_lock.release()
+            try:
+                _hold = (time.monotonic() - t_hold) * 1000.0
+                hist = self._decision_hold_ms
+                hist.append(_hold)
+                if len(hist) > 512:
+                    del hist[:len(hist) - 512]
+            except Exception:  # noqa: BLE001
+                pass
             for _hq_args in post_lock_hq:
                 try:
                     self._maybe_request_hq(*_hq_args)
@@ -8600,11 +8614,21 @@ class InferenceWorker:
                 pass
             if tick_s > 0 and (now - last_tick) >= tick_s:
                 last_tick = now
+                _lider = False
                 try:
-                    if self.identity.tick(local_id=self.local_id):
-                        self._drain_pending()
+                    with self._tick_leader_lock:
+                        if (now - float(self._tick_leader_last or 0.0)
+                                >= tick_s):
+                            self._tick_leader_last = now
+                            _lider = True
                 except Exception:  # noqa: BLE001
-                    pass
+                    _lider = True
+                if _lider:
+                    try:
+                        if self.identity.tick(local_id=self.local_id):
+                            self._drain_pending()
+                    except Exception:  # noqa: BLE001
+                        pass
                 try:
                     pol = getattr(self, "_evidence_policy", None)
                     if pol is not None:
@@ -8846,6 +8870,12 @@ class InferenceWorker:
                 int(self.matches) + int(self.provisional)
                 + int(self.reinforced) + int(self.deferred)
                 + int(self.discarded)),
+            "decision_lock_hold_ms": {
+                "n": len(self._decision_hold_ms),
+                "avg": round(sum(self._decision_hold_ms)
+                             / max(1, len(self._decision_hold_ms)), 1),
+                "max": round(max(self._decision_hold_ms or [0.0]), 1),
+            },
             "errors": self.errors,
             "low_calls": self.low_calls,
             "high_calls": self.high_calls,

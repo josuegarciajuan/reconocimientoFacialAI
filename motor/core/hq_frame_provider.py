@@ -1191,26 +1191,42 @@ def _payload_pes(data: bytes) -> bytes:
         return b""
 
 
-def _iter_start_codes(data: bytes):
-    """Devuelve (start, code_len, nal_bytes) de cada NAL Annex-B."""
-    i = 0
+_ANNEXB_START = re.compile(rb"\x00\x00(?:\x00)?\x01")
+
+
+def _next_start(data: bytes, pos: int = 0):
+    """Siguiente start code Annex-B válido (misma semántica que el parser
+    original: un start code de 3 bytes necesita al menos un byte después)."""
     n = len(data)
-    salidas = []
-    while i + 3 < n:
-        if data[i] == 0 and data[i + 1] == 0:
-            if data[i + 2] == 1:
-                salidas.append((i, 3))
-                i += 3
-                continue
-            if i + 3 < n and data[i + 2] == 0 and data[i + 3] == 1:
-                salidas.append((i, 4))
-                i += 4
-                continue
-        i += 1
+    for m in _ANNEXB_START.finditer(data, pos):
+        if (m.end() - m.start()) == 3 and m.end() >= n:
+            continue
+        return m
+    return None
+
+
+def _iter_start_codes(data: bytes):
+    """Devuelve (start, code_len, nal_bytes) de cada NAL Annex-B.
+
+    Búsqueda a nivel C (`bytes`/regex) en vez del bucle byte a byte en Python
+    que consumía el GIL en los 11 hilos de los taps del stream principal.
+    """
     out = []
-    for k, (pos, clen) in enumerate(salidas):
-        fin = salidas[k + 1][0] if k + 1 < len(salidas) else len(data)
-        out.append((pos, clen, data[pos:fin]))
+    prev = None
+    pos0 = 0
+    while True:
+        m = _next_start(data, pos0)
+        if m is None:
+            break
+        pos = m.start()
+        if prev is not None:
+            ppos, pclen = prev
+            out.append((ppos, pclen, data[ppos:pos]))
+        prev = (pos, m.end() - pos)
+        pos0 = m.end()
+    if prev is not None:
+        ppos, pclen = prev
+        out.append((ppos, pclen, data[ppos:]))
     return out
 
 
@@ -1431,14 +1447,18 @@ class AnnexBParser:
         self._buf.extend(chunk)
         salida: list[dict] = []
         while True:
+            # Parseo incremental: se busca desde el inicio del búfer solo lo
+            # necesario para el siguiente NAL completo (antes se reescaneaba
+            # todo el búfer desde 0 por cada NAL: coste cuadrático en Python).
             data = bytes(self._buf)
-            nals = _iter_start_codes(data)
-            if len(nals) < 2:
+            m1 = _next_start(data)
+            if m1 is None:
                 break
-            # Conservar el último NAL incompleto en el búfer.
-            pos, _clen, nal = nals[0]
-            siguiente_pos = nals[1][0]
-            del self._buf[:siguiente_pos]
+            m2 = _next_start(data, m1.end())
+            if m2 is None:
+                break
+            nal = data[m1.start():m2.start()]
+            del self._buf[:m2.start()]
             self._procesar_nal(nal, salida)
         return salida
 
