@@ -15,7 +15,43 @@ herramienta de auditoría (con snapshot) o la consolidación.
 """
 from __future__ import annotations
 
+import threading
+
 import numpy as np
+
+# Caché por almacén y versión: la pureza/coherencia se recalculan solo cuando
+# cambia la galería (FaceStore.version()). Evita el O(P²) por cada cara.
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict = {}
+
+
+def _cache_get(store, key):
+    fn = getattr(store, "version", None)
+    if not callable(fn):
+        return None, None
+    try:
+        ver = fn()
+    except Exception:  # noqa: BLE001
+        return None, None
+    sid = id(store)
+    with _CACHE_LOCK:
+        ent = _CACHE.get(sid)
+        if ent is None or ent[0] != ver:
+            ent = (ver, {})
+            _CACHE[sid] = ent
+        if key in ent[1]:
+            return True, ent[1][key]
+    return False, (sid, ver)
+
+
+def _cache_put(holder, key, value) -> None:
+    if not holder:
+        return
+    sid, ver = holder
+    with _CACHE_LOCK:
+        ent = _CACHE.get(sid)
+        if ent is not None and ent[0] == ver:
+            ent[1][key] = value
 
 
 def _unit(v) -> np.ndarray:
@@ -39,13 +75,21 @@ def coherence(store, cod: str) -> float:
     Una galería limpia de la misma persona en poses distintas ronda 0,40-0,55
     (medido); una contaminada con una cara de cada persona baja de 0,10.
     Devuelve 1.0 para 0/1 encodings (no hay evidencia de incoherencia).
+    Cacheado por versión del almacén.
     """
+    hit, val = _cache_get(store, ("coh", cod))
+    if hit is True:
+        return float(val)
     E = gallery_matrix(store, cod)
     if E is None or len(E) < 2:
-        return 1.0
-    S = E @ E.T
-    iu = np.triu_indices(len(E), 1)
-    return float(np.median(S[iu]))
+        res = 1.0
+    else:
+        S = E @ E.T
+        iu = np.triu_indices(len(E), 1)
+        res = float(np.median(S[iu]))
+    if hit is False:
+        _cache_put(val, ("coh", cod), res)
+    return res
 
 
 def outliers(store, cod: str, min_cos: float = 0.15) -> list[int]:
@@ -137,7 +181,18 @@ def purity(store, cod: str) -> dict:
     Devuelve `{"p5", "nearest", "nearest_cos", "suspect"}`. Una ficha con
     encodings de otra persona baja su p5 interno y su `nearest_cos` (con el
     centroide de otra ficha) puede superarlo: señal de contaminación.
+    Cacheado por versión del almacén (el cálculo recorre toda la galería).
     """
+    hit, val = _cache_get(store, ("pur", cod))
+    if hit is True:
+        return dict(val)
+    res = _purity_raw(store, cod)
+    if hit is False:
+        _cache_put(val, ("pur", cod), dict(res))
+    return res
+
+
+def _purity_raw(store, cod: str) -> dict:
     E = gallery_matrix(store, cod)
     p5 = _p5_internal(E)
     nearest, nearest_cos = None, -1.0
