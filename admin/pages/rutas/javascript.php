@@ -1062,11 +1062,14 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         PlayerActualizarUI();
     }
 
-    function PlayerObjetivo(min) {
-        min = parseInt(min, 10) || 0;
-        if (min <= 0 || !Player.ruta) return;
+    /* `segundos` es la duración OBJETIVO de la reproducción (el valor de
+       #caminoObjetivo: 60 = 1 minuto). Antes se multiplicaba por 60 y el
+       objetivo salía 60 veces mayor (8 h «en 2 min» pasaban a 2 h reales). */
+    function PlayerObjetivo(segundos, silencioso) {
+        segundos = parseInt(segundos, 10) || 0;
+        if (segundos <= 0 || !Player.ruta) return;
         const duracion = Math.max(1, Player.tFin - Player.tInicio);
-        const vel = Math.max(1, Math.round(duracion / (min * 60)));
+        const vel = Math.max(1, Math.round(duracion / segundos));
         Player.velocidad = vel;
         const sel = document.getElementById("caminoVelocidad");
         if (sel) {
@@ -1079,10 +1082,25 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             sel.value = String(vel);
         }
         const obj = document.getElementById("caminoObjetivo");
-        if (obj) obj.value = String(min);
-        if (typeof rfToast === "function") {
+        if (obj) obj.value = String(segundos);
+        if (!silencioso && typeof rfToast === "function") {
+            const min = Math.max(1, Math.round(segundos / 60));
             rfToast("Ruta en " + min + " min → ×" + vel, "ok");
         }
+    }
+
+    /* Aplica la velocidad inicial según el selector «Ver jornada en».
+       Antes arrancaba siempre a ×10 con el selector en «2 minutos»: una ruta
+       de varias horas tardaba decenas de minutos reales y parecía congelada. */
+    function PlayerVelocidadInicial() {
+        const obj = document.getElementById("caminoObjetivo");
+        const seg = obj ? parseInt(obj.value, 10) || 0 : 0;
+        if (seg > 0) {
+            PlayerObjetivo(seg, true);
+            return;
+        }
+        const sel = document.getElementById("caminoVelocidad");
+        Player.velocidad = Math.max(1, parseInt(sel ? sel.value : "10", 10) || 10);
     }
 
     /* ------------------------------------------------------------------ */
@@ -1284,6 +1302,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         Player.eventoActivo = -1;
         Player.ultPos2D = null;
         Player.fase = 0;
+        PlayerVelocidadInicial();
 
         PlayerConstruirDatos2D(Player.ruta);
 
