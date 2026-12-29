@@ -5462,8 +5462,8 @@ class InferenceWorker:
                     pass
                 self._persist_recovery_durable(
                     decision, obs, session_key,
-                    list(self._rescue_material.get(str(session_key or "")) or
-                         material or []),
+                    list((getattr(self, "_rescue_material", None) or {}).get(
+                        str(session_key or "")) or material or []),
                     event_id=str(event_id or ""),
                     camera_id=str(camera_id or ""),
                     local_id=int(local_id or 0))
