@@ -111,5 +111,11 @@ def test_reevaluar_aplica_si_no_es_dry_run(tmp_path):
     assert llamado["n"] == 1 and rep["aplicadas"] == 1
 
 
+def test_normalizar_since_acepta_relativo_negativo():
+    from motor.audit.reevaluar_sin_rostro import _normalizar_since
+    assert _normalizar_since(["--since", "-48h"]) == ["--since=-48h"]
+    assert _normalizar_since(["--since", "1720000000"]) == ["--since", "1720000000"]
+
+
 def test_galeria_inexistente_no_rompe(tmp_path):
     assert cargar_galeria(str(tmp_path), "1") == {}
