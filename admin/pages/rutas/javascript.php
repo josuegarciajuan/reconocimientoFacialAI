@@ -29,6 +29,16 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
     const RF_CAMINO_PERSONA = <?= json_encode($camino_persona, JSON_UNESCAPED_UNICODE); ?>;
     const RF_VIDEOS_HABILITADOS = <?= $rf_videos_habilitados ? "true" : "false"; ?>;
 
+    /* Base de los endpoints del reproductor. La página se sirve en
+       `/admin/index.php?page=rutas`, así que una URL relativa sin prefijo
+       resolvería a `/admin/acciones_ajax.php` (404). Si se abriera el listado
+       directamente en `/admin/pages/rutas/list.php` la base es la propia. */
+    const RF_AJAX_RUTAS = (function () {
+        const p = window.location.pathname || "";
+        return p.indexOf("/pages/rutas/") >= 0 ? "acciones_ajax.php" : "pages/rutas/acciones_ajax.php";
+    })();
+    window.RF_AJAX_RUTAS = RF_AJAX_RUTAS;
+
     /* Colores del mapa 2D */
     const CAM_COLOR = "#D22829";
     const LINEA_PLANO_COLOR = "#ffed00";
@@ -354,6 +364,24 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             return a._seq - b._seq;
         });
         Player.path2d = nodos;
+
+        // Ruta sin desplazamiento (una sola cámara o todas en el mismo punto):
+        // se dibuja centrada para que no quede pegada a una esquina.
+        Player.unicaPosicion2d = false;
+        if (nodos.length && Player.canvas) {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            nodos.forEach(function (n) {
+                minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
+                minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+            });
+            if ((maxX - minX) + (maxY - minY) < 6) {
+                const cx = Player.canvas.width / 2;
+                const cy = Player.canvas.height / 2;
+                nodos.forEach(function (n) { n.x = cx; n.y = cy; });
+                Player.marcadores2d.forEach(function (m) { m.x = cx; m.y = cy; });
+                Player.unicaPosicion2d = true;
+            }
+        }
     }
 
     function PlayerPos2D(t) {
@@ -406,7 +434,10 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
                 ctx.fillStyle = CAM_COLOR;
                 ctx.fillRect(x, y, 10, 10);
                 const nombre = String(c.descripcion || c.desc || ("C" + c.id));
-                ctx.fillText(nombre, x, y - 3);
+                const anchoTxt = ctx.measureText(nombre).width || 0;
+                const tx = Math.max(4, Math.min(x, W - anchoTxt - 4));
+                const ty = Math.max(12, y - 3);
+                ctx.fillText(nombre, tx, ty);
             });
 
             // Líneas del plano + rayo de enfoque
@@ -462,7 +493,8 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             }
 
             // Marcadores de eventos (estancia azul, cruce rombo ámbar)
-            Player.marcadores2d.forEach(function (m) {
+            const movil = Player.unicaPosicion2d ? Player.marcadores2d.slice(0, 1) : Player.marcadores2d;
+            movil.forEach(function (m) {
                 ctx.save();
                 if (m.tipo === "cruce") {
                     const radio = 6;
@@ -487,18 +519,35 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
                     ctx.stroke();
                 }
                 ctx.restore();
+                if (Player.unicaPosicion2d) return;
                 const hora = PlayerHora(m.t);
                 if (hora) {
                     ctx.save();
                     ctx.font = "10px Arial";
+                    const anchoHora = ctx.measureText(hora).width || 0;
+                    const hx = Math.max(4, Math.min(m.x + 8, W - anchoHora - 4));
                     ctx.lineWidth = 3;
                     ctx.strokeStyle = "rgba(255,255,255,0.85)";
-                    ctx.strokeText(hora, m.x + 8, m.y + 4);
+                    ctx.strokeText(hora, hx, m.y + 4);
                     ctx.fillStyle = "#16181c";
-                    ctx.fillText(hora, m.x + 8, m.y + 4);
+                    ctx.fillText(hora, hx, m.y + 4);
                     ctx.restore();
                 }
             });
+
+            if (Player.unicaPosicion2d) {
+                const evs = Player.eventos || [];
+                const texto = evs.length === 1
+                    ? "1 evento en esta ubicación (sin desplazamiento)"
+                    : evs.length + " eventos en la misma ubicación (sin desplazamiento)";
+                ctx.save();
+                ctx.font = "12px Arial";
+                ctx.textAlign = "center";
+                ctx.fillStyle = "#16181c";
+                ctx.fillText(texto, W / 2, Math.min(H - 12, H / 2 + 48));
+                ctx.textAlign = "left";
+                ctx.restore();
+            }
         };
 
         if (!PLANO_URL) {
@@ -853,6 +902,81 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
     }
 
     /* ------------------------------------------------------------------ */
+    /* Barra temporal con las marcas de cada evento                        */
+    /* ------------------------------------------------------------------ */
+    function PlayerRenderTicks() {
+        const cont = document.getElementById("caminoTicks");
+        if (!cont) return;
+        vaciar(cont);
+        cont.appendChild(crearEl("span", "camino-ticks__progreso"));
+        const progreso = cont.firstChild;
+        progreso.id = "caminoTicksProgreso";
+        if (!Player.ruta) return;
+        const span = Player.tFin - Player.tInicio;
+        if (!(span > 0)) return;
+
+        const eventos = Player.eventos || [];
+        const posiciones = [];
+        eventos.forEach(function (ev, idx) {
+            const r = PlayerRangoEvento(ev);
+            if (!r) return;
+            const pct = Math.max(0, Math.min(100, ((r.ini - Player.tInicio) / span) * 100));
+            posiciones.push({ idx: idx, pct: pct, tipo: ev.tipo === "cruce" ? "cruce" : "estancia" });
+        });
+
+        // Con muchas evidencias, una marca por celda (0.2 %) para no saturar.
+        let grupos = posiciones;
+        if (posiciones.length > 600) {
+            const paso = 0.2;
+            const porCelda = new Map();
+            posiciones.forEach(function (p) {
+                const celda = Math.floor(p.pct / paso);
+                const prev = porCelda.get(celda);
+                if (!prev) porCelda.set(celda, p);
+                else if (p.tipo === "cruce") prev.tipo = "cruce";
+            });
+            grupos = Array.from(porCelda.values());
+        }
+
+        grupos.forEach(function (p) {
+            const ev = eventos[p.idx];
+            const tEv = ev ? PlayerInicioEvento(ev) : null;
+            const hora = tEv !== null ? PlayerHora(tEv) : "";
+            const nombre = ev && ev.camara && ev.camara.nombre ? ev.camara.nombre
+                : (ev && ev.linea && ev.linea.nombre ? ev.linea.nombre : "");
+            const b = crearEl("button", "camino-tick camino-tick--" + p.tipo);
+            b.type = "button";
+            b.style.left = p.pct.toFixed(2) + "%";
+            b.dataset.indice = String(p.idx);
+            b.dataset.pct = p.pct.toFixed(2);
+            b.tabIndex = -1;
+            b.title = (hora ? hora + " · " : "") + nombre;
+            b.setAttribute("aria-label", "Ir al evento " + (p.idx + 1) + " de " + eventos.length);
+            b.addEventListener("click", function (evt) {
+                evt.stopPropagation();
+                PlayerSeleccionarEvento(p.idx);
+            });
+            cont.appendChild(b);
+        });
+    }
+
+    function PlayerActualizarTicksProgreso() {
+        const progreso = document.getElementById("caminoTicksProgreso");
+        const cont = document.getElementById("caminoTicks");
+        if (!cont) return;
+        const span = Player.tFin - Player.tInicio;
+        const pct = (Player.ruta && span > 0)
+            ? Math.max(0, Math.min(100, ((Player.tReal - Player.tInicio) / span) * 100))
+            : 0;
+        if (progreso) progreso.style.width = pct.toFixed(2) + "%";
+        const ticks = cont.querySelectorAll(".camino-tick");
+        for (let i = 0; i < ticks.length; i++) {
+            const p = parseFloat(ticks[i].dataset.pct);
+            ticks[i].classList.toggle("is-past", isFinite(p) && p < pct - 0.05);
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
     /* Selección/activo de evento                                          */
     /* ------------------------------------------------------------------ */
     function PlayerMarcarActivo(idx, opciones) {
@@ -883,6 +1007,13 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
                     }
                 }
             }
+        }
+        const ticks = document.querySelectorAll("#caminoTicks .camino-tick");
+        for (let t = 0; t < ticks.length; t++) {
+            const esActivo = String(ticks[t].dataset.indice) === String(idx);
+            ticks[t].classList.toggle("is-active", esActivo);
+            if (esActivo) ticks[t].setAttribute("aria-current", "true");
+            else ticks[t].removeAttribute("aria-current");
         }
         if (window.RF3D && typeof window.RF3D.seleccionar === "function") {
             window.RF3D.seleccionar(idx);
@@ -952,10 +1083,11 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         const eventos = Player.eventos || [];
         if (prev) prev.disabled = !Player.ruta || PlayerEventoAnteriorIdx(eventos, Player.tReal) < 0;
         if (next) next.disabled = !Player.ruta || PlayerEventoSiguienteIdx(eventos, Player.tReal) < 0;
+        PlayerActualizarTicksProgreso();
     }
 
     function PlayerRender() {
-        if (window.RF3D && typeof window.RF3D.setT === "function") {
+        if (vistaPlayer === "3d" && window.RF3D && typeof window.RF3D.setT === "function") {
             window.RF3D.setT(Player.tReal);
         }
         window.__rfT = Player.tReal;
@@ -1052,11 +1184,14 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         PlayerActualizarUI();
     }
 
-    function PlayerObjetivo(min) {
-        min = parseInt(min, 10) || 0;
-        if (min <= 0 || !Player.ruta) return;
+    /* `segundos` es la duración OBJETIVO de la reproducción (el valor de
+       #caminoObjetivo: 60 = 1 minuto). Antes se multiplicaba por 60 y el
+       objetivo salía 60 veces mayor (8 h «en 2 min» pasaban a 2 h reales). */
+    function PlayerObjetivo(segundos, silencioso) {
+        segundos = parseInt(segundos, 10) || 0;
+        if (segundos <= 0 || !Player.ruta) return;
         const duracion = Math.max(1, Player.tFin - Player.tInicio);
-        const vel = Math.max(1, Math.round(duracion / (min * 60)));
+        const vel = Math.max(1, Math.round(duracion / segundos));
         Player.velocidad = vel;
         const sel = document.getElementById("caminoVelocidad");
         if (sel) {
@@ -1069,10 +1204,25 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             sel.value = String(vel);
         }
         const obj = document.getElementById("caminoObjetivo");
-        if (obj) obj.value = String(min);
-        if (typeof rfToast === "function") {
+        if (obj) obj.value = String(segundos);
+        if (!silencioso && typeof rfToast === "function") {
+            const min = Math.max(1, Math.round(segundos / 60));
             rfToast("Ruta en " + min + " min → ×" + vel, "ok");
         }
+    }
+
+    /* Aplica la velocidad inicial según el selector «Ver jornada en».
+       Antes arrancaba siempre a ×10 con el selector en «2 minutos»: una ruta
+       de varias horas tardaba decenas de minutos reales y parecía congelada. */
+    function PlayerVelocidadInicial() {
+        const obj = document.getElementById("caminoObjetivo");
+        const seg = obj ? parseInt(obj.value, 10) || 0 : 0;
+        if (seg > 0) {
+            PlayerObjetivo(seg, true);
+            return;
+        }
+        const sel = document.getElementById("caminoVelocidad");
+        Player.velocidad = Math.max(1, parseInt(sel ? sel.value : "10", 10) || 10);
     }
 
     /* ------------------------------------------------------------------ */
@@ -1207,6 +1357,8 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         }
         const pasos = document.getElementById("caminoPasos");
         if (pasos) vaciar(pasos);
+        const ticks = document.getElementById("caminoTicks");
+        if (ticks) vaciar(ticks);
         const msg = document.getElementById("camino3dMsg");
         if (msg) msg.textContent = "Cargando ruta…";
         if (window.RF3D && typeof window.RF3D.limpiar === "function") window.RF3D.limpiar();
@@ -1241,6 +1393,8 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         }
         const pasos = document.getElementById("caminoPasos");
         if (pasos) vaciar(pasos);
+        const ticks = document.getElementById("caminoTicks");
+        if (ticks) vaciar(ticks);
         const msg3d = document.getElementById("camino3dMsg");
         if (msg3d) msg3d.textContent = "";
         if (window.RF3D && typeof window.RF3D.limpiar === "function") window.RF3D.limpiar();
@@ -1274,6 +1428,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         Player.eventoActivo = -1;
         Player.ultPos2D = null;
         Player.fase = 0;
+        PlayerVelocidadInicial();
 
         PlayerConstruirDatos2D(Player.ruta);
 
@@ -1298,6 +1453,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         PlayerRenderCabecera(Player.ruta);
         PlayerRenderPanel(Player.ruta);
         PlayerRenderLeyenda();
+        PlayerRenderTicks();
 
         if (idxInicial >= 0) PlayerMarcarActivo(idxInicial, { scroll: true, forzar: true });
         PlayerActualizarUI();
@@ -1364,7 +1520,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             PlayerMostrarError("ruta no encontrada");
             return Promise.resolve(false);
         }
-        return PlayerCargarDesde("acciones_ajax.php?a=6&ruta_id=" + encodeURIComponent(String(id)), opciones || {});
+        return PlayerCargarDesde(RF_AJAX_RUTAS + "?a=6&ruta_id=" + encodeURIComponent(String(id)), opciones || {});
     }
 
     function abrirRutaDeEvidencia(opts) {
@@ -1383,7 +1539,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             PlayerMostrarError("evidencia inválida");
             return Promise.resolve(false);
         }
-        return PlayerCargarDesde("acciones_ajax.php?a=7&" + qs, opts);
+        return PlayerCargarDesde(RF_AJAX_RUTAS + "?a=7&" + qs, opts);
     }
 
     /* ------------------------------------------------------------------ */
@@ -1394,7 +1550,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         const personaId = Player.ruta.persona.id;
         if (!personaId) return;
         if (typeof rfToast === "function") rfToast("Generando avatar…", "ok");
-        fetch("acciones_ajax.php?a=4", {
+        fetch(RF_AJAX_RUTAS + "?a=4", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ persona_id: personaId })
@@ -1506,7 +1662,8 @@ async function asegurar() {
   if (!cont) return false;
   RF.asegurando = (async () => {
     try {
-      const r = await fetch('acciones_ajax.php?a=5', { cache: 'no-store', credentials: 'same-origin' });
+      const ajaxBase = window.RF_AJAX_RUTAS || 'pages/rutas/acciones_ajax.php';
+      const r = await fetch(ajaxBase + '?a=5', { cache: 'no-store', credentials: 'same-origin' });
       const d = await r.json();
       if (!d || !d.ok || !d.maqueta) {
         if (msg) msg.textContent = 'Este local no tiene maqueta 3D (se usa el plano 2D).';
@@ -1567,6 +1724,9 @@ window.RF3D = {
     RF.rep.enfocar();
     RF.rep.setT(RF.t);
     if (RF.sel !== undefined && RF.sel !== null) RF.rep.seleccionar(RF.sel);
+    // El modal se muestra 200 ms después (plugin de modal): al abrirse cambia
+    // el tamaño del contenedor y el visor debe recalcular su lienzo.
+    setTimeout(() => { try { window.dispatchEvent(new Event('resize')); } catch (e) {} }, 280);
     return true;
   },
   limpiar() {

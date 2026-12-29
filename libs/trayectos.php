@@ -80,6 +80,84 @@ function trayectos_afinidad_local(int $local_id): ?array
 }
 
 /**
+ * Cámaras de la maqueta indexadas por id de BD (posición real, en metros).
+ * La cota es la de su planta (el suelo de esa planta).
+ *
+ * @return array<int,array{x:float,z:float,planta_id:?int,cota:float,nombre:string}>
+ */
+function trayectos_camaras_maqueta(array $maqueta): array
+{
+    $out = [];
+    foreach (($maqueta["plantas"] ?? []) as $pl) {
+        if (!is_array($pl)) {
+            continue;
+        }
+        $cota = (float)($pl["cota"] ?? 0.0);
+        $pid = isset($pl["id"]) ? (int)$pl["id"] : null;
+        foreach (($pl["camaras"] ?? []) as $c) {
+            if (!is_array($c)) {
+                continue;
+            }
+            $id = (int)($c["id"] ?? 0);
+            if ($id <= 0 || !isset($c["x"], $c["z"]) || !is_numeric($c["x"]) || !is_numeric($c["z"])) {
+                continue;
+            }
+            $out[$id] = [
+                "x" => (float)$c["x"],
+                "z" => (float)$c["z"],
+                "planta_id" => $pid,
+                "cota" => $cota,
+                "nombre" => (string)($c["nombre"] ?? ""),
+            ];
+        }
+    }
+    return $out;
+}
+
+/**
+ * Afinidad que lleva el marco «mundo» del grafo de trayectos (lienzo 2D de la
+ * BD -> mundo por afinidad) al marco real de la maqueta, usando las cámaras
+ * presentes en ambos. Es la corrección que alinea senderos y nodos con las
+ * posiciones de las cámaras dibujadas en la maqueta.
+ *
+ * Devuelve null si hay menos de 3 pares válidos (no se puede ajustar de forma
+ * fiable una afinidad) o si sale degenerada.
+ *
+ * @param array $camarasDb [camId => ['x'=>float,'y'=>float]] lienzo 2D
+ * @return array|null {a,b,c,d,e,f} del marco viejo (mundo) al de la maqueta
+ */
+function trayectos_correccion_por_camaras(array $maqueta, array $af, array $plano2d, array $camarasDb): ?array
+{
+    $camMaq = trayectos_camaras_maqueta($maqueta);
+    $pairs = [];
+    foreach ($camarasDb as $id => $c) {
+        $id = (int)$id;
+        if (!isset($camMaq[$id]) || !is_array($c)) {
+            continue;
+        }
+        $px = (float)($c["x"] ?? 0);
+        $py = (float)($c["y"] ?? 0);
+        if ($px == 0.0 && $py == 0.0) {
+            continue; // cámara sin colocar en el lienzo 2D
+        }
+        [$wx, $wz] = trayectos_canvas_a_mundo($af, $plano2d, $px, $py);
+        $pairs[] = [
+            "px" => [$wx, $wz],
+            "world" => [$camMaq[$id]["x"], $camMaq[$id]["z"]],
+        ];
+    }
+    if (count($pairs) < 3) {
+        return null;
+    }
+    $corr = trayectos_afinidad_fit($pairs);
+    $det = ($corr["a"] ?? 0.0) * ($corr["e"] ?? 0.0) - ($corr["b"] ?? 0.0) * ($corr["d"] ?? 0.0);
+    if (!is_finite($det) || abs($det) < 1e-9) {
+        return null;
+    }
+    return $corr;
+}
+
+/**
  * Planta de la maqueta que contiene el punto (o la más cercana).
  * @return array|null fila de planta (con id, cota, contorno)
  */
