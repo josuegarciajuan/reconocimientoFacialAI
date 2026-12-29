@@ -123,7 +123,17 @@ def listar_candidatos(ruta: str, local: str, *, since=None, until=None,
             "_lado": lado,
         })
     out.sort(key=lambda r: r["_lado"], reverse=True)
-    return out
+    # Varias fotos pueden colgar del mismo avistamiento (misma `clave`): se
+    # propone una sola vez (la de mayor lado, ya ordenada).
+    vistos: set[str] = set()
+    unicos: list[dict] = []
+    for r in out:
+        clave = r["_clave"] or f"foto:{r['_foto_db_id']}"
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        unicos.append(r)
+    return unicos
 
 
 def _leer_imagen(path: str):
@@ -332,6 +342,7 @@ def reevaluar(ruta: str, local: str, *, since=None, until=None,
             res = aplicar(propuestas, ruta, local)
             aplicadas = int((res or {}).get("aplicadas") or 0)
             errores = int((res or {}).get("errores") or 0)
+            ya_resueltos += int((res or {}).get("ya_resueltos") or 0)
         except Exception as exc:  # noqa: BLE001
             log(f"[reevaluar] error al aplicar: {exc}")
             errores = len(propuestas)
@@ -364,6 +375,7 @@ def _aplicar_php(propuestas: list[dict], ruta: str, local: str) -> dict:
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     aplicadas = 0
     errores = 0
+    ya_resueltos = 0
     for ln in (out.stdout or "").splitlines():
         try:
             r = json.loads(ln)
@@ -371,11 +383,14 @@ def _aplicar_php(propuestas: list[dict], ruta: str, local: str) -> dict:
             continue
         if r.get("ok"):
             aplicadas += 1
+        elif str(r.get("motivo") or "") == "ya_resuelto":
+            ya_resueltos += 1
         else:
             errores += 1
     if out.returncode != 0 and not aplicadas and not errores:
         errores = len(propuestas)
     return {"aplicadas": aplicadas, "errores": errores,
+            "ya_resueltos": ya_resueltos,
             "salida": (out.stdout or "")[-2000:],
             "error": (out.stderr or "")[-2000:]}
 
