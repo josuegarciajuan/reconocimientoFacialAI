@@ -45,7 +45,7 @@ $markers = [
     'alarmas'           => 'FROM alarmas a LEFT JOIN camaras',
     'alarmas_telefonos' => 'FROM alarmas_telefonos WHERE',
     'config_locales'    => 'FROM locales l ORDER BY',
-    'rutas'             => 'ORDER BY e.fecha_ini ASC',
+    'rutas'             => 'rutas_listar($local, $filtros, $limit, $offset)',
 ];
 
 function th_count(string $html, string $source): int

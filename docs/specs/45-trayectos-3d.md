@@ -3,6 +3,11 @@
 Estado: implementado (2026-12-10). Complementa `04-spec-rutas.md` (rutas en 2D) y
 `35-plano-3d.md` (maqueta 3D) sin sustituirlos.
 
+> Nota (2026-12-29): el reproductor vigente para las rutas como sesiones de
+> actividad se describe en la sección final
+> **[Reproductor de sesiones de actividad (2026-12-29)](#reproductor-de-sesiones-de-actividad-2026-12-29)**;
+> el monigote ya no lleva avatar en la cabeza.
+
 ## Objetivo
 
 1. Dibujar **trayectos** (por dónde pasa una persona por el local) sobre la maqueta 3D,
@@ -113,3 +118,65 @@ maqueta, `ruta3d = null` y el reproductor 2D sigue igual.
   (en `ojos`: `reconocimientofacial_ojos`). `deploy_prod.sh` y `deploy_ojos.sh` la
   aplican solos al detectar el fichero nuevo.
 - Borrar la migración desde la UI no afecta al dibujo 2D.
+
+---
+
+## Reproductor de sesiones de actividad (2026-12-29)
+
+Nueva versión del reproductor 3D para **rutas = sesiones de actividad**
+(spec `04-spec-rutas.md` vigente). Sustituye, para el reproductor 3D, la
+decision de "cara del avatar en la cabeza" de la seccion anterior: ahora el
+monigote es **totalmente negro** y sin avatar.
+
+### Datos: `rutas3d_desde_eventos()`
+
+`libs/rutas3d.php` incorpora `rutas3d_desde_eventos($local_id, $eventos)` que
+construye el `ruta3d` directamente desde los eventos ya normalizados de la
+sesión (sin depender de la ruta 2D de `libs/rutas.php`):
+
+- **Estancias** → dos marcas temporales (`inicio` y `fin`) en el nodo de su
+  cámara, para que el monigote permanezca parado durante toda la parada.
+- **Cruces** → una marca instantánea en el nodo de su línea (si existe). Los
+  cruces anidados dentro de una estancia y los cruces sin nodo no crean
+  movimiento.
+- **Camino**: `rutas3d_densificar()` reutiliza el grafo métrico y las cotas; si
+  no hay camino dibujado entre dos nodos, se traza una recta con contador
+  `sin_trazar`.
+- Orden estable `(t, tipo, id)` con estancia antes que cruce.
+
+### Reglas de animación
+
+- Durante una estancia el monigote **queda quieto** (la fase de brazos/piernas
+  se congela).
+- Entre evidencias recorre el trayecto usando **todo el tiempo disponible**:
+  la velocidad visual es variable según el hueco real, sin acelerar ni recortar
+  la espera.
+- Con eventos solapados nunca se retrocede en el tiempo.
+
+### Vista y monigote
+
+- El monigote 3D es una figura de cápsulas **íntegramente negra/grafito**, sin
+  cara ni textura de avatar.
+- **Vista 3D por defecto** si el local tiene maqueta; si no hay maqueta (o la
+  ruta no tiene camino 3D), se hace **fallback a 2D** con aviso. El visor 2D
+  usa la misma silueta negra sin avatar.
+- Marcadores de eventos: estancias en azul (disco) y cruces en ámbar (rombo),
+  etiquetados y seleccionables; los tramos `sin_trazar` se dibujan con línea
+  discontinua y leyenda.
+
+### Panel de cronología y deep-links
+
+- Panel lateral de cronología con paradas (horario, duración, cámara), fotos
+  con enlace a la captura
+  (`?page=visitantes&mode=editar&id=<persona>&foto_id=<foto>#foto-<foto>`),
+  cruces anidados y cruces de primer nivel.
+- Al pulsar un evento se pausa y se salta a su instante; enlaces directos
+  `?page=rutas&ruta_id=N`, `?page=rutas&estancia_id=N` y
+  `?page=rutas&cruce_id=N` (resueltos vía `a=6`/`a=7`).
+
+### La geometría no valida la ruta
+
+La maqueta 3D, el grafo de trayectos y las cotas se usan **solo para dibujar e
+interpolar** el movimiento. No se validan distancias ni velocidades: todos los
+eventos fiables se muestran en orden y no existe «ubicación desconocida». Las
+rectas discontinuas «sin trazar» son una ayuda visual, no un descarte.

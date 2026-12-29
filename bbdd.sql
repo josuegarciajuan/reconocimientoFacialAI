@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS locales(
   usuario varchar(255),
   passw varchar(255),
   directorio varchar(255),
+  ruta_inactividad_minutos int(11) NOT NULL DEFAULT 30,
   created timestamp DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
 );
@@ -295,3 +296,8 @@ alter table locales add column acceso_recalc_pendiente tinyint NOT NULL default 
 alter table cruces_lineas add column notificacion_vista tinyint NOT NULL default 0;
 alter table fichajes add column entrada_cruce_id int unsigned default NULL;
 alter table fichajes add column salida_cruce_id int unsigned default NULL;
+
+-- 2026-12-29: rutas como sesiones de actividad (sql/2026-12-29-rutas-sesiones.sql,
+-- docs/specs/04-spec-rutas.md). Las instalaciones existentes aplican la migración
+-- idempotente; una instalación nueva con este fichero debe ejecutarla también.
+alter table locales add column ruta_inactividad_minutos int(11) NOT NULL default 30;

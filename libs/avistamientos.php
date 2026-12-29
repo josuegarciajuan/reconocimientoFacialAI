@@ -25,6 +25,7 @@ declare(strict_types=1);
 require_once __DIR__ . "/db.php";
 require_once __DIR__ . "/cruces_personas.php";
 require_once __DIR__ . "/accesos.php";
+require_once __DIR__ . "/rutas_sesiones.php";
 
 /** Límites de longitud de las columnas que reciben strings del sidecar. */
 const AVIST_MAX_CLAVE = 191;
@@ -605,6 +606,7 @@ function avist_estancia_para(
              WHERE id = ?",
             [$fecha_ini, $fecha_fin, $avistamiento_id, $est["id"]]
         );
+        rutas_marcar_recalculo((int)$local_id, $persona_id, null, "estancia_ampliada");
         return (int)$est["id"];
     }
     $estancia_id = DB::insert(
@@ -615,6 +617,7 @@ function avist_estancia_para(
     if ($camara_id !== "0") {
         accesos_hook_estancia_nueva($camara_id, $local_id);
     }
+    rutas_marcar_recalculo((int)$local_id, $persona_id, null, "estancia_nueva");
     return $estancia_id;
 }
 
@@ -923,6 +926,9 @@ function avist_fusionar(int $src, int $dst, string $fuente, ?float $score): bool
             [$dst, $src]
         );
         DB::execute("UPDATE estancias SET persona_id = ? WHERE persona_id = ?", [$dst, $src]);
+        // Índice de rutas: la persona origen pierde estancias y el destino las gana.
+        rutas_marcar_recalculo_persona($src, null, "fusion_origen");
+        rutas_marcar_recalculo_persona($dst, null, "fusion_destino");
         DB::execute(
             "UPDATE IGNORE restricciones_identidad SET a_id = ? WHERE a_tipo = 'persona' AND a_id = ?",
             [$dst, $src]
@@ -1034,6 +1040,8 @@ function avist_separar(int $persona, array $avistamiento_ids, string $fuente): ?
              WHERE persona_id = ? AND avistamiento_id IN ({$ph})",
             array_merge([$nueva, $persona], $ids)
         );
+        rutas_marcar_recalculo_persona($persona, null, "separar_origen");
+        rutas_marcar_recalculo_persona($nueva, null, "separar_destino");
 
         foreach ($ids as $avist_id) {
             DB::insert(
@@ -1112,6 +1120,11 @@ function avist_deshacer(int $historial_id): bool
         } elseif ($antes !== null && $despues !== null) {
             // Fusión sin avistamientos (legacy): devuelve las estancias.
             DB::execute("UPDATE estancias SET persona_id = ? WHERE persona_id = ?", [$antes, $despues]);
+        }
+        // Índice de rutas: ambas personas pueden ver cambiar sus estancias.
+        if ($avist_id !== null || ($antes !== null && $despues !== null)) {
+            rutas_marcar_recalculo_persona($antes, null, "deshacer");
+            rutas_marcar_recalculo_persona($despues, null, "deshacer");
         }
 
         if (in_array($op, ["fusion", "fusionar"], true) && $antes !== null) {

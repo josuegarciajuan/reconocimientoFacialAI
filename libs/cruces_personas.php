@@ -26,6 +26,7 @@ declare(strict_types=1);
 require_once __DIR__ . "/db.php";
 require_once __DIR__ . "/accesos.php";
 require_once __DIR__ . "/cruces_continuo.php";
+require_once __DIR__ . "/rutas_sesiones.php";
 
 const CRUCE_ESTADOS_MANUALES = ["identificado_manual", "no_identificado_manual"];
 
@@ -209,6 +210,8 @@ function cruces_aplicar_auto(
         $cruce_id, $avist_antes, $avistamiento_id, $persona_antes, $persona_id,
         $estado_antes, "identificado_auto", $origen, null, $motivo
     );
+    // Índice de rutas: el cruce pasa a ser (o cambia de) evidencia fiable.
+    rutas_marcar_recalculo_cruce($cruce_id, $persona_antes, $persona_id, "cruce_auto", $avist_antes);
     // Cruce continuo: si esta persona ya cruzó esta línea hace poco, este cruce
     // es continuación de aquella presencia (sin foto propia). Nunca debe tumbar
     // la reconciliación ni la ingesta.
@@ -244,6 +247,11 @@ function cruces_marcar_sin_identidad(array $cruce, string $estado, string $motiv
     cruces_historial(
         $cruce_id, isset($cruce["avistamiento_id"]) ? (int)$cruce["avistamiento_id"] : null,
         null, $persona_antes, null, $estado_antes, $estado, "reconciliacion", null, $motivo
+    );
+    // Índice de rutas: el cruce deja de ser evidencia fiable para su persona.
+    rutas_marcar_recalculo_cruce(
+        $cruce_id, $persona_antes, null, "cruce_sin_identidad",
+        isset($cruce["avistamiento_id"]) ? (int)$cruce["avistamiento_id"] : null
     );
 }
 
@@ -598,6 +606,11 @@ function cruces_asignar_manual(
             "manual", $actor, $motivo
         );
         DB::commit();
+        // Índice de rutas: la asignación manual (o su retirada) es evidencia nueva.
+        rutas_marcar_recalculo_cruce(
+            $cruce_id, $persona_antes, $persona, "cruce_manual",
+            isset($row["avistamiento_id"]) ? (int)$row["avistamiento_id"] : null
+        );
         return true;
     } catch (Throwable $e) {
         if (DB::inTransaction()) {
@@ -646,6 +659,11 @@ function cruces_liberar_manual(int $cruce_id, int $local_id, ?string $actor, str
         }
         throw $e;
     }
+    // Índice de rutas: el cruce deja de estar identificado manualmente.
+    rutas_marcar_recalculo_cruce(
+        $cruce_id, $persona_antes, null, "cruce_liberar_manual",
+        isset($row["avistamiento_id"]) ? (int)$row["avistamiento_id"] : null
+    );
     // Reintenta la asociación automática de inmediato.
     cruces_reconciliar_cruce($cruce_id);
     return true;
@@ -782,6 +800,8 @@ function cruces_continuo_aplicar_bloque(
                 [$principal, $cid]
             );
             $marcadas++;
+            // Índice de rutas: consolidación de cruce continuo.
+            rutas_marcar_recalculo_cruce($cid, $persona, $persona, "cruce_continuo");
             try {
                 cruces_historial(
                     $cid, $avist, $avist, $persona, $persona, $estado, $estado,

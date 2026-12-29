@@ -190,12 +190,15 @@ function rutas3d_densificar(array $eventos, array $grafo): array
             $tB = $tA;
         }
         $segmento = [];
+        // Mismo nodo (p. ej. las dos marcas inicio/fin de una estancia): no es
+        // un tramo sin trazar, el monigote simplemente permanece parado.
+        $mismoNodo = $ev["key"] && $sig["key"] && $ev["key"] === $sig["key"];
         if ($ev["key"] && $sig["key"]
             && isset($grafo["ady"][$ev["key"]]) && isset($grafo["ady"][$sig["key"]])
             && $ev["key"] !== $sig["key"]) {
             $segmento = trayectos_tramo_metros($grafo, $ev["key"], $sig["key"]);
         }
-        if (!$segmento) {
+        if (!$segmento && !$mismoNodo) {
             $sinTrazar++;
             $segmento = [];
         }
@@ -217,5 +220,194 @@ function rutas3d_densificar(array $eventos, array $grafo): array
         $addPunto($camino, (float)$sig["x"], (float)$sig["z"], (float)$sig["cota"], (int)($sig["planta_id"] ?? 0), $tB);
     }
     return ["camino" => $camino, "sin_trazar" => $sinTrazar];
+}
+
+/**
+ * Ruta 3D a partir de los eventos de una SESIÓN DE ACTIVIDAD (evidencias ya
+ * normalizadas por libs/rutas_sesiones.php), sin depender de la ruta 2D.
+ *
+ *   - Cada estancia emite DOS marcas temporales (inicio y fin en la cámara) para
+ *     que el reproductor mantenga al monigote parado durante la parada.
+ *   - Cada cruce emite UNA marca instantánea (nodo de su línea en el plano).
+ *   - Los cruces anidados dentro de una estancia y los marcadores de cruce sin
+ *     nodo en el grafo se omiten (no crean movimiento).
+ *   - El camino se densifica igual que rutas3d_construir() (rutas3d_densificar).
+ *
+ * @param array $eventos lista normalizada: ['tipo'=>'estancia'|'cruce','id'=>int,
+ *   't_ini'=>int|string,'t_fin'=>int|string|null,'camara_id'=>int,'linea_id'=>?int]
+ * @return array{unidades:string,eventos:array,camino:array,sin_trazar:int}|null
+ *         null si el local no tiene maqueta 3D válida.
+ */
+function rutas3d_desde_eventos(int $local_id, array $eventos, ?array $maqueta = null): ?array
+{
+    $maqueta = $maqueta ?? trayectos_maqueta($local_id);
+    if (!$maqueta) {
+        return null;
+    }
+    $af = trayectos_afinidad_fit(trayectos_pares_afinidad($maqueta));
+    $plano2d = trayectos_plano2d($maqueta);
+    $nodosM = trayectos_nodos_metros($local_id, $maqueta, $af);
+    $grafo = trayectos_grafo_metros($local_id, $maqueta, $af);
+
+    $tiempo = static function ($valor): ?int {
+        if ($valor === null || $valor === "") {
+            return null;
+        }
+        if (is_int($valor) || is_float($valor)) {
+            return (int)$valor > 0 ? (int)$valor : null;
+        }
+        $v = trim((string)$valor);
+        if ($v === "" || str_starts_with($v, "0000-00-00")) {
+            return null;
+        }
+        if (is_numeric($v)) {
+            return (int)$v > 0 ? (int)$v : null;
+        }
+        $ts = strtotime($v);
+        return $ts !== false && $ts > 0 ? $ts : null;
+    };
+
+    $camCache = [];
+    $camara = static function (int $camId) use (&$camCache): ?array {
+        if (!array_key_exists($camId, $camCache)) {
+            $camCache[$camId] = DB::selectOne(
+                "SELECT id, x, y, descripcion FROM camaras WHERE id = ?",
+                [$camId]
+            );
+        }
+        return $camCache[$camId];
+    };
+    $lpCache = [];
+    $lpDeLinea = static function (int $lineaId) use (&$lpCache): ?int {
+        if (!array_key_exists($lineaId, $lpCache)) {
+            $lp = DB::selectOne(
+                "SELECT id FROM lineas_plano WHERE linea_id = ? AND eliminada = 0 ORDER BY id ASC LIMIT 1",
+                [$lineaId]
+            );
+            $lpCache[$lineaId] = $lp ? (int)$lp["id"] : null;
+        }
+        return $lpCache[$lineaId];
+    };
+
+    // Posición de la cámara: nodo representante si existe; si no, proyección
+    // del lienzo 2D sobre la maqueta (mismo fallback que rutas3d_construir()).
+    $posEstancia = static function (int $camId) use ($camara, $nodosM, $af, $plano2d, $maqueta): array {
+        $rep = nodo_representante_camara($camId);
+        $key = null;
+        if ($rep) {
+            $key = $rep["tipo"] === "camara"
+                ? trayectos_key_camara((int)$rep["ref_id"])
+                : trayectos_key_linea((int)$rep["ref_id"]);
+        }
+        $cam = $camara($camId);
+        $desc = function_exists("camara_label")
+            ? camara_label((string)($cam["descripcion"] ?? ""), $camId)
+            : (string)($cam["descripcion"] ?? "");
+        if ($key && isset($nodosM[$key])) {
+            $p = $nodosM[$key];
+            return [
+                "key" => $key, "x" => $p["x"], "z" => $p["z"],
+                "planta_id" => $p["planta_id"], "cota" => $p["cota"], "desc" => $desc,
+            ];
+        }
+        $mx = 0.0;
+        $mz = 0.0;
+        if ($cam) {
+            [$mx, $mz] = trayectos_canvas_a_mundo($af, $plano2d, (float)$cam["x"], (float)$cam["y"]);
+        }
+        $pl = trayectos_planta_de($maqueta, $mx, $mz);
+        return [
+            "key" => $key,
+            "x" => round($mx, 3), "z" => round($mz, 3),
+            "planta_id" => $pl ? (int)$pl["id"] : null,
+            "cota" => $pl ? (float)$pl["cota"] : 0.0,
+            "desc" => $desc,
+        ];
+    };
+
+    $out = [];
+    foreach ($eventos as $ev) {
+        if (!is_array($ev)) {
+            continue;
+        }
+        $tipo = (string)($ev["tipo"] ?? "");
+        $camId = (int)($ev["camara_id"] ?? 0);
+        if ($camId <= 0) {
+            continue;
+        }
+        $tIni = $tiempo($ev["t_ini"] ?? ($ev["t"] ?? null));
+        if ($tIni === null) {
+            continue;
+        }
+        $evId = (int)($ev["id"] ?? 0);
+        if ($tipo === "estancia") {
+            $tFin = $tiempo($ev["t_fin"] ?? null) ?? $tIni;
+            if ($tFin < $tIni) {
+                $tFin = $tIni;
+            }
+            $pos = $posEstancia($camId);
+            $base = [
+                "tipo" => "estancia",
+                "key" => $pos["key"],
+                "camara_id" => $camId,
+                "linea_id" => null,
+                "x" => $pos["x"], "z" => $pos["z"],
+                "planta_id" => $pos["planta_id"], "cota" => $pos["cota"],
+                "desc" => $pos["desc"],
+                "video_id" => (int)($ev["video_id"] ?? 0),
+                "evidencia_id" => $evId,
+            ];
+            $out[] = ["t" => $tIni] + $base + ["marca" => "inicio"];
+            if ($tFin > $tIni) {
+                $out[] = ["t" => $tFin] + $base + ["marca" => "fin"];
+            }
+        } elseif ($tipo === "cruce") {
+            $lineaId = isset($ev["linea_id"]) && $ev["linea_id"] !== null ? (int)$ev["linea_id"] : 0;
+            if ($lineaId <= 0) {
+                continue;
+            }
+            $lpId = $lpDeLinea($lineaId);
+            $key = $lpId ? trayectos_key_linea($lpId) : null;
+            if (!$key || !isset($nodosM[$key])) {
+                continue;
+            }
+            $p = $nodosM[$key];
+            $out[] = [
+                "t" => $tIni,
+                "tipo" => "cruce",
+                "key" => $key,
+                "camara_id" => $camId,
+                "linea_id" => $lineaId,
+                "x" => $p["x"], "z" => $p["z"],
+                "planta_id" => $p["planta_id"], "cota" => $p["cota"],
+                "desc" => "Cruce de línea",
+                "video_id" => 0,
+                "evidencia_id" => $evId,
+                "marca" => "instante",
+            ];
+        }
+    }
+
+    // Orden cronológico estable (estancia antes que cruce en empate).
+    usort($out, static function (array $a, array $b): int {
+        $c = $a["t"] <=> $b["t"];
+        if ($c !== 0) {
+            return $c;
+        }
+        $ta = ($a["tipo"] ?? "") === "cruce" ? 1 : 0;
+        $tb = ($b["tipo"] ?? "") === "cruce" ? 1 : 0;
+        if ($ta !== $tb) {
+            return $ta <=> $tb;
+        }
+        return (int)($a["evidencia_id"] ?? 0) <=> (int)($b["evidencia_id"] ?? 0);
+    });
+
+    $denso = rutas3d_densificar($out, $grafo);
+    return [
+        "unidades" => "m",
+        "eventos" => $out,
+        "camino" => $denso["camino"],
+        "sin_trazar" => $denso["sin_trazar"],
+    ];
 }
 

@@ -31,6 +31,21 @@ $val = function ($k, $d = "") use ($lf) {
 </div>
 
 <div class="mt-5">
+    <h3 class="field-label">Rutas (sesiones de actividad)</h3>
+    <p class="text-xs text-gray-500 dark:text-gray-500 mt-1">
+        Minutos sin evidencias (estancias o cruces) tras los que se cierra una ruta.
+        Un hueco de exactamente estos minutos sigue en la misma ruta (1..1440; por defecto 30).
+    </p>
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2">
+        <div>
+            <label for="ruta_inactividad_minutos" class="field-label">Inactividad para cerrar ruta (minutos)</label>
+            <input type="number" name="ruta_inactividad_minutos" id="ruta_inactividad_minutos" min="1" max="1440" step="1"
+                   value="<?= (int)($lf["ruta_inactividad_minutos"] ?? 30); ?>" class="input border w-full">
+        </div>
+    </div>
+</div>
+
+<div class="mt-5">
     <h3 class="field-label">Horario de trabajo habitual (fichajes)</h3>
     <p class="text-xs text-gray-500 dark:text-gray-500 mt-1">
         La primera entrada del día es la entrada y la última salida es la salida definitiva

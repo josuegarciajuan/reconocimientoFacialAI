@@ -37,6 +37,7 @@ require_once __DIR__ . "/../libs/db.php";
 require_once __DIR__ . "/../libs/photo_images.php";
 require_once __DIR__ . "/../libs/avistamientos.php";
 require_once __DIR__ . "/../libs/estancias_compactacion.php";
+require_once __DIR__ . "/../libs/rutas_sesiones.php";
 
 $opts = [
     "apply" => false,
@@ -311,10 +312,12 @@ foreach ($plan as $pp) {
         $enTxEst = 0;
         $enTxFotos = 0;
         $enTxFich = 0;
+        $cambioRutas = false;
         foreach ($pp["bloques"] as $b) {
             if (!$b["cambia"]) {
                 continue;
             }
+            $cambioRutas = true;
             $survivor = (int)$b["survivor"];
             $otros = array_map("intval", $b["otros"]);
             if ($otros) {
@@ -384,6 +387,10 @@ foreach ($plan as $pp) {
             }
         }
         DB::commit();
+        if ($cambioRutas) {
+            // Índice de rutas: cambian fechas / desaparecen estancias.
+            rutas_marcar_recalculo_persona((int)$pp["id"], null, "compactar_estancias");
+        }
         $totEstBorradas += $enTxEst;
         $totFotosArchivadas += $enTxFotos;
         $totFichajes += $enTxFich;
