@@ -14,6 +14,7 @@ import numpy as np
 
 from motor.core.config import CALIB_CAMARA_TIPOS, CALIB_CAMARA_RANGOS, Config
 from motor.core.identity_service import (
+    DEFER,
     DISCARD,
     R_LOW_FACENESS,
     AutonomousIdentityService,
@@ -65,6 +66,27 @@ def test_back_of_head_is_discarded_as_low_faceness():
     d = svc.decide(_obs(13.5), local_id=1, camera_id="21")
     assert d.action == DISCARD and d.reason == R_LOW_FACENESS
     assert svc.stats()["discard_reasons"][R_LOW_FACENESS] == 1
+
+
+def test_large_face_low_faceness_is_kept_as_pending():
+    """Cara grande y bien detectada que cae por faceness: NO es "no cara".
+
+    Se conserva como evidencia pendiente de mejora (antes se perdía con
+    REJECTED_NON_FACE: 22 de 45 descartes del motor en producción).
+    """
+    svc = _svc(evidence_states_v3=True, keep_low_quality=True)
+    d = svc.decide(_obs(13.5), local_id=1, camera_id="21")
+    assert d.action == DEFER and d.reason == "low_faceness_pending_improvement"
+
+
+def test_small_face_low_faceness_does_not_use_the_large_face_path():
+    """Por debajo del lado mínimo no se aplica la conservación de cara grande."""
+    svc = _svc(evidence_states_v3=True, keep_low_quality=True)
+    obs = Observation(embedding=_unit(1, 0, 0), sharpness=40.0, det_score=0.6,
+                      face_side=20.0, ts=1000.0, key="k", camera_id="21",
+                      emb_norm=13.5)
+    d = svc.decide(obs, local_id=1, camera_id="21")
+    assert d.reason != "low_faceness_pending_improvement"
 
 
 def test_valid_face_is_not_discarded():

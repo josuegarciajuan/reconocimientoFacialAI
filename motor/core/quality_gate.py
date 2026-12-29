@@ -218,6 +218,9 @@ _PENDING_CONSENSUS_REASONS = frozenset({
     "profile_cascade", "pose_calib_low", "birth_pending", "small_face_existing",
     "reinforce_skipped",
 })
+#: Cara real que cae por faceness pero es grande y fiable: se conserva como
+#: evidencia pendiente de mejora (no se descarta como "no cara").
+_IMPROVE_REASONS = frozenset({"low_faceness_pending_improvement"})
 
 
 # --- 8.3 Tratamiento por tamaño (el tamaño NO es el único indicador) -------
@@ -360,7 +363,7 @@ def legacy_evidence_state(*, estado: str | None = None,
             return EvidenceState.IDENTIFIED
     if rs in _NON_FACE_REASONS or vd in ("non_face", "rejected_non_face"):
         return EvidenceState.REJECTED_NON_FACE
-    if rs in _BLUR_REASONS:
+    if rs in _BLUR_REASONS or rs in _IMPROVE_REASONS:
         side = float(face_side_px or 0.0)
         if side and side < SIZE_CONTEXT_PX:
             return EvidenceState.CAPTURED_LOW_QUALITY
@@ -514,6 +517,16 @@ def classify_evidence_state(*, action: str = "", reason: str = "",
                 recovery_actions=("contextual_only", "retry_next_frame"))
         return EvidenceClassification(
             state=EvidenceState.PENDING_IMPROVEMENT, reason="low_sharpness",
+            size_treatment=plan.treatment, keep=True, auto_identify=False,
+            needs_improvement=True, needs_consensus=False, is_face=True,
+            recovery_actions=("keep_best_candidate", "retry_next_frame",
+                              "evaluate_retrospective_originals",
+                              "deferred_recovery", "keep_unidentified"))
+
+    # 3b) Faceness bajo conservado (cara grande y fiable): pendiente de mejora.
+    if rs in _IMPROVE_REASONS:
+        return EvidenceClassification(
+            state=EvidenceState.PENDING_IMPROVEMENT, reason=rs,
             size_treatment=plan.treatment, keep=True, auto_identify=False,
             needs_improvement=True, needs_consensus=False, is_face=True,
             recovery_actions=("keep_best_candidate", "retry_next_frame",

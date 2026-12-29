@@ -609,6 +609,10 @@ class Config:
     pending_min_poses: int = 3
     pending_max_wait_s: float = 300.0
     pending_max_attempts: int = 3
+    # Tope de intentos de fusión RETENIDA por la cola de consolidación antes de
+    # sacar la ficha de la cola y dejarla para revisión humana (antes:
+    # infinito; 12 fichas llevaban 196-2.918 intentos).
+    pending_merge_review_attempts: int = 30
     pending_hard_deadline_s: float = 3600.0
     consolidate_min_cos: float = 0.35   # parecido mutuo mínimo (spec 34; impostor p99 0,15)
     consolidate_min_margin: float = 0.05
@@ -807,6 +811,11 @@ class Config:
     # uniforme 18.5 (spec 33). No fijar bandas "a ojo": bajan dentro del rango
     # de nucas/postes medido y reintroducirían la persona-imán.
     identity_min_emb_norm_bands: str = ""  # RF_IDENTITY_MIN_EMB_NORM_BANDS
+    # Lado mínimo (px) de una cara para NO descartarla como "no cara" cuando
+    # cae por faceness: una cara grande y bien detectada es una cara real
+    # (perfil, mirada baja, borrosa) y se conserva como evidencia pendiente de
+    # mejora en vez de perderse (REJECTED_NON_FACE definitivo).
+    identity_faceness_keep_min_side: float = 24.0  # RF_IDENTITY_FACENESS_KEEP_MIN_SIDE
     # Coherencia entre observaciones de la MISMA sesión (misma cámara/pista):
     # dos caras compatibles por encima de esto son la misma persona. La
     # comparación se hace contra el CENTROIDE de la sesión, no contra una
@@ -1542,6 +1551,9 @@ class Config:
         cfg.pending_min_poses = get_int(ruta, "RF_PENDING_MIN_POSES", cfg.pending_min_poses)
         cfg.pending_max_wait_s = get_float(ruta, "RF_PENDING_MAX_WAIT_S", cfg.pending_max_wait_s)
         cfg.pending_max_attempts = get_int(ruta, "RF_PENDING_MAX_ATTEMPTS", cfg.pending_max_attempts)
+        cfg.pending_merge_review_attempts = get_int(
+            ruta, "RF_PENDING_MERGE_REVIEW_ATTEMPTS",
+            cfg.pending_merge_review_attempts)
         cfg.pending_hard_deadline_s = get_float(ruta, "RF_PENDING_HARD_DEADLINE_S", cfg.pending_hard_deadline_s)
         cfg.consolidate_min_cos = get_float(ruta, "RF_CONSOLIDATE_MIN_COS", cfg.consolidate_min_cos)
         cfg.consolidate_min_margin = get_float(ruta, "RF_CONSOLIDATE_MIN_MARGIN", cfg.consolidate_min_margin)
@@ -1635,6 +1647,9 @@ class Config:
             ruta, "RF_IDENTITY_MIN_DET_SCORE", cfg.identity_min_det_score)
         cfg.identity_min_emb_norm = get_float(
             ruta, "RF_IDENTITY_MIN_EMB_NORM", cfg.identity_min_emb_norm)
+        cfg.identity_faceness_keep_min_side = get_float(
+            ruta, "RF_IDENTITY_FACENESS_KEEP_MIN_SIDE",
+            cfg.identity_faceness_keep_min_side)
         cfg.identity_min_emb_norm_bands = str(
             get(ruta, "RF_IDENTITY_MIN_EMB_NORM_BANDS",
                 cfg.identity_min_emb_norm_bands) or "").strip()

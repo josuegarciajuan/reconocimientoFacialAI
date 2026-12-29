@@ -205,6 +205,26 @@ def test_solo_vivas_filtra_absorbidas_y_fusionadas():
                        {"A": "confirmada", "B": "fusionada"}, {"C"}) == ["A"]
 
 
+def test_fusion_retenida_sale_de_la_cola_tras_el_tope(tmp_path, monkeypatch):
+    """Una fusión que se retiene siempre NO puede quedarse en la cola para
+    siempre (en producción 12 fichas con 196-2.918 intentos): tras el tope
+    sale de la cola y queda para revisión humana."""
+    import motor.consolidar_nacidos as cn
+    from motor.consolidar_nacidos import pending_count, run_once
+
+    monkeypatch.setattr(cn, "_person_estados",
+                        lambda ruta: {"NUEVA": "tentativa", "RICA": "confirmada"})
+    monkeypatch.setattr(cn, "_merge_pair", lambda *a, **k: False)
+    cfg = _cfg(pending_min_poses=0, pending_max_wait_s=0.0,
+               pending_max_attempts=999, pending_hard_deadline_s=1e9,
+               pending_merge_review_attempts=2)
+    store = _store(tmp_path, {"NUEVA": [_e(0)], "RICA": [_e(0)]})
+    enqueue(str(tmp_path), "1", "NUEVA")
+    for _ in range(3):
+        run_once(str(tmp_path), "1", cfg, store, log=lambda *a: None)
+    assert pending_count(str(tmp_path), "1") == 0
+
+
 def test_run_once_no_fusiona_en_destino_ya_fusionado(tmp_path, monkeypatch):
     """Aunque la galería haga match, no se fusiona HACIA una absorbida."""
     import motor.consolidar_nacidos as cn
