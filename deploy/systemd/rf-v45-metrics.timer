@@ -1,8 +1,11 @@
 [Unit]
-Description=RF V4.5 monitorizacion automatica cada 60 s (retencion 72 h)
+Description=RF V4.5 monitorizacion automatica cada 15 min (retencion 72 h)
 
 [Timer]
-OnCalendar=*-*-* *:*:00
+# Cada 60 s costaba ~30 s al ~97 % de CPU en cada pasada (medido 2026-12-29 en
+# mail: 1 nucleo casi continuo y 427 MB de metricas.jsonl). Cada 15 min
+# mantiene la serie y libera CPU para la inferencia.
+OnCalendar=*-*-* *:00/15:00
 AccuracySec=1s
 Persistent=false
 Unit=rf-v45-metrics.service
