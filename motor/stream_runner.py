@@ -3459,7 +3459,19 @@ class StreamRunner:
             },
             "ts": time.time(),
         }
-        status["health"] = evaluate_health(status, warmup_s=self.warmup_s)
+        # Umbral del watchdog para "inferencia bloqueada con cola pendiente".
+        # Con la máquina saturada una sola decisión puede pasar de 90 s (p95
+        # medido 87 s, candado de decisión hasta 145 s): el reinicio no arregla
+        # la lentitud y tira las sesiones/candidatos en memoria (todo lo
+        # diferido acaba en sin_rostro). Se hace configurable; default 90.
+        try:
+            _stall = float(os.environ.get("RF_INFERENCE_STALL_CRITICAL_S",
+                                          "") or 90.0)
+        except (TypeError, ValueError):
+            _stall = 90.0
+        status["health"] = evaluate_health(
+            status, warmup_s=self.warmup_s,
+            inference_stall_critical_s=_stall)
         self._last_status_ts = time.time()
         return status
 

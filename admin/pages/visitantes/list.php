@@ -103,26 +103,34 @@ $js_quote = function ($s) {
 
 <?php
 // P3: caras reales detectadas SIN identificar. Un `sin_rostro` con n_caras>0 es
-// una cara que existe pero no se pudo asignar/crear persona; antes no se veía.
+// una cara que existe pero no se pudo asignar/crear persona.
+// Se excluyen las presencias sin cara (`evt:` = solo cuerpo/ROI, n_caras=0) y
+// las caras diminutas (< 24 px), que no son algo que se pueda reconocer.
 $si_where = ["a.local_id = ?", "a.estado = 'sin_rostro'", "a.ts_ini >= ?",
-             "a.ts_ini <= ?", "a.n_caras > 0"];
-$si_params = [$local_id, $desde_sql, $hasta_sql];
+             "a.ts_ini <= ?", "a.n_caras > 0", "a.clave NOT LIKE '%:evt:%'",
+             "a.mejor_lado_px >= ?"];
+$si_params = [$local_id, $desde_sql, $hasta_sql, 24];
 if ($camara_filtro > 0) {
     $si_where[] = "a.camara_id = ?";
     $si_params[] = (string)$camara_filtro;
 }
+$si_filtro = " FROM avistamientos a WHERE " . implode(" AND ", $si_where);
+$si_total = (int)(DB::selectOne("SELECT COUNT(*) AS n" . $si_filtro, $si_params)["n"] ?? 0);
 $si_rows = DB::select(
     "SELECT a.id, a.ts_ini, a.camara_id, a.metodo, ROUND(a.mejor_lado_px) AS lado, "
     . "(SELECT f.id FROM fotos f WHERE f.avistamiento_id = a.id "
-    . " ORDER BY f.es_portada DESC, f.id ASC LIMIT 1) AS foto_id "
-    . "FROM avistamientos a WHERE " . implode(" AND ", $si_where)
+    . " ORDER BY f.es_portada DESC, f.id ASC LIMIT 1) AS foto_id"
+    . $si_filtro
     . " ORDER BY a.ts_ini DESC LIMIT 60", $si_params);
-if (count($si_rows) > 0): ?>
+if ($si_total > 0): ?>
 <div class="intro-y box p-5 mt-5">
-    <h3 class="text-base font-medium">Caras sin identificar</h3>
+    <h3 class="text-base font-medium">Caras sin identificar <span class="text-sm text-gray-600">(<?= (int)$si_total ?>)</span></h3>
     <p class="text-xs text-gray-600 dark:text-gray-500 mt-1">
-        Presencias con una cara detectada que todavía no tiene persona (aplazadas o descartadas por calidad).
-        Se revisan y se reclasifican solas cuando la galería mejora.
+        Caras detectadas de 24 px o más que todavía no tienen persona (aplazadas o descartadas por calidad).
+        Las presencias sin cara no salen aquí: usa Presencias › «Solo sin identificar».
+        <?php if ($si_total > count($si_rows)): ?>
+            Mostrando las <?= count($si_rows) ?> más recientes.
+        <?php endif; ?>
     </p>
     <div class="overflow-x-auto mt-3">
     <table class="table table-report">

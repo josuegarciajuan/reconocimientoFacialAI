@@ -2029,6 +2029,22 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
             if estados:
                 estados[cod] = "fusionada"
             done += 1
+        else:
+            # La fusión se RETUVO o falló. Antes no se contabilizaba el intento
+            # (el contador solo subía cuando NO había candidato), así que estas
+            # fichas quedaban en la cola para siempre: en producción 12 con
+            # 196-2.918 intentos. Tras `pending_merge_review_attempts` sin poder
+            # fusionar, se saca de la cola y queda para revisión humana (la
+            # retención ya está en merges_retenidas.jsonl).
+            e["attempts"] = attempts + 1
+            e["last_gallery_n"] = gallery_n
+            e["last_evidence_n"] = evidence_n
+            tope = int(getattr(cfg, "pending_merge_review_attempts", 30) or 30)
+            if int(e["attempts"]) >= tope and not e.get("merge_review"):
+                e["merge_review"] = True
+                log(f"[consolidar] {cod}->{dst}: fusión retenida "
+                    f"{int(e['attempts'])} veces; queda TENTATIVA para "
+                    f"revisión (no se reintenta)")
     # guardar cola (entradas listas ya procesadas se eliminan en la escritura)
     remaining = []
     known = {c for c in _identity_codes(store, ruta, local_id)
@@ -2046,6 +2062,7 @@ def run_once(ruta: str, local_id: str, cfg: Config, store: FaceStore,
                         or _evidence_passes(ruta, local_id, cod)
                         >= int(getattr(cfg, "pending_confirm_min_obs", 2)))
         if (not exists or e.get("confirmed")
+                or e.get("merge_review")
                 or (attempts > cfg.pending_max_attempts and tentative_ok)):
             continue
         remaining.append(e)

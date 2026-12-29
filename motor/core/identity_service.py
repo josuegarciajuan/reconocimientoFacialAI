@@ -1114,6 +1114,23 @@ class AutonomousIdentityService:
                     DEFER, "blurred_pending_improvement", session_key=key,
                     observations=0, representative=obs)
 
+            # Faceness bajo con una cara GRANDE y detección fiable: es una cara
+            # real (perfil, mirada baja, borrosa) que no debe perderse como
+            # "no cara". Se conserva como evidencia pendiente de mejora: no usa
+            # su embedding para match ni crea identidad (spec 34/50).
+            keep_faceness = (
+                keep_low and reason == R_LOW_FACENESS
+                and float(obs.det_score) >= min_det
+                and float(obs.face_side) >= float(getattr(
+                    self.cfg, "identity_faceness_keep_min_side", 24.0)
+                    or 24.0)
+                and float(obs.face_side) > 0.0)
+            if keep_faceness:
+                self._defer("low_faceness_pending_improvement")
+                return IdentityDecision(
+                    DEFER, "low_faceness_pending_improvement", session_key=key,
+                    observations=0, representative=obs)
+
             keep_small = (reason == R_SMALL_FACE
                           and bool(getattr(self.cfg, "identity_keep_small_faces",
                                            True))
@@ -1722,7 +1739,11 @@ class AutonomousIdentityService:
         if gate.tentative:
             self.provisional_tentative += 1
         self._drop_candidate(cand)
-        dup_of = (_second_person_of(scores, None) if gate.tentative else None)
+        # El mejor candidato de la galería se anota SIEMPRE (aunque el alta sea
+        # "allow", no solo en tentativa): es el aviso de posible duplicado que
+        # ve el panel y la prioridad de la consolidación. Antes quedaba NULL y
+        # un alta con mejor_candidato 0.21-0.31 no mostraba a quién se parecía.
+        dup_of = _second_person_of(scores, None) if scores else None
         bg.audit_birth(
             self.ruta, self.local_id, camera_id=str(cand.camera_id or ""),
             path="candidate", decision=gate.decision, reason=gate.reason,
@@ -2006,8 +2027,7 @@ class AutonomousIdentityService:
             "late_new_tentative" if (gate is not None and gate.tentative) else "late_new",
             person=cod, session_key=session.key,
             observations=session.size, representative=rep,
-            posible_duplicado_de=(_second_person_of(res.scores, cod)
-                                  if (gate is not None and gate.tentative) else None),
+            posible_duplicado_de=_second_person_of(res.scores, cod),
             candidates=session.best_candidates(
                 int(getattr(cfg, "identity_session_crops", 3)))), False
 
@@ -2262,8 +2282,10 @@ class AutonomousIdentityService:
             "bootstrap" if not self.store.persons() else "new")
         if gate.tentative and not profile_only:
             reason = "new_tentative"
+        # Siempre que haya un candidato en el ranking se anota como posible
+        # duplicado (aviso + prioridad de consolidación), no solo en tentativa.
         dup_of = None
-        if gate.tentative and candidate_scores:
+        if candidate_scores:
             dup_of = _second_person_of(candidate_scores, None)
         bg.audit_birth(
             self.ruta, self.local_id, camera_id=str(session.camera_id or ""),

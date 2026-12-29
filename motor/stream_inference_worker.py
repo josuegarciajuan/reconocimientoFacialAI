@@ -522,6 +522,42 @@ def _evidence_provenance_fields(ctx: dict, *, decision=None, img_shape=None,
     return out
 
 
+#: Razones de una publicación `sin_rostro` que NO corresponden a una cara
+#: detectada (presencia de cuerpo/ROI sin detección facial).
+_SIN_CARA_REASONS = frozenset({"sin_cara", "no_face", "non_face", "not_face"})
+
+
+def _n_caras_pase(d: dict, sin_rostro: bool) -> int:
+    """Número real de caras del pase para el sidecar (`n_caras`).
+
+    Antes se escribía 1 fijo: una presencia sin cara (`sin_cara`, recorte de
+    cuerpo) quedaba como "cara detectada" y el panel la listaba en "Caras sin
+    identificar" (y el resto del contrato la trataba como cara). Ahora:
+      0 -> presencia sin ninguna cara detectada;
+      1 -> hay una cara (asignada, tentativa, diferida o descartada).
+    """
+    try:
+        explicit = d.get("n_caras")
+        if explicit is not None:
+            return max(0, int(explicit))
+    except (TypeError, ValueError):
+        pass
+    if not sin_rostro:
+        return 1
+    reason = str(d.get("reason") or "").strip().lower()
+    if reason in _SIN_CARA_REASONS:
+        return 0
+    try:
+        side = float(d.get("face_side") or 0.0)
+    except (TypeError, ValueError):
+        side = 0.0
+    if side > 0.0:
+        return 1
+    if d.get("face_bbox"):
+        return 1
+    return 0
+
+
 def build_sidecar(d: dict) -> dict:
     """Sidecar de avistamiento (spec 37) a partir de la decisión publicada.
 
@@ -568,7 +604,7 @@ def build_sidecar(d: dict) -> dict:
         "ts_ini": ts,
         "ts_fin": ts,
         "n_frames": 1,
-        "n_caras": 1,
+        "n_caras": _n_caras_pase(d, sin_rostro),
         "mejor_lado_px": side,
         "mejor_nitidez": d.get("sharpness"),
         "mejor_faceness": d.get("faceness"),

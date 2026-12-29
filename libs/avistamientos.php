@@ -157,7 +157,7 @@ function avist_evidencia_estado(array $s): string
         return "REJECTED_NON_FACE";
     }
     $blur = ["low_sharpness", "blurred_pending_improvement", "blur", "blurred",
-             "low_blur", "desenfoque"];
+             "low_blur", "desenfoque", "low_faceness_pending_improvement"];
     if (in_array($reason, $blur, true)) {
         return ($side !== null && $side > 0 && $side < 16)
             ? "CAPTURED_LOW_QUALITY" : "PENDING_IMPROVEMENT";
