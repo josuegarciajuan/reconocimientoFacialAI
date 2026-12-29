@@ -174,10 +174,12 @@ $sin_maqueta = !plano3d_existe($local_id);
 
 <div class="modal" id="basic-modal-preview">
     <div class="modal__content box p-5">
-        <div class="flex items-center mb-4">
+        <div class="flex items-center mb-2">
             <h3 id="caminoTitulo" class="media-modal__title mr-auto truncate"><?= rf_term_html("camino-persona"); ?></h3>
             <a href="javascript:;" data-dismiss="modal" class="button button--sm text-white bg-theme-6 ml-3">Cerrar</a>
         </div>
+        <!-- Cabecera de la ruta: estado, inicio–fin, duración, estancias, cruces y cámaras -->
+        <div id="caminoMeta" class="camino-meta mb-4"></div>
 
         <div class="grid grid-cols-12 gap-4">
             <!-- Visor (2D/3D) y barra temporal -->
@@ -209,7 +211,10 @@ $sin_maqueta = !plano3d_existe($local_id);
 
         <!-- ============ Controles del player ============ -->
         <div class="mt-4 flex flex-wrap items-center gap-3">
-            <button type="button" id="caminoPlay" class="button text-white bg-theme-1 shadow-md" onclick="PlayerToggle()">▶ Play</button>
+            <button type="button" id="caminoPlay" class="button text-white bg-theme-1 shadow-md" onclick="PlayerToggle()" aria-pressed="false">▶ Play</button>
+            <button type="button" id="caminoReiniciar" class="button button--sm text-white bg-theme-2 shadow-md camino-btn" onclick="PlayerReiniciar()">Reiniciar</button>
+            <button type="button" id="caminoPrev" class="button button--sm text-white bg-theme-2 shadow-md camino-btn" onclick="PlayerEventoAnterior()" title="Evento anterior" aria-label="Evento anterior">‹ Anterior</button>
+            <button type="button" id="caminoNext" class="button button--sm text-white bg-theme-2 shadow-md camino-btn" onclick="PlayerEventoSiguiente()" title="Siguiente evento" aria-label="Siguiente evento">Siguiente ›</button>
 
             <div class="filter-item">
                 <label for="caminoVelocidad">Velocidad</label>
@@ -230,7 +235,7 @@ $sin_maqueta = !plano3d_existe($local_id);
                 </select>
             </div>
 
-            <button type="button" id="caminoAvatar" class="button text-white bg-theme-2 shadow-md" onclick="PlayerRegenerarAvatar()">↻ Avatar</button>
+            <button type="button" id="caminoAvatar" class="button text-white bg-theme-2 shadow-md" onclick="PlayerRegenerarAvatar()" style="display:none">↻ Avatar</button>
         </div>
     </div>
 </div>
