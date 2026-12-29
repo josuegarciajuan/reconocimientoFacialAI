@@ -1087,7 +1087,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
     }
 
     function PlayerRender() {
-        if (window.RF3D && typeof window.RF3D.setT === "function") {
+        if (vistaPlayer === "3d" && window.RF3D && typeof window.RF3D.setT === "function") {
             window.RF3D.setT(Player.tReal);
         }
         window.__rfT = Player.tReal;
