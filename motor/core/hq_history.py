@@ -2604,8 +2604,10 @@ class MainHistoryService:
                                                   4) or 4)))
         except (TypeError, ValueError):
             limit = 4
+        # MEJOR primero (score descendente); el desempate temporal es estable.
         ordered = sorted(candidates, key=lambda c: (
-            float(c["score_info"].get("score", 0.0)), -float(c["ts"])))
+            -(float(c["score_info"].get("score", 0.0))),
+            float(c["ts"]), str((c.get("frame") or {}).get("packet_seq", ""))))
         members: list[dict] = []
         seen_hash: set[str] = set()
         seen_ts: list[float] = []
@@ -2634,13 +2636,22 @@ class MainHistoryService:
                 "source_size": [int(v) for v in cand.get("size", ())][:2],
                 "packet_seq": fr.get("packet_seq"),
                 "keyframe_seq": fr.get("keyframe_seq"),
+                "pts": fr.get("pts_presentacion"),
+                "clock_uncertainty_s": fr.get("incertidumbre_s"),
+                "association": dict(cand.get("assoc") or {}),
+                "faces": ({"bbox": cand.get("face", {}).get("bbox"),
+                           "det_score": cand.get("face", {}).get("det_score"),
+                           "yaw": cand.get("face", {}).get("yaw"),
+                           "pitch": cand.get("face", {}).get("pitch"),
+                           "associated": True},),
                 "original_id": str(
                     fr.get("packet_seq") if fr.get("packet_seq") is not None
                     else digest),
             })
             if len(members) >= limit:
                 break
-        recovery_members = tuple(members)
+        # K=1 conserva el contrato histórico (candidato único, ACK padre).
+        recovery_members = tuple(members) if len(members) > 1 else ()
         return HistoryFrame(
             camera_id=str(req.camera_id),
             local_id=int(req.local_id),

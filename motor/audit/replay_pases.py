@@ -87,8 +87,12 @@ def main(argv=None) -> int:
         def complete_with(self, release, candidate): release(candidate)
 
     class _Sink:
-        def __init__(self): self.calls = []
-        def apply(self, d): self.calls.append(d); return "applied"
+        def __init__(self): self.calls = []; self.identified = False
+        def apply(self, d):
+            self.calls.append(d)
+            if d.get("person"):
+                self.identified = True
+            return "applied"
 
     res = collections.Counter()
     perdidos = []
@@ -116,16 +120,18 @@ def main(argv=None) -> int:
         svc = AutonomousIdentityService(store, cfg)
         worker = InferenceWorker(
             broker=broker, supervisor=_Sup(),
-            buffer_for=lambda c: type("F", (), {"jpeg": b"x"})(),
+            buffer_for=lambda c: type(
+                "F", (), {"jpeg": str(int(c.frame_idx)).encode()})(),
             release=lambda c: None, store=store, cfg=cfg, sink=sink,
             identity=svc, generation="replay", local_id=1,
             review_root=args.ruta,
             analyze_fn=lambda img: analyze(img, det_size=(1280, 1280), min_score=0.3),
-            decode_fn=lambda j: frames[idxs[0]],
+            # Cada candidato usa SU fotograma real (no siempre idxs[0]).
+            decode_fn=lambda j: frames[int(j.decode())],
             crop_fn=lambda i, f: b"c", encode_fn=lambda i: b"c")
         while worker.process_once() or broker.pending():
             pass
-        publicado_replay = bool(sink.calls)
+        publicado_replay = bool(sink.identified)
         res["clips"] += 1
         res["publicados"] += int(publicado_replay)
         res["en_produccion"] += int(key in publicado)

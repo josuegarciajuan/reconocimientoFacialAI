@@ -3575,8 +3575,16 @@ class InferenceWorker:
             return
         ok = outcome in (AttemptResult.DETECTOR_OK_FACES,
                          AttemptResult.DETECTOR_OK_EMPTY)
+        member_id = str(ctx.get("recovery_member_id") or "") or None
         try:
-            cb(rid, ok, str(getattr(outcome, "value", outcome) or ""))
+            if member_id:
+                try:
+                    cb(rid, ok, str(getattr(outcome, "value", outcome) or ""),
+                       member_id=member_id)
+                except TypeError:
+                    cb(rid, ok, str(getattr(outcome, "value", outcome) or ""))
+            else:
+                cb(rid, ok, str(getattr(outcome, "value", outcome) or ""))
         except Exception:  # noqa: BLE001 — nunca rompe la inferencia
             pass
 
@@ -4953,6 +4961,38 @@ class InferenceWorker:
         except Exception:  # noqa: BLE001
             pass
 
+    def _recovery_scheduler_obj(self):
+        """Scheduler durable opt-in (misma raíz que ``recovery_spool_root``)."""
+        root = str(getattr(self.cfg, "recovery_spool_root", "") or "").strip()
+        if not root:
+            return None
+        try:
+            if getattr(self, "_recovery_scheduler", None) is not None:
+                return self._recovery_scheduler
+            from motor.core.recovery_scheduler import RecoveryScheduler
+            from motor.core.recovery_spool import RecoverySpool
+            gov = getattr(self, "resource_governor", None)
+
+            def _permit(_ctx):
+                if gov is None:
+                    return True
+                try:
+                    if bool(gov.permite_prioridad(7)):
+                        return True
+                    tr = getattr(gov, "permite_trickle", None)
+                    return bool(tr("recovery-scheduler", prioridad=7)) if callable(tr) else False
+                except Exception:  # noqa: BLE001
+                    return False
+
+            self._recovery_scheduler = RecoveryScheduler(
+                RecoverySpool(root), owner=f"worker-{os.getpid()}",
+                max_executions_per_window=int(getattr(
+                    self.cfg, "recovery_scheduler_max_executions", 4) or 4),
+                permission_fn=_permit)
+            return self._recovery_scheduler
+        except Exception:  # noqa: BLE001
+            return None
+
     def _persist_recovery_durable(self, decision, obs, session_key, material,
                                   *, event_id="", camera_id="", local_id=1,
                                   request_id=""):
@@ -5003,11 +5043,13 @@ class InferenceWorker:
                 mid = build_member_id(bid, oid)
                 sha = hashlib.sha256(jpeg).hexdigest()
                 ref = f"m{i}.jpg"
+                _obs_ts = float(getattr(obs, "ts", 0.0) or ts or 0.0)
                 timing = RecoveryTiming(
+                    source_ts=_obs_ts,
                     reception_wall_ts=float(ts or 0.0),
-                    time_domain="reception_wall",
-                    alignment_method="reception_aligned",
-                    uncertainty_s=0.0)
+                    time_domain="source_clock",
+                    alignment_method="source_clock",
+                    uncertainty_s=0.05)
                 members.append(RecoveryMember(
                     member_id=mid, original_id=oid, provenance=prov,
                     sha256=sha, jpeg_ref=ref, timing=timing,
@@ -5021,9 +5063,116 @@ class InferenceWorker:
                 reason=str(getattr(decision, "reason", "") or "rescue"),
                 members=tuple(members), created_at=float(
                     getattr(obs, "ts", 0.0) or 0.0))
+            sched = self._recovery_scheduler_obj()
+            if sched is not None:
+                adm = sched.admit(bundle, jpegs)
+                return adm.path
             return RecoverySpool(root).write_bundle(bundle, jpegs)
         except Exception:  # noqa: BLE001 — nunca rompe la inferencia
             return None
+
+    def _recovery_durable_pump(self) -> None:
+        """Consume un bundle durable (opt-in) y aplica la decisión normal.
+
+        Solo se usa con ``recovery_spool_root`` configurado. El lote conserva
+        procedencia; si el tiempo no está demostrado o no hay cara, termina con
+        causa explícita en vez de inventar identidad. Nunca bloquea el directo:
+        cualquier fallo deja la lease para recuperación posterior.
+        """
+        sched = self._recovery_scheduler_obj()
+        if sched is None:
+            return
+        try:
+            disp = sched.dispatch_one()
+            if disp is None:
+                return
+            bundle, jpegs = sched.spool.read_bundle(disp.bundle_id)
+            if not any(m.timing.is_demonstrated for m in bundle.members):
+                sched.dead_letter(disp, "temporal_no_demostrada")
+                return
+            import cv2
+            import numpy as np
+            from motor.core.identity_service import Observation
+            from motor.core.quality import face_sharpness, pose_label_from
+            obs_list = []
+            for m in bundle.members:
+                jpg = jpegs.get(m.member_id) or b""
+                if not jpg:
+                    continue
+                img = cv2.imdecode(np.frombuffer(jpg, np.uint8),
+                                   cv2.IMREAD_COLOR)
+                if img is None:
+                    continue
+                try:
+                    faces = self._detect(
+                        img, str(bundle.provenance.camera_id),
+                        roi=None, zones=False) or []
+                except Exception:  # noqa: BLE001
+                    faces = []
+                if not faces:
+                    continue
+                face = max(faces, key=lambda f: float(
+                    getattr(f, "det_score", 0.0) or 0.0))
+                bbox = getattr(face, "bbox", (0, 0, 0, 0))
+                side = max(abs(float(bbox[2]) - float(bbox[0])),
+                           abs(float(bbox[3]) - float(bbox[1])))
+                try:
+                    sharp = float(face_sharpness(img, face))
+                except Exception:  # noqa: BLE001
+                    sharp = 0.0
+                obs_list.append(Observation(
+                    embedding=getattr(face, "embedding", None),
+                    sharpness=sharp,
+                    det_score=float(getattr(face, "det_score", 0.0) or 0.0),
+                    face_side=side, ts=float(m.timing.reception_wall_ts or 0.0),
+                    key=m.member_id, camera_id=str(bundle.provenance.camera_id),
+                    face_side_stream=side,
+                    emb_norm=getattr(face, "emb_norm", None),
+                    bbox=list(bbox), frame_w=img.shape[1],
+                    frame_h=img.shape[0],
+                    event_id=str(bundle.provenance.event_id or ""),
+                    generation=str(getattr(self, "generation", "") or "")))
+            if not obs_list:
+                sched.dead_letter(disp, "sin_cara_en_bundle")
+                return
+            rec = self.identity.recover_with_originals(
+                obs_list, session_key=str(bundle.provenance.track_id),
+                local_id=int(bundle.provenance.local_id),
+                camera_id=str(bundle.provenance.camera_id),
+                idempotency_key=bundle.bundle_id,
+                meta={"temporal": "demonstrated"})
+            if rec.get("status") != "confirmed" or rec.get("decision") is None:
+                # Pending: dejar que la lease expire para reintento acotado;
+                # no se convierte en identidad ni se borra la evidencia.
+                if rec.get("status") == "duplicate_original":
+                    return
+                if rec.get("reason") == "temporal_no_demostrada":
+                    sched.dead_letter(disp, "temporal_no_demostrada")
+                return
+            decision = rec["decision"]
+            # Aplicación conservadora con el escritor único existente.
+            first = bundle.members[0]
+            jpg0 = jpegs.get(first.member_id) or b""
+            ctx = {
+                "sin_rostro": False, "crop": jpg0, "frame": jpg0,
+                "event_id": str(bundle.provenance.event_id or ""),
+                "camera_id": str(bundle.provenance.camera_id),
+                "local_id": int(bundle.provenance.local_id),
+                "ts": float(first.timing.reception_wall_ts or 0.0),
+                "bbox": None, "frame_idx": 0, "side": 0.0,
+                "pose": None, "yaw": 0.0, "pitch": 0.0,
+                "session_key": str(bundle.provenance.track_id),
+                "rep_key": first.member_id, "source": "recovery_durable",
+                "capture_ts": float(first.timing.reception_wall_ts or 0.0),
+                "late": True,
+            }
+            status = self._apply_decision(decision, ctx)
+            if status in ("applied", "duplicate"):
+                sched.complete(disp)
+            elif status in ("no_crop", "noop"):
+                sched.dead_letter(disp, f"aplicacion_{status}")
+        except Exception:  # noqa: BLE001 — nunca tumba el worker
+            return
 
     def _rescue_maybe(self, decision, obs, session_key, *, crop=None,
                       frame=None, camera_id, local_id, event_id, frame_idx,
@@ -5063,6 +5212,10 @@ class InferenceWorker:
                 if governor_ok:
                     self.rescue_governor_trickle = int(
                         getattr(self, "rescue_governor_trickle", 0)) + 1
+                    # El permiso se consumió aquí; se transfiere como crédito
+                    # al despacho para no pedirlo dos veces en el mismo goteo.
+                    self._rescue_trickle_credit = int(
+                        getattr(self, "_rescue_trickle_credit", 0)) + 1
             if not governor_ok:
                 self.rescue_governor_skipped = int(
                     getattr(self, "rescue_governor_skipped", 0)) + 1
@@ -5248,6 +5401,7 @@ class InferenceWorker:
                 # caduca sin ejecutarse en ALTO/MODERADO. El permiso se pide
                 # aquí, una sola vez, y se pasa explícitamente al pop.
                 permit = True
+                credit_used = False
                 if gov is not None:
                     try:
                         permit = bool(gov.permite_prioridad(7))
@@ -5255,12 +5409,20 @@ class InferenceWorker:
                             trickle = getattr(gov, "permite_trickle", None)
                             if callable(trickle):
                                 permit = bool(trickle("rescue", prioridad=7))
+                        if not permit and int(
+                                getattr(self, "_rescue_trickle_credit", 0)) > 0:
+                            permit = True
+                            credit_used = True
                     except Exception:  # noqa: BLE001
                         permit = False
                 queue.update_governor(gov, now=now)
                 job = queue.pop(now=now, governor=gov, governor_ok=permit)
+                if job is not None and credit_used:
+                    self._rescue_trickle_credit = max(
+                        0, int(getattr(self, "_rescue_trickle_credit", 0)) - 1)
                 if job is None:
                     self._rescue_sync_legacy()
+                    self._recovery_durable_pump()
                     return
                 if int(getattr(job, "attempts", 0) or 0) == 1:
                     metrics.start()
@@ -6984,8 +7146,19 @@ class InferenceWorker:
                     _pending_hq_recovery = False
             if _pending_hq_recovery:
                 # Ruta de recuperación (no de refuerzo): una pista sin persona
-                # no puede usar confirm_with_hq. Se alimenta la decisión normal
-                # con cada original de la pista; si no resuelve, queda pendiente.
+                # no puede usar confirm_with_hq. Se exige la MISMA validación
+                # temporal/procedencia del original que la ruta HQ histórica.
+                _t_state, _t_reason = self._hq_temporal_state(
+                    candidate, hq_confirm)
+                if _t_state != "demonstrated":
+                    self.hq_assist_temporal_rejected = int(
+                        getattr(self, "hq_assist_temporal_rejected", 0)) + 1
+                    reasons = getattr(self, "hq_temporal_reasons", None)
+                    if reasons is None:
+                        reasons = self.hq_temporal_reasons = {}
+                    rk = f"{_t_state}:{_t_reason}"
+                    reasons[rk] = int(reasons.get(rk, 0)) + 1
+                    return
                 try:
                     _rid_rec = str(hq_confirm.get("request_id") or "")
                     _miembro_rec = str(
@@ -6998,7 +7171,8 @@ class InferenceWorker:
                         [obs], session_key=session_key,
                         local_id=int(candidate.local_id), camera_id=camera_id,
                         idempotency_key=_rec_idem,
-                        meta={"recovery_original": hq_confirm.get("sha256")})
+                        meta={"temporal": _t_state,
+                              "recovery_original": hq_confirm.get("sha256")})
                 except Exception:  # noqa: BLE001
                     rec = {"status": "rejected", "decision": None}
                 if str(rec.get("status") or "") != "confirmed" or rec.get("decision") is None:
@@ -7011,7 +7185,7 @@ class InferenceWorker:
                 decision = rec.get("decision")
                 person = getattr(decision, "person", None)
                 hq_status_local = "confirmed"
-                hq_idem_key = None
+                hq_idem_key = _rec_idem
             elif isinstance(hq_confirm, dict):
                 # V4.6 F03/A04: confirmación HQ DIRECTA (sin modo sombra).
                 # Solo confirma o refuerza una sesión existente con persona;
@@ -7295,7 +7469,15 @@ class InferenceWorker:
                     self._diag_bump("hq_hist_pub_person")
                 else:
                     self._diag_bump("hq_hist_pub_no_person")
+            _ctx_corr = self._contextual_corroboration(
+                obs, decision, person, ts, camera_id)
+            if _ctx_corr is not None:
+                try:
+                    self._diag_bump("contextual_checks")
+                except Exception:  # noqa: BLE001
+                    pass
             pub_ctx = {
+                "contextual_corroboration": _ctx_corr,
                 "hq_idem_key": hq_idem_key,
                 "hq_request_id": (str(hq_confirm.get("request_id") or "")
                                   if isinstance(hq_confirm, dict)
@@ -7702,6 +7884,79 @@ class InferenceWorker:
         # (`_maybe_request_hq`, con contexto y trazabilidad) para toda cara
         # procesable; aqui no se duplica.
         return status
+
+    def _contextual_corroboration(self, obs, decision, person, ts,
+                                  camera_id):
+        """Evaluación contextual ADITIVA (no cambia la identidad decidida).
+
+        Solo se ejecuta si ``contextual_corroboration_mode`` != off. Devuelve
+        el dict de la política para observabilidad/auditoría; la activación de
+        una confirmación contextual requerirá el gate histórico A3.
+        """
+        mode = str(getattr(self.cfg, "contextual_corroboration_mode",
+                           "off") or "off").lower()
+        if mode not in ("shadow", "active"):
+            return None
+        if not person or not getattr(obs, "torso", None) or self.store is None:
+            return None
+        try:
+            from motor.core.apariencia_match import best_match
+            from motor.core.contextual_corroboration import (
+                AppearanceAnchor, CandidateObservation, FacialEvidence,
+                METRIC_HIST_GRID_V1, TorsoObservation, corroborate_context,
+                policy_from_config,
+            )
+            score = float(getattr(decision, "score", 0.0) or 0.0)
+            if score <= 0.0:
+                return None
+            anchors = []
+            for cod in [person]:
+                try:
+                    app = self.store.person_appearance(cod) or {}
+                except Exception:  # noqa: BLE001
+                    app = {}
+                descs = list(app.get("desc") or [])
+                tss = list(app.get("ts") or [])
+                for i, d in enumerate(descs):
+                    anchors.append(AppearanceAnchor(
+                        person_id=str(cod), observation_id=f"{cod}:{i}",
+                        camera_id=str(camera_id),
+                        ts=float(tss[i]) if i < len(tss) else 0.0,
+                        torso=TorsoObservation(
+                            values=d, metric=METRIC_HIST_GRID_V1,
+                            ts=float(tss[i]) if i < len(tss) else 0.0,
+                            camera_id=str(camera_id)),
+                        verified_facial=True, facial_score=float(score)))
+            if not anchors:
+                return None
+            q = CandidateObservation(
+                camera_id=str(camera_id), capture_ts=float(ts),
+                bbox=(tuple(getattr(obs, "bbox", ()) or ()) or None),
+                key=str(getattr(obs, "key", "") or ""),
+                face_side=float(getattr(obs, "face_side", 0.0) or 0.0),
+                original_id=str(getattr(obs, "key", "") or ""),
+                torso=TorsoObservation(
+                    values=obs.torso, metric=METRIC_HIST_GRID_V1,
+                    ts=float(ts), camera_id=str(camera_id),
+                    observation_id=str(getattr(obs, "key", "") or "")))
+            pol = policy_from_config(
+                self.cfg, metric=METRIC_HIST_GRID_V1,
+                min_similarity=float(getattr(self.cfg,
+                                             "apariencia_min_cos", 0.80)),
+                min_margin=float(getattr(self.cfg,
+                                         "contextual_min_margin", 0.05)))
+            res = corroborate_context(
+                q, FacialEvidence(candidate_person_id=str(person),
+                                  score=float(score)), anchors, pol)
+            self.contextual_checks = int(
+                getattr(self, "contextual_checks", 0)) + 1
+            return {**dict(res.detail or {}),
+                    "decision": res.decision, "allowed": bool(res.allowed),
+                    "reason": res.reason, "mode": mode,
+                    "may_create_identity": False,
+                    "may_elevate_embedding": False}
+        except Exception:  # noqa: BLE001 — la observación nunca rompe el flujo
+            return None
 
     def _is_deferred_mode(self) -> bool:
         """True si el hilo actual procesa una referencia de la cola diferida."""

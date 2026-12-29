@@ -2339,38 +2339,91 @@ class AutonomousIdentityService:
                      "session_key": session_key, "event_id": "",
                      "observations": 0, "reason": ""}
         try:
+            meta_d = meta if isinstance(meta, dict) else {}
+            if "temporal" in meta_d and str(
+                    meta_d.get("temporal") or "") != "demonstrated":
+                out["status"] = "provenance_mismatch"
+                out["reason"] = ("temporal_"
+                                 + str(meta_d.get("temporal") or "unknown"))
+                return out
+            _results = getattr(self, "_recovery_results", None)
+            if _results is None:
+                _results = self._recovery_results = collections.OrderedDict()
             if idempotency_key:
-                idem = getattr(self, "_recovery_seen", None)
+                idem = getattr(self, "_hq_confirm_seen", None)
                 if idem is None:
-                    idem = self._recovery_seen = collections.OrderedDict()
+                    idem = self._hq_confirm_seen = collections.OrderedDict()
                 if idempotency_key in idem:
                     out["status"] = "duplicate"
+                    return out
+                prev = _results.get(idempotency_key)
+                if prev is not None:
+                    if prev.get("status") == "confirmed":
+                        return dict(prev)
+                    out["status"] = "duplicate"
+                    out["reason"] = "pendiente_ya_procesado"
                     return out
             obs_list = [o for o in (observations or [])
                         if getattr(o, "embedding", None) is not None]
             if not obs_list:
                 out["reason"] = "no_embedding"
                 return out
-            last = None
+            originals = getattr(self, "_recovery_originals", None)
+            if originals is None:
+                originals = self._recovery_originals = collections.OrderedDict()
+            processed = []
             for obs in obs_list:
+                ok = getattr(obs, "key", None) or meta_d.get(
+                    "recovery_original") or f"{session_key}:{out['observations']}"
+                ok = str(ok)
+                if ok in originals:
+                    out["status"] = "duplicate_original"
+                    out["reason"] = "original_ya_consumido"
+                    return out
+                processed.append(ok)
                 d = self.decide(obs, local_id=int(local_id),
                                 camera_id=str(camera_id),
                                 session_key=session_key)
                 last = d
                 out["observations"] += 1
+                for key_o in processed:
+                    originals[key_o] = str(d.action or "")
+                while len(originals) > 4096:
+                    originals.popitem(last=False)
                 if d.action in (MATCH, PROVISIONAL, REINFORCE):
                     out.update({"status": "confirmed", "person": d.person,
                                 "decision": d, "reason": str(d.reason or "")})
                     if idempotency_key:
-                        idem[idempotency_key] = str(d.person or "")
+                        # Se marca PENDING hasta que el escritor confirme la
+                        # aplicación (mismo contrato que confirm_with_hq).
+                        idem[idempotency_key] = "pending"
+                        pend = getattr(self, "_hq_confirm_pending", None)
+                        if pend is None:
+                            pend = self._hq_confirm_pending = {}
+                        pend[idempotency_key] = {
+                            "session_key": session_key,
+                            "person": d.person,
+                            "source": "recovery",
+                        }
                         while len(idem) > 4096:
                             idem.popitem(last=False)
+                        _results[idempotency_key] = dict(out)
+                        while len(_results) > 4096:
+                            _results.popitem(last=False)
+                        try:
+                            self._hq_ledger_save()
+                        except Exception:  # noqa: BLE001
+                            pass
                     return out
                 if d.action == DISCARD:
                     out["reason"] = str(d.reason or "discard")
             out["status"] = "pending"
             out["decision"] = last
             out["reason"] = str(getattr(last, "reason", "") or "pending")
+            if idempotency_key:
+                _results[idempotency_key] = dict(out)
+                while len(_results) > 4096:
+                    _results.popitem(last=False)
             return out
         except Exception as exc:  # noqa: BLE001 — nunca romper el worker
             out["reason"] = f"error:{type(exc).__name__}"

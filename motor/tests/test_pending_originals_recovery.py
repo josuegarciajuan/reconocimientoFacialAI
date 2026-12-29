@@ -78,3 +78,25 @@ def test_sin_embeddings_no_resuelve():
         local_id=1, camera_id="15")
     assert res["status"] == "rejected"
     assert res["reason"] == "no_embedding"
+
+
+def test_temporal_no_demostrado_rechaza_antes_de_decidir():
+    svc = AutonomousIdentityService(_Store(), _cfg(), clock=lambda: 100.0)
+    res = svc.recover_with_originals(
+        [_obs(0)], session_key="1:15:10", local_id=1, camera_id="15",
+        idempotency_key="temporal-bad",
+        meta={"temporal": "unknown"})
+    assert res["status"] == "provenance_mismatch"
+    assert svc.hq_confirm_no_session == 0
+
+
+def test_mismo_original_pendiente_no_se_consume_dos_veces():
+    svc = AutonomousIdentityService(_Store(), _cfg(), clock=lambda: 100.0)
+    # Atención: dos llamadas con el mismo observation.key deben ser duplicado,
+    # no dos votos de consenso.
+    a = svc.recover_with_originals(
+        [_obs(0)], session_key="1:15:11", local_id=1, camera_id="15")
+    b = svc.recover_with_originals(
+        [_obs(0)], session_key="1:15:11", local_id=1, camera_id="15")
+    assert a["status"] in ("pending", "confirmed")
+    assert b["status"] in ("duplicate", "duplicate_original")
