@@ -29,6 +29,16 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
     const RF_CAMINO_PERSONA = <?= json_encode($camino_persona, JSON_UNESCAPED_UNICODE); ?>;
     const RF_VIDEOS_HABILITADOS = <?= $rf_videos_habilitados ? "true" : "false"; ?>;
 
+    /* Base de los endpoints del reproductor. La página se sirve en
+       `/admin/index.php?page=rutas`, así que una URL relativa sin prefijo
+       resolvería a `/admin/acciones_ajax.php` (404). Si se abriera el listado
+       directamente en `/admin/pages/rutas/list.php` la base es la propia. */
+    const RF_AJAX_RUTAS = (function () {
+        const p = window.location.pathname || "";
+        return p.indexOf("/pages/rutas/") >= 0 ? "acciones_ajax.php" : "pages/rutas/acciones_ajax.php";
+    })();
+    window.RF_AJAX_RUTAS = RF_AJAX_RUTAS;
+
     /* Colores del mapa 2D */
     const CAM_COLOR = "#D22829";
     const LINEA_PLANO_COLOR = "#ffed00";
@@ -1364,7 +1374,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             PlayerMostrarError("ruta no encontrada");
             return Promise.resolve(false);
         }
-        return PlayerCargarDesde("acciones_ajax.php?a=6&ruta_id=" + encodeURIComponent(String(id)), opciones || {});
+        return PlayerCargarDesde(RF_AJAX_RUTAS + "?a=6&ruta_id=" + encodeURIComponent(String(id)), opciones || {});
     }
 
     function abrirRutaDeEvidencia(opts) {
@@ -1383,7 +1393,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             PlayerMostrarError("evidencia inválida");
             return Promise.resolve(false);
         }
-        return PlayerCargarDesde("acciones_ajax.php?a=7&" + qs, opts);
+        return PlayerCargarDesde(RF_AJAX_RUTAS + "?a=7&" + qs, opts);
     }
 
     /* ------------------------------------------------------------------ */
@@ -1394,7 +1404,7 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         const personaId = Player.ruta.persona.id;
         if (!personaId) return;
         if (typeof rfToast === "function") rfToast("Generando avatar…", "ok");
-        fetch("acciones_ajax.php?a=4", {
+        fetch(RF_AJAX_RUTAS + "?a=4", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ persona_id: personaId })
@@ -1506,7 +1516,8 @@ async function asegurar() {
   if (!cont) return false;
   RF.asegurando = (async () => {
     try {
-      const r = await fetch('acciones_ajax.php?a=5', { cache: 'no-store', credentials: 'same-origin' });
+      const ajaxBase = window.RF_AJAX_RUTAS || 'pages/rutas/acciones_ajax.php';
+      const r = await fetch(ajaxBase + '?a=5', { cache: 'no-store', credentials: 'same-origin' });
       const d = await r.json();
       if (!d || !d.ok || !d.maqueta) {
         if (msg) msg.textContent = 'Este local no tiene maqueta 3D (se usa el plano 2D).';
