@@ -2323,6 +2323,59 @@ class AutonomousIdentityService:
         if hit:
             self.profile_confirmed += 1
 
+    def recover_with_originals(self, observations, *, session_key: str,
+                               local_id: int, camera_id: str,
+                               idempotency_key: str | None = None,
+                               meta: dict | None = None) -> dict:
+        """Recupera una pista pendiente con originales de la MISMA pista.
+
+        Es una ruta distinta de ``confirm_with_hq``: esta última solo refuerza
+        una sesión que YA tiene persona. Aquí se alimenta la decisión normal
+        (con sus puertas de calidad, match, margen y nacimiento vigentes) con
+        observaciones diversas; nunca se baja un umbral ni se admite un
+        embedding débil. Si no hay consenso suficiente, devuelve ``pending``.
+        """
+        out: dict = {"status": "rejected", "person": None, "decision": None,
+                     "session_key": session_key, "event_id": "",
+                     "observations": 0, "reason": ""}
+        try:
+            if idempotency_key:
+                idem = getattr(self, "_recovery_seen", None)
+                if idem is None:
+                    idem = self._recovery_seen = collections.OrderedDict()
+                if idempotency_key in idem:
+                    out["status"] = "duplicate"
+                    return out
+            obs_list = [o for o in (observations or [])
+                        if getattr(o, "embedding", None) is not None]
+            if not obs_list:
+                out["reason"] = "no_embedding"
+                return out
+            last = None
+            for obs in obs_list:
+                d = self.decide(obs, local_id=int(local_id),
+                                camera_id=str(camera_id),
+                                session_key=session_key)
+                last = d
+                out["observations"] += 1
+                if d.action in (MATCH, PROVISIONAL, REINFORCE):
+                    out.update({"status": "confirmed", "person": d.person,
+                                "decision": d, "reason": str(d.reason or "")})
+                    if idempotency_key:
+                        idem[idempotency_key] = str(d.person or "")
+                        while len(idem) > 4096:
+                            idem.popitem(last=False)
+                    return out
+                if d.action == DISCARD:
+                    out["reason"] = str(d.reason or "discard")
+            out["status"] = "pending"
+            out["decision"] = last
+            out["reason"] = str(getattr(last, "reason", "") or "pending")
+            return out
+        except Exception as exc:  # noqa: BLE001 — nunca romper el worker
+            out["reason"] = f"error:{type(exc).__name__}"
+            return out
+
     def confirm_with_hq(self, obs: Observation, *, session_key: str,
                         event_id: str = "", local_id: int | None = None,
                         camera_id: str = "", meta: dict | None = None,

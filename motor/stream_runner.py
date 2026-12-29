@@ -1042,8 +1042,47 @@ class StreamRunner:
                 counts["rejected"] = int(counts.get("rejected", 0)) + 1
         return admitted_n
 
-    def _on_hq_history_resolved(self, pass_req, history_frame) -> None:
-        """Entrega UN candidato hq_confirm histórico por pase al worker."""
+    def _on_hq_history_resolved(self, pass_req, history_frame,
+                                _dedupe_key: str | None = None) -> None:
+        """Entrega membresía hq_confirm histórica; compatible con K=1.
+
+        El resultado de un lote puede traer varios originales diversos de la
+        MISMA pista. Cada uno se entrega como candidato independiente con su
+        propia clave de transporte; la deduplicación final de identidad sigue
+        en el escritor. ``recovery_members``=() conserva el camino antiguo.
+        """
+        members = tuple(getattr(history_frame, "recovery_members", ()) or ())
+        if members and _dedupe_key is None:
+            rid0 = str(getattr(pass_req, "request_id", "") or "")
+            delivered = 0
+            for i, member in enumerate(members):
+                jpeg_m = (member.get("jpeg") if isinstance(member, dict)
+                          else None) or b""
+                if not jpeg_m:
+                    continue
+                try:
+                    hist_m = dataclasses.replace(
+                        history_frame,
+                        jpeg=jpeg_m,
+                        capture_ts=float(member.get("capture_ts")
+                                        or history_frame.capture_ts),
+                        sha256=str(member.get("sha256")
+                                  or history_frame.sha256),
+                        crop_roi=(tuple(member.get("crop_roi") or ())
+                                  or history_frame.crop_roi),
+                        score=float(member.get("score")
+                                    or history_frame.score),
+                        recovery_members=(),
+                    )
+                    key_m = f"{rid0}:{member.get('sha256') or i}"
+                    self._on_hq_history_resolved(pass_req, hist_m, key_m)
+                    delivered += 1
+                except Exception:  # noqa: BLE001
+                    continue
+            if delivered:
+                return
+            # Si ningún miembro era entregable, conservar el candidato base
+            # para no convertir un problema de lote en pérdida silenciosa.
         cid = str(getattr(pass_req, "camera_id", ""))
         rt = self._runtime_for(cid)
         if rt is None:
@@ -1056,6 +1095,7 @@ class StreamRunner:
                 getattr(self, "_hq_history_counts", {}).get("other", 0)) + 1
             return
         rid = str(getattr(pass_req, "request_id", "") or "")
+        seen_key = _dedupe_key or rid
         # Un único candidato final por pase (idempotente por request_id).
         # V4.10 (D05): NO se marca `seen` hasta conocer que el supervisor ACEPTÓ
         # el candidato. V4.9 lo marcaba antes de submit(), por lo que un rechazo
@@ -1064,7 +1104,7 @@ class StreamRunner:
         seen = getattr(self, "_hq_history_seen", None)
         if seen is None:
             seen = self._hq_history_seen = {}
-        if rid in seen:
+        if seen_key in seen:
             self._hq_history_counts["other"] = int(
                 self._hq_history_counts.get("other", 0)) + 1
             return
@@ -1097,6 +1137,7 @@ class StreamRunner:
             "session_key": str(getattr(pass_req, "session_key", "") or ""),
             "track_id": str(getattr(pass_req, "track_id", "") or ""),
             "request_id": rid,
+            **({"recovery_member_id": _dedupe_key} if _dedupe_key else {}),
             "frame_id": candidate_id,
             "frame_idx": idx,
             "frame_sha256": str(getattr(history_frame, "sha256", "") or ""),
@@ -1137,7 +1178,7 @@ class StreamRunner:
         except Exception:  # noqa: BLE001
             name = "error"
         if name == "accepted":
-            seen[rid] = time.time()
+            seen[seen_key] = time.time()
             if len(seen) > 4096:
                 try:
                     seen.pop(next(iter(seen)))

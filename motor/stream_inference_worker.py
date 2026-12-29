@@ -4894,6 +4894,7 @@ class InferenceWorker:
             if kps is None:
                 return
             import numpy as np
+            from motor.core import rescue_policy as rp
             from motor.core.rescue_policy import MAX_FRAMES, MAX_SESSIONS
 
             fw = abs(float(bbox[2]) - float(bbox[0]))
@@ -4941,13 +4942,88 @@ class InferenceWorker:
                 self._rescue_material_event[skey] = ev
             bucket = self._rescue_material.setdefault(skey, [])
             bucket.append((crop, kk, float(self._rescue_now())))
-            del bucket[int(MAX_FRAMES):]
+            # No quedarse con los cuatro primeros: un recorte posterior más
+            # grande o mejor puede sustituir a uno flojo de la ráfaga.
+            self._rescue_material[skey] = rp.select_material_diverse(
+                bucket, max_frames=int(MAX_FRAMES))
             while len(self._rescue_material) > int(MAX_SESSIONS):
                 old_key = next(iter(self._rescue_material))
                 self._rescue_material.pop(old_key, None)
                 self._rescue_material_event.pop(old_key, None)
         except Exception:  # noqa: BLE001
             pass
+
+    def _persist_recovery_durable(self, decision, obs, session_key, material,
+                                  *, event_id="", camera_id="", local_id=1,
+                                  request_id=""):
+        """Guarda un lote compacto cuando directo no puede ejecutarlo.
+
+        Solo actúa si el operador configuró ``recovery_spool_root``. No cambia
+        la decisión de identidad ni introduce un segundo escritor: el lote
+        queda pendiente para el planificador durable.
+        """
+        root = str(getattr(self.cfg, "recovery_spool_root", "") or "").strip()
+        if not root:
+            return None
+        try:
+            import hashlib
+            from motor.core.recovery_contracts import (
+                RecoveryBundle, RecoveryGeometry, RecoveryMember,
+                RecoveryProvenance, RecoveryTiming, build_bundle_id,
+                build_member_id, build_original_id,
+            )
+            from motor.core.recovery_spool import RecoverySpool
+            frames = list(material or [])
+            if not frames:
+                return None
+            prov = RecoveryProvenance(
+                instance=str(getattr(self.cfg, "instance_id", "")
+                             or f"local:{int(local_id or 1)}"),
+                local_id=int(local_id or 1),
+                camera_id=str(camera_id or "unknown"),
+                origin_generation=str(getattr(self, "generation", "")
+                                      or "unknown"),
+                track_id=str(session_key or "unknown"),
+                event_id=str(event_id or ""),
+                request_id=str(request_id or session_key or ""),
+            )
+            bid = build_bundle_id(prov.origin_key,
+                                  str(request_id or session_key or "unknown"),
+                                  0, 1)
+            members, jpegs = [], {}
+            for i, frame in enumerate(frames):
+                c, _k, ts = frame
+                try:
+                    jpeg = self._encode_bytes(c)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not jpeg:
+                    continue
+                oid = build_original_id(i)
+                mid = build_member_id(bid, oid)
+                sha = hashlib.sha256(jpeg).hexdigest()
+                ref = f"m{i}.jpg"
+                timing = RecoveryTiming(
+                    reception_wall_ts=float(ts or 0.0),
+                    time_domain="reception_wall",
+                    alignment_method="reception_aligned",
+                    uncertainty_s=0.0)
+                members.append(RecoveryMember(
+                    member_id=mid, original_id=oid, provenance=prov,
+                    sha256=sha, jpeg_ref=ref, timing=timing,
+                    geometry=RecoveryGeometry(), quality=0.0,
+                    sequence=i + 1))
+                jpegs[mid] = jpeg
+            if not members:
+                return None
+            bundle = RecoveryBundle(
+                schema_version=1, bundle_id=bid, provenance=prov,
+                reason=str(getattr(decision, "reason", "") or "rescue"),
+                members=tuple(members), created_at=float(
+                    getattr(obs, "ts", 0.0) or 0.0))
+            return RecoverySpool(root).write_bundle(bundle, jpegs)
+        except Exception:  # noqa: BLE001 — nunca rompe la inferencia
+            return None
 
     def _rescue_maybe(self, decision, obs, session_key, *, crop=None,
                       frame=None, camera_id, local_id, event_id, frame_idx,
@@ -4995,6 +5071,13 @@ class InferenceWorker:
                     self._rescue_sync_legacy()
                 except Exception:  # noqa: BLE001
                     pass
+                self._persist_recovery_durable(
+                    decision, obs, session_key,
+                    list(self._rescue_material.get(str(session_key or "")) or
+                         material or []),
+                    event_id=str(event_id or ""),
+                    camera_id=str(camera_id or ""),
+                    local_id=int(local_id or 0))
                 return False
         try:
             from motor.core import rescue_policy as rp
@@ -5031,6 +5114,12 @@ class InferenceWorker:
             if not res.eligible:
                 metrics.skip(res.cause or "reason_not_eligible")
                 self._rescue_sync_legacy()
+                if str(res.cause or "") in ("ttl", "governor", "load"):
+                    self._persist_recovery_durable(
+                        decision, obs, session_key, material,
+                        event_id=str(event_id or ""),
+                        camera_id=str(camera_id or ""),
+                        local_id=int(local_id or 0))
                 return False
             # Material copiado al encolar (I5): nunca el buffer del frame.
             request = rp.make_request(
@@ -5141,12 +5230,35 @@ class InferenceWorker:
                         metrics.start()
                     metrics.finish_deferred("ttl")
                     self._rescue_record_result(job, "deferred", "ttl")
+                    self._persist_recovery_durable(
+                        getattr(job, "meta", {}) and type(
+                            "D", (), {"reason": job.reason})(),
+                        getattr(job, "obs", None), str(job.session_key or ""),
+                        list(getattr(job, "material", []) or []),
+                        event_id=str(getattr(job, "event_id", "") or ""),
+                        camera_id=str(getattr(job, "camera_id", "") or ""),
+                        local_id=int(getattr(job, "local_id", 0) or 0),
+                        request_id=str(getattr(job, "generation", "") or ""))
                 if int(getattr(self, "_rescue_inflight", 0) or 0) >= 1:
                     self._rescue_sync_legacy()
                     return
                 gov = getattr(self, "resource_governor", None)
+                # Un goteo concedido al admitir debe poder despacharse: si la
+                # cola vuelve a consultar prioridad 7 a secas, el trabajo
+                # caduca sin ejecutarse en ALTO/MODERADO. El permiso se pide
+                # aquí, una sola vez, y se pasa explícitamente al pop.
+                permit = True
+                if gov is not None:
+                    try:
+                        permit = bool(gov.permite_prioridad(7))
+                        if not permit:
+                            trickle = getattr(gov, "permite_trickle", None)
+                            if callable(trickle):
+                                permit = bool(trickle("rescue", prioridad=7))
+                    except Exception:  # noqa: BLE001
+                        permit = False
                 queue.update_governor(gov, now=now)
-                job = queue.pop(now=now, governor=gov)
+                job = queue.pop(now=now, governor=gov, governor_ok=permit)
                 if job is None:
                     self._rescue_sync_legacy()
                     return
@@ -6860,7 +6972,47 @@ class InferenceWorker:
                         self._diag_bump("hq_hist_fallback")
                 except Exception:  # noqa: BLE001
                     pass
-            if isinstance(hq_confirm, dict):
+            _pending_hq_recovery = False
+            if (isinstance(hq_confirm, dict)
+                    and str(hq_confirm.get("source_kind") or "") == "hq_history"):
+                try:
+                    _sk_hq = str(hq_confirm.get("session_key") or session_key)
+                    _sess_hq = getattr(self.identity, "_sessions", {}).get(_sk_hq, [])
+                    _pending_hq_recovery = not any(
+                        getattr(s, "person", None) is not None for s in _sess_hq)
+                except Exception:  # noqa: BLE001
+                    _pending_hq_recovery = False
+            if _pending_hq_recovery:
+                # Ruta de recuperación (no de refuerzo): una pista sin persona
+                # no puede usar confirm_with_hq. Se alimenta la decisión normal
+                # con cada original de la pista; si no resuelve, queda pendiente.
+                try:
+                    _rid_rec = str(hq_confirm.get("request_id") or "")
+                    _miembro_rec = str(
+                        hq_confirm.get("recovery_member_id")
+                        or hq_confirm.get("sha256") or "")
+                    _rec_idem = (
+                        f"{getattr(candidate, 'event_id', '')}:{session_key}:"
+                        f"recover:{_rid_rec}" + (f":{_miembro_rec}" if _miembro_rec else ""))
+                    rec = self.identity.recover_with_originals(
+                        [obs], session_key=session_key,
+                        local_id=int(candidate.local_id), camera_id=camera_id,
+                        idempotency_key=_rec_idem,
+                        meta={"recovery_original": hq_confirm.get("sha256")})
+                except Exception:  # noqa: BLE001
+                    rec = {"status": "rejected", "decision": None}
+                if str(rec.get("status") or "") != "confirmed" or rec.get("decision") is None:
+                    self.hq_assist_rejected = int(
+                        getattr(self, "hq_assist_rejected", 0)) + 1
+                    if str(rec.get("status") or "") == "pending":
+                        self.hq_assist_deferred = int(
+                            getattr(self, "hq_assist_deferred", 0)) + 1
+                    return
+                decision = rec.get("decision")
+                person = getattr(decision, "person", None)
+                hq_status_local = "confirmed"
+                hq_idem_key = None
+            elif isinstance(hq_confirm, dict):
                 # V4.6 F03/A04: confirmación HQ DIRECTA (sin modo sombra).
                 # Solo confirma o refuerza una sesión existente con persona;
                 # idempotente; nunca nace por HQ; la decisión se aplica con el
@@ -6887,8 +7039,10 @@ class InferenceWorker:
                         _rid = f"{candidate.local_id}:{candidate.camera_id}:" \
                                f"{getattr(candidate, 'event_id', '')}:" \
                                f"{session_key}"
+                    _member = str(hq_confirm.get("recovery_member_id") or "")
                     idem = (f"{getattr(candidate, 'event_id', '')}:"
-                            f"{session_key}:hqhist:{_rid}")
+                            f"{session_key}:hqhist:{_rid}"
+                            + (f":{_member}" if _member else ""))
                 else:
                     idem = (f"{getattr(candidate, 'event_id', '')}:"
                             f"{frame_idx}:{session_key}")
