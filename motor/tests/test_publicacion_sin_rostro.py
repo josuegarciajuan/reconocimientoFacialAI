@@ -25,6 +25,32 @@ def test_build_sidecar_sin_rostro_sin_persona():
     assert side["clave"] == "g1:1:17:7"
 
 
+def test_build_sidecar_presencia_sin_cara_no_cuenta_como_cara():
+    """Una presencia de cuerpo (`sin_cara`) NO es una cara detectada: n_caras=0.
+
+    Antes el sidecar escribía `n_caras: 1` fijo y el panel la listaba en
+    "Caras sin identificar" (88 % de la sección en producción).
+    """
+    side = build_sidecar({
+        "person": None, "verdict": "discard", "reason": "sin_cara",
+        "sin_rostro": True, "generation": "g1", "session_key": "evt:1-1",
+        "camera_id": "17", "local_id": 1, "ts": 1000.0, "face_side": 0.0,
+    })
+    assert side["estado"] == "sin_rostro"
+    assert side["n_caras"] == 0
+
+
+def test_build_sidecar_cara_descartada_cuenta_como_cara():
+    """Una cara real descartada/diferida sí es una cara (n_caras=1)."""
+    side = build_sidecar({
+        "person": None, "verdict": "discard", "reason": "low_faceness",
+        "sin_rostro": True, "generation": "g1", "session_key": "1:19:19",
+        "camera_id": "19", "local_id": 1, "ts": 1000.0, "face_side": 99.0,
+    })
+    assert side["estado"] == "sin_rostro"
+    assert side["n_caras"] == 1
+
+
 def test_build_sidecar_con_persona_sigue_asignado():
     side = build_sidecar({
         "person": "AbC123", "verdict": "match", "generation": "g1",
