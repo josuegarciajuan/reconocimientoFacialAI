@@ -1110,6 +1110,10 @@ class Config:
     birth_min_obs: int = 3                    # RF_BIRTH_MIN_OBS
     birth_min_poses: int = 2                  # RF_BIRTH_MIN_POSES
     birth_min_track_s: float = 3.0            # RF_BIRTH_MIN_TRACK_S
+    # Con un candidato de la galería >= esto NO basta una frontal aislada: se
+    # exige `birth_min_obs`/`birth_min_track_s` (antes 641/835 altas con obs=1
+    # acababan duplicadas). 0 = off (comportamiento antiguo).
+    birth_candidate_floor: float = 0.20       # RF_BIRTH_CANDIDATE_FLOOR
     birth_use_evidence: bool = True           # RF_BIRTH_USE_EVIDENCE
     birth_torso_support: bool = True          # RF_BIRTH_TORSO_SUPPORT
     birth_sil_veto: bool = False              # RF_BIRTH_SIL_VETO
@@ -1940,6 +1944,8 @@ class Config:
             ruta, "RF_BIRTH_MIN_POSES", cfg.birth_min_poses)
         cfg.birth_min_track_s = get_float(
             ruta, "RF_BIRTH_MIN_TRACK_S", cfg.birth_min_track_s)
+        cfg.birth_candidate_floor = get_float(
+            ruta, "RF_BIRTH_CANDIDATE_FLOOR", cfg.birth_candidate_floor)
         cfg.birth_use_evidence = get_bool(
             ruta, "RF_BIRTH_USE_EVIDENCE", cfg.birth_use_evidence)
         cfg.birth_torso_support = get_bool(

@@ -140,6 +140,12 @@ def listar_evidencias(ruta: str, local_id: str, *, since=None, until=None,
                 continue
             if str(side.get("estado") or "") != "sin_rostro":
                 continue
+            # Presencia sin cara (`sin_cara`, n_caras=0): no hay nada que
+            # re-detectar. Antes consumía el 95 % del presupuesto diario
+            # (medido 2026-12-29: 400 atenciones, 18 con cara).
+            if (side.get("n_caras") is not None
+                    and int(side.get("n_caras") or 0) <= 0):
+                continue
             cam = str(side.get("camera_id") or
                       os.path.basename(os.path.dirname(os.path.dirname(path))))
             if camera and cam not in {c.strip() for c in str(camera).split(",") if c.strip()}:
@@ -165,6 +171,12 @@ def listar_evidencias(ruta: str, local_id: str, *, since=None, until=None,
                 except ValueError:
                     pass
             out.append(side)
+    # Primero las caras más grandes: el presupuesto (--limite) cunde más.
+    try:
+        out.sort(key=lambda s: float(s.get("mejor_lado_px") or 0.0),
+                 reverse=True)
+    except (TypeError, ValueError):
+        pass
     return out
 
 
