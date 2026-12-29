@@ -190,10 +190,14 @@ function rutas3d_densificar(array $eventos, array $grafo): array
             $tB = $tA;
         }
         $segmento = [];
-        // Mismo nodo (p. ej. las dos marcas inicio/fin de una estancia): no es
-        // un tramo sin trazar, el monigote simplemente permanece parado.
-        $mismoNodo = $ev["key"] && $sig["key"] && $ev["key"] === $sig["key"];
-        if ($ev["key"] && $sig["key"]
+        // Mismo punto (p. ej. las dos marcas inicio/fin de una estancia) o
+        // mismo nodo: no es un tramo sin trazar, el monigote permanece parado.
+        $mismoPunto = abs((float)$ev["x"] - (float)$sig["x"]) < 1e-6
+            && abs((float)$ev["z"] - (float)$sig["z"]) < 1e-6
+            && abs((float)($ev["cota"] ?? 0.0) - (float)($sig["cota"] ?? 0.0)) < 1e-6;
+        $mismoNodo = $mismoPunto
+            || (!empty($ev["key"]) && !empty($sig["key"]) && $ev["key"] === $sig["key"]);
+        if (!empty($ev["key"]) && !empty($sig["key"])
             && isset($grafo["ady"][$ev["key"]]) && isset($grafo["ady"][$sig["key"]])
             && $ev["key"] !== $sig["key"]) {
             $segmento = trayectos_tramo_metros($grafo, $ev["key"], $sig["key"]);
@@ -223,6 +227,88 @@ function rutas3d_densificar(array $eventos, array $grafo): array
 }
 
 /**
+ * Lleva un punto del marco del grafo al marco de la maqueta con la afinidad de
+ * corrección y recalcula su planta/cota.
+ * @return array{x:float,z:float,planta_id:?int,cota:float}
+ */
+function rutas3d_reproyectar_punto(array $corr, array $maqueta, float $x, float $z): array
+{
+    [$nx, $nz] = trayectos_afinidad_aplicar($corr, $x, $z);
+    $pl = trayectos_planta_de($maqueta, $nx, $nz);
+    return [
+        "x" => round($nx, 3),
+        "z" => round($nz, 3),
+        "planta_id" => $pl ? (int)$pl["id"] : null,
+        "cota" => $pl ? (float)$pl["cota"] : 0.0,
+    ];
+}
+
+/** Reprojecta los nodos (metros) al marco de la maqueta. */
+function rutas3d_reproyectar_nodos(array $nodosM, array $corr, array $maqueta): array
+{
+    foreach ($nodosM as $k => $n) {
+        if (!is_array($n) || !isset($n["x"], $n["z"])) {
+            continue;
+        }
+        $p = rutas3d_reproyectar_punto($corr, $maqueta, (float)$n["x"], (float)$n["z"]);
+        $nodosM[$k]["x"] = $p["x"];
+        $nodosM[$k]["z"] = $p["z"];
+        $nodosM[$k]["planta_id"] = $p["planta_id"];
+        $nodosM[$k]["cota"] = $p["cota"];
+    }
+    return $nodosM;
+}
+
+/** Reprojecta nodos, puntos de sendero y cotas del grafo al marco de la maqueta. */
+function rutas3d_reproyectar_grafo(array $grafo, array $corr, array $maqueta): array
+{
+    if (!isset($grafo["nodos"]) || !is_array($grafo["nodos"])) {
+        return $grafo;
+    }
+    foreach ($grafo["nodos"] as $k => $n) {
+        if (!is_array($n) || !isset($n["x"], $n["z"])) {
+            continue;
+        }
+        $p = rutas3d_reproyectar_punto($corr, $maqueta, (float)$n["x"], (float)$n["z"]);
+        $grafo["nodos"][$k]["x"] = $p["x"];
+        $grafo["nodos"][$k]["z"] = $p["z"];
+        $grafo["nodos"][$k]["y"] = $p["z"]; // el Dijkstra usa x/y
+        $grafo["nodos"][$k]["planta_id"] = $p["planta_id"];
+        $grafo["nodos"][$k]["cota"] = $p["cota"];
+    }
+    if (!isset($grafo["ady"]) || !is_array($grafo["ady"])) {
+        return $grafo;
+    }
+    foreach ($grafo["ady"] as $ka => $aristas) {
+        if (!is_array($aristas)) {
+            continue;
+        }
+        foreach ($aristas as $i => $ar) {
+            $s = $ar["sendero"] ?? null;
+            if (!is_array($s)) {
+                continue;
+            }
+            $meta = [];
+            foreach (($s["_puntos_meta"] ?? []) as $pm) {
+                if (!is_array($pm) || !isset($pm["x"], $pm["z"])) {
+                    $meta[] = $pm;
+                    continue;
+                }
+                $p = rutas3d_reproyectar_punto($corr, $maqueta, (float)$pm["x"], (float)$pm["z"]);
+                $meta[] = array_merge($pm, $p);
+            }
+            $s["_puntos_meta"] = $meta;
+            $s["puntos"] = array_map(static fn($pm) => [(float)$pm["x"], (float)$pm["z"]], $meta);
+            $kb = (string)($ar["nodo"] ?? "");
+            $s["_cotaA"] = isset($grafo["nodos"][$ka]) ? (float)$grafo["nodos"][$ka]["cota"] : (float)($s["_cotaA"] ?? 0.0);
+            $s["_cotaB"] = isset($grafo["nodos"][$kb]) ? (float)$grafo["nodos"][$kb]["cota"] : (float)($s["_cotaB"] ?? 0.0);
+            $grafo["ady"][$ka][$i]["sendero"] = $s;
+        }
+    }
+    return $grafo;
+}
+
+/**
  * Ruta 3D a partir de los eventos de una SESIÓN DE ACTIVIDAD (evidencias ya
  * normalizadas por libs/rutas_sesiones.php), sin depender de la ruta 2D.
  *
@@ -246,8 +332,27 @@ function rutas3d_desde_eventos(int $local_id, array $eventos, ?array $maqueta = 
     }
     $af = trayectos_afinidad_fit(trayectos_pares_afinidad($maqueta));
     $plano2d = trayectos_plano2d($maqueta);
+    $camMaq = trayectos_camaras_maqueta($maqueta);
+
+    // El grafo de trayectos vive en el marco de la afinidad lienzo-2D→mundo,
+    // que NO tiene por qué coincidir con la maqueta (cámaras corregidas a mano,
+    // lienzo viejo). Se corrige el marco con las propias cámaras de la maqueta.
+    $camarasDb = [];
+    foreach (DB::select("SELECT id, x, y FROM camaras WHERE local_id = ?", [$local_id]) as $c) {
+        $camarasDb[(int)$c["id"]] = ["x" => (float)$c["x"], "y" => (float)$c["y"]];
+    }
+    $corr = trayectos_correccion_por_camaras($maqueta, $af, $plano2d, $camarasDb);
+
     $nodosM = trayectos_nodos_metros($local_id, $maqueta, $af);
     $grafo = trayectos_grafo_metros($local_id, $maqueta, $af);
+    if ($corr !== null) {
+        $nodosM = rutas3d_reproyectar_nodos($nodosM, $corr, $maqueta);
+        $grafo = rutas3d_reproyectar_grafo($grafo, $corr, $maqueta);
+    } elseif ($camMaq) {
+        // Sin corrección fiable no se mezclan marcos: solo líneas directas.
+        $nodosM = [];
+        $grafo = ["nodos" => [], "ady" => []];
+    }
 
     $tiempo = static function ($valor): ?int {
         if ($valor === null || $valor === "") {
@@ -289,9 +394,9 @@ function rutas3d_desde_eventos(int $local_id, array $eventos, ?array $maqueta = 
         return $lpCache[$lineaId];
     };
 
-    // Posición de la cámara: nodo representante si existe; si no, proyección
-    // del lienzo 2D sobre la maqueta (mismo fallback que rutas3d_construir()).
-    $posEstancia = static function (int $camId) use ($camara, $nodosM, $af, $plano2d, $maqueta): array {
+    // Posición de la cámara: la de la maqueta (fuente fiable); si la cámara no
+    // está en la maqueta, nodo representante y, por último, lienzo 2D.
+    $posEstancia = static function (int $camId) use ($camara, $nodosM, $camMaq, $af, $plano2d, $maqueta): array {
         $rep = nodo_representante_camara($camId);
         $key = null;
         if ($rep) {
@@ -303,6 +408,14 @@ function rutas3d_desde_eventos(int $local_id, array $eventos, ?array $maqueta = 
         $desc = function_exists("camara_label")
             ? camara_label((string)($cam["descripcion"] ?? ""), $camId)
             : (string)($cam["descripcion"] ?? "");
+        if (isset($camMaq[$camId])) {
+            $m = $camMaq[$camId];
+            return [
+                "key" => $key,
+                "x" => round((float)$m["x"], 3), "z" => round((float)$m["z"], 3),
+                "planta_id" => $m["planta_id"], "cota" => (float)$m["cota"], "desc" => $desc,
+            ];
+        }
         if ($key && isset($nodosM[$key])) {
             $p = $nodosM[$key];
             return [
