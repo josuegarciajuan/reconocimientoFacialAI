@@ -225,28 +225,75 @@ def puntuar(emb, galeria: dict, *, exclude: set | None = None
     return out
 
 
+def _runner_bd(ruta: str):
+    """Runner de la BD del proyecto (o None si no se puede)."""
+    try:
+        from motor.core.identity_db import mysql_runner
+        return mysql_runner(str(ruta))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def estado_en_bd(runner, clave: str) -> str:
+    """Estado actual del avistamiento en la BD (`''` si no se puede saber).
+
+    El sidecar archivado es un retrato del momento de la ingesta: la sesión
+    puede haberse resuelto después y la BD ya tenerlo `asignado`. Sin esta
+    comprobación se re-proponían avistamientos ya resueltos (medido 2026-12-29:
+    2 de 3 propuestas ya estaban asignadas).
+    """
+    if runner is None or not clave:
+        return ""
+    try:
+        filas = runner(
+            "SELECT estado FROM avistamientos WHERE clave = ? LIMIT 1",
+            [clave])
+    except Exception:  # noqa: BLE001
+        return ""
+    if not filas:
+        return ""
+    return str(filas[0][0] or "").strip().lower()
+
+
 def reevaluar(ruta: str, local: str, *, since=None, until=None,
               camera: str | None = None, limite: int = DEF_LIMITE,
               min_side: float = DEF_MIN_SIDE, min_cos: float = DEF_MIN_COS,
               margin: float = DEF_MARGIN, analyze_fn=None, leer_fn=None,
               galeria: dict | None = None, dry_run: bool = True,
-              aplicar_fn=None, log=print) -> dict:
+              aplicar_fn=None, estado_fn=None, log=print) -> dict:
     """Re-evalúa los `sin_rostro` con cara de la ventana y devuelve informe.
 
     `aplicar_fn(propuestas, ruta, local)` se inyecta en tests; por defecto
-    invoca `tools/avist_reevaluar_asignar.php --apply`.
+    invoca `tools/avist_reevaluar_asignar.php --apply`. `estado_fn(clave)`
+    devuelve el estado en BD (por defecto, `mysql` del proyecto).
     """
     cands = listar_candidatos(ruta, local, since=since, until=until,
                               camera=camera, min_side=min_side)
     gal = galeria if galeria is not None else cargar_galeria(ruta, local)
+    if estado_fn is None:
+        runner = _runner_bd(ruta)
+        if runner is not None:
+            estado_fn = lambda clave: estado_en_bd(runner, clave)  # noqa: E731
     atendidas = 0
     sin_cara = 0
     sin_match = 0
+    ya_resueltos = 0
     propuestas: list[dict] = []
     detalle: list[dict] = []
     for c in cands:
         if atendidas >= max(0, int(limite)):
             break
+        # El sidecar puede estar obsoleto: si la BD ya no lo tiene `sin_rostro`
+        # (la sesión se resolvió después), no se re-propone.
+        if estado_fn is not None:
+            estado = estado_fn(c["_clave"])
+            if estado and estado != "sin_rostro":
+                ya_resueltos += 1
+                detalle.append({"foto_db_id": c["_foto_db_id"],
+                                "clave": c["_clave"],
+                                "resultado": "ya_resuelto",
+                                "estado": estado})
+                continue
         atendidas += 1
         emb = embeber_crop(ruta, c["_foto_db_id"], analyze_fn=analyze_fn,
                            leer_fn=leer_fn)
@@ -291,6 +338,7 @@ def reevaluar(ruta: str, local: str, *, since=None, until=None,
     return {
         "candidatos": len(cands),
         "atendidas": atendidas,
+        "ya_resueltos": ya_resueltos,
         "sin_cara": sin_cara,
         "sin_match": sin_match,
         "propuestas": propuestas,
@@ -355,6 +403,7 @@ def main(argv=None) -> int:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
         print(f"candidatos: {rep['candidatos']} · atendidas: {rep['atendidas']}"
+              f" · ya_resueltos: {rep.get('ya_resueltos', 0)}"
               f" · sin_cara: {rep['sin_cara']} · sin_match: {rep['sin_match']}"
               f" · propuestas: {len(rep['propuestas'])}"
               f" · aplicadas: {rep['aplicadas']} · errores: {rep['errores']}"

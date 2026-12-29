@@ -71,12 +71,27 @@ def test_puntuar_mejor_coseno_por_persona():
     assert abs(scores[0][0] - 0.9939) < 0.01
 
 
+def test_reevaluar_ignora_los_ya_resueltos_en_bd(tmp_path):
+    """El sidecar archivado es un retrato viejo: si la BD ya lo tiene asignado
+    (la sesión se resolvió después), no se re-propone."""
+    _escribir(tmp_path, 20, _side(clave="k20"))
+    _escribir(tmp_path, 21, _side(clave="k21"))
+    gal = {"P1": np.asarray([[1.0, 0.0, 0.0]])}
+    estados = {"k20": "asignado", "k21": "sin_rostro"}
+    rep = reevaluar(str(tmp_path), "1", since="-48h", min_side=24,
+                    galeria=gal, estado_fn=lambda c: estados.get(c, ""),
+                    leer_fn=lambda p: object(),
+                    analyze_fn=lambda img, d, m: [_face([1.0, 0.0, 0.0])])
+    assert rep["ya_resueltos"] == 1
+    assert [p["clave"] for p in rep["propuestas"]] == ["k21"]
+
+
 def test_reevaluar_propone_match_seguro(tmp_path):
     _escribir(tmp_path, 10, _side(clave="k10"))
     gal = {"P1": np.asarray([[1.0, 0.0, 0.0]]),
            "P2": np.asarray([[0.0, 1.0, 0.0]])}
     rep = reevaluar(str(tmp_path), "1", since="-48h", min_side=24,
-                    galeria=gal,
+                    galeria=gal, estado_fn=lambda c: "",
                     leer_fn=lambda p: object(),
                     analyze_fn=lambda img, d, m: [_face([1.0, 0.0, 0.0])])
     assert len(rep["propuestas"]) == 1
@@ -89,7 +104,7 @@ def test_reevaluar_exige_margen(tmp_path):
     gal = {"P1": np.asarray([[1.0, 0.0, 0.0]]),
            "P2": np.asarray([[0.999, 0.04, 0.0]]) / 1.0}
     rep = reevaluar(str(tmp_path), "1", since="-48h", min_side=24,
-                    galeria=gal, margin=0.07,
+                    galeria=gal, margin=0.07, estado_fn=lambda c: "",
                     leer_fn=lambda p: object(),
                     analyze_fn=lambda img, d, m: [_face([1.0, 0.0, 0.0])])
     assert rep["propuestas"] == []
@@ -105,7 +120,7 @@ def test_reevaluar_aplica_si_no_es_dry_run(tmp_path):
         return {"aplicadas": len(propuestas), "errores": 0}
 
     rep = reevaluar(str(tmp_path), "1", since="-48h", min_side=24,
-                    galeria=gal, dry_run=False, aplicar_fn=aplicar,
+                    galeria=gal, dry_run=False, aplicar_fn=aplicar, estado_fn=lambda c: "",
                     leer_fn=lambda p: object(),
                     analyze_fn=lambda img, d, m: [_face([1.0, 0.0, 0.0])])
     assert llamado["n"] == 1 and rep["aplicadas"] == 1

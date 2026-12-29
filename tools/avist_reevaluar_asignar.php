@@ -89,6 +89,13 @@ foreach ($lineas as $ln) {
             reeval_emit(["ok" => false, "motivo" => "ya_resuelto", "clave" => $clave]);
             continue;
         }
+        // El sidecar archivado puede ser un retrato viejo: manda la BD.
+        $filaA = DB::selectOne(
+            "SELECT estado FROM avistamientos WHERE clave = ? LIMIT 1", [$clave]);
+        if ($filaA && (string)$filaA["estado"] !== "sin_rostro") {
+            reeval_emit(["ok" => false, "motivo" => "ya_resuelto", "clave" => $clave]);
+            continue;
+        }
         $pid = avist_persona_por_codigo($cod);
         if ($pid === null) {
             throw new RuntimeException("persona_inexistente");
