@@ -1,0 +1,17 @@
+[Unit]
+Description=RF re-evaluacion periodica de presencias sin_rostro con cara
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/reconocimientoFacial
+# Segunda oportunidad de las presencias `sin_rostro` con cara: re-embebe el
+# recorte guardado, puntúa contra la galería actual y, si hay match SEGURO,
+# la re-asigna (`avist_ingestar`: estancia, historial y sidecar actualizado).
+# Acotado por --limite y con prioridad de CPU baja.
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reevaluar_sin_rostro --ruta /root/reconocimientoFacial --local 1 --since -48h --limite 120 --apply
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reevaluar_sin_rostro --ruta /root/reconocimientoFacial --local 3 --since -48h --limite 120 --apply
+User=root
+Nice=15
+TimeoutStartSec=900

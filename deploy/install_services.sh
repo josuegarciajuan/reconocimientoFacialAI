@@ -5,9 +5,9 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVICES=(rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-vigilar-deriva rf-calibra rf-photo)
-TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-v45-metrics)
+TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-reevaluacion rf-v45-metrics)
 # Unidades oneshot disparadas por timer (se copian pero NO se arrancan con --now).
-ONESHOT_UNITS=(rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-v45-metrics)
+ONESHOT_UNITS=(rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-reevaluacion rf-v45-metrics)
 # Unidades que se instalan pero NO se activan automáticamente (interruptor de
 # seguridad hasta la puesta en marcha controlada).
 DISABLED_UNITS=(rf-pipeline rf-stream rf-stream-viavalentia)
@@ -49,6 +49,9 @@ systemctl try-restart rf-snapshots.timer 2>/dev/null || true
 # Reproceso periódico de evidencias sin identificar (spec 50): franja de bajo
 # tráfico, acotado por --limite. Se activa siempre que se instale.
 systemctl enable --now rf-sin-rostro.timer 2>/dev/null || true
+# Re-evaluación periódica de presencias sin_rostro con cara (match seguro
+# contra la galería actual). Acotada por --limite y niceness baja.
+systemctl enable --now rf-reevaluacion.timer 2>/dev/null || true
 # V4.5 F10: monitorización automática cada 60 s (solo lectura, retención 72 h).
 # Es housekeeping: se arma siempre, aunque el motor esté en standby.
 mkdir -p /var/lib/rf-v45-metrics

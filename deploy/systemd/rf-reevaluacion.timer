@@ -1,0 +1,11 @@
+[Unit]
+Description=RF re-evaluacion periodica de presencias sin_rostro con cara
+
+[Timer]
+OnCalendar=*-*-* 06:15:00
+OnCalendar=*-*-* 14:15:00
+OnCalendar=*-*-* 22:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
