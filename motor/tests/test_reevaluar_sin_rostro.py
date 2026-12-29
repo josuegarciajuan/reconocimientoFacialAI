@@ -58,6 +58,15 @@ def test_listar_candidatos_solo_caras_reales_y_grandes(tmp_path):
     assert cands[0]["_clave"] == "g1:1:17:22"
 
 
+def test_listar_candidatos_deduplica_por_clave(tmp_path):
+    """Dos fotos del mismo avistamiento -> una sola propuesta (la de mayor lado)."""
+    _escribir(tmp_path, 30, _side(clave="k30", mejor_lado_px=50))
+    _escribir(tmp_path, 31, _side(clave="k30", mejor_lado_px=90))
+    cands = listar_candidatos(str(tmp_path), "1", since="-48h")
+    assert len(cands) == 1
+    assert cands[0]["_foto_db_id"] == 31
+
+
 def _face(embedding):
     return SimpleNamespace(embedding=np.asarray(embedding, dtype=np.float32),
                            det_score=0.9)
