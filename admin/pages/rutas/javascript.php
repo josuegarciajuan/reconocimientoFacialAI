@@ -364,6 +364,24 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             return a._seq - b._seq;
         });
         Player.path2d = nodos;
+
+        // Ruta sin desplazamiento (una sola cámara o todas en el mismo punto):
+        // se dibuja centrada para que no quede pegada a una esquina.
+        Player.unicaPosicion2d = false;
+        if (nodos.length && Player.canvas) {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            nodos.forEach(function (n) {
+                minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
+                minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+            });
+            if ((maxX - minX) + (maxY - minY) < 6) {
+                const cx = Player.canvas.width / 2;
+                const cy = Player.canvas.height / 2;
+                nodos.forEach(function (n) { n.x = cx; n.y = cy; });
+                Player.marcadores2d.forEach(function (m) { m.x = cx; m.y = cy; });
+                Player.unicaPosicion2d = true;
+            }
+        }
     }
 
     function PlayerPos2D(t) {
@@ -416,7 +434,10 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
                 ctx.fillStyle = CAM_COLOR;
                 ctx.fillRect(x, y, 10, 10);
                 const nombre = String(c.descripcion || c.desc || ("C" + c.id));
-                ctx.fillText(nombre, x, y - 3);
+                const anchoTxt = ctx.measureText(nombre).width || 0;
+                const tx = Math.max(4, Math.min(x, W - anchoTxt - 4));
+                const ty = Math.max(12, y - 3);
+                ctx.fillText(nombre, tx, ty);
             });
 
             // Líneas del plano + rayo de enfoque
@@ -472,7 +493,8 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
             }
 
             // Marcadores de eventos (estancia azul, cruce rombo ámbar)
-            Player.marcadores2d.forEach(function (m) {
+            const movil = Player.unicaPosicion2d ? Player.marcadores2d.slice(0, 1) : Player.marcadores2d;
+            movil.forEach(function (m) {
                 ctx.save();
                 if (m.tipo === "cruce") {
                     const radio = 6;
@@ -497,18 +519,35 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
                     ctx.stroke();
                 }
                 ctx.restore();
+                if (Player.unicaPosicion2d) return;
                 const hora = PlayerHora(m.t);
                 if (hora) {
                     ctx.save();
                     ctx.font = "10px Arial";
+                    const anchoHora = ctx.measureText(hora).width || 0;
+                    const hx = Math.max(4, Math.min(m.x + 8, W - anchoHora - 4));
                     ctx.lineWidth = 3;
                     ctx.strokeStyle = "rgba(255,255,255,0.85)";
-                    ctx.strokeText(hora, m.x + 8, m.y + 4);
+                    ctx.strokeText(hora, hx, m.y + 4);
                     ctx.fillStyle = "#16181c";
-                    ctx.fillText(hora, m.x + 8, m.y + 4);
+                    ctx.fillText(hora, hx, m.y + 4);
                     ctx.restore();
                 }
             });
+
+            if (Player.unicaPosicion2d) {
+                const evs = Player.eventos || [];
+                const texto = evs.length === 1
+                    ? "1 evento en esta ubicación (sin desplazamiento)"
+                    : evs.length + " eventos en la misma ubicación (sin desplazamiento)";
+                ctx.save();
+                ctx.font = "12px Arial";
+                ctx.textAlign = "center";
+                ctx.fillStyle = "#16181c";
+                ctx.fillText(texto, W / 2, Math.min(H - 12, H / 2 + 48));
+                ctx.textAlign = "left";
+                ctx.restore();
+            }
         };
 
         if (!PLANO_URL) {
