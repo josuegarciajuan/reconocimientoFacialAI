@@ -61,10 +61,11 @@ def test_rescue_policy_motivos():
     assert rp.normalize_reason("gray_pending:2") == "gray_pending"
     assert rp.normalize_reason(" Small_Face ") == "small_face"
     for r in ("small_face", "low_sharpness", "low_det_score", "low_faceness",
-              "accumulating", "candidate_pending", "small_face_existing"):
+              "accumulating", "candidate_pending", "small_face_existing",
+              "gray_pending", "low_faceness_pending_improvement"):
         assert rp.reason_allowed(r)
         assert rp.reason_allowed(r + ":4")
-    for r in ("gray_pending:1", "profile_cascade", "profile_known",
+    for r in ("profile_cascade", "profile_known",
               "birth_contradiccion_cara_buena", "birth_pending", "sin_cara", ""):
         assert not rp.reason_allowed(r)
 
@@ -76,7 +77,7 @@ def test_rescue_policy_motivos():
     assert rp.rescue_eligible("accumulating:2", obs=obs, material=[ok],
                               cfg=cfg, now=1000.0) is True
     assert rp.rescue_eligible("gray_pending:1", obs=obs, material=[ok],
-                              cfg=cfg, now=1000.0) is False
+                              cfg=cfg, now=1000.0) is True
     assert rp.rescue_eligible("small_face", obs=_obs(None), material=[ok],
                               cfg=cfg, now=1000.0) is False
     assert rp.rescue_eligible("small_face", obs=obs, material=[], cfg=cfg,

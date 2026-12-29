@@ -161,6 +161,10 @@ class CompressedPacket:
     pts: int | None = None
     dts: int | None = None
     time_base: object | None = None
+    # Procedencia temporal aditiva: ``receipt`` = ts de llegada sin PTS real;
+    # ``pts`` = alineado con marcas de la fuente; ``unknown`` = no demostrable.
+    clock_domain: str = "unknown"
+    pts_synthetic: bool = True
 
     @property
     def size(self) -> int:
@@ -171,7 +175,9 @@ class CompressedPacket:
                 "bytes": self.size, "keyframe": bool(self.keyframe),
                 "codec": self.codec, "pts": self.pts, "dts": self.dts,
                 "time_base": (str(self.time_base)
-                              if self.time_base is not None else None)}
+                              if self.time_base is not None else None),
+                "clock_domain": self.clock_domain,
+                "pts_synthetic": bool(self.pts_synthetic)}
 
 
 class CompressedRingBuffer:

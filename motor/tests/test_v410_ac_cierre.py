@@ -308,17 +308,22 @@ def test_tap_rtsp_usa_pts_real_no_sintetico():
 
 def test_tap_rtsp_sin_pts_se_marca_sintetico():
     from motor.core.hq_frame_provider import FFmpegPacketTap
+    reloj = iter([500.0, 501.0])
     tap = FFmpegPacketTap("rtsp://127.0.0.1:1/x", lambda *a: None,
-                          recv_clock=lambda: 500.0)
+                          recv_clock=lambda: next(reloj))
     vistos = []
-    tap.on_packet = lambda pkt, codec, params: vistos.append(pkt.ts)
+    t_pkt = []
+    tap.on_packet = lambda pkt, codec, params: (vistos.append(pkt.ts),
+                                                t_pkt.append(pkt))
     items = [{"data": b"\x00\x00\x00\x01\x65\x88\x84\x21", "codec": "h264",
               "keyframe": True, "params": [], "pts": None},
              {"data": b"\x00\x00\x00\x01\x41\x88\x84\x21", "codec": "h264",
               "keyframe": False, "params": [], "pts": None}]
     tap._procesar(None, items)
     assert tap.stats["pts_sinteticos"] == 2 and tap.stats["pts_reales"] == 0
-    assert abs((vistos[1] - vistos[0]) - 0.04) < 1e-6
+    # La hora es la de recepción (1 s entre lecturas), no un paso fijo de 25 fps.
+    assert abs((vistos[1] - vistos[0]) - 1.0) < 1e-6
+    assert all(p.clock_domain == "receipt" and p.pts_synthetic for p in t_pkt)
 
 
 # ---------------------------------------------------------------------------

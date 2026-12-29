@@ -32,8 +32,12 @@ DISCARD_REASONS = frozenset({
     "small_face", "low_sharpness", "low_det_score", "low_faceness",
 })
 # Motivos de diferido de calidad (identity_service) que también son elegibles.
+# `gray_pending` y `low_faceness_pending_improvement` son evidencia facial real
+# que puede mejorar con otros originales; su elegibilidad es SOLO para recuperar
+# evidencia, nunca para relajar las puertas de identidad.
 DEFER_REASONS = frozenset({
     "accumulating", "candidate_pending", "small_face_existing",
+    "gray_pending", "low_faceness_pending_improvement",
 })
 RESCUE_REASONS = DISCARD_REASONS | DEFER_REASONS
 
@@ -488,6 +492,52 @@ class RescueRequest:
 
     def normalized_reason(self) -> str:
         return normalize_reason(self.reason)
+
+
+def select_material_diverse(material: Iterable[Any] | None, *,
+                             max_frames: int = MAX_FRAMES) -> list:
+    """Conserva hasta ``max_frames`` recortes diversos y nunca los primeros 4.
+
+    No se usa una métrica de identidad para elegir material. La prioridad es
+    tamaño del recorte (más detalle potencial) y después cercanía temporal;
+    se evita quedarse con una ráfaga de fotogramas casi idénticos.
+    """
+    frames = list(material or [])
+    limit = max(1, int(max_frames))
+    if len(frames) <= limit:
+        return frames
+
+    def _key(item):
+        crop, _kps, ts = material_parts(item)
+        try:
+            shape = getattr(crop, "shape", (0, 0))
+            area = int(shape[0]) * int(shape[1])
+        except Exception:  # noqa: BLE001
+            area = 0
+        return (area, float(ts or 0.0))
+
+    chosen: list = []
+    remaining = list(frames)
+    while remaining and len(chosen) < limit:
+        diverse = []
+        for item in remaining:
+            _c, _k, ts = material_parts(item)
+            try:
+                ts_f = float(ts or 0.0)
+            except (TypeError, ValueError):
+                ts_f = 0.0
+            if not chosen or all(
+                    abs(ts_f - float(material_parts(c)[2] or 0.0)) >= 0.15
+                    for c in chosen):
+                diverse.append(item)
+        pool = diverse or remaining
+        best = max(pool, key=_key)
+        chosen.append(best)
+        for idx, item in enumerate(remaining):
+            if item is best:
+                remaining.pop(idx)
+                break
+    return sorted(chosen, key=lambda item: float(material_parts(item)[2] or 0.0))
 
 
 def copy_material(material: Iterable[Any] | None, *,

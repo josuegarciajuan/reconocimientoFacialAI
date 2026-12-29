@@ -366,6 +366,10 @@ class HistoryFrame:
     # y motivo exacto si fue parcial (hueco/head/keyframe). Nunca se oculta.
     window_coverage: str = "completa"
     window_reason: str = ""
+    # Lote aditivo de originales diversos de la misma pista (best incluido).
+    # Cada entrada es un dict serializable con jpeg/capture_ts/original_id; el
+    # primer elemento coincide con el candidato único histórico.
+    recovery_members: tuple = ()
 
     def to_dict(self) -> dict:
         return {
@@ -2416,6 +2420,7 @@ class MainHistoryService:
         best_score = -1.0
         best_info = None
         reject_reason = ""
+        candidates: list[dict] = []
         for f in frames:
             ts = float(f.get("ts", 0.0))
             img = f.get("frame")
@@ -2538,15 +2543,17 @@ class MainHistoryService:
                 self.counters["hq_frames_associated"] += 1
                 with self._lock:
                     self._cam(cid_key)["asociadas"] += 1
+                crop = _recortar_nativo(img, bbox)
+                if crop is None:
+                    continue
+                entry = {"crop": crop, "ts": ts, "face": fdict,
+                         "assoc": assoc, "score_info": score_info,
+                         "frame": f, "size": main_size,
+                         "face_idx": face_idx}
+                candidates.append(entry)
                 if score_info["score"] > best_score:
-                    crop = _recortar_nativo(img, bbox)
-                    if crop is None:
-                        continue
                     best_score = score_info["score"]
-                    best = {"crop": crop, "ts": ts, "face": fdict,
-                            "assoc": assoc, "score_info": score_info,
-                            "frame": f, "size": main_size,
-                            "face_idx": face_idx}
+                    best = entry
                     best_info = assoc
             except Exception as exc:  # noqa: BLE001
                 self._note_motive(f"frame_error:{type(exc).__name__}")
@@ -2589,6 +2596,51 @@ class MainHistoryService:
                         "yaw": fdict.get("yaw"),
                         "pitch": fdict.get("pitch"),
                         "associated": True},)
+        # Lote diverso de originales de la misma pista/paso. No se elige por
+        # parecido a una identidad (sesgaría la recuperación): score de
+        # calidad/pose del frame + separación temporal y hash distinto.
+        try:
+            limit = max(1, min(8, int(getattr(self.cfg, "recovery_max_members",
+                                                  4) or 4)))
+        except (TypeError, ValueError):
+            limit = 4
+        ordered = sorted(candidates, key=lambda c: (
+            float(c["score_info"].get("score", 0.0)), -float(c["ts"])))
+        members: list[dict] = []
+        seen_hash: set[str] = set()
+        seen_ts: list[float] = []
+        for cand in ordered:
+            cr = cand.get("crop") or {}
+            jpg = cr.get("jpeg") if isinstance(cr, dict) else None
+            if not jpg:
+                continue
+            digest = hashlib.sha256(jpg).hexdigest()
+            if digest in seen_hash:
+                continue
+            ts_c = float(cand.get("ts", 0.0))
+            if seen_ts and any(abs(ts_c - t) < 0.15 for t in seen_ts):
+                continue
+            seen_hash.add(digest)
+            seen_ts.append(ts_c)
+            fr = cand.get("frame") or {}
+            members.append({
+                "jpeg": jpg,
+                "capture_ts": ts_c,
+                "sha256": digest,
+                "score": float(cand["score_info"].get("score", 0.0)),
+                "crop_roi": list(cr.get("crop_roi") or ()),
+                "crop_px": list(cr.get("crop_px") or ()),
+                "face_bbox": list(cand["face"].get("bbox") or ()),
+                "source_size": [int(v) for v in cand.get("size", ())][:2],
+                "packet_seq": fr.get("packet_seq"),
+                "keyframe_seq": fr.get("keyframe_seq"),
+                "original_id": str(
+                    fr.get("packet_seq") if fr.get("packet_seq") is not None
+                    else digest),
+            })
+            if len(members) >= limit:
+                break
+        recovery_members = tuple(members)
         return HistoryFrame(
             camera_id=str(req.camera_id),
             local_id=int(req.local_id),
@@ -2623,6 +2675,7 @@ class MainHistoryService:
                                   or "native_decoded_frame"),
             source_jpeg_sha256=(hashlib.sha256(frame["jpeg_original"]).hexdigest()
                                 if frame.get("jpeg_original") else ""),
+            recovery_members=recovery_members,
         )
 
     def _salud_por_camara(self) -> dict:

@@ -1602,15 +1602,23 @@ class FFmpegPacketTap:
         self._proc = None
 
     def _ts_para(self, pts: float | None) -> float:
+        """Hora del paquete sin inventar una cadencia de captura.
+
+        Con PTS real se conserva la diferencia entre marcas. Sin PTS, la única
+        hora comprobable es la de recepción: usar un paso fijo (antes 0,04 s)
+        acumulaba minutos de deriva cuando la cadencia real no era 25/s. Solo
+        se aplica un mínimo monotónico de 1 ms para poder ordenar paquetes de
+        la misma lectura; el llamador registra que el reloj es de recepción.
+        """
         ahora = float(self.recv_clock())
         if pts is None:
-            ts = self._last_ts + 0.04 if self._last_ts else ahora
+            ts = ahora
         else:
             if self._base_pts is None:
                 self._base_pts = pts
                 self._base_wall = ahora
             ts = (self._base_wall or ahora) + (pts - self._base_pts)
-        if ts <= self._last_ts:
+        if self._last_ts and ts <= self._last_ts:
             ts = self._last_ts + 0.001
         self._last_ts = ts
         return ts
@@ -1669,7 +1677,9 @@ class FFmpegPacketTap:
         context = getattr(stream, "codec_context", None)
         pkt = CompressedPacket(
             seq=0, ts=ts, data=payload, keyframe=keyframe, codec=codec,
-            pts=pts_raw, dts=dts_raw, time_base=tb)
+            pts=pts_raw, dts=dts_raw, time_base=tb,
+            clock_domain=("pts" if pts_s is not None else "receipt"),
+            pts_synthetic=pts_s is None)
         extradata = self._params.get(codec) or b""
         params = (CodecParams(
             codec, int(getattr(context, "width", 0) or 0),
@@ -1754,8 +1764,11 @@ class FFmpegPacketTap:
                 self.stats["pts_sinteticos"] = int(
                     self.stats.get("pts_sinteticos", 0)) + 1
             kf = bool(item.get("keyframe"))
-            pkt = CompressedPacket(seq=0, ts=ts, data=payload,
-                                   keyframe=kf, codec=codec)
+            pkt = CompressedPacket(
+                seq=0, ts=ts, data=payload, keyframe=kf, codec=codec,
+                pts=(int(pts_raw) if isinstance(pts_raw, (int, float)) else None),
+                clock_domain=("pts" if pts is not None else "receipt"),
+                pts_synthetic=(pts is None))
             extradata = self._params.get(codec) or b""
             params = (CodecParams(codec, 0, 0, extradata)
                       if extradata else None)

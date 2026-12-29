@@ -458,14 +458,23 @@ class RescueQueue:
             return out
 
     def pop(self, now: float | None = None, governor: Any = None,
-            *, load_ok: bool = True) -> RescueJob | None:
-        """Saca el siguiente trabajo listo; respeta pausa, due_ts y TTL."""
+            *, load_ok: bool = True,
+            governor_ok: bool | None = None) -> RescueJob | None:
+        """Saca el siguiente trabajo listo; respeta pausa, due_ts y TTL.
+
+        ``governor_ok=True`` permite despachar una tarea para la que el
+        planificador ya concedió un permiso acotado (p. ej. goteo en ALTO) sin
+        que la cola vuelva a vetar por prioridad. La pausa manual sigue
+        bloqueando y CRÍTICO no se desbloquea desde aquí.
+        """
         with self._lock:
             current = self._now(now)
             if governor is not None:
                 self.update_governor(governor, now=current)
             self._expire_locked(current)
-            if not load_ok or self.paused:
+            if not load_ok or self._manual_paused:
+                return None
+            if self._governor_paused and governor_ok is not True:
                 return None
             ready = [
                 j for j in self._pending.values()
