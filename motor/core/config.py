@@ -399,6 +399,10 @@ class Config:
     recovery_max_members: int = 4             # RF_RECOVERY_MAX_MEMBERS
     recovery_scheduler_max_executions: int = 4  # RF_RECOVERY_MAX_PER_WINDOW
     contextual_corroboration_mode: str = "off"  # RF_CONTEXTUAL_CORROBORATION
+    # Umbrales PROPIOS de la métrica de ropa hist_grid_v1 (0..1). No son
+    # umbrales faciales ni se trasladan desde la escala coseno.
+    contextual_min_similarity: float = 0.80     # RF_CONTEXTUAL_MIN_SIMILARITY
+    contextual_min_margin: float = 0.05         # RF_CONTEXTUAL_MIN_MARGIN
     # V4/S09: recuperación retrospectiva HQ (imágenes anteriores al disparo).
     retro_max_age_s: float = 60.0             # RF_F4_RETRO_MAX_AGE_S
     retro_jpeg_q: int = 92                    # RF_F4_RETRO_JPEG_Q
@@ -1444,6 +1448,12 @@ class Config:
             cfg.contextual_corroboration_mode).lower()
         cfg.contextual_corroboration_mode = (
             _cc_mode if _cc_mode in ("off", "shadow", "active") else "off")
+        cfg.contextual_min_similarity = max(0.0, min(1.0, float(
+            _env_pref_float(ruta, "RF_CONTEXTUAL_MIN_SIMILARITY",
+                            cfg.contextual_min_similarity))))
+        cfg.contextual_min_margin = max(0.0, min(1.0, float(
+            _env_pref_float(ruta, "RF_CONTEXTUAL_MIN_MARGIN",
+                            cfg.contextual_min_margin))))
         # V4/S01: SOLO la familia RF_RESCUE se resuelve con precedencia
         # entorno de proceso (Environment= de systemd) > `.env` > default.
         # El resto de flags conserva la lectura histórica de `.env`.

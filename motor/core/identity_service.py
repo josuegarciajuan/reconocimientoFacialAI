@@ -244,6 +244,10 @@ class Observation:
     ts: float = 0.0
     key: str = ""
     camera_id: str = ""
+    # Identidad estable del ORIGINAL (hash/secuencia del paquete). Es la que
+    # deduplica la recuperación: `key` incluye índices de transporte del
+    # proceso y cambia entre reentregas/reinicios.
+    original_id: str = ""
     # Nitidez normalizada a un tamaño de referencia (`quality.face_sharpness_norm`).
     # None en los llamadores antiguos: se cae a `sharpness`.
     sharpness_norm: float | None = None
@@ -819,6 +823,19 @@ class AutonomousIdentityService:
             if isinstance(terminal, dict):
                 for k, why in list(terminal.items())[-4096:]:
                     self._hq_confirm_terminal[str(k)] = str(why or "terminal")
+            # Originales ya consumidos por una recuperación. Se cargan con el
+            # prefijo "persisted:" para permitir una reevaluación única de la
+            # MISMA propuesta tras reinicio (las sesiones en memoria se
+            # perdieron) sin recontar en otros lotes.
+            rec_orig = (data.get("recovery_originals")
+                        if isinstance(data, dict) else None)
+            if isinstance(rec_orig, dict):
+                originals = getattr(self, "_recovery_originals", None)
+                if originals is None:
+                    originals = self._recovery_originals = \
+                        collections.OrderedDict()
+                for k, scope in list(rec_orig.items())[-4096:]:
+                    originals[str(k)] = "persisted:" + str(scope or "")
         except Exception:  # noqa: BLE001 — ledger corrupto no rompe el servicio
             return
 
@@ -841,6 +858,13 @@ class AutonomousIdentityService:
                 "terminal": {str(k): v for k, v in list(
                     (getattr(self, "_hq_confirm_terminal", {}) or {}).items()
                 )[-4096:]},
+                # Originales ya consumidos (dedupe entre lotes y reinicios).
+                "recovery_originals": {
+                    str(k): str(v).replace("persisted:", "", 1)
+                    for k, v in list(
+                        (getattr(self, "_recovery_originals", {}) or {}).items()
+                    )[-4096:]
+                },
             }
             d = os.path.dirname(os.path.abspath(path))
             os.makedirs(d, exist_ok=True)
@@ -2349,20 +2373,38 @@ class AutonomousIdentityService:
             _results = getattr(self, "_recovery_results", None)
             if _results is None:
                 _results = self._recovery_results = collections.OrderedDict()
+            terminal = getattr(self, "_hq_confirm_terminal", None)
+            if (idempotency_key and isinstance(terminal, dict)
+                    and idempotency_key in terminal):
+                out["status"] = "terminal_error"
+                out["reason"] = str(terminal.get(idempotency_key) or "terminal")
+                return out
             if idempotency_key:
                 idem = getattr(self, "_hq_confirm_seen", None)
                 if idem is None:
                     idem = self._hq_confirm_seen = collections.OrderedDict()
-                if idempotency_key in idem:
+                if idem.get(idempotency_key) == "applied":
                     out["status"] = "duplicate"
                     return out
+                pending_idem = idem.get(idempotency_key) == "pending"
                 prev = _results.get(idempotency_key)
                 if prev is not None:
+                    if pending_idem:
+                        # Confirmación aún no cerrada por el escritor: una
+                        # reentrega simultánea es duplicado, no otro intento.
+                        out["status"] = "duplicate"
+                        out["reason"] = "pendiente_en_curso"
+                        return out
                     if prev.get("status") == "confirmed":
+                        # El escritor liberó la clave tras un fallo: se puede
+                        # reaplicar la MISMA propuesta (idempotente).
                         return dict(prev)
                     out["status"] = "duplicate"
                     out["reason"] = "pendiente_ya_procesado"
                     return out
+                # Un "pending" colgado sin resultado previo no bloquea.
+                if pending_idem:
+                    idem.pop(idempotency_key, None)
             obs_list = [o for o in (observations or [])
                         if getattr(o, "embedding", None) is not None]
             if not obs_list:
@@ -2371,23 +2413,41 @@ class AutonomousIdentityService:
             originals = getattr(self, "_recovery_originals", None)
             if originals is None:
                 originals = self._recovery_originals = collections.OrderedDict()
-            processed = []
-            for obs in obs_list:
-                ok = getattr(obs, "key", None) or meta_d.get(
-                    "recovery_original") or f"{session_key}:{out['observations']}"
-                ok = str(ok)
-                if ok in originals:
-                    out["status"] = "duplicate_original"
-                    out["reason"] = "original_ya_consumido"
-                    return out
-                processed.append(ok)
+            scope = str(idempotency_key or session_key or "")
+            seen_here: set[str] = set()
+            fed = 0
+            last = None
+            for idx_o, obs in enumerate(obs_list):
+                oid = (getattr(obs, "original_id", None)
+                       or getattr(obs, "key", None)
+                       or meta_d.get("recovery_original")
+                       or f"{session_key}:{idx_o}")
+                oid = str(oid)
+                if oid in seen_here:
+                    # El mismo original dos veces en la misma lista no es un
+                    # segundo voto.
+                    continue
+                seen_here.add(oid)
+                prev_scope = originals.get(oid)
+                if prev_scope is not None:
+                    ps = str(prev_scope)
+                    if not ps.startswith("persisted:"):
+                        # Consumido en este proceso por esta o por otra
+                        # entrega: no se vuelve a alimentar la decisión.
+                        continue
+                    if ps[len("persisted:"):] != scope:
+                        # Persistido por OTRO lote/revisión: sigue siendo
+                        # duplicado y no suma consenso.
+                        continue
+                    # Mismo lote tras reinicio (sesiones en memoria perdidas):
+                    # se permite reevaluar una vez la misma propuesta.
                 d = self.decide(obs, local_id=int(local_id),
                                 camera_id=str(camera_id),
                                 session_key=session_key)
                 last = d
+                fed += 1
                 out["observations"] += 1
-                for key_o in processed:
-                    originals[key_o] = str(d.action or "")
+                originals[oid] = scope
                 while len(originals) > 4096:
                     originals.popitem(last=False)
                 if d.action in (MATCH, PROVISIONAL, REINFORCE):
@@ -2417,6 +2477,12 @@ class AutonomousIdentityService:
                     return out
                 if d.action == DISCARD:
                     out["reason"] = str(d.reason or "discard")
+            if fed == 0:
+                # Todos los originales ya se habían consumido: un duplicado no
+                # es consenso nuevo.
+                out["status"] = "duplicate_original"
+                out["reason"] = "original_ya_consumido"
+                return out
             out["status"] = "pending"
             out["decision"] = last
             out["reason"] = str(getattr(last, "reason", "") or "pending")
@@ -2424,6 +2490,10 @@ class AutonomousIdentityService:
                 _results[idempotency_key] = dict(out)
                 while len(_results) > 4096:
                     _results.popitem(last=False)
+            try:
+                self._hq_ledger_save()
+            except Exception:  # noqa: BLE001
+                pass
             return out
         except Exception as exc:  # noqa: BLE001 — nunca romper el worker
             out["reason"] = f"error:{type(exc).__name__}"

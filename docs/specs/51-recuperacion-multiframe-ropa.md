@@ -30,16 +30,38 @@ Estado: implementación incremental en worktree; no cambia umbrales faciales.
   el planificador durable consume bundles con permiso del gobernador y aplica
   la decisión por el escritor único. Por defecto queda desactivado y no altera
   el flujo existente.
+- El consumo durable se ejecuta en un executor propio de un hilo (fuera del
+  hilo del directo). Los lotes persistidos desde rescate declaran procedencia de
+  RECEPCIÓN (`reception_wall`), nunca reloj de captura demostrado: el planificador
+  solo aplica miembros con tiempo demostrado y cara asociada a la geometría
+  guardada del miembro; si no, los deja en `dead_letter` con motivo visible.
 - La entrega multiframe exige validación temporal/procedencia antes de la
-  recuperación, deduplica por original y confirma la petición padre solo cuando
-  todos los miembros terminaron; un fallo de miembro manda NACK del padre.
+  recuperación, registra todos los miembros esperados antes de entregar y
+  confirma la petición padre solo cuando TODOS terminaron; un fallo de miembro
+  manda NACK del padre (sin ACK previo) y una petición ya cerrada no vuelve a
+  confirmarse (un éxito tardío tras NACK se ignora).
+- La deduplicación de recuperación usa la identidad estable del original
+  (`sha256`) y no el índice de transporte; los originales consumidos se
+  persisten en el ledger de confirmaciones. Un miembro duplicado se omite sin
+  abortar los miembros nuevos. Un reintento del mismo lote tras un fallo del
+  escritor reaplica la misma propuesta; la clave de confirmación se libera.
+- El goteo del gobernador se transfiere al despacho como crédito ACOTADO
+  (vigencia ~intervalo de goteo) y nunca despacha en `CRITICO`.
 - `RF_CONTEXTUAL_CORROBORATION` (`off|shadow|active`) integra la evaluación
   contextual como observación auditable; nunca modifica por sí sola la
-  identidad facial ni admite embeddings débiles.
+  identidad facial ni admite embeddings débiles. Las anclas solo se usan si su
+  procedencia es verificable (`stream:<camara>:<local>:<score_facial>`) y las
+  demás detecciones del mismo fotograma entran como guarda física de veto.
+  Los umbrales de la métrica de ropa `hist_grid_v1` son propios
+  (`RF_CONTEXTUAL_MIN_SIMILARITY`, `RF_CONTEXTUAL_MIN_MARGIN`) y no se
+  trasladan desde la escala coseno.
 - El worker conserva el mejor original y diversidad temporal; un ACK de
   miembro no puede cerrar el lote completo antes de tiempo.
 - El replay de `replay_pases.py` usa el fotograma real de cada candidato y
-  solo cuenta como recuperación una identificación con persona.
+  solo cuenta como recuperación una identificación con persona. El
+  orquestador `replay_recuperacion.py` evalúa fixtures sintéticas (no el motor
+  real): la validación histórica A0–A3 con originales/etiquetas autorizados
+  (T29) sigue pendiente y no puede declararse superada sin ese banco.
 
 ## Invariantes
 
