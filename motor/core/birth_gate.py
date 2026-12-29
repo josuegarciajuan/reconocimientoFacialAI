@@ -229,6 +229,24 @@ def birth_gate(*, observations, rep,
             # NO se fusiona a ciegas y NO se crea todavía.
             return BirthGateResult(PENDING, "candidato_sin_pose", checks,
                                    age_s=age_s, pose_count=poses, frontal=frontal)
+        # Con un candidato plausible NO basta una frontal aislada: la puerta
+        # exime de `birth_min_obs`/`birth_min_track_s` cuando hay frontal, así
+        # que 641 de 835 altas de producción se hacían con una sola observación
+        # y acababan duplicadas (207 tentativas activas, 176 con 1-2
+        # avistamientos). Si hay candidato, se exige la evidencia mínima ya
+        # configurada; pasado `birth_max_defer_s` nace TENTATIVA (auto-fusionable).
+        floor = float(getattr(cfg, "birth_candidate_floor", 0.20) or 0.0)
+        if pose_ok and floor > 0.0 and top >= floor:
+            if n_obs < min_obs or track_s < min_track:
+                tope = float(getattr(cfg, "birth_max_defer_s", 900.0))
+                if track_s >= tope:
+                    checks["decision"] = TENTATIVE
+                    return BirthGateResult(TENTATIVE, "candidato_tope_diferido",
+                                           checks, age_s=age_s,
+                                           pose_count=poses, frontal=frontal)
+                return BirthGateResult(
+                    PENDING, "candidato_evidencia_insuficiente", checks,
+                    age_s=age_s, pose_count=poses, frontal=frontal)
 
     if pose_ok:
         checks["decision"] = ALLOW

@@ -29,6 +29,41 @@ def test_frontal_nace():
     assert r.decision == ALLOW
 
 
+def test_candidato_plausible_exige_evidencia_minima():
+    """Con un candidato >= birth_candidate_floor NO basta una frontal aislada.
+
+    Antes 641 de 835 altas de producción se hicieron con obs=1 y acabaron
+    duplicadas (207 tentativas activas, 176 con 1-2 avistamientos).
+    """
+    o = _obs()
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=0.5,
+                   candidate_scores={"P": 0.25})
+    assert r.decision == PENDING
+    assert r.reason == "candidato_evidencia_insuficiente"
+
+
+def test_candidato_plausible_con_evidencia_minima_nace():
+    obs = [_obs(), _obs(), _obs()]
+    r = birth_gate(observations=obs, rep=obs[0], cfg=_cfg(), age_s=4.0,
+                   candidate_scores={"P": 0.25})
+    assert r.decision == ALLOW
+
+
+def test_candidato_plausible_pasado_el_tope_nace_tentativa():
+    o = _obs()
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=901.0,
+                   candidate_scores={"P": 0.25})
+    assert r.decision == TENTATIVE
+
+
+def test_sin_candidato_la_frontal_aislada_sigue_naciendo():
+    """Un desconocido (candidato por debajo del suelo) no se ve afectado."""
+    o = _obs()
+    r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=0.5,
+                   candidate_scores={"P": 0.05})
+    assert r.decision == ALLOW
+
+
 def test_sin_frontal_una_observacion_queda_pending():
     o = _obs(yaw=70.0, pose="pi")
     r = birth_gate(observations=[o], rep=o, cfg=_cfg(), age_s=0.5)
