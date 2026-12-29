@@ -1054,79 +1054,100 @@ class StreamRunner:
         members = tuple(getattr(history_frame, "recovery_members", ()) or ())
         if members and _dedupe_key is None:
             rid0 = str(getattr(pass_req, "request_id", "") or "")
-            delivered = 0
-            expected = 0
+            settled = getattr(self, "_hq_history_settled", None)
+            if not isinstance(settled, dict):
+                settled = self._hq_history_settled = {}
+            if settled.get(rid0) is True:
+                # Ya confirmado: una reentrega del mismo lote no se reprocesa.
+                return
+            # Un intento anterior con NACK se puede reenviar: se reabre.
+            settled.pop(rid0, None)
+            seen = getattr(self, "_hq_history_seen", None)
+            if not isinstance(seen, dict):
+                seen = self._hq_history_seen = {}
+            # 1) Registrar TODOS los miembros esperados ANTES de entregar:
+            #    así un ACK temprano nunca cierra el lote antes de tiempo.
+            pending_members = []
+            deliverable = 0
             for i, member in enumerate(members):
-                jpeg_m = (member.get("jpeg") if isinstance(member, dict)
-                          else None) or b""
+                if not isinstance(member, dict):
+                    continue
+                jpeg_m = member.get("jpeg") or b""
                 if not jpeg_m:
                     continue
-                expected += 1
-                try:
-                    hist_m = dataclasses.replace(
-                        history_frame,
-                        jpeg=jpeg_m,
-                        capture_ts=float(member.get("capture_ts")
-                                        or history_frame.capture_ts),
-                        sha256=str(member.get("sha256")
-                                  or history_frame.sha256),
-                        crop_roi=(tuple(member.get("crop_roi") or ())
-                                  or history_frame.crop_roi),
-                        crop_px=(tuple(member.get("crop_px") or ())
-                                 or history_frame.crop_px),
-                        face_bbox=(tuple(member.get("face_bbox") or ())
-                                   or history_frame.face_bbox),
-                        source_size=(tuple(member.get("source_size") or ())
-                                     or history_frame.source_size),
-                        pts=(member.get("pts")
-                             if member.get("pts") is not None
-                             else history_frame.pts),
-                        clock_uncertainty_s=(
-                            member.get("clock_uncertainty_s")
-                            if member.get("clock_uncertainty_s") is not None
-                            else history_frame.clock_uncertainty_s),
-                        packet_seq=(member.get("packet_seq")
-                                    if member.get("packet_seq") is not None
-                                    else history_frame.packet_seq),
-                        keyframe_seq=(member.get("keyframe_seq")
-                                      if member.get("keyframe_seq") is not None
-                                      else history_frame.keyframe_seq),
-                        association=dict(member.get("association")
-                                         or history_frame.association),
-                        faces=tuple(member.get("faces")
-                                    or history_frame.faces),
-                        score=float(member.get("score")
-                                    or history_frame.score),
-                        recovery_members=(),
-                    )
-                    key_m = f"{rid0}:{member.get('sha256') or i}"
-                    b = getattr(self, "_hq_history_batches", None)
-                    if b is None:
-                        b = self._hq_history_batches = {}
-                    b.setdefault(rid0, {})[key_m] = None
-                    self._on_hq_history_resolved(pass_req, hist_m, key_m)
-                    if key_m not in getattr(self, "_hq_history_seen", {}):
-                        b.get(rid0, {}).pop(key_m, None)
-                    delivered += 1
-                except Exception:  # noqa: BLE001
+                deliverable += 1
+                key_m = f"{rid0}:{member.get('sha256') or i}"
+                if key_m in seen:
                     continue
-            if delivered:
-                b = getattr(self, "_hq_history_batches", None) or {}
-                batch = b.get(rid0) or {}
-                if expected and len(batch) < expected:
-                    # Algún miembro no fue aceptado por el broker: NACK del
-                    # padre para reintentar sin cerrar el lote a medias.
-                    b.pop(rid0, None)
-                    fn = getattr(getattr(self, "hq_history_service", None),
-                                 "ack_request", None)
-                    if callable(fn):
-                        try:
-                            fn(rid0, ok=False, reason="lote_incompleto")
-                        except Exception:  # noqa: BLE001
-                            pass
+                pending_members.append((i, member, jpeg_m, key_m))
+            if pending_members:
+                b = getattr(self, "_hq_history_batches", None)
+                if b is None:
+                    b = self._hq_history_batches = {}
+                batch = b.setdefault(rid0, {})
+                for _i, _m, _j, key_m in pending_members:
+                    batch[key_m] = None
+                # 2) Entregar cada miembro; un fallo de entrega es NACK del
+                #    padre (sin ACK previo) y no bloquea a los restantes.
+                for i, member, jpeg_m, key_m in pending_members:
+                    try:
+                        hist_m = dataclasses.replace(
+                            history_frame,
+                            jpeg=jpeg_m,
+                            capture_ts=float(member.get("capture_ts")
+                                            or history_frame.capture_ts),
+                            sha256=str(member.get("sha256")
+                                      or history_frame.sha256),
+                            crop_roi=(tuple(member.get("crop_roi") or ())
+                                      or history_frame.crop_roi),
+                            crop_px=(tuple(member.get("crop_px") or ())
+                                     or history_frame.crop_px),
+                            face_bbox=(tuple(member.get("face_bbox") or ())
+                                       or history_frame.face_bbox),
+                            source_size=(tuple(member.get("source_size") or ())
+                                         or history_frame.source_size),
+                            pts=(member.get("pts")
+                                 if member.get("pts") is not None
+                                 else history_frame.pts),
+                            clock_uncertainty_s=(
+                                member.get("clock_uncertainty_s")
+                                if member.get("clock_uncertainty_s") is not None
+                                else history_frame.clock_uncertainty_s),
+                            packet_seq=(member.get("packet_seq")
+                                        if member.get("packet_seq") is not None
+                                        else history_frame.packet_seq),
+                            keyframe_seq=(member.get("keyframe_seq")
+                                          if member.get("keyframe_seq") is not None
+                                          else history_frame.keyframe_seq),
+                            association=dict(member.get("association")
+                                             or history_frame.association),
+                            faces=tuple(member.get("faces")
+                                        or history_frame.faces),
+                            score=float(member.get("score")
+                                        or history_frame.score),
+                            recovery_members=(),
+                        )
+                        self._on_hq_history_resolved(pass_req, hist_m, key_m)
+                    except Exception:  # noqa: BLE001
+                        self._on_hq_delivery(rid0, False, "member_error",
+                                             member_id=key_m)
+                        continue
+                    # Si el miembro no fue aceptado ni reportó NACK explícito,
+                    # se registra un fallo visible para el lote.
+                    batch_now = (getattr(self, "_hq_history_batches", None)
+                                 or {}).get(rid0)
+                    if (key_m not in seen and isinstance(batch_now, dict)
+                            and batch_now.get(key_m) is None):
+                        self._on_hq_delivery(rid0, False,
+                                             "entrega_sin_resultado",
+                                             member_id=key_m)
                 return
-            # Si ningún miembro era entregable, conservar el candidato base
-            # para no convertir un problema de lote en pérdida silenciosa.
+            if deliverable:
+                # Todos ya fueron entregados en un intento previo (p. ej. la
+                # petición se reintenta): sus ACK de worker llegan aparte.
+                return
+            # Ningún miembro traía JPEG: se conserva el candidato base para no
+            # convertir un problema de lote en pérdida silenciosa.
         cid = str(getattr(pass_req, "camera_id", ""))
         rt = self._runtime_for(cid)
         if rt is None:
@@ -1241,14 +1262,30 @@ class StreamRunner:
                 rt.buffer.unpin(idx)
             except Exception:  # noqa: BLE001
                 pass
-            # AC08: NACK real si el broker no acepta el candidato.
-            fn = getattr(getattr(self, "hq_history_service", None),
-                         "ack_request", None)
-            if callable(fn):
-                try:
-                    fn(rid, ok=False, reason=f"broker_{name}")
-                except Exception:  # noqa: BLE001
-                    pass
+            # AC08: NACK real si el broker no acepta el candidato. En un lote
+            # se canaliza por miembro para no cerrar el padre antes de tiempo.
+            if _dedupe_key:
+                self._on_hq_delivery(rid, False, f"broker_{name}",
+                                     member_id=_dedupe_key)
+            else:
+                fn = getattr(getattr(self, "hq_history_service", None),
+                             "ack_request", None)
+                if callable(fn):
+                    try:
+                        fn(rid, ok=False, reason=f"broker_{name}")
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    def _hq_mark_settled(self, request_id, ok: bool) -> None:
+        settled = getattr(self, "_hq_history_settled", None)
+        if not isinstance(settled, dict):
+            settled = self._hq_history_settled = {}
+        settled[str(request_id)] = bool(ok)
+        while len(settled) > 4096:
+            try:
+                settled.pop(next(iter(settled)))
+            except StopIteration:
+                break
 
     def _on_hq_delivery(self, request_id, ok, outcome, member_id=None) -> None:
         """ACK/NACK del worker al servicio histórico (AC08).
@@ -1256,31 +1293,53 @@ class StreamRunner:
         En un lote solo se confirma la petición padre cuando TODOS sus miembros
         han terminado correctamente. Un fallo de miembro manda NACK de la
         petición padre (sin ACK previo), de modo que el transporte reintenta
-        sin dejar la petición «already_acked» a medias.
+        sin dejar la petición «already_acked» a medias. Una petición ya cerrada
+        no vuelve a confirmarse (un éxito tardío tras NACK no emite ACK).
         """
         svc = getattr(self, "hq_history_service", None)
         fn = getattr(svc, "ack_request", None) if svc is not None else None
+        rid = str(request_id)
+        settled = getattr(self, "_hq_history_settled", None)
+        if not isinstance(settled, dict):
+            settled = self._hq_history_settled = {}
         if member_id:
-            batches = getattr(self, "_hq_history_batches", None) or {}
-            batch = batches.get(str(request_id))
-            if batch is None:
-                batch = batches[str(request_id)] = {}
+            if rid in settled:
+                # Ya cerrado (ACK o NACK): un reporte tardío no cambia nada.
+                return
+            batches = getattr(self, "_hq_history_batches", None)
+            if not isinstance(batches, dict):
+                batches = self._hq_history_batches = {}
+            batch = batches.get(rid)
+            if not isinstance(batch, dict):
+                batch = batches[rid] = {}
             batch[str(member_id)] = bool(ok)
-            if all(v is True for v in batch.values()) and batch:
-                batches.pop(str(request_id), None)
-                if callable(fn):
-                    try:
-                        fn(request_id, ok=True, reason=str(outcome or ""))
-                    except Exception:  # noqa: BLE001
-                        pass
-            elif any(v is False for v in batch.values()):
-                batches.pop(str(request_id), None)
+            if any(v is False for v in batch.values()):
+                batches.pop(rid, None)
+                self._hq_mark_settled(rid, False)
+                # El reintento del transporte debe poder re-entregar miembros.
+                seen = getattr(self, "_hq_history_seen", None)
+                if isinstance(seen, dict):
+                    for k in [k for k in seen
+                              if str(k).startswith(rid + ":")]:
+                        seen.pop(k, None)
                 if callable(fn):
                     try:
                         fn(request_id, ok=False, reason=str(outcome or ""))
                     except Exception:  # noqa: BLE001
                         pass
+                return
+            if batch and all(v is True for v in batch.values()):
+                batches.pop(rid, None)
+                self._hq_mark_settled(rid, True)
+                if callable(fn):
+                    try:
+                        fn(request_id, ok=True, reason=str(outcome or ""))
+                    except Exception:  # noqa: BLE001
+                        pass
             return
+        if rid in settled:
+            return
+        self._hq_mark_settled(rid, bool(ok))
         if callable(fn):
             try:
                 fn(request_id, ok=bool(ok), reason=str(outcome or ""))
