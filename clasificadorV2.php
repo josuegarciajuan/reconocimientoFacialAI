@@ -19,6 +19,7 @@ require_once("libs/photo_images.php");
 require_once("libs/avistamientos.php");
 require_once("libs/embudo.php");
 require_once("libs/clasificador_backoff.php");
+require_once(__DIR__ . "/libs/rutas_sesiones.php");
 
 /**
  * Asegura el directorio runtime donde el panel sirve las fotos publicadas
@@ -305,6 +306,7 @@ function procesa_foto($ruta, $elemento) {
         if ($camara_id !== "0") {
             accesos_hook_estancia_nueva($camara_id, $local_id);
         }
+        rutas_marcar_recalculo((int)$local_id, (int)$persona_id, null, "clasificador_estancia");
     } else {
         $persona_id = $p["id"];
 
@@ -339,6 +341,7 @@ function procesa_foto($ruta, $elemento) {
                 [$entrada, $salida, $est["id"]]
             );
             $estancia_id = $est["id"];
+            rutas_marcar_recalculo((int)$local_id, (int)$persona_id, null, "clasificador_estancia");
         } else {
             $estancia_id = DB::insert(
                 "INSERT INTO estancias (persona_id, camara_id, fecha_ini, fecha_fin) VALUES (?, ?, ?, ?)",
@@ -347,6 +350,7 @@ function procesa_foto($ruta, $elemento) {
             if ($camara_id !== "0") {
                 accesos_hook_estancia_nueva($camara_id, $local_id);
             }
+            rutas_marcar_recalculo((int)$local_id, (int)$persona_id, null, "clasificador_estancia");
         }
     }
 
