@@ -26,8 +26,20 @@ Estado: implementación incremental en worktree; no cambia umbrales faciales.
   `contextual_corroboration.py`, `audit/recovery_report.py` y
   `audit/replay_recuperacion.py`.
 - El worker puede persistir lotes compactos en `RecoverySpool` cuando se
-  configura `recovery_spool_root`; por defecto queda desactivado y no altera
+  configura `recovery_spool_root` (`RF_RECOVERY_SPOOL_ROOT` en `.env`/entorno);
+  el planificador durable consume bundles con permiso del gobernador y aplica
+  la decisión por el escritor único. Por defecto queda desactivado y no altera
   el flujo existente.
+- La entrega multiframe exige validación temporal/procedencia antes de la
+  recuperación, deduplica por original y confirma la petición padre solo cuando
+  todos los miembros terminaron; un fallo de miembro manda NACK del padre.
+- `RF_CONTEXTUAL_CORROBORATION` (`off|shadow|active`) integra la evaluación
+  contextual como observación auditable; nunca modifica por sí sola la
+  identidad facial ni admite embeddings débiles.
+- El worker conserva el mejor original y diversidad temporal; un ACK de
+  miembro no puede cerrar el lote completo antes de tiempo.
+- El replay de `replay_pases.py` usa el fotograma real de cada candidato y
+  solo cuenta como recuperación una identificación con persona.
 
 ## Invariantes
 

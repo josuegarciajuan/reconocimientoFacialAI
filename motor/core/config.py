@@ -19,6 +19,13 @@ from .env import (
     get_int_pref)
 
 
+def _env_pref_str(ruta, nombre: str, defecto: str = "") -> str:
+    raw = os.environ.get(nombre)
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip()
+    return str(get(ruta, nombre, defecto) or "").strip()
+
+
 def _env_pref_bool(ruta, nombre: str, defecto: bool) -> bool:
     """Booleano de config: ``os.environ`` (units) > `.env` > default."""
     raw = os.environ.get(nombre)
@@ -387,6 +394,11 @@ class Config:
     hq_history_clock_tol_s: float = 0.9       # RF_HQ_HISTORY_CLOCK_TOL_S
     hq_history_max_age_s: float = 120.0       # RF_HQ_HISTORY_MAX_AGE_S
     hq_history_require_geometry: bool = True  # RF_HQ_HISTORY_REQUIRE_GEOMETRY
+    # Recuperación multifotograma durable (opt-in; vacío = desactivada).
+    recovery_spool_root: str = ""             # RF_RECOVERY_SPOOL_ROOT
+    recovery_max_members: int = 4             # RF_RECOVERY_MAX_MEMBERS
+    recovery_scheduler_max_executions: int = 4  # RF_RECOVERY_MAX_PER_WINDOW
+    contextual_corroboration_mode: str = "off"  # RF_CONTEXTUAL_CORROBORATION
     # V4/S09: recuperación retrospectiva HQ (imágenes anteriores al disparo).
     retro_max_age_s: float = 60.0             # RF_F4_RETRO_MAX_AGE_S
     retro_jpeg_q: int = 92                    # RF_F4_RETRO_JPEG_Q
@@ -1420,6 +1432,18 @@ class Config:
         cfg.hq_history_require_geometry = _env_pref_bool(
             ruta, "RF_HQ_HISTORY_REQUIRE_GEOMETRY",
             cfg.hq_history_require_geometry)
+        cfg.recovery_spool_root = _env_pref_str(
+            ruta, "RF_RECOVERY_SPOOL_ROOT", cfg.recovery_spool_root)
+        cfg.recovery_max_members = max(1, min(8, int(_env_pref_int(
+            ruta, "RF_RECOVERY_MAX_MEMBERS", cfg.recovery_max_members) or 4)))
+        cfg.recovery_scheduler_max_executions = max(0, int(_env_pref_int(
+            ruta, "RF_RECOVERY_MAX_PER_WINDOW",
+            cfg.recovery_scheduler_max_executions) or 4))
+        _cc_mode = _env_pref_str(
+            ruta, "RF_CONTEXTUAL_CORROBORATION",
+            cfg.contextual_corroboration_mode).lower()
+        cfg.contextual_corroboration_mode = (
+            _cc_mode if _cc_mode in ("off", "shadow", "active") else "off")
         # V4/S01: SOLO la familia RF_RESCUE se resuelve con precedencia
         # entorno de proceso (Environment= de systemd) > `.env` > default.
         # El resto de flags conserva la lectura histórica de `.env`.
