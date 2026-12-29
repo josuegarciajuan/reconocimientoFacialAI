@@ -31,11 +31,18 @@ if (PLANO_URL) {
 /* Búsqueda del listado                                                */
 /* ------------------------------------------------------------------ */
 function buscar() {
-    const desde = document.getElementById("desde").value;
-    const hasta = document.getElementById("hasta").value;
-    const persona_id = document.getElementById("persona_id").value;
-    location.href = '?page=rutas&buscar=1&desde=' + encodeURIComponent(desde)
-        + '&hasta=' + encodeURIComponent(hasta) + '&persona_id=' + encodeURIComponent(persona_id);
+    const params = new URLSearchParams();
+    params.set("page", "rutas");
+    params.set("buscar", "1");
+    ["persona_id", "camara_id", "estado", "duracion_min", "con_cruces", "desde", "hasta"].forEach(function (id) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const val = (el.type === "checkbox") ? (el.checked ? "1" : "") : el.value;
+        if (val !== "" && val !== null && val !== undefined && val !== "-") {
+            params.set(id, val);
+        }
+    });
+    location.href = "?" + params.toString();
 }
 
 /* ------------------------------------------------------------------ */

@@ -8,6 +8,7 @@ require_once __DIR__ . '/../libs/etiquetas.php';
 require_once __DIR__ . '/../libs/fechas.php';
 require_once __DIR__ . '/../libs/alarmas.php';
 require_once __DIR__ . '/../libs/rutas.php';
+require_once __DIR__ . '/../libs/rutas_sesiones.php';
 require_once __DIR__ . '/../libs/fotos.php';
 require_once __DIR__ . '/../libs/accesos.php';
 require_once __DIR__ . '/../libs/avistamientos.php';
@@ -169,7 +170,7 @@ if ($table === 'accesos') {
     foreach($items as $it){
         if (isset($it['sin_rostro'])) { $data[] = $render_sin($it['sin_rostro']); continue; }
         $r = $it['estancia'] ?? $it;
-        $id=(int)$r['persona_id'];$n=$r['nombre']?:$r['cod_interno'];$fh='';$n_pub=0;foreach(($fotos[(int)$r['id']]??[]) as $fid){if($n_pub>=2){break;}$thumb=rf_face_thumb((int)$fid,'','Foto de '.$n,'rf-face-thumb--xs');if($thumb===''){continue;}$fh.='<span class="inline-block mr-1 align-middle">'.$thumb.'</span>';$n_pub++;}if($fh===''){$fh='<span class="text-xs text-gray-500">—</span>';}$cal=(string)($calidad[(int)$r['id']]??'');if($cal!==''){$fh.='<div class="text-xs text-gray-500 dark:text-gray-600 mt-1">Calidad: <b>'.$esc($cal).'</b></div>';}$abierta=estancia_abierta($r['fecha_fin']);$ultima=$abierta?'<span class="rf-badge rf-badge--open">Abierta</span>':$esc($r['fecha_fin']);$dur=$abierta?'<span class="text-xs text-gray-500">en curso</span>':$esc(formato_duracion(max(1,strtotime((string)$r['fecha_fin'])-strtotime((string)$r['fecha_ini']))));$cod=((string)($r['cod_interno']??'')!=='')?'<span class="block text-xs text-gray-500 dark:text-gray-600">'.$esc($r['cod_interno']).'</span>':'';$video=$r['video_id']?'<a href="../video.php?id='.(int)$r['video_id'].'" target="_blank">▶ Ver</a>':'<span class="text-xs text-gray-500">—</span>';$acciones='<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a class="hover:underline" href="?page=lineas&persona_id='.$id.'">Cruces</a>';$data[]=[ $esc($r['fecha_ini']),$ultima,'<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc($n).'</a>'.$cod,camara_link((int)$r['camara_id'],$r['camara']),$fh,...($videos_habilitados?[$video]:[]),$dur,$acciones];}
+        $id=(int)$r['persona_id'];$n=$r['nombre']?:$r['cod_interno'];$fh='';$n_pub=0;foreach(($fotos[(int)$r['id']]??[]) as $fid){if($n_pub>=2){break;}$thumb=rf_face_thumb((int)$fid,'','Foto de '.$n,'rf-face-thumb--xs');if($thumb===''){continue;}$fh.='<span class="inline-block mr-1 align-middle">'.$thumb.'</span>';$n_pub++;}if($fh===''){$fh='<span class="text-xs text-gray-500">—</span>';}$cal=(string)($calidad[(int)$r['id']]??'');if($cal!==''){$fh.='<div class="text-xs text-gray-500 dark:text-gray-600 mt-1">Calidad: <b>'.$esc($cal).'</b></div>';}$abierta=estancia_abierta($r['fecha_fin']);$ultima=$abierta?'<span class="rf-badge rf-badge--open">Abierta</span>':$esc($r['fecha_fin']);$dur=$abierta?'<span class="text-xs text-gray-500">en curso</span>':$esc(formato_duracion(max(1,strtotime((string)$r['fecha_fin'])-strtotime((string)$r['fecha_ini']))));$cod=((string)($r['cod_interno']??'')!=='')?'<span class="block text-xs text-gray-500 dark:text-gray-600">'.$esc($r['cod_interno']).'</span>':'';$video=$r['video_id']?'<a href="../video.php?id='.(int)$r['video_id'].'" target="_blank">▶ Ver</a>':'<span class="text-xs text-gray-500">—</span>';$acciones='<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a class="hover:underline" href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a class="hover:underline" href="?page=rutas&estancia_id='.(int)$r['id'].'">Ruta</a>';$data[]=[ $esc($r['fecha_ini']),$ultima,'<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc($n).'</a>'.$cod,camara_link((int)$r['camara_id'],$r['camara']),$fh,...($videos_habilitados?[$video]:[]),$dur,$acciones];}
     dt_json($request,$total,$filtered,$data);
 }
 
@@ -281,10 +282,70 @@ if ($table === 'alarmas' || $table === 'alarmas_telefonos' || $table === 'config
 }
 
 if ($table === 'rutas') {
-    // Evita generar IN () cuando el local aún no tiene puerta configurada.
-    [$puertas, $salidas] = camaras_puerta_salida($local);
-    if (!$puertas) { dt_json($request, 0, 0, []); }
-    $where=['e.camara_id IN ('.implode(',',array_map('intval',$puertas)).')','e.fecha_ini>=?','e.fecha_ini<=?'];$params=[rango_a_sql(trim((string)($_GET['desde']??'')),date('Y-m-d 00:00:00')),rango_a_sql(trim((string)($_GET['hasta']??'')),date('Y-m-d 23:59:59'))];if(!empty($_GET['persona_id'])&&$_GET['persona_id']!=='-'){$where[]='e.persona_id=?';$params[]=(int)$_GET['persona_id'];}$w=implode(' AND ',$where);$total=(int)(DB::selectOne('SELECT COUNT(*) n FROM estancias e WHERE '.$w,$params)['n']??0);$rows=DB::select('SELECT e.* FROM estancias e WHERE '.$w.' ORDER BY e.fecha_ini ASC LIMIT '.$limit.' OFFSET '.$offset,$params);$data=[];foreach($rows as $e){$r=construye_ruta($e,$salidas);$data[]=[$esc($r['inicio']),$esc($r['fin']),persona_link((int)$r['persona_id'],$r['nombre']),(int)$r['num_camaras'],$esc($r['tiempo']),'<a href="javascript:;" onclick="abrirCamino('.(int)$r['inicio_id'].')">'.htmlspecialchars(rf_term("ver-camino"),ENT_QUOTES).'</a>'];}dt_json($request,$total,$total,$data);
+    // Rutas = sesiones de actividad (libs/rutas_sesiones.php). Se procesa antes
+    // la cola de recálculo del local para que el índice no esté obsoleto.
+    try {
+        rutas_procesar_pendientes($local, 50);
+    } catch (Throwable $e) {
+        error_log('rutas: procesar pendientes local ' . $local . ': ' . $e->getMessage());
+    }
+    $filtros = [];
+    if (!empty($_GET['persona_id']) && $_GET['persona_id'] !== '-') {
+        $filtros['persona_id'] = (int)$_GET['persona_id'];
+    }
+    if (!empty($_GET['camara_id']) && $_GET['camara_id'] !== '-') {
+        $filtros['camara_id'] = (int)$_GET['camara_id'];
+    }
+    $estado_f = (string)($_GET['estado'] ?? '');
+    if ($estado_f === 'en_curso' || $estado_f === 'cerrada') {
+        $filtros['estado'] = $estado_f;
+    }
+    $duracion_min = (int)($_GET['duracion_min'] ?? 0);
+    if ($duracion_min > 0) {
+        // La UI pide minutos; el núcleo filtra `duracion_min` en segundos.
+        $filtros['duracion_min'] = $duracion_min * 60;
+    }
+    $con_cruces = (string)($_GET['con_cruces'] ?? '');
+    if ($con_cruces === '1' || $con_cruces === '0') {
+        $filtros['con_cruces'] = $con_cruces;
+    }
+    $texto_rutas = trim((string)($_GET['buscador'] ?? ''));
+    if ($texto_rutas === '' && $like !== '') {
+        $texto_rutas = $like;
+    }
+    if ($texto_rutas !== '') {
+        $filtros['texto'] = $texto_rutas;
+    }
+    $filtros['desde'] = rango_a_sql(trim((string)($_GET['desde'] ?? '')), date('Y-m-d 00:00:00'));
+    $filtros['hasta'] = rango_a_sql(trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 23:59:59'));
+
+    $total = rutas_contar($local, []);
+    $filtered = rutas_contar($local, $filtros);
+    $filas = rutas_listar($local, $filtros, $limit, $offset);
+    $data = [];
+    foreach ($filas as $r) {
+        $estado = ((string)$r['estado'] === 'en_curso')
+            ? '<span class="rf-badge rf-badge--open">En curso</span>'
+            : '<span class="rf-badge rf-badge--muted">Cerrada</span>';
+        $acciones = '<a class="text-theme-1 font-medium hover:underline" href="javascript:;" onclick="abrirRuta(' . (int)$r['id'] . ')">Ver ruta</a>'
+            . ' · <a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id=' . (int)$r['persona_id'] . '">Ver persona</a>';
+        $data[] = [
+            $esc($r['fecha_ini']),
+            $esc($r['fecha_fin_evidencia']),
+            persona_link(
+                (int)$r['persona_id'],
+                (string)$r['persona']['nombre'],
+                (string)$r['persona']['cod_interno']
+            ),
+            $estado,
+            (int)$r['num_estancias'],
+            (int)$r['num_cruces'],
+            (int)$r['num_camaras'],
+            $esc(formato_duracion((int)$r['duracion_s'])),
+            $acciones
+        ];
+    }
+    dt_json($request, $total, $filtered, $data);
 }
 
 dt_json($request, 0, 0, [], 'Listado no soportado');

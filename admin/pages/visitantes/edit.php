@@ -8,6 +8,8 @@ require_once __DIR__ . "/../../../libs/db.php";
 require_once __DIR__ . "/../../../libs/avatars.php";
 require_once __DIR__ . "/../../../libs/fotos.php";
 require_once __DIR__ . "/../../../libs/etiquetas.php";
+require_once __DIR__ . "/../../../libs/fechas.php";
+require_once __DIR__ . "/../../../libs/rutas_sesiones.php";
 require_once __DIR__ . "/../../includes/brand.php";
 
 $local_id = (int)($_SESSION["local_id"] ?? 0);
@@ -182,6 +184,17 @@ $cruces_recientes = DB::select(
     [$persona_id, $local_id]
 );
 
+// rutas recientes de la persona (sesiones de actividad, libs/rutas_sesiones.php)
+$foto_resaltada = (int)($_GET["foto_id"] ?? 0);
+$rutas_recientes = [];
+try {
+    rutas_procesar_pendientes($local_id, 50);
+    $rutas_recientes = rutas_listar($local_id, ["persona_id" => $persona_id], 10, 0);
+} catch (Throwable $e) {
+    error_log("[visitantes edit] rutas local $local_id persona $persona_id: " . $e->getMessage());
+    $rutas_recientes = [];
+}
+
 // métricas resumidas para la cabecera compacta
 $num_presencias = count($estancias);
 $num_camaras_vistas = 0;
@@ -277,8 +290,9 @@ if ($estancias) {
                             $img = foto_url((int)$fid);
                             $original_img = foto_original_url((int)$fid);
                             if ($img === "") { continue; } // fila sin fichero (foto no publicada)
+                            $resaltada = ($foto_resaltada > 0 && $foto_resaltada === $fid);
                     ?>
-                        <div class="box p-2 rf-photo-card">
+                        <div class="box p-2 rf-photo-card<?= $resaltada ? " rf-photo-card--resaltada" : ""; ?>" id="foto-<?= (int)$fid; ?>">
                             <label class="flex items-center gap-1 text-xs mb-1 cursor-pointer">
                                 <input type="checkbox" class="rf-foto-check" data-fid="<?= (int)$fid; ?>" onchange="rfActualizarConteo()"> seleccionar
                             </label>
@@ -333,6 +347,56 @@ if ($estancias) {
                     ?>
                     </div>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Rutas recientes: sesiones de actividad de la persona (rutas_sesiones).
+         «Reproducir en 3D» abre el reproductor con deep-link ?page=rutas&ruta_id=<id>. -->
+    <div class="grid grid-cols-12 gap-6 mt-5" id="rutas-recientes">
+        <div class="intro-y box col-span-12">
+            <div class="flex items-center px-5 py-3 border-b border-gray-200 dark:border-dark-5">
+                <h2 class="font-medium text-base mr-auto">Rutas recientes (<?= count($rutas_recientes); ?>)</h2>
+                <a href="?page=rutas&persona_id=<?= (int)$persona_id; ?>" class="text-theme-1 font-medium text-sm hover:underline">Ver todas</a>
+            </div>
+            <div class="p-3 sm:p-5">
+                <?php if (!$rutas_recientes): ?>
+                <div class="empty-state">
+                    <div class="empty-state__title">Sin rutas registradas todavía</div>
+                    <div class="empty-state__hint">Las rutas de actividad de esta persona aparecerán aquí cuando tenga estancias o cruces identificados.</div>
+                </div>
+                <?php else: ?>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <?php foreach ($rutas_recientes as $rr): ?>
+                        <?php
+                        $rr_ini_ts = strtotime((string)$rr["fecha_ini"]);
+                        $rr_fin_ts = strtotime((string)$rr["fecha_fin_evidencia"]);
+                        $rr_ini = $rr_ini_ts ? date("d/m/Y H:i", $rr_ini_ts) : (string)$rr["fecha_ini"];
+                        $rr_fin = ((string)$rr["estado"] === "en_curso")
+                            ? "En curso"
+                            : ($rr_fin_ts ? date("d/m/Y H:i", $rr_fin_ts) : (string)$rr["fecha_fin_evidencia"]);
+                        ?>
+                        <div class="box p-3">
+                            <div class="text-xs text-gray-600 dark:text-gray-300 mb-2">
+                                <div><b><?= htmlspecialchars($rr_ini); ?></b></div>
+                                <div>→ <?= htmlspecialchars($rr_fin); ?></div>
+                            </div>
+                            <div class="flex flex-wrap gap-x-2 gap-y-1 text-xs text-gray-600 dark:text-gray-300 mb-3">
+                                <span><?= htmlspecialchars(formato_duracion((int)$rr["duracion_s"])); ?></span>
+                                <span>· <?= (int)$rr["num_estancias"]; ?> estancia(s)</span>
+                                <span>· <?= (int)$rr["num_cruces"]; ?> cruce(s)</span>
+                                <span>· <?= (int)$rr["num_camaras"]; ?> cámara(s)</span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <?php if ((string)$rr["estado"] === "en_curso"): ?>
+                                    <span class="rf-badge rf-badge--open">En curso</span>
+                                <?php endif; ?>
+                                <a class="button button--sm text-white bg-theme-1 shadow-md" href="?page=rutas&ruta_id=<?= (int)$rr["id"]; ?>">Reproducir en 3D</a>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+                <?php endif; ?>
             </div>
         </div>
     </div>
@@ -405,3 +469,18 @@ if ($estancias) {
         </div>
     </div>
 </div>
+
+<?php if ($foto_resaltada > 0): ?>
+<!-- Ancla por foto (#foto-N, desde el panel del reproductor): resalta y hace scroll. -->
+<style>
+.rf-photo-card--resaltada { outline: 3px solid var(--mordor-oro, #d4a017); outline-offset: 2px; }
+</style>
+<script>
+(function () {
+    var el = document.getElementById("foto-<?= (int)$foto_resaltada; ?>");
+    if (!el) { return; }
+    el.classList.add("rf-photo-card--resaltada");
+    if (el.scrollIntoView) { el.scrollIntoView({ behavior: "smooth", block: "center" }); }
+})();
+</script>
+<?php endif; ?>

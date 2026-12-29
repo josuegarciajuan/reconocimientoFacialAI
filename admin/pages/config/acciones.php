@@ -219,6 +219,16 @@ switch ($_GET["accion"] ?? "") {
         if ($passw !== "") {
             DB::execute("UPDATE locales SET passw = ? WHERE id = ?", [password_hash($passw, PASSWORD_DEFAULT), $id]);
         }
+        // Rutas: minutos de inactividad (columna de la migración 2026-12-29).
+        // Se guarda aparte y con try/catch para no romper si aún no existe.
+        if (isset($_POST["ruta_inactividad_minutos"])) {
+            $ruta_inactividad_minutos = max(1, min(1440, (int)$_POST["ruta_inactividad_minutos"]));
+            try {
+                DB::execute("UPDATE locales SET ruta_inactividad_minutos = ? WHERE id = ?", [$ruta_inactividad_minutos, $id]);
+            } catch (Throwable $e) {
+                // Migración sin aplicar: el núcleo usa el fallback de 30 minutos.
+            }
+        }
 
         $cmds = [
             "mkdir -p " . URL_FTP_BASE . "motor/videos/" . $id,
@@ -273,6 +283,15 @@ switch ($_GET["accion"] ?? "") {
         );
         if ($passw !== "") {
             DB::execute("UPDATE locales SET passw = ? WHERE id = ?", [password_hash($passw, PASSWORD_DEFAULT), $id]);
+        }
+        // Rutas: minutos de inactividad (columna de la migración 2026-12-29).
+        if (isset($_POST["ruta_inactividad_minutos"])) {
+            $ruta_inactividad_minutos = max(1, min(1440, (int)$_POST["ruta_inactividad_minutos"]));
+            try {
+                DB::execute("UPDATE locales SET ruta_inactividad_minutos = ? WHERE id = ?", [$ruta_inactividad_minutos, $id]);
+            } catch (Throwable $e) {
+                // Migración sin aplicar: el núcleo usa el fallback de 30 minutos.
+            }
         }
 
         header("Location: ?page=config&tab=locales&sub=listar");

@@ -53,6 +53,11 @@ if (isset($_GET["id"]) and $_GET["id"] !== "") {
                         <label for="aforo_max" class="field-label">Aforo máximo</label>
                         <input type="text" name="aforo_max" id="aforo_max" value="<?= htmlspecialchars($local["aforo_max"] ?? ""); ?>" class="input border w-full">
                     </div>
+                    <div>
+                        <label for="ruta_inactividad_minutos" class="field-label">Rutas: inactividad para cerrar (minutos)</label>
+                        <input type="number" name="ruta_inactividad_minutos" id="ruta_inactividad_minutos" min="1" max="1440" step="1"
+                               value="<?= (int)($local["ruta_inactividad_minutos"] ?? 30); ?>" class="input border w-full">
+                    </div>
                 </div>
 
                 <div class="mt-5">

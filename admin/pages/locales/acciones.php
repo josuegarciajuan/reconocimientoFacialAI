@@ -66,4 +66,14 @@ if (isset($_GET["submit"]) and $_GET["submit"] !== "") {
     if (!empty($_POST["passw"])) {
         DB::execute("UPDATE locales SET passw = ? WHERE id = ?", [password_hash($_POST["passw"], PASSWORD_DEFAULT), $id]);
     }
+
+    // Rutas: minutos de inactividad (columna de la migración 2026-12-29).
+    if (isset($_POST["ruta_inactividad_minutos"])) {
+        $ruta_inactividad_minutos = max(1, min(1440, (int)$_POST["ruta_inactividad_minutos"]));
+        try {
+            DB::execute("UPDATE locales SET ruta_inactividad_minutos = ? WHERE id = ?", [$ruta_inactividad_minutos, $id]);
+        } catch (Throwable $e) {
+            // Migración sin aplicar: el núcleo usa el fallback de 30 minutos.
+        }
+    }
 }
