@@ -346,7 +346,7 @@ def main(argv=None) -> int:
     ap.add_argument("--margin", type=float, default=DEF_MARGIN)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--json", action="store_true")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_normalizar_since(argv))
     rep = reevaluar(args.ruta, args.local, since=args.since, until=args.until,
                     camera=args.camera, limite=args.limite,
                     min_side=args.min_side, min_cos=args.min_cos,
@@ -362,6 +362,23 @@ def main(argv=None) -> int:
         for p in rep["propuestas"]:
             print("  ", p)
     return 0
+
+
+def _normalizar_since(argv: list[str] | None) -> list[str]:
+    """`--since -48h` -> `--since=-48h` (argparse lo tomaría por una opción)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    for i, arg in enumerate(args[:-1]):
+        if arg in ("--since", "--until"):
+            valor = args[i + 1]
+            if valor.startswith("-"):
+                try:
+                    float(valor)
+                    continue
+                except ValueError:
+                    pass
+                args[i] = arg + "=" + valor
+                del args[i + 1]
+    return args
 
 
 if __name__ == "__main__":

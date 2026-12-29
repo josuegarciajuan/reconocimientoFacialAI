@@ -10,8 +10,8 @@ WorkingDirectory=/root/reconocimientoFacial
 # recorte guardado, puntúa contra la galería actual y, si hay match SEGURO,
 # la re-asigna (`avist_ingestar`: estancia, historial y sidecar actualizado).
 # Acotado por --limite y con prioridad de CPU baja.
-ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reevaluar_sin_rostro --ruta /root/reconocimientoFacial --local 1 --since -48h --limite 120 --apply
-ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reevaluar_sin_rostro --ruta /root/reconocimientoFacial --local 3 --since -48h --limite 120 --apply
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reevaluar_sin_rostro --ruta /root/reconocimientoFacial --local 1 --since=-48h --limite 120 --apply
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.audit.reevaluar_sin_rostro --ruta /root/reconocimientoFacial --local 3 --since=-48h --limite 120 --apply
 User=root
 Nice=15
 TimeoutStartSec=900
