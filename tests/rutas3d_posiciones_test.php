@@ -130,6 +130,19 @@ if (is_array($corr)) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 3b. Los nodos de cámara van EXACTOS a la cámara de la maqueta      */
+/* ------------------------------------------------------------------ */
+if (is_array($corr)) {
+    $camMaq = trayectos_camaras_maqueta($maqueta);
+    $nodosSnap = ["camara:1" => ["x" => 98.0, "z" => 87.0, "planta_id" => 0, "cota" => 0.0]];
+    $snap = rutas3d_reproyectar_nodos($nodosSnap, $corr, $maqueta, $camMaq);
+    ok(casi((float)$snap["camara:1"]["x"], 10.0) && casi((float)$snap["camara:1"]["z"], 10.0), "3b. Nodo camara:1 clavado en la maqueta");
+    $gSnap = ["nodos" => $nodosSnap, "ady" => []];
+    $gSnap = rutas3d_reproyectar_grafo($gSnap, $corr, $maqueta, $camMaq);
+    ok(casi((float)$gSnap["nodos"]["camara:1"]["y"], 10.0), "3b. El nodo del grafo también queda clavado (y = z)");
+}
+
+/* ------------------------------------------------------------------ */
 /* 4. Paradas: las dos marcas de una estancia no cuentan como sin_trazar */
 /* ------------------------------------------------------------------ */
 $ev = [

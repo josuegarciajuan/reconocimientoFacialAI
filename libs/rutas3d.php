@@ -243,11 +243,30 @@ function rutas3d_reproyectar_punto(array $corr, array $maqueta, float $x, float 
     ];
 }
 
+/** Posición exacta de una cámara de la maqueta para su clave `camara:<id>`. */
+function rutas3d_camara_de_key(string $key, array $camMaq): ?array
+{
+    if (preg_match('/^camara:(\d+)$/', $key, $m) && isset($camMaq[(int)$m[1]])) {
+        return $camMaq[(int)$m[1]];
+    }
+    return null;
+}
+
 /** Reprojecta los nodos (metros) al marco de la maqueta. */
-function rutas3d_reproyectar_nodos(array $nodosM, array $corr, array $maqueta): array
+function rutas3d_reproyectar_nodos(array $nodosM, array $corr, array $maqueta, array $camMaq = []): array
 {
     foreach ($nodosM as $k => $n) {
         if (!is_array($n) || !isset($n["x"], $n["z"])) {
+            continue;
+        }
+        // Los nodos de cámara van EXACTOS a la cámara de la maqueta (la
+        // afinidad de corrección es un ajuste y puede dejar residuo).
+        $cm = rutas3d_camara_de_key((string)$k, $camMaq);
+        if ($cm !== null) {
+            $nodosM[$k]["x"] = round((float)$cm["x"], 3);
+            $nodosM[$k]["z"] = round((float)$cm["z"], 3);
+            $nodosM[$k]["planta_id"] = $cm["planta_id"];
+            $nodosM[$k]["cota"] = (float)$cm["cota"];
             continue;
         }
         $p = rutas3d_reproyectar_punto($corr, $maqueta, (float)$n["x"], (float)$n["z"]);
@@ -260,13 +279,22 @@ function rutas3d_reproyectar_nodos(array $nodosM, array $corr, array $maqueta): 
 }
 
 /** Reprojecta nodos, puntos de sendero y cotas del grafo al marco de la maqueta. */
-function rutas3d_reproyectar_grafo(array $grafo, array $corr, array $maqueta): array
+function rutas3d_reproyectar_grafo(array $grafo, array $corr, array $maqueta, array $camMaq = []): array
 {
     if (!isset($grafo["nodos"]) || !is_array($grafo["nodos"])) {
         return $grafo;
     }
     foreach ($grafo["nodos"] as $k => $n) {
         if (!is_array($n) || !isset($n["x"], $n["z"])) {
+            continue;
+        }
+        $cm = rutas3d_camara_de_key((string)$k, $camMaq);
+        if ($cm !== null) {
+            $grafo["nodos"][$k]["x"] = round((float)$cm["x"], 3);
+            $grafo["nodos"][$k]["z"] = round((float)$cm["z"], 3);
+            $grafo["nodos"][$k]["y"] = round((float)$cm["z"], 3);
+            $grafo["nodos"][$k]["planta_id"] = $cm["planta_id"];
+            $grafo["nodos"][$k]["cota"] = (float)$cm["cota"];
             continue;
         }
         $p = rutas3d_reproyectar_punto($corr, $maqueta, (float)$n["x"], (float)$n["z"]);
@@ -346,8 +374,8 @@ function rutas3d_desde_eventos(int $local_id, array $eventos, ?array $maqueta = 
     $nodosM = trayectos_nodos_metros($local_id, $maqueta, $af);
     $grafo = trayectos_grafo_metros($local_id, $maqueta, $af);
     if ($corr !== null) {
-        $nodosM = rutas3d_reproyectar_nodos($nodosM, $corr, $maqueta);
-        $grafo = rutas3d_reproyectar_grafo($grafo, $corr, $maqueta);
+        $nodosM = rutas3d_reproyectar_nodos($nodosM, $corr, $maqueta, $camMaq);
+        $grafo = rutas3d_reproyectar_grafo($grafo, $corr, $maqueta, $camMaq);
     } elseif ($camMaq) {
         // Sin corrección fiable no se mezclan marcos: solo líneas directas.
         $nodosM = [];
