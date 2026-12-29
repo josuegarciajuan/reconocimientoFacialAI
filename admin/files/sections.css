@@ -851,6 +851,120 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Visor 3D del reproductor de rutas. El renderer de three.js no fija estilos
+   CSS en el canvas (setSize con updateStyle=false): con DPR > 1 se pintaría al
+   doble de tamaño. Se encaja aquí y se recorta el contenedor. */
+#camino3dWrap {
+  position: relative;
+  overflow: hidden;
+  height: clamp(320px, 52vh, 520px);
+  border-radius: 10px;
+  background: #0d1117;
+}
+
+#camino3dWrap canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* Barra temporal con las marcas de cada evento (estancia = punto azul,
+   cruce = rombo ámbar). Clic en una marca salta al evento. */
+.camino-timeline {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-top: 12px;
+}
+
+.camino-ticks {
+  position: relative;
+  height: 14px;
+  margin: 0 8px 2px;
+}
+
+.camino-ticks__progreso {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: 2px;
+  width: 0;
+  margin-top: -1px;
+  background: rgba(201, 162, 39, 0.55);
+  pointer-events: none;
+}
+
+.camino-tick {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  transform: translateY(-50%);
+  cursor: pointer;
+  z-index: 1;
+}
+
+.camino-tick::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: #2596be;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%);
+  transition: opacity 0.12s ease, box-shadow 0.12s ease;
+}
+
+.camino-tick--cruce::before {
+  width: 7px;
+  height: 7px;
+  border-radius: 1px;
+  background: #f2a93b;
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+
+.camino-tick::after {
+  /* Zona clicable más generosa que la marca visible */
+  content: "";
+  position: absolute;
+  inset: -7px -4px;
+}
+
+.camino-tick.is-past::before {
+  opacity: 0.5;
+}
+
+.camino-tick.is-active {
+  z-index: 2;
+}
+
+.camino-tick.is-active::before,
+.camino-tick:hover::before {
+  opacity: 1;
+  box-shadow: 0 0 0 2px #ffd166;
+}
+
+.camino-tick:focus-visible {
+  outline: none;
+}
+
+.camino-tick:focus-visible::before {
+  box-shadow: 0 0 0 2px #fff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .camino-tick::before {
+    transition: none;
+  }
+} 
+
 /* Cabecera del modal: estado + métricas de la ruta */
 .camino-meta {
   display: flex;

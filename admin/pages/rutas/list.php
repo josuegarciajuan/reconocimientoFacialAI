@@ -193,11 +193,14 @@ $sin_maqueta = !plano3d_existe($local_id);
                 <div class="plan-wrap" id="camino2dWrap">
                     <canvas id="canvasID" width="<?= CANVAS_WIDTH; ?>" height="<?= CANVAS_HEIGHT; ?>" style="border-style:solid;border-width:1px;border-color:var(--mordor-humo);"></canvas>
                 </div>
-                <div id="camino3dWrap" class="hidden" style="height:460px;position:relative;border:1px solid var(--mordor-humo)"></div>
+                <div id="camino3dWrap" class="hidden" aria-label="Maqueta 3D de la ruta"></div>
 
                 <div class="mt-3 flex items-center gap-3">
                     <span id="caminoHora" class="text-xs text-gray-500 dark:text-gray-600 whitespace-nowrap">—</span>
-                    <input type="range" id="caminoScrub" class="w-full" min="0" max="1000" value="0" oninput="PlayerScrub(this.value)">
+                    <div id="caminoTimeline" class="camino-timeline">
+                        <div id="caminoTicks" class="camino-ticks" aria-hidden="true"></div>
+                        <input type="range" id="caminoScrub" class="w-full" min="0" max="1000" value="0" oninput="PlayerScrub(this.value)">
+                    </div>
                 </div>
 
                 <div id="caminoPasos" class="mt-3 flex flex-wrap gap-2"></div>
