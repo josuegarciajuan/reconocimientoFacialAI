@@ -36,7 +36,7 @@ class _Fake:
         return time.monotonic()
 
     def _job_camera(self, rid):
-        return "cam1"
+        return rid   # una cámara por petición (mide paralelismo entre cámaras)
 
     def _pick_fair(self, pending, rotation):
         rid = next(iter(pending))
