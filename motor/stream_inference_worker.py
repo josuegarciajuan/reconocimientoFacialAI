@@ -8398,8 +8398,16 @@ class InferenceWorker:
         lock = getattr(self, "_publish_lock", None)
         if lock is None:
             lock = self._publish_lock = threading.RLock()
+        # Interbloqueo del 29-dic (oficina parada 18 h): `_handle` tomaba
+        # `_decision_lock` y, con la cola opcional llena, publicaba en línea
+        # (`_apply_decision`) pidiendo `_publish_lock`; el hilo opcional tenía
+        # `_publish_lock` y pedía `_decision_lock`. Regla V4.12: los dos
+        # candados NUNCA se tienen a la vez. Las mutaciones van con
+        # `_decision_lock` (dentro de `_apply_decision_locked`, que lo suelta
+        # antes de escribir al sink); la escritura al sink y la post-publicación
+        # se serializan solo con `_publish_lock`.
+        status = self._apply_decision_locked(decision, ctx)
         with lock:
-            status = self._apply_decision_locked(decision, ctx)
             if status == "applied":
                 sk = str(ctx.get("session_key") or "")
                 if sk:
@@ -8408,8 +8416,8 @@ class InferenceWorker:
                     except Exception:  # noqa: BLE001
                         pass
             # V4.5 F03/D02: cerrar la confirmación HQ SOLO tras el escritor.
-            # Si no se aplicó (error/duplicado/retención), se libera la clave
-            # para permitir el reintento sin contar exito ficticio.
+            # Si no se aplicó (error/duplicado/retención), se libera la
+            # clave para permitir el reintento sin contar exito ficticio.
             idem = ctx.get("hq_idem_key")
             if idem:
                 try:
@@ -8425,8 +8433,8 @@ class InferenceWorker:
                         # por un fallo ni por una sombra).
                         if (durable
                                 and isinstance(rel_out, dict)
-                                and rel_out.get("state") in ("applied",
-                                                              "duplicate")):
+                                and rel_out.get("state") in (
+                                    "applied", "duplicate")):
                             self.hq_assist_confirmed = int(
                                 getattr(self, "hq_assist_confirmed", 0)) + 1
                             self.hq_assist_direct_confirmed = int(
@@ -8791,11 +8799,17 @@ class InferenceWorker:
             return "not_kept"
         t_pub = self._prof_t0()
         t_pub_mono = time.perf_counter()
-        # Liberar el candado de decisión durante la escritura del sink.
+        # Liberar el candado de decisión durante la escritura del sink. La
+        # escritura se serializa con `_publish_lock` (nunca junto al de
+        # decisión: ver `_apply_decision`, interbloqueo del 29-dic).
         self._release_decision(_dl, _held)
         _held = False
         if self.sink is not None:
-            status = self.sink.apply({
+            _plock = getattr(self, "_publish_lock", None)
+            if _plock is not None:
+                _plock.acquire()
+            try:
+                status = self.sink.apply({
                 "key": rep_key,
                 "generation": self.generation,
                 "event_id": ctx.get("event_id"),
@@ -8859,7 +8873,10 @@ class InferenceWorker:
                 "temporal": ctx.get("temporal"),
                 "provenance": ctx.get("provenance"),
                 "calidad_evidencia": ctx.get("calidad_evidencia"),
-            })
+                })
+            finally:
+                if _plock is not None:
+                    _plock.release()
         self._prof_t1("publish", t_pub)
         # Re-adquirir para las mutaciones posteriores a la publicación.
         _dl, _held = self._acquire_decision(5.0)

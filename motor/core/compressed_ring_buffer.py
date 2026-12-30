@@ -268,10 +268,11 @@ class CompressedRingBuffer:
         # V4.10 (AC03): reservas de ventana (clave -> [t0, t1]). Los paquetes
         # dentro de una ventana reservada NO se evictan por antigüedad ni por
         # presupuesto mientras el pase espera tail o se decodifica.
-        self._reservas: dict[str, tuple[float, float]] = {}
+        self._reservas: dict[str, tuple] = {}
         self.reservas_activas = 0
         self.reservas_evitadas = 0
         self.reservas_liberadas = 0
+        self.reservas_vencidas = 0
 
     # -- parámetros/índice ----------------------------------------------
     @_locked
@@ -318,15 +319,51 @@ class CompressedRingBuffer:
                 zip(self._keyframe_ts, self._keyframe_seq)]
 
     # -- V4.10 (AC03): reservas de ventana --------------------------------
+    def _reserva_ttl_default(self) -> float:
+        try:
+            return max(30.0, float(_cfg_float("RF_RING_RESERVA_TTL_S", 300.0)))
+        except Exception:  # noqa: BLE001
+            return 300.0
+
+    def _purgar_reservas_locked(self) -> None:
+        """Caduca reservas olvidadas (V4.12).
+
+        Una reserva nunca liberada (ruta terminal sin `liberar_ventana`,
+        excepción o reinicio del resolutor) bloqueaba la evicción de TODOS los
+        GOP protegidos y hacía crecer el búfer sin límite (viavalentia: 31 GB
+        el 30-dic, con el presupuesto sin poder aplicarse). La caducidad es la
+        red de seguridad: una ventana que lleva más que su vida útil esperando
+        ya no se puede usar.
+        """
+        if not self._reservas:
+            return
+        now = time.monotonic()
+        vencidas = [k for k, v in self._reservas.items()
+                    if len(v) > 2 and now >= float(v[2])]
+        for k in vencidas:
+            self._reservas.pop(k, None)
+            self.reservas_vencidas = int(
+                getattr(self, "reservas_vencidas", 0)) + 1
+        if vencidas:
+            self.reservas_activas = len(self._reservas)
+
     @_locked
     def reservar_ventana(self, token: str, t0: float, t1: float, *,
-                         margen_s: float = 0.0) -> dict:
-        """Protege ``[t0, t1]`` (+margen) frente a eviction (antigüedad/budget)."""
+                         margen_s: float = 0.0,
+                         ttl_s: float | None = None) -> dict:
+        """Protege ``[t0, t1]`` (+margen) frente a eviction (antigüedad/budget).
+
+        ``ttl_s`` acota la vida de la reserva (caduca sola).
+        """
+        self._purgar_reservas_locked()
         lo = min(float(t0), float(t1)) - max(0.0, float(margen_s))
         hi = max(float(t0), float(t1)) + max(0.0, float(margen_s))
-        self._reservas[str(token)] = (lo, hi)
+        ttl = (self._reserva_ttl_default() if ttl_s is None
+               else max(1.0, float(ttl_s)))
+        self._reservas[str(token)] = (lo, hi, time.monotonic() + ttl)
         self.reservas_activas = len(self._reservas)
-        return {"ok": True, "token": str(token), "t0": lo, "t1": hi}
+        return {"ok": True, "token": str(token), "t0": lo, "t1": hi,
+                "ttl_s": ttl}
 
     @_locked
     def liberar_ventana(self, token: str) -> bool:
@@ -339,11 +376,13 @@ class CompressedRingBuffer:
 
     @_locked
     def reservas(self) -> dict:
+        self._purgar_reservas_locked()
         return {k: [float(v[0]), float(v[1])]
                 for k, v in self._reservas.items()}
 
     def _protegido_locked(self, ts: float) -> bool:
-        for lo, hi in self._reservas.values():
+        self._purgar_reservas_locked()
+        for lo, hi, *_ in self._reservas.values():
             if lo - 1e-9 <= float(ts) <= hi + 1e-9:
                 return True
         return False
@@ -1033,6 +1072,9 @@ class CompressedRingBuffer:
             "ultimo_motivo_snapshot": self.ultimo_motivo_snapshot,
             "indice": idx,
             "reservado_f2": self._reservado_f2,
+            "reservas_activas": self.reservas_activas,
+            "reservas_vencidas": int(getattr(self, "reservas_vencidas", 0)),
+            "reservas_evitadas": self.reservas_evitadas,
             "presupuesto_f2": self.presupuesto is not None,
             "sobre_presupuesto": bool(self.budget_bytes
                                       and self._bytes > self.budget_bytes),

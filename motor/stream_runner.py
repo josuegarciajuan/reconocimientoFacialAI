@@ -3956,6 +3956,47 @@ def main(argv: list[str] | None = None) -> int:
     # que un vigilante externo reiniciara en bucle).
     last: dict = {}
 
+    # V4.12: parada FORZADA si el cierre ordenado se queda atascado.
+    # El 29-dic el watchdog pidió parar y el proceso quedó vivo con systemd en
+    # `active` durante 18 h: una parada que no termina es una captura perdida
+    # hasta que alguien mira. Pasado `RF_STREAM_STOP_GRACE_S` desde la orden de
+    # parada se escribe el estado final y se sale con `os._exit(0)` para que
+    # systemd (Restart=always) relance con código limpio.
+    _grace = _env_flag_float("RF_STREAM_STOP_GRACE_S", 20.0)
+    _stop_done = {"ok": False}
+
+    def _forced_exit_watchdog():
+        stop.wait()
+        if _grace <= 0:
+            return
+        deadline = time.monotonic() + float(_grace)
+        while not _stop_done["ok"] and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if _stop_done["ok"]:
+            return
+        try:
+            final_w = dict(last.get("st") or {})
+            final_w["lifecycle"] = {
+                "stop_reason": runner.stop_reason or "parada forzada",
+                "stopping": True, "forced_exit": True,
+                "grace_s": float(_grace)}
+            final_w["ts"] = time.time()
+            write_status(args.status_file, final_w)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            print("[stream] parada forzada tras %.1fs (cierre atascado): "
+                  "%s" % (float(_grace), runner.stop_reason or "sin motivo"),
+                  file=sys.stderr)
+            sys.stderr.flush()
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(0)
+
+    threading.Thread(target=_forced_exit_watchdog, daemon=True,
+                     name="stop-watchdog").start()
+
     def _status_loop():
         while not stop.is_set():
             try:
@@ -3998,6 +4039,7 @@ def main(argv: list[str] | None = None) -> int:
                           "stopping": True}
     final["ts"] = time.time()
     write_status(args.status_file, final)
+    _stop_done["ok"] = True
     print(f"[stream] parada: {runner.stop_reason or 'sin motivo registrado'}",
           file=sys.stderr)
     return 0

@@ -124,10 +124,15 @@ CHANGED_NONEMPTY=0; [ -n "$CHANGED" ] && CHANGED_NONEMPTY=1
 # No hay diff fiable (workflow ya integro main y el marcador es antiguo o
 # inexistente): reiniciar todos los servicios activos gestionados.
 FORCE_ALL="$(rf_deploy_force_all_needed "$MARKER_SHA" "$NEW" "$CHANGED_NONEMPTY" "$MARKER_VALID")"
-# V4.7 B06: todo despliegue de un SHA nuevo reinicia TODOS los servicios
-# activos gestionados (respetando standby) para que ningun proceso siga con
-# codigo obsoleto; el smoke exige arranque >= marcador en todos ellos.
-if [ "$DEPLOY_STALE" = "1" ]; then FORCE_ALL=1; fi
+# V4.12: con diff FIABLE (cambios conocidos entre el marcador y main) se
+# reinicia SOLO lo afectado. Antes cualquier SHA nuevo reiniciaba TODOS los
+# procesos del motor: un cambio solo de panel (30-dic 11:38) paro y relanzo
+# rf-stream y viavalentia (~25 reinicios del motor el 29-dic), perdiendo
+# sesiones en memoria en cada uno. Sin diff fiable (marker invalido, cambios
+# desconocidos) se mantiene el reinicio total de seguridad.
+if [ "$DEPLOY_STALE" = "1" ] && { [ "$CHANGED_NONEMPTY" = "0" ] || [ "$MARKER_VALID" != "1" ]; }; then
+    FORCE_ALL=1
+fi
 if [ "$OLD" = "$NEW" ] && [ "$DEPLOY_STALE" = 0 ]; then
     echo "[deploy] sin cambios en produccion ($NEW)."
     exit 0

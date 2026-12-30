@@ -25,33 +25,52 @@ _CACHE_LOCK = threading.Lock()
 _CACHE: dict = {}
 
 
-def _cache_get(store, key):
-    fn = getattr(store, "version", None)
-    if not callable(fn):
-        return None, None
+def _ficha_key(store, cod: str) -> tuple | None:
+    """Clave de contenido de UNA ficha (no de todo el almacén)."""
     try:
-        ver = fn()
+        p = store.person(cod) or {}
+        enc = p.get("encodings") or []
+        return (str(cod), _matriz_key(enc))
     except Exception:  # noqa: BLE001
+        return None
+
+
+def _cache_get(store, key):
+    if not callable(getattr(store, "person", None)):
+        return None, None
+    # V4.12: la salud se cachea por FICHA; antes cualquier escritura en
+    # cualquier persona invalidaba todas las purezas (ver `gallery_matrix`).
+    cod = key[1] if isinstance(key, tuple) and len(key) > 1 else None
+    version = _ficha_key(store, cod) if cod is not None else None
+    if version is None:
         return None, None
     sid = id(store)
+    full_key = (key, version)
     with _CACHE_LOCK:
         ent = _CACHE.get(sid)
-        if ent is None or ent[0] != ver:
-            ent = (ver, {})
+        if ent is None:
+            ent = ({}, 0)
             _CACHE[sid] = ent
-        if key in ent[1]:
-            return True, ent[1][key]
-    return False, (sid, ver)
+        cache = ent[0]
+        if full_key in cache:
+            return True, cache[full_key]
+        if len(cache) > 8192:
+            cache.clear()
+    return False, (sid, full_key)
 
 
 def _cache_put(holder, key, value) -> None:
     if not holder:
         return
-    sid, ver = holder
+    try:
+        sid, full_key = holder
+    except (TypeError, ValueError):
+        return
     with _CACHE_LOCK:
         ent = _CACHE.get(sid)
-        if ent is not None and ent[0] == ver:
-            ent[1][key] = value
+        if ent is not None:
+            cache = ent[0]
+            cache[full_key] = value
 
 
 def _unit(v) -> np.ndarray:
@@ -60,12 +79,41 @@ def _unit(v) -> np.ndarray:
     return v / n if n > 0 else v
 
 
+# V4.12: matriz normalizada por CONTENIDO de la ficha. Antes `purity()` se
+# cacheaba por `store.version()` (mtime del fichero): CUALQUIER escritura de
+# cualquier persona invalidaba todas las purezas y cada cara nueva recorría
+# P galerías y apilaba P matrices (numpy) en el hilo de decisión. Medido el
+# 30-dic: `inference-2` pasaba segundos en `coherence`/`purity` con el hilo de
+# captura esperando. Ahora la matriz solo se rehace si ESA galería cambió.
+_MATRIZ_LOCK = threading.Lock()
+_MATRIZ: dict = {}
+_MATRIZ_MAX = 4096
+
+
+def _matriz_key(enc) -> tuple:
+    """Identidad barata de los encodings de UNA ficha (objetos en RAM)."""
+    try:
+        return (len(enc), tuple(id(e) for e in enc))
+    except Exception:  # noqa: BLE001
+        return (id(enc),)
+
+
 def gallery_matrix(store, cod: str) -> np.ndarray | None:
     p = store.person(cod) or {}
     enc = p.get("encodings") or []
     if not enc:
         return None
+    key = (id(store), str(cod), _matriz_key(enc))
+    with _MATRIZ_LOCK:
+        E = _MATRIZ.get(key)
+    if E is not None:
+        return E
     E = np.stack([_unit(e) for e in enc])
+    with _MATRIZ_LOCK:
+        if len(_MATRIZ) >= _MATRIZ_MAX:
+            # Poda simple: se vacía (bajo mutación masiva no amortiza más).
+            _MATRIZ.clear()
+        _MATRIZ[key] = E
     return E
 
 
