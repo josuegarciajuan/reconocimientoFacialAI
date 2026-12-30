@@ -60,15 +60,20 @@ if ($table === 'visitantes') {
     $filtered=(int)(DB::selectOne('SELECT COUNT(DISTINCT e.persona_id) n FROM '.$from.' WHERE '.$w,$params)['n']??0);
     $order=datatables_order($request['column'], ['0'=>'MAX(e.fecha_ini)','1'=>'p.nombre','2'=>'MAX(e.fecha_ini)','3'=>'COUNT(e.id)']);
     $rows=DB::select('SELECT e.persona_id,p.cod_interno,p.nombre,p.trabajador,MAX(e.fecha_ini) ultima,COUNT(e.id) estancias FROM '.$from.' WHERE '.$w.' GROUP BY e.persona_id,p.cod_interno,p.nombre,p.trabajador ORDER BY '.$order.' '.$request['direction'].' LIMIT '.$limit.' OFFSET '.$offset,$params);
+    // Foto de cada persona: la más reciente DENTRO de los filtros del listado
+    // (mismo rango de fechas y misma cámara); sin filtros, la más reciente.
+    $camara_foto = (!empty($_GET['camara']) && $_GET['camara'] !== '-') ? (int)$_GET['camara'] : 0;
+    $filtros_foto = ['local_id' => $local, 'camara_id' => $camara_foto, 'desde' => $fdesde, 'hasta' => $fhasta];
     $data=[];
     foreach ($rows as $r) {
         $id=(int)$r['persona_id']; $name=$r['nombre']!==''?$r['nombre']:$r['cod_interno'];
         $label_p = persona_label($name, $r['cod_interno']);
-        $thumb_url = foto_persona_url($id);
+        $foto_id = foto_persona_reciente_id($id, $filtros_foto);
+        $thumb_url = $foto_id > 0 ? './caras_procesadas/' . $foto_id . '.jpg' : '';
         $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a>'.($videos_habilitados?' · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a>':'').' · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>';
         $acciones.=' · <a href="javascript:;" class="rf-im-unir" data-id="'.$id.'" data-label="'.$esc($label_p).'" data-cod="'.$esc($r['cod_interno']).'" data-thumb="'.$esc($thumb_url).'" title="Unir esta persona con otra (fusionar identidades)">Unir</a>';
         $celda_foto='<span class="rf-im-celda-foto"><input type="checkbox" class="rf-im-sel" data-id="'.$id.'" data-label="'.$esc($label_p).'" data-cod="'.$esc($r['cod_interno']).'" data-thumb="'.$esc($thumb_url).'" aria-label="Seleccionar para unir"></span> ';
-        $celda_foto.=$thumb_url!==''?'<span class="inline-block">'.rf_face_thumb(foto_persona_primera_id($id),'','Foto de '.$name,'rf-face-thumb--xs').'</span>':'<span class="text-xs text-gray-500">—</span>';
+        $celda_foto.=$thumb_url!==''?'<span class="inline-block">'.rf_face_thumb($foto_id,'','Foto de '.$name,'rf-face-thumb--xs').'</span>':'<span class="text-xs text-gray-500">—</span>';
         $data[]=[
         $celda_foto,
         '<a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id='.$id.'">'.$esc($label_p).'</a>',

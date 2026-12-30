@@ -50,7 +50,7 @@ if ((string)($persona["local_id"] ?? "") !== "" && (string)$persona["local_id"] 
 }
 $nombre_pers = ($persona["nombre"] !== "") ? $persona["nombre"] : $persona["cod_interno"];
 
-$imagen_perfil = foto_persona_url($persona_id);
+$imagen_perfil = foto_persona_reciente_url($persona_id, ["local_id" => $local_id]);
 $imagen_perfil_src = $imagen_perfil !== "" ? $imagen_perfil : rf_avatar_fallback_rel();
 $avatar_url = avatar_url($persona_id);
 $videos_habilitados = function_exists("videos_habilitados") && videos_habilitados();
