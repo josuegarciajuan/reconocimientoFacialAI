@@ -21,8 +21,12 @@ $desde = trim((string)($_GET["desde"] ?? ""));
 if ($desde === "") { $desde = date("n/d h:i A", $inicio_hoy); }
 $hasta = trim((string)($_GET["hasta"] ?? ""));
 if ($hasta === "") { $hasta = date("n/d h:i A", $fin_hoy); }
-$desde_sql = rango_a_sql($desde, date("Y-m-d H:i:s", $inicio_hoy));
-$hasta_sql = rango_a_sql($hasta, date("Y-m-d H:i:s", $fin_hoy));
+[$desde_sql, $hasta_sql] = rango_fechas_a_sql(
+    trim((string)($_GET["desde"] ?? "")),
+    trim((string)($_GET["hasta"] ?? "")),
+    date("Y-m-d H:i:s", $inicio_hoy),
+    date("Y-m-d H:i:s", $fin_hoy)
+);
 
 $camara_filtro = (isset($_GET["camara"]) && $_GET["camara"] !== "" && $_GET["camara"] !== "-") ? (int)$_GET["camara"] : 0;
 $trabajador_filtro = (isset($_GET["trabajador"]) && $_GET["trabajador"] == 1);

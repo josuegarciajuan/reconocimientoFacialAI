@@ -20,8 +20,12 @@ if (!in_array($sin_rostro_filtro, ["1", "todos"], true)) { $sin_rostro_filtro = 
 $ahora = time();
 $desde = $_GET["desde"] ?? date("n/d h:i A", $ahora - 86400);
 $hasta = $_GET["hasta"] ?? date("n/d h:i A", $ahora);
-$desde_sql = rango_a_sql($desde, date("Y-m-d H:i:s", $ahora - 86400));
-$hasta_sql = rango_a_sql($hasta, date("Y-m-d H:i:s", $ahora));
+[$desde_sql, $hasta_sql] = rango_fechas_a_sql(
+    $_GET["desde"] ?? "",
+    $_GET["hasta"] ?? "",
+    date("Y-m-d H:i:s", $ahora - 86400),
+    date("Y-m-d H:i:s", $ahora)
+);
 
 $camaras = DB::select("SELECT id, descripcion FROM camaras WHERE local_id = ?", [$local_id]);
 $personas = DB::select(

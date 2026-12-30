@@ -21,11 +21,25 @@
         <div class="rf-im-body"></div>
     </div>
 </div>
-<script src="./files/identidad-manual.js?v=20261230-foto-reciente"></script>
+<?php
+/* Filtros realmente aplicados al listado (los que el servidor usó al pintar la
+ * página). Las sugerencias de «Unir» usan estos, no lo que haya escrito en los
+ * inputs sin pulsar Buscar. En la ficha no existen: sin filtros. */
+$rf_im_filtros = [];
+if (isset($camara_filtro, $desde_sql, $hasta_sql)) {
+    $rf_im_filtros = [
+        "camara" => $camara_filtro > 0 ? (string)$camara_filtro : "-",
+        "desde"  => (string)$desde_sql,
+        "hasta"  => (string)$hasta_sql,
+    ];
+}
+?>
+<script src="./files/identidad-manual.js?v=20261230-filtros-aplicados"></script>
 <script>
     window.RF_IM = {
         csrf: "<?= htmlspecialchars(rf_csrf_token(), ENT_QUOTES); ?>",
-        url: "pages/visitantes/acciones_ajax.php"
+        url: "pages/visitantes/acciones_ajax.php",
+        filtros: <?= json_encode($rf_im_filtros, JSON_UNESCAPED_SLASHES) ?>
     };
 
     // --- P4: separar en bloque (proveniencia exacta) ---

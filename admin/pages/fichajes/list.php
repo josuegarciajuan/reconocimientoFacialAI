@@ -17,8 +17,7 @@ require_once __DIR__ . "/../../../libs/etiquetas.php";
 $local_id = (int)$_SESSION["local_id"];
 $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $_GET["persona_id"] !== "-") ? (int)$_GET["persona_id"] : 0;
 
-$desde_sql = rango_a_sql($_GET["desde"] ?? "", date("Y-m-d 00:00:00"));
-$hasta_sql = rango_a_sql($_GET["hasta"] ?? "", date("Y-m-d 23:59:59"));
+[$desde_sql, $hasta_sql] = rango_fechas_a_sql($_GET["desde"] ?? "", $_GET["hasta"] ?? "", date("Y-m-d 00:00:00"), date("Y-m-d 23:59:59"));
 $desde_fecha = substr($desde_sql, 0, 10);
 $hasta_fecha = substr($hasta_sql, 0, 10);
 $desde = $_GET["desde"] ?? (date("n/d") . " 12:01 AM");
