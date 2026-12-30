@@ -26,11 +26,17 @@ _CACHE: dict = {}
 
 
 def _ficha_key(store, cod: str) -> tuple | None:
-    """Clave de contenido de UNA ficha (no de todo el almacén)."""
+    """Clave de contenido: la ficha Y la versión del almacén.
+
+    La pureza compara esa ficha contra TODAS las demás: si cambia cualquier
+    otra, el resultado puede cambiar. Por eso la clave incluye la versión del
+    almacén (barata: stat + diccionario en RAM), no solo la ficha.
+    """
     try:
         p = store.person(cod) or {}
         enc = p.get("encodings") or []
-        return (str(cod), _matriz_key(enc))
+        ver = store.version() if callable(getattr(store, "version", None)) else None
+        return (ver, str(cod), _matriz_key(enc))
     except Exception:  # noqa: BLE001
         return None
 
@@ -240,6 +246,43 @@ def purity(store, cod: str) -> dict:
     return res
 
 
+# V4.12: centroides de TODAS las fichas cacheados por versión del almacén.
+# Antes `_purity_raw` recorría todas las personas y reconstruía la matriz
+# normalizada de cada una (con `store.person` -> stat por ficha) en cada
+# llamada: coste O(P) stat + O(P·n) numpy dentro del hilo de decisión.
+_CENT_LOCK = threading.Lock()
+_CENT: dict = {}
+
+
+def _centroides(store) -> dict:
+    """``{cod: centroide unitario}`` de todas las galerías (cacheado)."""
+    try:
+        ver = store.version() if callable(getattr(store, "version", None)) else None
+    except Exception:  # noqa: BLE001
+        ver = None
+    sid = id(store)
+    with _CENT_LOCK:
+        ent = _CENT.get(sid)
+        if ent is not None and ent[0] == ver:
+            return ent[1]
+    out: dict = {}
+    try:
+        persons = list(store.persons())
+    except Exception:  # noqa: BLE001
+        persons = []
+    for other in persons:
+        try:
+            O = gallery_matrix(store, other)
+            if O is None or len(O) == 0:
+                continue
+            out[str(other)] = _unit(O.mean(axis=0))
+        except Exception:  # noqa: BLE001
+            continue
+    with _CENT_LOCK:
+        _CENT[sid] = (ver, out)
+    return out
+
+
 def _purity_raw(store, cod: str) -> dict:
     E = gallery_matrix(store, cod)
     p5 = _p5_internal(E)
@@ -247,20 +290,16 @@ def _purity_raw(store, cod: str) -> dict:
     own = None
     if E is not None and len(E):
         own = _unit(E.mean(axis=0))
-    for other in store.persons():
-        if other == cod:
-            continue
-        try:
-            import numpy as np  # noqa: F401
-            O = gallery_matrix(store, other)
-            if O is None or len(O) == 0 or own is None:
+    if own is not None:
+        for other, c in _centroides(store).items():
+            if other == cod:
                 continue
-            c = _unit(O.mean(axis=0))
-            cos = float(own @ c)
-        except Exception:  # noqa: BLE001
-            continue
-        if cos > nearest_cos:
-            nearest, nearest_cos = other, cos
+            try:
+                cos = float(own @ c)
+            except Exception:  # noqa: BLE001
+                continue
+            if cos > nearest_cos:
+                nearest, nearest_cos = other, cos
     suspect = bool(E is not None and len(E) >= 2 and nearest is not None
                    and p5 < nearest_cos)
     return {"p5": round(p5, 3), "nearest": nearest,
