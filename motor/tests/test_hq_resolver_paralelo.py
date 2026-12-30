@@ -20,6 +20,7 @@ class _Fake:
         self._tail_first_seen = {}
         self._tail_attempts = {}
         self._terminal_requests = set()
+        self._inflight = set()
         self.motivos = []
         self.liberadas = []
         self._concurrent = 0
