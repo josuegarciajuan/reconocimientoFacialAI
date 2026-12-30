@@ -157,8 +157,8 @@ $sin_maqueta = !plano3d_existe($local_id);
     <table class="table table-report table-report--bordered display datatable w-full" data-datatable-source="rutas" data-filters="persona_id,camara_id,estado,duracion_min,con_cruces,desde,hasta">
         <thead>
             <tr>
-                <th class="border-b-2 text-center">INICIO</th>
-                <th class="border-b-2 text-center">ÚLTIMA EVIDENCIA</th>
+                <th class="border-b-2 text-center">PRIMER PASE</th>
+                <th class="border-b-2 text-center">ÚLTIMO PASE</th>
                 <th class="border-b-2 text-center">PERSONA</th>
                 <th class="border-b-2 text-center">ESTADO</th>
                 <th class="border-b-2 text-center">ESTANCIAS</th>

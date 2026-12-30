@@ -362,6 +362,72 @@
   object-fit: cover;
 }
 
+/* --- Miniaturas de primer/último pase en el listado de rutas ---------- */
+.rutas-pase {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.rutas-pase__thumb {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rutas-pase__thumb .rf-face-thumb--xs {
+  width: 48px;
+  height: 48px;
+}
+
+.rutas-pase__img.img-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 0.4rem;
+}
+
+.rutas-pase__info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.rutas-pase__fecha {
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rutas-pase__cam {
+  font-size: 0.66rem;
+  color: var(--mordor-humo, #8a8078);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .rutas-pase {
+    gap: 0.35rem;
+  }
+
+  .rutas-pase__thumb .rf-face-thumb--xs,
+  .rutas-pase__img.img-thumb {
+    width: 40px;
+    height: 40px;
+  }
+
+  .rutas-pase__fecha {
+    font-size: 0.72rem;
+  }
+}
+
 /* --- Toasts de feedback -------------------------------------- */
 .rf-toast {
   position: fixed;
@@ -1117,6 +1183,30 @@
   margin-top: 0.22rem;
 }
 
+.camino-evento__thumb {
+  flex: none;
+  display: block;
+  width: 44px;
+  height: 44px;
+  margin-top: 0.05rem;
+  border-radius: 0.4rem;
+  border: 1px solid rgba(201, 162, 39, 0.28);
+  object-fit: cover;
+  background: rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.camino-evento__thumb:hover {
+  border-color: var(--mordor-oro, #c9a227);
+  transform: scale(1.04);
+}
+
+.camino-evento__thumb:focus-visible {
+  outline: 2px solid var(--mordor-oro, #c9a227);
+  outline-offset: 1px;
+}
+
 .camino-evento--estancia .camino-evento__marca {
   border-radius: 50%;
   background: #2f8fe0;
@@ -1280,6 +1370,9 @@
 }
 
 .camino-anidado {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
   padding: 0.18rem 0.38rem;
   border: 1px solid rgba(242, 169, 59, 0.2);
   border-radius: 0.35rem;
@@ -1288,6 +1381,17 @@
   font-size: 0.66rem;
   line-height: 1.35;
   font-variant-numeric: tabular-nums;
+}
+
+.camino-anidado .camino-evento__thumb {
+  width: 32px;
+  height: 32px;
+  margin-top: 0;
+}
+
+.camino-anidado__texto {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* Leyenda compacta en #caminoPasos */
@@ -1346,9 +1450,32 @@
 
 @media (prefers-reduced-motion: reduce) {
   .camino-evento,
+  .camino-evento__thumb,
   .camino-marker-label {
     transition: none;
   }
+}
+
+@media (max-width: 640px) {
+  .camino-evento__cab {
+    gap: 0.35rem;
+    padding: 0.42rem 0.45rem;
+  }
+
+  .camino-evento__thumb {
+    width: 38px;
+    height: 38px;
+  }
+
+  .camino-anidado .camino-evento__thumb {
+    width: 28px;
+    height: 28px;
+  }
+}
+
+/* El lightbox global (ui-common.js) debe quedar por encima del modal del player */
+#rf-lightbox-modal {
+  z-index: 100000;
 }
 
 /* =========================================================================
