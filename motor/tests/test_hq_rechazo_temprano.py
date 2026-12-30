@@ -66,3 +66,25 @@ def test_ventana_valida_se_admite_sin_cambios():
     ring.append(CompressedPacket(0, now - 2.0, b"x" * 32, keyframe=False))
     r = svc.submit(_req("ok", now - 4.0, now - 3.0))
     assert r["admitted"] is True, r
+
+
+def test_ventana_caducada_no_se_decodifica():
+    import time
+    svc = _svc()
+    svc.cfg = type(svc.cfg)(**{**svc.cfg.__dict__, "max_age_s": 5.0}) \
+        if hasattr(svc.cfg, "__dict__") else svc.cfg
+    try:
+        svc.cfg.max_age_s = 5.0
+    except Exception:
+        pass
+    ring = svc.buffers["50"]
+    ring.configurar_codec(CodecParams("h264", 64, 48, b""))
+    now = time.time()
+    ring.append(CompressedPacket(0, now - 30.0, b"x" * 32, keyframe=True))
+    ring.append(CompressedPacket(0, now - 20.0, b"x" * 32, keyframe=False))
+    req = _req("vieja", now - 22.0, now - 20.0)
+    svc._requests[req.request_id] = req
+    svc._enqueued.add(req.request_id)
+    svc._resolver_uno(req.request_id, lambda img: [])
+    assert svc.counters["hq_windows_too_old"] == 1
+    assert svc.window_missing["window_too_old"] == 1
