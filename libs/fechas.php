@@ -137,6 +137,19 @@ function rango_fechas_a_sql($desde, $hasta, $def_desde, $def_hasta, ?int $ahora 
 }
 
 /**
+ * Formatea una fecha SQL ("Y-m-d H:i:s") al texto que espera y muestra el
+ * datepicker del panel ("M/DD/YYYY hh:mm A", aquí "n/d/Y h:i A"). Se usa para
+ * pintar en los campos la fecha que el servidor aplicó de verdad: así el
+ * selector (que al iniciarse reescribe el input) no reinterpreta un texto sin
+ * año como el año 2012.
+ */
+function rango_a_datepicker($sql): string
+{
+    $ts = strtotime((string)$sql);
+    return $ts === false ? (string)$sql : date("n/d/Y h:i A", $ts);
+}
+
+/**
  * ¿La estancia sigue abierta?
  *
  * El motor registra una presencia de UNA sola detección con

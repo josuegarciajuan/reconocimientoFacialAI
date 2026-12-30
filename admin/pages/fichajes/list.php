@@ -20,8 +20,8 @@ $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $
 [$desde_sql, $hasta_sql] = rango_fechas_a_sql($_GET["desde"] ?? "", $_GET["hasta"] ?? "", date("Y-m-d 00:00:00"), date("Y-m-d 23:59:59"));
 $desde_fecha = substr($desde_sql, 0, 10);
 $hasta_fecha = substr($hasta_sql, 0, 10);
-$desde = $_GET["desde"] ?? (date("n/d/Y") . " 12:01 AM");
-$hasta = $_GET["hasta"] ?? (date("n/d/Y") . " 12:59 PM");
+$desde = rango_a_datepicker($desde_sql);
+$hasta = rango_a_datepicker($hasta_sql);
 
 $trabajadores = DB::select(
     "SELECT p.id, p.cod_interno, p.nombre FROM personas p
@@ -45,11 +45,11 @@ $trabajadores = DB::select(
         </div>
         <div class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="desde" data-advance="1" value="<?= $desde; ?>">
+            <input data-timepicker="true" class="datepicker input border w-48" id="desde" data-advance="1" value="<?= $desde; ?>">
         </div>
         <div class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" data-advance="1" value="<?= $hasta; ?>">
+            <input data-timepicker="true" class="datepicker input border w-48" id="hasta" data-advance="1" value="<?= $hasta; ?>">
         </div>
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscar()">Buscar</button>
     </div>

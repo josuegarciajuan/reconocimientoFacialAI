@@ -41,8 +41,9 @@
    /* Filtro rápido "Hoy": fechas de hoy estrictas, mantiene cámara/persona y lanza la consulta. */
    function buscarHoy(){
        var d=new Date();
-       document.getElementById("desde").value=(d.getMonth()+1)+"/"+d.getDate()+" 12:00 AM";
-       document.getElementById("hasta").value=(d.getMonth()+1)+"/"+d.getDate()+" 11:59 PM";
+       // Con año: el datepicker del panel usa el formato M/DD/YYYY hh:mm A.
+       document.getElementById("desde").value=(d.getMonth()+1)+"/"+d.getDate()+"/"+d.getFullYear()+" 12:00 AM";
+       document.getElementById("hasta").value=(d.getMonth()+1)+"/"+d.getDate()+"/"+d.getFullYear()+" 11:59 PM";
        buscar();
    }
    
