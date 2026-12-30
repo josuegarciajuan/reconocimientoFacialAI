@@ -220,6 +220,9 @@ class HistoryConfig:
     # se descarta la más vieja para que la cola no crezca sin límite (102
     # pendientes de 108 admitidas en oficina el 30-dic).
     max_pending: int = 48
+    # V4.12: edad máxima de la ventana al resolver. Si ya pasó, no se decodifica
+    # (el consumo la descartaría por `stale`).
+    max_age_s: float = 300.0
 
     @classmethod
     def from_env(cls, *, cameras: int = 0) -> "HistoryConfig":
@@ -256,6 +259,7 @@ class HistoryConfig:
             tail_wait_max_s=max(0.0, _env_float(
                 "RF_HQ_HISTORY_TAIL_WAIT_MAX_S", 30.0)),
             max_pending=max(4, _env_int("RF_HQ_HISTORY_MAX_PENDING", 48)),
+            max_age_s=max(0.0, _env_float("RF_HQ_HISTORY_MAX_AGE_S", 300.0)),
         )
 
     def budget_por_camara(self, cameras: int) -> int:
@@ -2233,6 +2237,26 @@ class MainHistoryService:
                         else req.first_ts)
         w_end = float(req.window_end if req.window_end is not None
                       else req.last_ts + self.cfg.post_s)
+        # V4.12: ventana ya caducada -> no se decodifica. Antes se gastaba el
+        # turno y el consumo la rechazaba por `stale` (NACK del 30-dic).
+        _max_age = float(getattr(self.cfg, "max_age_s", 300.0) or 0.0)
+        if _max_age > 0.0:
+            try:
+                _end_age = float(req.window_end
+                                 if req.window_end is not None else w_end)
+                _old = float(self.clock()) - _end_age
+            except (TypeError, ValueError):
+                _old = 0.0
+            if _old > _max_age:
+                self.counters["hq_windows_too_old"] += 1
+                self._ledger_transition(rid, "EXPIRED",
+                                        reason="window_too_old")
+                self._trace_update(rid, stage="sin_ventana",
+                                   outcome="sin_ventana",
+                                   motivo="window_too_old")
+                self._note_missing("window_too_old", cid)
+                self._note_motive("window_too_old")
+                return
         # V4.11: la espera del margen posterior es NO BLOQUEANTE. Antes se
         # bloqueaba hasta post_wait_max_s por cada pase (con 50 pases en cola
         # el resolutor se atascaba). Ahora se intenta el snapshot y, si el
