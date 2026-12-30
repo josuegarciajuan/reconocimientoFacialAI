@@ -2169,7 +2169,8 @@ def _probar_decode(ffmpeg_bin: str, data: bytes, fmt: str, *,
                    timeout_s: float, extra_in=(), vsync: str = "vsync",
                    showinfo: bool = False, normalizar: bool = False,
                    deadline: float | None = None,
-                   max_output_bytes: int = _DEFAULT_MAX_OUTPUT):
+                   max_output_bytes: int = _DEFAULT_MAX_OUTPUT,
+                   vf_prefix: str = ""):
     """Ejecuta una variante de decode; devuelve (jpegs, pts, rc, stderr).
 
     - ``normalizar`` añade ``setpts=N/FRAME_RATE/TB`` DESPUÉS de ``showinfo``
@@ -2191,8 +2192,13 @@ def _probar_decode(ffmpeg_bin: str, data: bytes, fmt: str, *,
         cmd += ["-fps_mode", "passthrough"]
     if showinfo:
         filtro = "showinfo"
+        # V4.12: muestreo previo (p. ej. `fps=2`) para no codificar a JPEG ni
+        # volcar por la tubería todos los fotogramas del GOP. showinfo va
+        # DESPUÉS del muestreo para leer los PTS de los frames conservados.
+        if vf_prefix:
+            filtro = f"{vf_prefix},{filtro}"
         if normalizar:
-            filtro = "showinfo,setpts=N/FRAME_RATE/TB"
+            filtro = f"{filtro},setpts=N/FRAME_RATE/TB"
         cmd += ["-vf", filtro]
     cmd += ["-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
     salida, stderr, rc, marca = _run_ffmpeg_acotado(
@@ -2319,7 +2325,8 @@ def _decodificar_con_fallbacks(ffmpeg_bin: str, data: bytes, fmt: str, *,
                                expected_frames: int | None = None,
                                tss=None, t0: float | None = None,
                                t1: float | None = None,
-                               max_output_bytes: int = _DEFAULT_MAX_OUTPUT):
+                               max_output_bytes: int = _DEFAULT_MAX_OUTPUT,
+                               vf_prefix: str = ""):
     """Decodifica probando variantes acotadas por un plazo TOTAL.
 
     Descarta cualquier intento con rc!=0, error de decodificación en stderr,
@@ -2357,7 +2364,8 @@ def _decodificar_con_fallbacks(ffmpeg_bin: str, data: bytes, fmt: str, *,
         jpegs, pts, rc, stderr = _probar_decode(
             ffmpeg_bin, data, f, timeout_s=restante, extra_in=extra,
             vsync=vsync, showinfo=True, normalizar=normalizar,
-            deadline=deadline, max_output_bytes=max_output_bytes)
+            deadline=deadline, max_output_bytes=max_output_bytes,
+            vf_prefix=vf_prefix)
         fps = _fps_de_showinfo(stderr)
         stderr_txt = (stderr.decode("utf-8", "replace")
                       if isinstance(stderr, (bytes, bytearray))
@@ -2519,10 +2527,23 @@ def decodificar_ventana_ffmpeg(pkg: dict, t0: float, t1: float, *,
     expected_frames = len(paquetes_vcl) if paquetes_vcl else None
     fuente_tss = paquetes_vcl if paquetes_vcl else packets
     tss = [float(getattr(p, "ts", 0.0) or 0.0) for p in fuente_tss]
+    # V4.12: muestreo en el propio filtro de ffmpeg. Una ventana de 45 s a
+    # 25 fps son ~1.125 fotogramas 1080p: codificarlos todos a JPEG superaba
+    # el tope de salida y agotaba el plazo (`decode_timeout` en 547 de 603
+    # peticiones de viavalentia). Con 2 fps salen ~90 y el mejor frame se
+    # sigue eligiendo por nitidez/tamaño. `0` = comportamiento anterior.
+    try:
+        sample_fps = float(os.environ.get("RF_HQ_HISTORY_SAMPLE_FPS", "") or 0.0)
+    except (TypeError, ValueError):
+        sample_fps = 0.0
+    vf_prefix = f"fps={sample_fps:g}" if sample_fps > 0.0 else ""
+    if vf_prefix:
+        # El recuento esperado ya no coincide con los fotogramas muestreados.
+        expected_frames = None
     res = _decodificar_con_fallbacks(
         ffmpeg_bin, data, fmt, timeout_s=timeout_s,
         expected_frames=expected_frames, tss=tss, t0=t0, t1=t1,
-        max_output_bytes=max_output_bytes)
+        max_output_bytes=max_output_bytes, vf_prefix=vf_prefix)
     jpegs = res["jpegs"]
     if not jpegs:
         return []
