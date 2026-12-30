@@ -1,0 +1,11 @@
+[Unit]
+Description=RF vigilante del motor cada minuto (salud real de captura)
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=false
+Unit=rf-watchdog.service
+
+[Install]
+WantedBy=timers.target

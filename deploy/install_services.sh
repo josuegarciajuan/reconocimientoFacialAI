@@ -5,9 +5,9 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVICES=(rf-capturador rf-detector rf-clasificador rf-clasificador-serve rf-panel-control rf-live rf-conciliador rf-vinculador rf-alarmador rf-vigilar-deriva rf-calibra rf-photo)
-TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-reevaluacion rf-v45-metrics)
+TIMERS=(rf-calibra rf-vigilar-deriva rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-reevaluacion rf-v45-metrics rf-watchdog)
 # Unidades oneshot disparadas por timer (se copian pero NO se arrancan con --now).
-ONESHOT_UNITS=(rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-reevaluacion rf-v45-metrics)
+ONESHOT_UNITS=(rf-reprocesa rf-reten-backups rf-snapshots rf-sin-rostro rf-reevaluacion rf-v45-metrics rf-watchdog)
 # Unidades que se instalan pero NO se activan automáticamente (interruptor de
 # seguridad hasta la puesta en marcha controlada).
 DISABLED_UNITS=(rf-pipeline rf-stream rf-stream-viavalentia)
@@ -56,6 +56,9 @@ systemctl enable --now rf-reevaluacion.timer 2>/dev/null || true
 # Es housekeeping: se arma siempre, aunque el motor esté en standby.
 mkdir -p /var/lib/rf-v45-metrics
 systemctl enable --now rf-v45-metrics.timer 2>/dev/null || true
+# V4.12: vigilante externo del motor cada minuto (salud real de captura). Solo
+# reinicia unidades habilitadas: en standby no hace nada.
+systemctl enable --now rf-watchdog.timer 2>/dev/null || true
 
 # Prerrequisitos de runtime (no versionados): el orquestador PHP escribe ahí
 # (markers aux/, tracking de hilos) y el panel (php-fpm/www-data) necesita leer

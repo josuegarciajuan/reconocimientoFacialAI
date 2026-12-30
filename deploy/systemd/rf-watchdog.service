@@ -1,0 +1,11 @@
+[Unit]
+Description=RF vigilante externo del motor de stream (salud real de captura)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/reconocimientoFacial
+ExecStart=/bin/bash /root/reconocimientoFacial/deploy/stream_watchdog.sh
+User=root
+Nice=15
+TimeoutStartSec=90
