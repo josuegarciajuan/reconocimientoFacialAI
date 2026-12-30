@@ -114,15 +114,15 @@ Environment=RF_HQ_HISTORY=1
 # reinicio): el reinicio no acelera y tira las sesiones en memoria. Default 90.
 Environment=RF_INFERENCE_STALL_CRITICAL_S=300
 Environment=RF_HQ_FIRST=active
-Environment=RF_HQ_HISTORY_WINDOW_S=45.0
-Environment=RF_HQ_HISTORY_MAX_WINDOW_S=60.0
+Environment=RF_HQ_HISTORY_WINDOW_S=30.0
+Environment=RF_HQ_HISTORY_MAX_WINDOW_S=45.0
 Environment=RF_HQ_HISTORY_POST_S=2.5
 Environment=RF_HQ_HISTORY_MAX_DECODE=2
 Environment=RF_HQ_HISTORY_BUDGET_MB=1536
 Environment=RF_HQ_HISTORY_MAX_FRAMES=24
 # V4.12: muestreo de decodificación (2 fps). Sin él, una ventana de 45 s a
 # 25 fps codificaba ~1.125 JPEG 1080p y agotaba plazo/tope de salida.
-Environment=RF_HQ_HISTORY_SAMPLE_FPS=2
+Environment=RF_HQ_HISTORY_SAMPLE_FPS=1
 Environment=RF_HQ_HISTORY_CLOCK_TOL_S=0.9
 Environment=RF_HQ_HISTORY_TAP_RECONNECT_S=2.0
 Environment=RF_HQ_HISTORY_REQUIRE_GEOMETRY=1
