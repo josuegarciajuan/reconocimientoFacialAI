@@ -1830,8 +1830,19 @@ class MainHistoryService:
         fn = getattr(ring, "reservar_ventana", None)
         if callable(fn):
             try:
-                fn(str(request_id), float(w_start), float(w_end),
-                   margen_s=max(1.0, float(self.cfg.pre_s)))
+                # V4.12: vida acotada de la reserva. Si el resolutor nunca
+                # llega a liberarla (terminal olvidado, excepción), caduca y
+                # deja de bloquear la evicción del búfer.
+                ttl = max(180.0, float(getattr(self.cfg, "tail_wait_max_s",
+                                               30.0) or 30.0)
+                          + 3.0 * float(getattr(self.cfg, "decode_timeout_s",
+                                                20.0) or 20.0) + 120.0)
+                try:
+                    fn(str(request_id), float(w_start), float(w_end),
+                       margen_s=max(1.0, float(self.cfg.pre_s)), ttl_s=ttl)
+                except TypeError:
+                    fn(str(request_id), float(w_start), float(w_end),
+                       margen_s=max(1.0, float(self.cfg.pre_s)))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1875,6 +1886,11 @@ class MainHistoryService:
                 self._trace_update(rid, stage="ack",
                                    outcome="entregado_confirmado",
                                    ack="acked", motivo=str(reason or "ok"))
+                # La petición confirmada ya no necesita su ventana retenida.
+                with self._lock:
+                    req_ack = self._requests.get(rid)
+                if req_ack is not None:
+                    self._liberar_ventana(str(req_ack.camera_id), rid)
             elif res.get("status") == "duplicate":
                 self.counters["hq_delivery_duplicate"] += 1
                 self._trace_update(rid, ack="duplicate")

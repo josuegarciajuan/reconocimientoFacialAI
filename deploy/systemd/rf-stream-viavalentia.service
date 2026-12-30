@@ -159,6 +159,11 @@ Nice=10
 # CPUWeight (cgroup v2) reparte solo bajo contención; sin afinidad rígida.
 CPUAccounting=true
 CPUWeight=400
+# V4.12: tope de memoria (antes infinito). El 30-dic el proceso llegó a ~50 GB
+# con 60 GB de RAM por búferes que no se liberaban; con las reservas
+# caducables el uso esperado es de unos pocos GB (31 modelos + ventanas).
+# Es una red de seguridad: si se alcanza, systemd reinicia el servicio.
+MemoryMax=12G
 
 [Install]
 WantedBy=multi-user.target
