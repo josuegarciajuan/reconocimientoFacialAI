@@ -1869,7 +1869,7 @@ a.note-dropdown-item,a.note-dropdown-item:hover{
         <!-- BEGIN: JS Assets-->
         <script src="./files/markerclusterer.js"></script>
         <script src="./files/js"></script>
-        <script src="./files/app.js?v=20261215-datatables-responsive"></script>
+        <script src="./files/app.js?v=20261230-datepicker-ano"></script>
         <?php if ($rf_tema === "mordor"): ?>
         <script src="./files/sauron-eye.js"></script>
         <?php endif; ?>

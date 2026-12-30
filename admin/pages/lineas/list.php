@@ -17,8 +17,8 @@ $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $
 $estado_filtro = (isset($_GET["estado"]) && $_GET["estado"] !== "" && $_GET["estado"] !== "-") ? (string)$_GET["estado"] : "";
 
 [$desde_sql, $hasta_sql] = rango_fechas_a_sql($_GET["desde"] ?? "", $_GET["hasta"] ?? "", date("Y-m-d 00:00:00"), date("Y-m-d 23:59:59"));
-$desde = $_GET["desde"] ?? (date("n/d") . " 12:00 AM");
-$hasta = $_GET["hasta"] ?? (date("n/d") . " 11:59 PM");
+$desde = $_GET["desde"] ?? (date("n/d/Y") . " 12:00 AM");
+$hasta = $_GET["hasta"] ?? (date("n/d/Y") . " 11:59 PM");
 
 $camaras = DB::select("SELECT id, descripcion FROM camaras WHERE local_id = ?", [$local_id]);
 

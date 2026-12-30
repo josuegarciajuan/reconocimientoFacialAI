@@ -20,8 +20,8 @@ $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $
 [$desde_sql, $hasta_sql] = rango_fechas_a_sql($_GET["desde"] ?? "", $_GET["hasta"] ?? "", date("Y-m-d 00:00:00"), date("Y-m-d 23:59:59"));
 $desde_fecha = substr($desde_sql, 0, 10);
 $hasta_fecha = substr($hasta_sql, 0, 10);
-$desde = $_GET["desde"] ?? (date("n/d") . " 12:01 AM");
-$hasta = $_GET["hasta"] ?? (date("n/d") . " 12:59 PM");
+$desde = $_GET["desde"] ?? (date("n/d/Y") . " 12:01 AM");
+$hasta = $_GET["hasta"] ?? (date("n/d/Y") . " 12:59 PM");
 
 $trabajadores = DB::select(
     "SELECT p.id, p.cod_interno, p.nombre FROM personas p

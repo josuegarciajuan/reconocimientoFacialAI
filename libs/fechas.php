@@ -6,8 +6,9 @@
  */
 
 /**
- * Descompone la fecha del datepicker "n/d hh:mm AM|PM" (sin año) en
- * [mes, dia, h, m] en 24 h. null si la cadena está vacía o malformada.
+ * Descompone la fecha del datepicker "n/d[/yyyy] hh:mm AM|PM" en
+ * [mes, dia, h, m, anio|null] (24 h). El año es null si la cadena no lo trae.
+ * null si la cadena está vacía o malformada.
  */
 function rango_partes($str): ?array
 {
@@ -25,6 +26,7 @@ function rango_partes($str): ?array
     }
     $mes = (int)$fecha[0];
     $dia = (int)$fecha[1];
+    $anio = (count($fecha) >= 3 && trim((string)$fecha[2]) !== "") ? (int)$fecha[2] : null;
     $h = (int)$hora[0];
     $m = (int)$hora[1];
     $ampm = isset($partes[2]) ? strtoupper(trim($partes[2])) : "";
@@ -33,84 +35,99 @@ function rango_partes($str): ?array
     } elseif ($ampm === "AM" && $h === 12) {
         $h = 0;
     }
-    return [$mes, $dia, $h, $m];
+    return [$mes, $dia, $h, $m, $anio];
 }
 
 /**
- * Timestamp de (mes, dia, h, m) con el año ($anio - 1, $anio o $anio + 1)
- * cuya fecha queda más cerca de $ahora.
+ * Timestamp de (mes, dia, h, m). Con año explícito se usa ese año; sin año, la
+ * ocurrencia más reciente que NO pase de $limite (el año de $limite o el
+ * anterior). Así nunca se inventan fechas futuras.
  */
-function rango_ts_mas_cercano(array $partes, int $ahora): ?int
+function rango_ts_hasta(array $partes, int $limite): ?int
 {
-    [$mes, $dia, $h, $m] = $partes;
-    $anio = (int)date("Y", $ahora);
-    $mejor = null;
-    $mejor_dist = null;
-    foreach ([$anio - 1, $anio, $anio + 1] as $candidato) {
+    [$mes, $dia, $h, $m, $anio] = $partes;
+    if ($anio !== null) {
+        $ts = mktime($h, $m, 0, $mes, $dia, $anio);
+        return $ts === false ? null : $ts;
+    }
+    $anio_limite = (int)date("Y", $limite);
+    foreach ([$anio_limite, $anio_limite - 1] as $candidato) {
         $ts = mktime($h, $m, 0, $mes, $dia, $candidato);
-        if ($ts === false) {
-            continue;
-        }
-        $dist = abs($ts - $ahora);
-        if ($mejor_dist === null || $dist < $mejor_dist) {
-            $mejor_dist = $dist;
-            $mejor = $ts;
+        if ($ts !== false && $ts <= $limite) {
+            return $ts;
         }
     }
-    return $mejor;
+    $ts = mktime($h, $m, 0, $mes, $dia, $anio_limite - 1);
+    return $ts === false ? null : $ts;
 }
 
 /**
- * Convierte el formato de los inputs datepicker "n/d hh:mm AM|PM" a "Y-m-d H:i:s".
+ * Convierte la fecha del datepicker "n/d[/yyyy] hh:mm AM|PM" a "Y-m-d H:i:s".
  * Si la cadena está vacía o malformada, devuelve $defecto.
  *
- * El datepicker no envía año: se toma la ocurrencia más cercana a «ahora».
- * Para un par desde/hasta usar `rango_fechas_a_sql()`, que además entiende
- * los rangos que cruzan el cambio de año.
+ * Sin año escrito se toma la ocurrencia más reciente que no pase de mañana.
+ * Para un par desde/hasta usar `rango_fechas_a_sql()`, que ata el «desde» al
+ * «hasta» (y entiende los rangos que cruzan el cambio de año).
  */
 function rango_a_sql($str, $defecto) {
     $partes = rango_partes($str);
     if ($partes === null) {
         return $defecto;
     }
-    $mejor = rango_ts_mas_cercano($partes, time());
+    $mejor = rango_ts_hasta($partes, time() + 86400);
     if ($mejor === null) {
         return $defecto;
     }
     return date("Y-m-d H:i:s", $mejor);
 }
 
+/** Desplaza un timestamp $anios años conservando día y hora. */
+function rango_mover_anios(int $ts, int $anios): int
+{
+    $p = getdate($ts);
+    return mktime($p["hours"], $p["minutes"], 0, $p["mon"], $p["mday"], $p["year"] + $anios);
+}
+
 /**
  * Resuelve un par desde/hasta del datepicker a ["Y-m-d H:i:s", "Y-m-d H:i:s"].
  *
- * El datepicker no envía año. Cada fecha toma el año de su ocurrencia más
- * cercana a «ahora», y luego:
- *   - si el «desde» queda después del «hasta» (p. ej. «desde 1/1 hasta 12/30»
- *     escrito el 30 de diciembre), el «desde» pasa al año anterior;
- *   - si el «desde» escrito queda después del «hasta» por defecto (hoy), el
- *     «desde» también pasa al año anterior.
- * Las cadenas vacías o inválidas usan $def_desde / $def_hasta (fechas
- * absolutas "Y-m-d H:i:s", normalmente hoy). `$ahora` existe para los tests.
+ * - Con año explícito ("12/30/2026 12:00 AM") se respeta ese año.
+ * - Sin año (enlaces antiguos), cada fecha es su ocurrencia más reciente que
+ *   no pase de mañana. Si así queda al revés, se elige entre poner el «hasta»
+ *   el año que entra o el «desde» el año pasado, quedándose con el que acabe
+ *   más cerca de hoy: el 30 de diciembre, «12/30 → 1/2» acaba el 2 de enero
+ *   que entra; el 2 de enero, «1/1 → 12/30» es el año pasado completo.
+ * - Las cadenas vacías o inválidas usan $def_desde / $def_hasta (fechas
+ *   absolutas "Y-m-d H:i:s", normalmente hoy).
+ * `$ahora` existe para los tests.
  */
 function rango_fechas_a_sql($desde, $hasta, $def_desde, $def_hasta, ?int $ahora = null): array
 {
     $ahora = $ahora ?? time();
-    $pd = rango_partes($desde);
+    $limite = $ahora + 86400;
     $ph = rango_partes($hasta);
-    $ts_desde = $pd !== null ? rango_ts_mas_cercano($pd, $ahora) : strtotime((string)$def_desde);
-    $ts_hasta = $ph !== null ? rango_ts_mas_cercano($ph, $ahora) : strtotime((string)$def_hasta);
-    if ($ts_desde === false) {
-        $ts_desde = null;
-    }
+    $pd = rango_partes($desde);
+    $ts_hasta = $ph !== null ? rango_ts_hasta($ph, $limite) : strtotime((string)$def_hasta);
+    $ts_desde = $pd !== null ? rango_ts_hasta($pd, $limite) : strtotime((string)$def_desde);
     if ($ts_hasta === false) {
         $ts_hasta = null;
     }
+    if ($ts_desde === false) {
+        $ts_desde = null;
+    }
     if ($ts_desde !== null && $ts_hasta !== null && $ts_desde > $ts_hasta) {
-        $d = getdate($ts_desde);
-        $ts_desde = mktime($d["hours"], $d["minutes"], 0, $d["mon"], $d["mday"], $d["year"] - 1);
-        if ($ts_desde !== false && $ts_desde > $ts_hasta) {
-            $h = getdate($ts_hasta);
-            $ts_hasta = mktime($h["hours"], $h["minutes"], 0, $h["mon"], $h["mday"], $h["year"] + 1);
+        if ($pd !== null && $ph !== null && $pd[4] === null && $ph[4] === null) {
+            $a_desde = rango_mover_anios($ts_desde, -1);
+            $a_hasta = rango_mover_anios($ts_hasta, +1);
+            $dist_a = abs($ts_hasta - $ahora);
+            $dist_b = abs($a_hasta - $ahora);
+            if ($dist_b < $dist_a) {
+                $ts_hasta = $a_hasta;
+            } else {
+                $ts_desde = $a_desde;
+            }
+        } else {
+            $ts_desde = rango_mover_anios($ts_desde, -1);
         }
     }
     return [

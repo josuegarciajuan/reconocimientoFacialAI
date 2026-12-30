@@ -18,8 +18,8 @@ if (!in_array($sin_rostro_filtro, ["1", "todos"], true)) { $sin_rostro_filtro = 
 
 // Rango por defecto: últimas 24h (desde hace 24h hasta ahora) para que el listado nunca arranque vacío.
 $ahora = time();
-$desde = $_GET["desde"] ?? date("n/d h:i A", $ahora - 86400);
-$hasta = $_GET["hasta"] ?? date("n/d h:i A", $ahora);
+$desde = $_GET["desde"] ?? date("n/d/Y h:i A", $ahora - 86400);
+$hasta = $_GET["hasta"] ?? date("n/d/Y h:i A", $ahora);
 [$desde_sql, $hasta_sql] = rango_fechas_a_sql(
     $_GET["desde"] ?? "",
     $_GET["hasta"] ?? "",
