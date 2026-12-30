@@ -2471,15 +2471,19 @@ class MainHistoryService:
         out = [req]
         with self._lock:
             others = list(self._requests.values())
+            terminales = set(self._terminal_requests)
         for other in others:
             if other.request_id == req.request_id:
                 continue
             if str(other.camera_id) != str(req.camera_id):
                 continue
-            # Se incluyen también las peticiones ya terminales cuyo
-            # intervalo cubre ``ts``: si dos pistas coexistían en ese frame,
-            # la segunda NO puede reclamar la misma cara por resolver
-            # después (un terminal ambiguo no libera la cara).
+            if other.request_id in terminales:
+                # V4.12: una petición YA resuelta no bloquea el emparejamiento
+                # de otra. Se retenían y, como las ventanas se solapan mucho
+                # entre pistas, producían `asociacion_ambigua` en masa (85 de
+                # 139 peticiones cerradas en oficina el 30-dic). Solo compiten
+                # las que siguen vivas.
+                continue
             lo = min(float(other.first_ts), float(other.last_ts),
                      float(other.window_start or other.first_ts)) - tol
             hi = max(float(other.first_ts), float(other.last_ts),
