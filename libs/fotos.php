@@ -119,7 +119,8 @@ function foto_persona_reciente_url(int $persona_id, array $filtros = []): string
  *   - `desde` / `hasta` "Y-m-d H:i:s" sobre el instante de captura
  *
  * Si con filtros no hay ninguna foto y `$respaldo` es true, se devuelve la más
- * reciente sin filtros (así una fila del listado nunca se queda sin cara).
+ * reciente SIN cámara ni fechas, pero siempre acotada al mismo local (para no
+ * enseñar en una fila la foto de otro local).
  */
 function foto_persona_reciente_id(int $persona_id, array $filtros = [], bool $respaldo = true): int
 {
@@ -128,7 +129,11 @@ function foto_persona_reciente_id(int $persona_id, array $filtros = [], bool $re
     }
     $id = foto_persona_reciente_id_filtrada($persona_id, $filtros);
     if ($id === 0 && $respaldo && $filtros) {
-        $id = foto_persona_reciente_id_filtrada($persona_id, []);
+        $respaldo_filtros = [];
+        if ((int)($filtros["local_id"] ?? 0) > 0) {
+            $respaldo_filtros["local_id"] = (int)$filtros["local_id"];
+        }
+        $id = foto_persona_reciente_id_filtrada($persona_id, $respaldo_filtros);
     }
     return $id;
 }
@@ -188,11 +193,20 @@ function fotos_filtros_visitante(array $src, int $local_id): array
         "desde"     => null,
         "hasta"     => null,
     ];
-    if (array_key_exists("desde", $src)) {
-        $filtros["desde"] = rango_a_sql(trim((string)$src["desde"]), date("Y-m-d 00:00:00"));
-    }
-    if (array_key_exists("hasta", $src)) {
-        $filtros["hasta"] = rango_a_sql(trim((string)$src["hasta"]), date("Y-m-d 23:59:59"));
+    if (array_key_exists("desde", $src) || array_key_exists("hasta", $src)) {
+        $d = trim((string)($src["desde"] ?? ""));
+        $h = trim((string)($src["hasta"] ?? ""));
+        // Los límites pueden llegar como fecha ya resuelta ("Y-m-d H:i:s", la
+        // que el listado aplicó de verdad) o como texto del datepicker.
+        $absoluta = static fn(string $v): bool => preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $v) === 1;
+        if ($absoluta($d) || $absoluta($h)) {
+            $filtros["desde"] = $absoluta($d) ? $d : rango_a_sql($d, date("Y-m-d 00:00:00"));
+            $filtros["hasta"] = $absoluta($h) ? $h : rango_a_sql($h, date("Y-m-d 23:59:59"));
+        } else {
+            [$desde, $hasta] = rango_fechas_a_sql($d, $h, date("Y-m-d 00:00:00"), date("Y-m-d 23:59:59"));
+            $filtros["desde"] = $desde;
+            $filtros["hasta"] = $hasta;
+        }
     }
     return $filtros;
 }

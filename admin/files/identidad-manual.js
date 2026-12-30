@@ -181,10 +181,19 @@
       '<div id="rf-im-res" class="rf-im-list" role="listbox"></div>';
   }
 
-  // Filtros con los que está cargado el listado de visitantes (cámara y rango
-  // de fechas). La miniatura de cada persona es su foto más reciente dentro de
-  // esos filtros; en la ficha no hay inputs y no se envía ninguno.
+  // Filtros del listado de visitantes (cámara y rango de fechas). La miniatura
+  // de cada persona es su foto más reciente dentro de esos filtros. Se usan los
+  // que el servidor aplicó de verdad (RF_IM.filtros), no lo que haya escrito en
+  // los inputs sin pulsar Buscar. En la ficha no hay filtros: se envía ninguno.
   function filtrosListado() {
+    var cfgF = cfg().filtros;
+    if (cfgF && typeof cfgF === "object") {
+      var out = {};
+      if (cfgF.camara !== undefined) { out.camara = String(cfgF.camara); }
+      if (cfgF.desde !== undefined) { out.desde = String(cfgF.desde); }
+      if (cfgF.hasta !== undefined) { out.hasta = String(cfgF.hasta); }
+      return out;
+    }
     var f = {};
     var cam = doc.getElementById("camara");
     var desde = doc.getElementById("desde");

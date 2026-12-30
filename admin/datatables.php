@@ -50,8 +50,7 @@ if ($table === 'visitantes') {
     if (!empty($_GET['camara']) && $_GET['camara'] !== '-') { $where[]='e.camara_id=?'; $params[]=(int)$_GET['camara']; }
     if ((string)($_GET['trabajador'] ?? '') === '1') $where[]='p.trabajador=1';
     // Rango por defecto: hoy completo (00:00 → 23:59) si el filtro no llega.
-    $fdesde = rango_a_sql(trim((string)($_GET['desde'] ?? '')), date('Y-m-d 00:00:00'));
-    $fhasta = rango_a_sql(trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 23:59:59'));
+    [$fdesde, $fhasta] = rango_fechas_a_sql(trim((string)($_GET['desde'] ?? '')), trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 00:00:00'), date('Y-m-d 23:59:59'));
     $where[]='e.fecha_ini>=?'; $params[]=$fdesde;
     $where[]='e.fecha_ini<=?'; $params[]=$fhasta;
     if ($like !== '') { $where[]='(p.nombre LIKE ? OR p.cod_interno LIKE ?)'; $params[]="%$like%"; $params[]="%$like%"; }
@@ -61,14 +60,15 @@ if ($table === 'visitantes') {
     $order=datatables_order($request['column'], ['0'=>'MAX(e.fecha_ini)','1'=>'p.nombre','2'=>'MAX(e.fecha_ini)','3'=>'COUNT(e.id)']);
     $rows=DB::select('SELECT e.persona_id,p.cod_interno,p.nombre,p.trabajador,MAX(e.fecha_ini) ultima,COUNT(e.id) estancias FROM '.$from.' WHERE '.$w.' GROUP BY e.persona_id,p.cod_interno,p.nombre,p.trabajador ORDER BY '.$order.' '.$request['direction'].' LIMIT '.$limit.' OFFSET '.$offset,$params);
     // Foto de cada persona: la más reciente DENTRO de los filtros del listado
-    // (mismo rango de fechas y misma cámara); sin filtros, la más reciente.
+    // (mismo rango de fechas y misma cámara). Si no hay ninguna dentro, la
+    // celda se queda vacía («—»): no se muestra una foto de fuera del filtro.
     $camara_foto = (!empty($_GET['camara']) && $_GET['camara'] !== '-') ? (int)$_GET['camara'] : 0;
     $filtros_foto = ['local_id' => $local, 'camara_id' => $camara_foto, 'desde' => $fdesde, 'hasta' => $fhasta];
     $data=[];
     foreach ($rows as $r) {
         $id=(int)$r['persona_id']; $name=$r['nombre']!==''?$r['nombre']:$r['cod_interno'];
         $label_p = persona_label($name, $r['cod_interno']);
-        $foto_id = foto_persona_reciente_id($id, $filtros_foto);
+        $foto_id = foto_persona_reciente_id($id, $filtros_foto, false);
         $thumb_url = $foto_id > 0 ? './caras_procesadas/' . $foto_id . '.jpg' : '';
         $acciones='<a href="?page=visitantes&mode=editar&id='.$id.'">Ver</a> · <a href="?page=accesos&persona_id='.$id.'">'.htmlspecialchars(rf_term("nav-accesos"),ENT_QUOTES).'</a>'.($videos_habilitados?' · <a href="?page=visitantes&mode=editar&id='.$id.'#videos">Vídeos</a>':'').' · <a href="?page=lineas&persona_id='.$id.'">Cruces</a> · <a href="?page=rutas&persona_id='.$id.'">Rutas</a>';if((int)$r['trabajador']===1)$acciones.=' · <a href="?page=fichajes&persona_id='.$id.'">Fichajes</a>';
         $acciones.=' · <a href="javascript:;" class="rf-im-unir" data-id="'.$id.'" data-label="'.$esc($label_p).'" data-cod="'.$esc($r['cod_interno']).'" data-thumb="'.$esc($thumb_url).'" title="Unir esta persona con otra (fusionar identidades)">Unir</a>';
@@ -87,8 +87,7 @@ if ($table === 'accesos') {
     if (!in_array($modo, ['1', 'todos'], true)) { $modo = ''; }
     $verSin = ($modo === '1' || $modo === 'todos');
     $soloSin = ($modo === '1');
-    $fdesde = rango_a_sql((string)($_GET['desde'] ?? ''), date('Y-m-d H:i:s', time() - 86400));
-    $fhasta = rango_a_sql((string)($_GET['hasta'] ?? ''), date('Y-m-d H:i:s'));
+    [$fdesde, $fhasta] = rango_fechas_a_sql((string)($_GET['desde'] ?? ''), (string)($_GET['hasta'] ?? ''), date('Y-m-d H:i:s', time() - 86400), date('Y-m-d H:i:s'));
     $where=['e.fecha_ini>=?','e.fecha_ini<=?']; $params=[$fdesde,$fhasta];
     $cam_filtro = (!empty($_GET['camara']) && $_GET['camara'] !== '-');
     if ($cam_filtro) { $where[]='e.camara_id=?'; $params[]=(int)$_GET['camara']; } else { $where[]='c.local_id=?'; $params[]=$local; }
@@ -180,17 +179,17 @@ if ($table === 'accesos') {
 }
 
 if ($table === 'fichajes') {
-    $where=['f.local_id=?','f.fecha>=?','f.fecha<=?'];$params=[$local,rango_a_sql(trim((string)($_GET['desde']??'')),date('Y-m-d 00:00:00')),rango_a_sql(trim((string)($_GET['hasta']??'')),date('Y-m-d 23:59:59'))];if(!empty($_GET['persona_id'])&&$_GET['persona_id']!=='-'){$where[]='f.persona_id=?';$params[]=(int)$_GET['persona_id'];}$w=implode(' AND ',$where);$total=(int)(DB::selectOne('SELECT COUNT(*) n FROM fichajes f WHERE f.local_id=?',[$local])['n']??0);$filtered=(int)(DB::selectOne('SELECT COUNT(*) n FROM fichajes f JOIN personas p ON p.id=f.persona_id WHERE '.$w,$params)['n']??0);$rows=DB::select('SELECT f.*,p.nombre,p.cod_interno,ce.descripcion cam_entrada,cs.descripcion cam_salida FROM fichajes f JOIN personas p ON p.id=f.persona_id LEFT JOIN camaras ce ON ce.id=f.entrada_camara_id LEFT JOIN camaras cs ON cs.id=f.salida_camara_id WHERE '.$w.' ORDER BY f.fecha DESC,p.nombre,f.bloque LIMIT '.$limit.' OFFSET '.$offset,$params);$data=[];foreach($rows as $r){$entE=(int)($r['entrada_estancia_id']??0);$entC=(int)($r['entrada_cruce_id']??0);$fidE=$entE>0?foto_estancia_primera_id($entE):($entC>0?accesos_foto_cruce_id($entC):0);$cellE=$fidE>0?rf_face_thumb($fidE,'Entrada','Foto de entrada','rf-face-thumb--xs'):'<span class="text-xs text-gray-500">—</span>';$salE=(int)($r['salida_estancia_id']??0);$salC=(int)($r['salida_cruce_id']??0);$fidS=$salE>0?foto_estancia_primera_id($salE,true):($salC>0?accesos_foto_cruce_id($salC):0);$cellS=$fidS>0?rf_face_thumb($fidS,'Salida','Foto de salida','rf-face-thumb--xs'):'<span class="text-xs text-gray-500">—</span>';$dur='—';if(!empty($r['entrada_hora'])&&!empty($r['salida_hora'])){$dur=$esc(formato_duracion(max(1,strtotime($r['salida_hora'])-strtotime($r['entrada_hora']))));}$data[]=[persona_link((int)$r['persona_id'],persona_label($r['nombre'],$r['cod_interno'])),$esc($r['fecha']),(int)$r['bloque'],$esc($r['entrada_hora']??'—'),$r['entrada_camara_id']?camara_link((int)$r['entrada_camara_id'],$r['cam_entrada']):'—',$cellE,$esc($r['salida_hora']??'—'),$r['salida_camara_id']?camara_link((int)$r['salida_camara_id'],$r['cam_salida']):'—',$cellS,$dur,$esc($r['estado'])];}dt_json($request,$total,$filtered,$data);
+    [$fi_desde, $fi_hasta] = rango_fechas_a_sql(trim((string)($_GET['desde']??'')), trim((string)($_GET['hasta']??'')), date('Y-m-d 00:00:00'), date('Y-m-d 23:59:59'));
+    $where=['f.local_id=?','f.fecha>=?','f.fecha<=?'];$params=[$local,$fi_desde,$fi_hasta];if(!empty($_GET['persona_id'])&&$_GET['persona_id']!=='-'){$where[]='f.persona_id=?';$params[]=(int)$_GET['persona_id'];}$w=implode(' AND ',$where);$total=(int)(DB::selectOne('SELECT COUNT(*) n FROM fichajes f WHERE f.local_id=?',[$local])['n']??0);$filtered=(int)(DB::selectOne('SELECT COUNT(*) n FROM fichajes f JOIN personas p ON p.id=f.persona_id WHERE '.$w,$params)['n']??0);$rows=DB::select('SELECT f.*,p.nombre,p.cod_interno,ce.descripcion cam_entrada,cs.descripcion cam_salida FROM fichajes f JOIN personas p ON p.id=f.persona_id LEFT JOIN camaras ce ON ce.id=f.entrada_camara_id LEFT JOIN camaras cs ON cs.id=f.salida_camara_id WHERE '.$w.' ORDER BY f.fecha DESC,p.nombre,f.bloque LIMIT '.$limit.' OFFSET '.$offset,$params);$data=[];foreach($rows as $r){$entE=(int)($r['entrada_estancia_id']??0);$entC=(int)($r['entrada_cruce_id']??0);$fidE=$entE>0?foto_estancia_primera_id($entE):($entC>0?accesos_foto_cruce_id($entC):0);$cellE=$fidE>0?rf_face_thumb($fidE,'Entrada','Foto de entrada','rf-face-thumb--xs'):'<span class="text-xs text-gray-500">—</span>';$salE=(int)($r['salida_estancia_id']??0);$salC=(int)($r['salida_cruce_id']??0);$fidS=$salE>0?foto_estancia_primera_id($salE,true):($salC>0?accesos_foto_cruce_id($salC):0);$cellS=$fidS>0?rf_face_thumb($fidS,'Salida','Foto de salida','rf-face-thumb--xs'):'<span class="text-xs text-gray-500">—</span>';$dur='—';if(!empty($r['entrada_hora'])&&!empty($r['salida_hora'])){$dur=$esc(formato_duracion(max(1,strtotime($r['salida_hora'])-strtotime($r['entrada_hora']))));}$data[]=[persona_link((int)$r['persona_id'],persona_label($r['nombre'],$r['cod_interno'])),$esc($r['fecha']),(int)$r['bloque'],$esc($r['entrada_hora']??'—'),$r['entrada_camara_id']?camara_link((int)$r['entrada_camara_id'],$r['cam_entrada']):'—',$cellE,$esc($r['salida_hora']??'—'),$r['salida_camara_id']?camara_link((int)$r['salida_camara_id'],$r['cam_salida']):'—',$cellS,$dur,$esc($r['estado'])];}dt_json($request,$total,$filtered,$data);
 }
 
 if ($table === 'lineas') {
     // Persona efectiva: manual bloqueada manda; si no, la identidad actual del
     // avistamiento (si está asociado) y, si no, la caché de `persona_id`.
     $pexpr = 'CASE WHEN cl.asociacion_bloqueada = 1 THEN cl.persona_id ELSE COALESCE(av.persona_id, cl.persona_id) END';
+    [$l_desde, $l_hasta] = rango_fechas_a_sql(trim((string)($_GET['desde'] ?? '')), trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 00:00:00'), date('Y-m-d 23:59:59'));
     $where = ['c.local_id=?', 'cl.fecha>=?', 'cl.fecha<=?'];
-    $params = [$local,
-        rango_a_sql(trim((string)($_GET['desde'] ?? '')), date('Y-m-d 00:00:00')),
-        rango_a_sql(trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 23:59:59'))];
+    $params = [$local, $l_desde, $l_hasta];
     foreach ([['camara', 'c.id'], ['linea', 'cl.linea_id'], ['trayectoria', 'cl.direccion']] as $f) {
         if (!empty($_GET[$f[0]]) && $_GET[$f[0]] !== '-') { $where[] = $f[1] . '=?'; $params[] = (int)$_GET[$f[0]]; }
     }
@@ -321,8 +320,9 @@ if ($table === 'rutas') {
     if ($texto_rutas !== '') {
         $filtros['texto'] = $texto_rutas;
     }
-    $filtros['desde'] = rango_a_sql(trim((string)($_GET['desde'] ?? '')), date('Y-m-d 00:00:00'));
-    $filtros['hasta'] = rango_a_sql(trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 23:59:59'));
+    [$ru_desde, $ru_hasta] = rango_fechas_a_sql(trim((string)($_GET['desde'] ?? '')), trim((string)($_GET['hasta'] ?? '')), date('Y-m-d 00:00:00'), date('Y-m-d 23:59:59'));
+    $filtros['desde'] = $ru_desde;
+    $filtros['hasta'] = $ru_hasta;
 
     $total = rutas_contar($local, []);
     $filtered = rutas_contar($local, $filtros);

@@ -16,8 +16,7 @@ $trayectoria = (isset($_GET["trayectoria"]) && $_GET["trayectoria"] !== "" && $_
 $persona_filtro = (isset($_GET["persona_id"]) && $_GET["persona_id"] !== "" && $_GET["persona_id"] !== "-") ? (int)$_GET["persona_id"] : 0;
 $estado_filtro = (isset($_GET["estado"]) && $_GET["estado"] !== "" && $_GET["estado"] !== "-") ? (string)$_GET["estado"] : "";
 
-$desde_sql = rango_a_sql($_GET["desde"] ?? "", date("Y-m-d 00:00:00"));
-$hasta_sql = rango_a_sql($_GET["hasta"] ?? "", date("Y-m-d 23:59:59"));
+[$desde_sql, $hasta_sql] = rango_fechas_a_sql($_GET["desde"] ?? "", $_GET["hasta"] ?? "", date("Y-m-d 00:00:00"), date("Y-m-d 23:59:59"));
 $desde = $_GET["desde"] ?? (date("n/d") . " 12:00 AM");
 $hasta = $_GET["hasta"] ?? (date("n/d") . " 11:59 PM");
 

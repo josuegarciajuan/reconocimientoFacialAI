@@ -20,9 +20,9 @@ foreach ($lines as $index => $line) {
     if (strpos($line, "\$_GET['desde']") === false && strpos($line, "\$_GET['hasta']") === false) {
         continue;
     }
-    if (strpos($line, 'rango_a_sql') === false) {
+    if (strpos($line, 'rango_a_sql') === false && strpos($line, 'rango_fechas_a_sql') === false) {
         throw new RuntimeException(
-            'Fecha del panel sin normalizar con rango_a_sql() en la línea ' . ($index + 1)
+            'Fecha del panel sin normalizar con rango_a_sql()/rango_fechas_a_sql() en la línea ' . ($index + 1)
         );
     }
 }
