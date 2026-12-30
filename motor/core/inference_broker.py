@@ -574,6 +574,11 @@ class CandidateBroker:
                    "reprocess") or any(
                 "histor" in r or "reproces" in r for r in reasons):
             return 5
+        if src == "hq_confirm":
+            # V4.12: la cara del principal para un pase ya decidido se procesa
+            # justo después de las primeras inferencias (antes caía en el
+            # cajón de `hq` genérico, prioridad 2, y se perdía por cupo).
+            return 1
         if any("sin_rostro" in r or "recuper" in r for r in reasons) or \
                 src in ("recovery", "recuperacion", "recuperar"):
             return 1
@@ -1039,8 +1044,16 @@ class CandidateBroker:
                 # cerrado; NO reabren la cohorte original ni se rechazan por
                 # `event_terminal`. Se admiten con su prioridad en la cola.
                 prio_h = self._priority_v2(candidate)
-                if self._make_room_v2_locked(cam, prio_h, evictions,
-                                             affected):
+                admitido_h = self._make_room_v2_locked(cam, prio_h, evictions,
+                                                       affected)
+                if not admitido_h and len(self._heap) < self.max_items:
+                    # V4.12: los dos huecos de la cámara pueden estar ocupados
+                    # por primeros candidatos protegidos (no son víctimas). El
+                    # HQ histórico no compite con ellos: entra igualmente si
+                    # hay sitio global. Antes se perdía por `capacity_historical`
+                    # (3 de 5 entregas en oficina el 30-dic).
+                    admitido_h = True
+                if admitido_h:
                     self._seq += 1
                     track_h = self._track_key_v2(candidate)
                     item_h = _Queued(prio_h, self._seq, candidate, now,
