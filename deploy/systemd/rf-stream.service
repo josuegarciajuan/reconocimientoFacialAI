@@ -176,7 +176,11 @@ CPUWeight=600
 # Dos modelos (640 y 1280) residentes: ~3 GB. 2G forzaba swap y ralentizaba
 # la carga en frío hasta minutos. Con captura aislada se añade el doble búfer
 # en memoria compartida de cada cámara (~0,2-0,3 GB para 11 cámaras).
-MemoryMax=8G
+# V4.12: medido el 30-dic en oficina sin fugas: padre 3,7 GB + hijo de
+# inferencia 3,7 GB + capturas ~1 GB = ~8,5 GB de base. Con 8G el cgroup
+# chocaba contra el tope constantemente (reclaim y latencia). 12G da margen
+# real y sigue acotando un desbordamiento.
+MemoryMax=12G
 # Captura aislada por cámara: cada cámara es un proceso hijo. Al parar el
 # servicio deben morir TODOS (hijos incluidos) y el padre tiene su propio
 # apagado ordenado; TimeoutStopSec debe superar read_timeout (5 s) + margen.

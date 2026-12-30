@@ -119,7 +119,8 @@ CHANGED=""
 if [ "$OLD" != "$NEW" ]; then
     CHANGED="$(git -C "$DIR" diff --name-only "$OLD" "$NEW")"
 fi
-if [ "$DEPLOY_STALE" = "1" ] && [ -z "$CHANGED" ] && [ "$MARKER_VALID" = "1" ]; then
+# V4.12: diff desde el último despliegue confirmado si el marcador es válido.
+if [ "$DEPLOY_STALE" = "1" ] && [ "$MARKER_VALID" = "1" ]; then
     CHANGED="$(git -C "$DIR" diff --name-only "$MARKER_SHA" "$NEW" 2>/dev/null || true)"
 fi
 CHANGED_NONEMPTY=0; [ -n "$CHANGED" ] && CHANGED_NONEMPTY=1
@@ -291,6 +292,8 @@ if [ -z "${SVC// /}" ]; then
     PREV_TS="$(rf_marker_get "$ROLE" restart_ts || true)"
     [ -n "$PREV_TS" ] || PREV_TS="$(rf_marker_get "$ROLE" ts || true)"
     rf_marker_set "$ROLE" "$NEW" "" "$PREV_TS"
+    # Muestra de monitorización con el SHA nuevo (si no, el smoke la ve vieja).
+    systemctl start rf-v45-metrics.service 2>/dev/null || true
     exit 0
 fi
 
@@ -341,6 +344,7 @@ if [ -z "${SERVICES// /}" ]; then
     PREV_TS="$(rf_marker_get "$ROLE" restart_ts || true)"
     [ -n "$PREV_TS" ] || PREV_TS="$(rf_marker_get "$ROLE" ts || true)"
     rf_marker_set "$ROLE" "$NEW" "" "$PREV_TS"
+    systemctl start rf-v45-metrics.service 2>/dev/null || true
     exit 0
 fi
 

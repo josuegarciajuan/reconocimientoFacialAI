@@ -4046,4 +4046,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # V4.12: salida directa. El 29-dic el proceso se colgó DESPUÉS de que
+    # `main()` terminase, al apagar el intérprete (espera a hilos de
+    # `concurrent.futures`): el vigilante ya estaba desarmado y systemd lo veía
+    # `active` 18 h. `os._exit` evita ese apagado ordenado que puede bloquear.
+    _rc = 0
+    try:
+        _rc = int(main() or 0)
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(_rc)

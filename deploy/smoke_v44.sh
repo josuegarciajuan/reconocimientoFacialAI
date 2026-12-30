@@ -160,9 +160,19 @@ proc_start_epoch() {  # $1=servicio -> epoch (acepta numero o fecha systemd)
     esac
     printf '%s' "$ep"
 }
+LOCAL_MARKER_SVC="$(marker_get_local ojos services)"
 if [ -n "$LOCAL_MARKER_TS" ]; then
     CHECKS=$((CHECKS+1))
     for s in $LOCAL_REQUIRED; do
+        # V4.12: despliegue selectivo. Si el marcador anota qué servicios se
+        # reiniciaron, solo se exige arranque posterior a esos; los demás
+        # siguen sirviendo el código correcto si el diff no los tocaba.
+        if [ -n "$LOCAL_MARKER_SVC" ]; then
+            case " $LOCAL_MARKER_SVC " in
+                *" $s "*) : ;;
+                *) continue ;;
+            esac
+        fi
         ep="$(proc_start_epoch "$s")"
         case "$ep" in
             ''|*[!0-9.]*) fail "ojos: no se pudo verificar el arranque de $s (codigo obsoleto?)" ;;
@@ -361,8 +371,16 @@ else
         if [ -n "$MAIN_SHA" ] && [ "$MAIL_MARKER_SHA" != "$MAIN_SHA" ]; then
             fail "mail: marcador desplegado ($MAIL_MARKER_SHA) != main ($MAIN_SHA)"
         fi
+        MAIL_MARKER_SVC="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^services=' | cut -d= -f2- || true)"
         if [ -n "$MAIL_MARKER_TS" ]; then
             for s in $MAIL_REQUIRED; do
+                # V4.12: despliegue selectivo: solo los servicios reiniciados.
+                if [ -n "$MAIL_MARKER_SVC" ]; then
+                    case " $MAIL_MARKER_SVC " in
+                        *" $s "*) : ;;
+                        *) continue ;;
+                    esac
+                fi
                 REMOTE_EP_CMD="raw=\$(systemctl show -p ActiveEnterTimestamp --value ${s} 2>/dev/null | head -1); raw=\$(printf '%s' \"\$raw\" | sed 's/^[[:space:]]*//;s/[[:space:]]*\$//'); case \"\$raw\" in ''|*[!0-9.]*) date -d \"\$raw\" +%s 2>/dev/null;; *) echo \"\$raw\";; esac"
                 ep="$("${SSH[@]}" "$REMOTE_EP_CMD" 2>/dev/null || true | tr -d '[:space:]')"
                 case "$ep" in
