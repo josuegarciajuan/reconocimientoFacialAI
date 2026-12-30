@@ -1773,6 +1773,34 @@ class MainHistoryService:
                             "window_end": merged.window_end}
             # Nueva petición.
             self._prune_requests_locked(now)
+            # V4.12: rechazo temprano si la ventana ya no es recuperable del
+            # búfer (sin keyframe anterior o inicio ya expulsado). Antes se
+            # encolaba y gastaba turno de decodificación para acabar igual en
+            # `sin_ventana` (40 sin_keyframe + huecos en oficina el 30-dic).
+            try:
+                _snap_chk = ring.snapshot_decodificable_detalle(
+                    float(req.window_start if req.window_start is not None
+                          else w_start),
+                    float(req.window_end if req.window_end is not None
+                          else w_end),
+                    margen_s=max(1.0, float(self.cfg.pre_s)))
+            except Exception:  # noqa: BLE001
+                _snap_chk = None
+            if isinstance(_snap_chk, dict) and not _snap_chk.get("ok"):
+                _mot = str(_snap_chk.get("motivo") or "")
+                if _mot in ("sin_keyframe_previo", "head_evicted"):
+                    self.counters["hq_rejected_sin_ventana"] += 1
+                    self._note_missing(f"rejected_{_mot}", cid)
+                    self._note_motive(f"rejected_early:{_mot}")
+                    self._trace_reject(
+                        pass_req.request_id, f"rejected_{_mot}",
+                        camera_id=cid, event_id=str(pass_req.event_id),
+                        track_id=str(pass_req.track_id),
+                        first_ts=float(pass_req.first_ts),
+                        last_ts=float(pass_req.last_ts))
+                    return {"admitted": False,
+                            "status": f"rejected_{_mot}",
+                            "request_id": pass_req.request_id}
             # V4.12: cupo de peticiones vivas. Si está lleno, se descarta la
             # más vieja (la que menos puede servir) y entra la nueva; si todas
             # se están resolviendo ahora mismo, se rechaza la nueva.
