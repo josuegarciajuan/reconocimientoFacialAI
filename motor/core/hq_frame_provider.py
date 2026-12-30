@@ -2304,7 +2304,16 @@ def _asignar_tiempos_detalle(jpegs, pts, tss, t0: float, t1: float, *,
             raise ValueError("tiempos_no_monotono")
     intervalo = (1.0 / fps_val) if fps_val else (
         (p1 - p0) / max(1, n - 1))
-    desfase = max(abs(captura[i] - tiempos[i]) for i in range(n))
+    if len(captura) == n:
+        # Un instante de captura por fotograma: se compara de verdad.
+        desfase = max(abs(captura[i] - tiempos[i]) for i in range(n))
+    else:
+        # V4.12: con MUESTREO (p. ej. fps=2) hay menos fotogramas que paquetes
+        # de captura. Comparar captura[i] con tiempos[i] uno a uno mezclaba
+        # escalas (paquetes a 25 fps contra frames a 2 fps) y la "incertidumbre"
+        # crecía hasta el tamaño de la ventana -> el worker rechazaba por
+        # `reloj_incierto`. La incertidumbre real es el paso de muestreo.
+        desfase = ((c1 - c0) / max(1, n - 1)) if n > 1 else 0.0
     incertidumbre = max(float(intervalo), float(desfase))
     return {"tiempos": tiempos, "pts_presentacion": presentacion,
             "fps": fps_val, "incertidumbre_s": round(incertidumbre, 6),
