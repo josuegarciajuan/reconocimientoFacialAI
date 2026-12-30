@@ -1,0 +1,68 @@
+"""V4.12 — rechazo temprano de ventanas irrecuperables (sin gastar decode)."""
+import time
+
+from motor.core.compressed_ring_buffer import CodecParams, CompressedPacket
+from motor.core.hq_history import HistoryConfig, MainHistoryService, PassRequest
+
+
+class _Tap:
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+def _svc():
+    cfg = HistoryConfig(enabled=True, window_s=45.0, max_window_s=60.0,
+                        pre_s=1.0, post_s=2.5, max_decode=1, max_frames=24,
+                        require_geometry=False, post_wait_max_s=0.0)
+    svc = MainHistoryService(
+        on_candidate=lambda *a: None, decoder=lambda *a, **k: [],
+        analyzer=lambda img: [], cfg=cfg, start_worker=False,
+        tap_factory=lambda *a, **k: _Tap())
+    svc.start([{"camera_id": "50", "local_id": 1,
+                "url": "rtsp://h/stream?channel=1&subtype=1"}])
+    return svc
+
+
+def _req(rid, first, last):
+    return PassRequest(
+        request_id=rid, local_id=1, camera_id="50", event_id="e",
+        track_id="t", session_key=f"1:50:{rid}", first_ts=first,
+        last_ts=last, samples=(), frame_idx=1, frame_sha256="x",
+        frame_bytes=10, ref_size=(64, 48), roi_norm=(0.2, 0.2, 0.6, 0.6))
+
+
+def test_sin_keyframe_previo_se_rechaza_al_admitir():
+    svc = _svc()
+    ring = svc.buffers["50"]
+    ring.configurar_codec(CodecParams("h264", 64, 48, b""))
+    now = time.time()
+    # El primer keyframe retenido es reciente: una ventana anterior no tiene
+    # keyframe previo y no es decodificable.
+    ring.append(CompressedPacket(0, now - 1.0, b"x" * 32, keyframe=True))
+    # Simula el búfer en el momento en que la ventana ya no tiene keyframe
+    # anterior (p. ej. la clave se expulsó mientras la petición esperaba).
+    orig = ring.snapshot_decodificable_detalle
+    ring.snapshot_decodificable_detalle = lambda *a, **k: {
+        "ok": False, "motivo": "sin_keyframe_previo"}
+    try:
+        r = svc.submit(_req("old", now - 0.9, now - 0.8))
+    finally:
+        ring.snapshot_decodificable_detalle = orig
+    assert r["admitted"] is False
+    assert r["status"].startswith("rejected_")
+    assert svc.counters["hq_rejected_sin_ventana"] == 1
+    assert "old" not in svc._enqueued
+
+
+def test_ventana_valida_se_admite_sin_cambios():
+    svc = _svc()
+    ring = svc.buffers["50"]
+    ring.configurar_codec(CodecParams("h264", 64, 48, b""))
+    now = time.time()
+    ring.append(CompressedPacket(0, now - 8.0, b"x" * 32, keyframe=True))
+    ring.append(CompressedPacket(0, now - 2.0, b"x" * 32, keyframe=False))
+    r = svc.submit(_req("ok", now - 4.0, now - 3.0))
+    assert r["admitted"] is True, r
