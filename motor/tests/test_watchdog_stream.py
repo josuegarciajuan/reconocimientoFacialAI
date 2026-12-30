@@ -9,6 +9,7 @@ from motor.audit import watchdog_stream as wd
 def _status(tmp_path, **kw):
     st = {
         "ts": time.time(),
+        "elapsed_s": 600.0,
         "health": {"state": "ok"},
         "heartbeat": {"inference_heartbeat_age_s": 1.2,
                       "cameras_con_frames_30s": 11,
@@ -24,6 +25,14 @@ def _status(tmp_path, **kw):
 def test_sano(tmp_path):
     r = wd.evaluar(_status(tmp_path))
     assert r["ok"] is True and r["motivos"] == []
+
+
+def test_calentamiento_no_es_anomalia(tmp_path):
+    """Recién arrancado (0 cámaras aún) no se reinicia."""
+    r = wd.evaluar(_status(tmp_path, elapsed_s=13.0, heartbeat={
+        "inference_heartbeat_age_s": 19.0,
+        "cameras_con_frames_30s": 0, "inference_alive": True}))
+    assert r["ok"] is True and r["calentando"] is True
 
 
 def test_estado_obsoleto(tmp_path):

@@ -30,12 +30,13 @@ import time
 
 def evaluar(path: str, *, ahora: float | None = None,
             max_estado_s: float = 180.0, max_latido_s: float = 120.0,
-            min_camaras: int = 1) -> dict:
+            min_camaras: int = 1, calentamiento_s: float = 120.0) -> dict:
     """Estado de salud de captura según el fichero de estado del runner."""
     ahora = float(time.time() if ahora is None else ahora)
     res = {"ok": False, "motivos": [], "status": str(path),
            "edad_estado_s": None, "latido_inferencia_s": None,
-           "camaras_con_frames": None, "health": None, "stopping": None}
+           "camaras_con_frames": None, "health": None, "stopping": None,
+           "calentando": False}
     try:
         mtime = os.path.getmtime(path)
     except OSError:
@@ -59,6 +60,15 @@ def evaluar(path: str, *, ahora: float | None = None,
         ts = 0.0
     if ts > 0.0 and (ahora - ts) > float(max_estado_s):
         res["motivos"].append(f"ts_obsoleto:{round(ahora - ts, 1)}s")
+    # Durante el arranque (modelos, apertura de cámaras, reparto inicial) es
+    # normal tener 0 cámaras o latido joven: no se reinicia por eso. El 30-dic
+    # el vigilante reinició rf-stream a los 13 s de un despliegue por esto.
+    try:
+        elapsed = float(st.get("elapsed_s") or 0.0)
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    calentando = elapsed < float(calentamiento_s)
+    res["calentando"] = bool(calentando)
     health = st.get("health") or {}
     res["health"] = health.get("state") if isinstance(health, dict) else None
     life = st.get("lifecycle") or {}
@@ -73,8 +83,9 @@ def evaluar(path: str, *, ahora: float | None = None,
             age_f = None
         res["latido_inferencia_s"] = age_f
         if age_f is None:
-            res["motivos"].append("sin_latido_inferencia")
-        elif age_f > float(max_latido_s):
+            if not calentando:
+                res["motivos"].append("sin_latido_inferencia")
+        elif age_f > float(max_latido_s) and not calentando:
             res["motivos"].append(f"inferencia_bloqueada:{age_f:.0f}s")
         cf = hb.get("cameras_con_frames_30s")
         try:
@@ -82,7 +93,7 @@ def evaluar(path: str, *, ahora: float | None = None,
         except (TypeError, ValueError):
             cf_n = None
         res["camaras_con_frames"] = cf_n
-        if cf_n is not None and cf_n < int(min_camaras):
+        if cf_n is not None and cf_n < int(min_camaras) and not calentando:
             res["motivos"].append(f"sin_captura:{cf_n}_camaras")
         alive = hb.get("inference_alive")
         if alive is False:
