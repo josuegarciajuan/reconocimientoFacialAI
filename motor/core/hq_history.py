@@ -2000,36 +2000,23 @@ class MainHistoryService:
         return rid, job
 
     def _resolver_loop(self) -> None:
+        # V4.12: VARIOS resolutores en paralelo (hasta `max_decode`). Antes un
+        # único bucle hacía snapshot/decode/entrega de uno en uno: la cola
+        # crecía (78 pendientes de 80 peticiones en oficina el 30-dic) y el
+        # semáforo de decodes nunca llegaba a usarse en paralelo.
+        from concurrent.futures import ThreadPoolExecutor
+
         pending: dict = {}
         rotation: collections.deque = collections.deque()
         # Trabajos Waiting_tail reprogramados: (mono_due, rid, analyzer).
         delayed: list[tuple] = []
-        while not self._stop.is_set():
-            # Trabajos cuyo retardo ya venció.
-            while delayed and float(delayed[0][0]) <= self.mono():
-                _due, d_rid, d_an = delayed.pop(0)
-                pending[d_rid] = (d_an, self._job_camera(d_rid))
-            # Acumular trabajos disponibles sin bloquear.
-            while True:
-                try:
-                    rid, analyzer = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                rid = str(rid)
-                pending[rid] = (analyzer, self._job_camera(rid))
-            if not pending:
-                if delayed:
-                    wait = max(0.01, float(delayed[0][0]) - self.mono())
-                    self._stop.wait(min(wait, 0.25))
-                    continue
-                try:
-                    rid, analyzer = self._queue.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                rid = str(rid)
-                pending[rid] = (analyzer, self._job_camera(rid))
-            req_id, (analyzer, _cid) = self._pick_fair(pending, rotation)
-            self.counters["hq_fair_dispatches"] += 1
+        delayed_lock = threading.Lock()
+        maxw = max(1, int(getattr(self.cfg, "max_decode", 2) or 2))
+        inflight = {"n": 0}
+        inflight_lock = threading.Lock()
+        ex = ThreadPoolExecutor(max_workers=maxw, thread_name_prefix="hq-res")
+
+        def _job(req_id, analyzer, _cid):
             try:
                 self._resolver_uno(str(req_id), analyzer)
             except Exception as exc:  # noqa: BLE001 — nunca muere el worker
@@ -2055,11 +2042,10 @@ class MainHistoryService:
                     self._liberar_ventana(_cid, rid)
                 if late is not None:
                     with self._lock:
-                        # Sigue "en cola" (reprogramado): evita duplicados si
-                        # llega una extensión mientras espera el tail.
                         self._enqueued.add(rid)
-                    delayed.append((float(late[0]), rid, late[1]))
-                    delayed.sort(key=lambda item: float(item[0]))
+                    with delayed_lock:
+                        delayed.append((float(late[0]), rid, late[1]))
+                        delayed.sort(key=lambda item: float(item[0]))
                 if requeue_job is not None:
                     with self._lock:
                         self._enqueued.add(rid)
@@ -2071,6 +2057,58 @@ class MainHistoryService:
                             self._enqueued.discard(rid)
                             self._terminal_requests.add(rid)
                         self._note_missing("cola_llena_extension")
+                with inflight_lock:
+                    inflight["n"] = max(0, int(inflight["n"]) - 1)
+
+        try:
+            while not self._stop.is_set():
+                # Trabajos cuyo retardo ya venció.
+                with delayed_lock:
+                    while delayed and float(delayed[0][0]) <= self.mono():
+                        _due, d_rid, d_an = delayed.pop(0)
+                        pending[d_rid] = (d_an, self._job_camera(d_rid))
+                # Acumular trabajos disponibles sin bloquear.
+                while True:
+                    try:
+                        rid, analyzer = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    rid = str(rid)
+                    pending[rid] = (analyzer, self._job_camera(rid))
+                if not pending:
+                    with delayed_lock:
+                        due = float(delayed[0][0]) if delayed else None
+                    if due is not None:
+                        wait = max(0.01, due - self.mono())
+                        self._stop.wait(min(wait, 0.25))
+                        continue
+                    try:
+                        rid, analyzer = self._queue.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    rid = str(rid)
+                    pending[rid] = (analyzer, self._job_camera(rid))
+                with inflight_lock:
+                    lleno = int(inflight["n"]) >= maxw
+                if lleno:
+                    self._stop.wait(0.05)
+                    continue
+                req_id, (analyzer, _cid) = self._pick_fair(pending, rotation)
+                self.counters["hq_fair_dispatches"] += 1
+                with inflight_lock:
+                    inflight["n"] += 1
+                try:
+                    ex.submit(_job, str(req_id), analyzer, _cid)
+                except Exception:  # noqa: BLE001
+                    with inflight_lock:
+                        inflight["n"] = max(0, int(inflight["n"]) - 1)
+                    pending[str(req_id)] = (analyzer, _cid)
+                    self._stop.wait(0.2)
+        finally:
+            try:
+                ex.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _decoder_default(self):
         if self._decoder is not None:
