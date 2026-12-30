@@ -216,6 +216,10 @@ class HistoryConfig:
     # V4.10 (AC03): espera máxima del tail del main (RTSP con retardo de
     # buffering) antes de expirar la ventana; reintentos no bloqueantes.
     tail_wait_max_s: float = 30.0
+    # V4.12: tope de peticiones vivas (en cola o resolviéndose). Al superarlo
+    # se descarta la más vieja para que la cola no crezca sin límite (102
+    # pendientes de 108 admitidas en oficina el 30-dic).
+    max_pending: int = 48
 
     @classmethod
     def from_env(cls, *, cameras: int = 0) -> "HistoryConfig":
@@ -251,6 +255,7 @@ class HistoryConfig:
             ledger_path=str(_env("RF_HQ_HISTORY_LEDGER_PATH") or "").strip(),
             tail_wait_max_s=max(0.0, _env_float(
                 "RF_HQ_HISTORY_TAIL_WAIT_MAX_S", 30.0)),
+            max_pending=max(4, _env_int("RF_HQ_HISTORY_MAX_PENDING", 48)),
         )
 
     def budget_por_camara(self, cameras: int) -> int:
@@ -1185,6 +1190,7 @@ class MainHistoryService:
         self._requests: dict[str, PassRequest] = {}
         self._session_to_req: dict[str, str] = {}
         self._enqueued: set[str] = set()
+        self._inflight: set[str] = set()
         # AC08: peticiones ya resueltas/terminales. No entran en la asociación
         # global de frames posteriores ni impiden una extensión que las
         # reactive (una extensión vuelve a encolar la revisión nueva).
@@ -1767,6 +1773,40 @@ class MainHistoryService:
                             "window_end": merged.window_end}
             # Nueva petición.
             self._prune_requests_locked(now)
+            # V4.12: cupo de peticiones vivas. Si está lleno, se descarta la
+            # más vieja (la que menos puede servir) y entra la nueva; si todas
+            # se están resolviendo ahora mismo, se rechaza la nueva.
+            max_pend = max(4, int(getattr(self.cfg, "max_pending", 48) or 48))
+            if len(self._enqueued) >= max_pend:
+                victim = None
+                for _rid, _r in list(self._requests.items()):
+                    if _rid not in self._enqueued:
+                        continue
+                    if _rid in self._inflight:
+                        continue
+                    _we = float(_r.window_end or _r.last_ts or 0.0)
+                    if victim is None or _we < victim[0]:
+                        victim = (_we, _rid, _r)
+                if victim is None:
+                    self.counters["hq_rejected_backlog"] += 1
+                    self._note_missing("rejected_backlog", cid)
+                    self._trace_reject(
+                        pass_req.request_id, "rejected_backlog",
+                        camera_id=cid, event_id=str(pass_req.event_id),
+                        track_id=str(pass_req.track_id),
+                        first_ts=float(pass_req.first_ts),
+                        last_ts=float(pass_req.last_ts))
+                    return {"admitted": False, "status": "rejected_backlog",
+                            "request_id": pass_req.request_id}
+                _we, _vid, _vr = victim
+                self._enqueued.discard(_vid)
+                self._terminal_requests.add(_vid)
+                self.counters["hq_backlog_evicted"] += 1
+                self._note_motive("backlog_evicted")
+                self._ledger_transition(_vid, "EXPIRED", reason="backlog")
+                if self._session_to_req.get(str(_vr.session_key)) == _vid:
+                    self._session_to_req.pop(str(_vr.session_key), None)
+                self._liberar_ventana(str(_vr.camera_id), _vid)
             if self.ledger is not None:
                 led = self.ledger.admit(
                     pass_req.request_id, window_start=req.window_start,
@@ -2017,11 +2057,16 @@ class MainHistoryService:
         ex = ThreadPoolExecutor(max_workers=maxw, thread_name_prefix="hq-res")
 
         def _job(req_id, analyzer, _cid):
+            rid_j = str(req_id)
+            with inflight_lock:
+                self._inflight.add(rid_j)
             try:
                 self._resolver_uno(str(req_id), analyzer)
             except Exception as exc:  # noqa: BLE001 — nunca muere el worker
                 self._note_motive(f"resolver_error:{type(exc).__name__}")
             finally:
+                with inflight_lock:
+                    self._inflight.discard(rid_j)
                 rid = str(req_id)
                 requeue_job = None
                 late = self._tail_requeue.pop(rid, None)
@@ -2123,6 +2168,9 @@ class MainHistoryService:
     def _resolver_uno(self, request_id: str, analyzer) -> None:
         rid = str(request_id)
         with self._lock:
+            if rid in self._terminal_requests:
+                # Descartada por el cupo de la cola: no se decodifica.
+                return
             req = self._requests.get(rid)
         if req is None:
             return
