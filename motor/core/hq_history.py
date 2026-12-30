@@ -2082,6 +2082,21 @@ class MainHistoryService:
         maxw = max(1, int(getattr(self.cfg, "max_decode", 2) or 2))
         inflight = {"n": 0}
         inflight_lock = threading.Lock()
+        # V4.12: una sola resolución por cámara a la vez. Con el resolutor en
+        # paralelo, dos ventanas solapadas de la MISMA cámara se decodificaban
+        # a la vez y la asociación global 1:1 las declaraba ambiguas (8 de 16
+        # en 4,5 min en oficina). Cámaras distintas siguen en paralelo.
+        cam_locks: dict = {}
+        cam_locks_lock = threading.Lock()
+
+        def _cam_lock(cam):
+            key = str(cam or "")
+            with cam_locks_lock:
+                lk = cam_locks.get(key)
+                if lk is None:
+                    lk = cam_locks[key] = threading.Lock()
+                return lk
+
         ex = ThreadPoolExecutor(max_workers=maxw, thread_name_prefix="hq-res")
 
         def _job(req_id, analyzer, _cid):
@@ -2089,7 +2104,8 @@ class MainHistoryService:
             with inflight_lock:
                 self._inflight.add(rid_j)
             try:
-                self._resolver_uno(str(req_id), analyzer)
+                with _cam_lock(_cid):
+                    self._resolver_uno(str(req_id), analyzer)
             except Exception as exc:  # noqa: BLE001 — nunca muere el worker
                 self._note_motive(f"resolver_error:{type(exc).__name__}")
             finally:
