@@ -217,7 +217,8 @@ if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/runtime/|deploy/systemd/rf-josv
     bash "$DIR/deploy/runtime/install.sh" --enable
 fi
 if systemctl is-active --quiet rf-josvision-runtime.service 2>/dev/null; then
-    if ! curl -fsS --max-time 3 http://127.0.0.1:8795/readyz >/tmp/rf-josvision-readyz.json 2>&1; then
+    # V4.12: margen bajo carga (3 s fallaba con la máquina a carga 30).
+    if ! curl -fsS --max-time 15 http://127.0.0.1:8795/readyz >/tmp/rf-josvision-readyz.json 2>&1; then
         echo "[ojos] ERROR: rf-josvision-runtime activo pero NO listo (modelo/proveedor)" >&2
         cat /tmp/rf-josvision-readyz.json >&2 || true
         exit 6
