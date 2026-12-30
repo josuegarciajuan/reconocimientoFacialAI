@@ -138,8 +138,14 @@ function foto_persona_reciente_id(int $persona_id, array $filtros = [], bool $re
     return $id;
 }
 
-/** Una pasada de `foto_persona_reciente_id` sin respaldo. */
-function foto_persona_reciente_id_filtrada(int $persona_id, array $filtros): int
+/**
+ * Condición SQL (y sus parámetros) de las fotos candidatas de una persona:
+ * persona, local, cámara y rango de captura. Función pura (sin BD) para poder
+ * probarla; la usan `foto_persona_reciente_id_filtrada` y los tests.
+ *
+ * @return array{0: string, 1: array<int, int|string>}
+ */
+function foto_persona_reciente_where(int $persona_id, array $filtros): array
 {
     $where = ["e.persona_id = ?"];
     $params = [$persona_id];
@@ -159,11 +165,18 @@ function foto_persona_reciente_id_filtrada(int $persona_id, array $filtros): int
         $where[] = "COALESCE(f.captured_at, e.fecha_ini) <= ?";
         $params[] = (string)$filtros["hasta"];
     }
+    return [implode(" AND ", $where), $params];
+}
+
+/** Una pasada de `foto_persona_reciente_id` sin respaldo. */
+function foto_persona_reciente_id_filtrada(int $persona_id, array $filtros): int
+{
+    [$where, $params] = foto_persona_reciente_where($persona_id, $filtros);
     $rows = DB::select(
         "SELECT f.id FROM fotos f
          JOIN estancias e ON e.id = f.estancia_id
          JOIN camaras c ON c.id = e.camara_id
-         WHERE " . implode(" AND ", $where) . "
+         WHERE " . $where . "
          ORDER BY COALESCE(f.captured_at, e.fecha_ini) DESC, f.id DESC",
         $params
     );

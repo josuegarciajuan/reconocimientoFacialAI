@@ -127481,7 +127481,7 @@ __webpack_require__.r(__webpack_exports__);
     if ($(this).data('timepicker')) {
       options.timePicker = true;
       options.locale = {
-        format: 'M/DD hh:mm A'
+        format: 'M/DD/YYYY hh:mm A'
       };
     }
 

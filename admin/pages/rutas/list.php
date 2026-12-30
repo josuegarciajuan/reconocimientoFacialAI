@@ -37,11 +37,11 @@ $con_cruces = isset($_GET["con_cruces"]) && (string)$_GET["con_cruces"] === "1";
 
 $desde = trim((string)($_GET["desde"] ?? ""));
 if ($desde === "") {
-    $desde = date("n/d") . " 12:00 AM";
+    $desde = date("n/d/Y") . " 12:00 AM";
 }
 $hasta = trim((string)($_GET["hasta"] ?? ""));
 if ($hasta === "") {
-    $hasta = date("n/d") . " 11:59 PM";
+    $hasta = date("n/d/Y") . " 11:59 PM";
 }
 
 // --- plano de fondo (para el reproductor 2D) ---

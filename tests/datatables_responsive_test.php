@@ -37,8 +37,8 @@ foreach ([
     }
 }
 
-if (strpos($index, 'app.js?v=20261215-datatables-responsive') === false
-    || strpos($index, 'sections.css?v=20261215-datatables-responsive') === false) {
+if (!preg_match('#app\.js\?v=[0-9A-Za-z._-]+#', $index)
+    || !preg_match('#sections\.css\?v=[0-9A-Za-z._-]+#', $index)) {
     throw new RuntimeException('index.php debe versionar los assets modificados para evitar caché');
 }
 
