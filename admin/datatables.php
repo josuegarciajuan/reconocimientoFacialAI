@@ -327,6 +327,32 @@ if ($table === 'rutas') {
     $total = rutas_contar($local, []);
     $filtered = rutas_contar($local, $filtros);
     $filas = rutas_listar($local, $filtros, $limit, $offset);
+    $render_pase = static function (array $r, string $clave_foto, string $clave_fecha, string $titulo) use ($esc): string {
+        $foto = $r[$clave_foto] ?? null;
+        if (!is_array($foto) || (string)($foto['url'] ?? '') === '') {
+            return $esc((string)($r[$clave_fecha] ?? ''));
+        }
+        $fecha = (string)($foto['captured_at'] ?? $foto['instante'] ?? ($r[$clave_fecha] ?? ''));
+        $cam = (string)($foto['camara_nombre'] ?? '');
+        $fid = isset($foto['id']) && $foto['id'] !== null ? (int)$foto['id'] : 0;
+        if ($fid > 0) {
+            $thumb = rf_face_thumb($fid, $fecha, $titulo, 'rf-face-thumb--xs');
+            if ($thumb === '') {
+                $thumb = '<span class="text-xs text-gray-500">—</span>';
+            }
+        } else {
+            $url = (string)$foto['url'];
+            $url_js = htmlspecialchars((string)json_encode($url, JSON_UNESCAPED_SLASHES), ENT_QUOTES, 'UTF-8');
+            $titulo_js = htmlspecialchars((string)json_encode($titulo, JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8');
+            $thumb = '<img alt="' . $esc($titulo) . '" onclick="verFoto(' . $url_js . ',' . $titulo_js . ')" onerror="this.style.display=\'none\'" class="img-thumb cursor-pointer rutas-pase__img" src="' . $esc($url) . '">';
+        }
+        return '<span class="rutas-pase">'
+            . '<span class="rutas-pase__thumb">' . $thumb . '</span>'
+            . '<span class="rutas-pase__info">'
+            . '<span class="rutas-pase__fecha">' . $esc($fecha) . '</span>'
+            . ($cam !== '' ? '<span class="rutas-pase__cam">' . $esc($cam) . '</span>' : '')
+            . '</span></span>';
+    };
     $data = [];
     foreach ($filas as $r) {
         $estado = ((string)$r['estado'] === 'en_curso')
@@ -335,8 +361,8 @@ if ($table === 'rutas') {
         $acciones = '<a class="text-theme-1 font-medium hover:underline" href="javascript:;" onclick="abrirRuta(' . (int)$r['id'] . ')">Ver ruta</a>'
             . ' · <a class="text-theme-1 font-medium hover:underline" href="?page=visitantes&mode=editar&id=' . (int)$r['persona_id'] . '">Ver persona</a>';
         $data[] = [
-            $esc($r['fecha_ini']),
-            $esc($r['fecha_fin_evidencia']),
+            $render_pase($r, 'foto_primera', 'fecha_ini', 'Primer pase'),
+            $render_pase($r, 'foto_ultima', 'fecha_fin_evidencia', 'Último pase'),
             persona_link(
                 (int)$r['persona_id'],
                 (string)$r['persona']['nombre'],

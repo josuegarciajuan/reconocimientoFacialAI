@@ -994,6 +994,315 @@ function rutas_procesar_pendientes(int $local_id, ?int $limite = null): int
 }
 
 /* ------------------------------------------------------------------------- */
+/* Fotos de evidencias (estancias y cruces)                                  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * URL relativa a `admin/` del JPG de un cruce en
+ * `motor/fotos_lineas/<linea_id>/<identificador>.jpg`, o "" si no existe.
+ */
+function rutas_foto_linea_url(int $linea_id, string $identificador): string
+{
+    $uid = preg_replace('/[^A-Za-z0-9._-]/', '', $identificador);
+    if ($linea_id <= 0 || $uid === null || $uid === '' || $uid === '.' || $uid === '..') {
+        return '';
+    }
+    $raiz = defined('RUTA_PROYECTO') ? (string)RUTA_PROYECTO : dirname(__DIR__);
+    $path = rtrim($raiz, '/') . '/motor/fotos_lineas/' . $linea_id . '/' . $uid . '.jpg';
+    if (!is_file($path)) {
+        return '';
+    }
+    return '../motor/fotos_lineas/' . $linea_id . '/' . $uid . '.jpg';
+}
+
+/**
+ * Fotos disponibles (fichero existente en disco) de una lista de estancias y
+ * cruces del local, con su instante real de captura.
+ *
+ * Devuelve un mapa `'estancia:<id>'` / `'cruce:<id>'` => lista de fotos:
+ *   ['id'=>?int, 'captured_at'=>string, 'url'=>string, 'original_url'=>string,
+ *    'tipo'=>'estancia'|'cruce', 'estancia_id'=>?int, 'cruce_id'=>?int,
+ *    'instante'=>'Y-m-d H:i:s', 'camara_id'=>int, 'camara_nombre'=>string]
+ *
+ * - Estancia: filas de `fotos` (estancia_id) por id; instante real =
+ *   COALESCE(captured_at, estancia.fecha_ini).
+ * - Cruce: foto del avistamiento del cruce (`fotos.avistamiento_id`, portada
+ *   primero) y, si no hay, `motor/fotos_lineas/<linea_id>/<identificador>.jpg`.
+ *   Instante real = COALESCE(foto.captured_at, COALESCE(cruce.capture_ts, cruce.fecha)).
+ */
+function rutas_fotos_de_evidencias(int $local_id, array $estancia_ids, array $cruce_ids): array
+{
+    $estIds = [];
+    foreach ($estancia_ids as $id) {
+        $id = (int)$id;
+        if ($id > 0) {
+            $estIds[$id] = true;
+        }
+    }
+    $cruIds = [];
+    foreach ($cruce_ids as $id) {
+        $id = (int)$id;
+        if ($id > 0) {
+            $cruIds[$id] = true;
+        }
+    }
+    $estIds = array_keys($estIds);
+    $cruIds = array_keys($cruIds);
+    $out = [];
+
+    $camLabel = static function (string $desc, int $camId): string
+    {
+        return function_exists('camara_label') ? camara_label($desc, $camId) : $desc;
+    };
+    $instanteReal = static function ($valor, string $fallback): string
+    {
+        $ts = rutas_sesiones_instante($valor);
+        if ($ts === null) {
+            $ts = rutas_sesiones_instante($fallback);
+        }
+        return $ts !== null ? date('Y-m-d H:i:s', $ts) : $fallback;
+    };
+
+    if ($estIds) {
+        $in = implode(',', array_fill(0, count($estIds), '?'));
+        $params = $estIds;
+        $whereLocal = '';
+        if ($local_id > 0) {
+            $whereLocal = ' AND c.local_id = ?';
+            $params[] = $local_id;
+        }
+        $rows = DB::select(
+            "SELECT f.id, f.estancia_id, f.captured_at, e.fecha_ini, e.camara_id,
+                    c.descripcion AS camara_descripcion
+               FROM fotos f
+               JOIN estancias e ON e.id = f.estancia_id
+               JOIN camaras c ON c.id = e.camara_id
+              WHERE f.estancia_id IN ($in)$whereLocal
+              ORDER BY f.estancia_id ASC, f.id ASC",
+            $params
+        );
+        foreach ($rows as $r) {
+            $fid = (int)$r['id'];
+            if (!foto_existe($fid)) {
+                continue;
+            }
+            $camId = (int)$r['camara_id'];
+            $instante = $instanteReal($r['captured_at'] ?? null, (string)($r['fecha_ini'] ?? ''));
+            $out['estancia:' . (int)$r['estancia_id']][] = [
+                'id' => $fid,
+                'captured_at' => $instante,
+                'url' => foto_url($fid),
+                'original_url' => function_exists('foto_original_url') ? foto_original_url($fid) : '',
+                'tipo' => 'estancia',
+                'estancia_id' => (int)$r['estancia_id'],
+                'cruce_id' => null,
+                'instante' => $instante,
+                'camara_id' => $camId,
+                'camara_nombre' => $camLabel((string)($r['camara_descripcion'] ?? ''), $camId),
+            ];
+        }
+    }
+
+    if ($cruIds) {
+        $in = implode(',', array_fill(0, count($cruIds), '?'));
+        $params = $cruIds;
+        $whereLocal = '';
+        if ($local_id > 0) {
+            $whereLocal = ' AND c.local_id = ?';
+            $params[] = $local_id;
+        }
+        $cruces = DB::select(
+            "SELECT cl.id, cl.linea_id, cl.avistamiento_id, cl.identificador,
+                    COALESCE(cl.capture_ts, cl.fecha) AS instante,
+                    l.camara_id, c.descripcion AS camara_descripcion
+               FROM cruces_lineas cl
+               JOIN lineas l ON l.id = cl.linea_id
+               JOIN camaras c ON c.id = l.camara_id
+              WHERE cl.id IN ($in)$whereLocal",
+            $params
+        );
+
+        // Foto del avistamiento de cada cruce (portada primero, luego id ASC).
+        $avIds = [];
+        foreach ($cruces as $cr) {
+            $aid = $cr['avistamiento_id'] !== null ? (int)$cr['avistamiento_id'] : 0;
+            if ($aid > 0) {
+                $avIds[$aid] = true;
+            }
+        }
+        $fotoAv = [];
+        if ($avIds) {
+            $avList = array_keys($avIds);
+            $inAv = implode(',', array_fill(0, count($avList), '?'));
+            $rows = DB::select(
+                "SELECT id, avistamiento_id, captured_at
+                   FROM fotos
+                  WHERE avistamiento_id IN ($inAv)
+                  ORDER BY es_portada DESC, id ASC",
+                $avList
+            );
+            foreach ($rows as $f) {
+                $aid = (int)$f['avistamiento_id'];
+                if (isset($fotoAv[$aid])) {
+                    continue;
+                }
+                $fid = (int)$f['id'];
+                if (!foto_existe($fid)) {
+                    continue;
+                }
+                $fotoAv[$aid] = $f;
+            }
+        }
+
+        foreach ($cruces as $cr) {
+            $cid = (int)$cr['id'];
+            $instCruce = (string)($cr['instante'] ?? '');
+            $camId = (int)$cr['camara_id'];
+            $camDesc = (string)($cr['camara_descripcion'] ?? '');
+            $aid = $cr['avistamiento_id'] !== null ? (int)$cr['avistamiento_id'] : 0;
+            if ($aid > 0 && isset($fotoAv[$aid])) {
+                $f = $fotoAv[$aid];
+                $fid = (int)$f['id'];
+                $instante = $instanteReal($f['captured_at'] ?? null, $instCruce);
+                $out['cruce:' . $cid][] = [
+                    'id' => $fid,
+                    'captured_at' => $instante,
+                    'url' => foto_url($fid),
+                    'original_url' => function_exists('foto_original_url') ? foto_original_url($fid) : '',
+                    'tipo' => 'cruce',
+                    'estancia_id' => null,
+                    'cruce_id' => $cid,
+                    'instante' => $instante,
+                    'camara_id' => $camId,
+                    'camara_nombre' => $camLabel($camDesc, $camId),
+                ];
+                continue;
+            }
+            $urlLinea = rutas_foto_linea_url((int)$cr['linea_id'], (string)($cr['identificador'] ?? ''));
+            if ($urlLinea !== '') {
+                $instante = $instanteReal($instCruce, $instCruce);
+                $out['cruce:' . $cid][] = [
+                    'id' => null,
+                    'captured_at' => $instante,
+                    'url' => $urlLinea,
+                    'original_url' => '',
+                    'tipo' => 'cruce',
+                    'estancia_id' => null,
+                    'cruce_id' => $cid,
+                    'instante' => $instante,
+                    'camara_id' => $camId,
+                    'camara_nombre' => $camLabel($camDesc, $camId),
+                ];
+            }
+        }
+    }
+
+    return $out;
+}
+
+/**
+ * Primera y última foto de cada ruta (de todas sus evidencias: estancias y
+ * cruces, incluidos los anidados). Si un extremo temporal no tiene foto, se
+ * devuelve la foto más cercana en el tiempo que sí exista. Lote por página
+ * (evita N+1).
+ *
+ * @param int[] $ruta_ids
+ * @return array<int,array{primera:?array,ultima:?array}>
+ */
+function rutas_fotos_extremos(int $local_id, array $ruta_ids): array
+{
+    $ids = [];
+    foreach ($ruta_ids as $id) {
+        $id = (int)$id;
+        if ($id > 0) {
+            $ids[$id] = true;
+        }
+    }
+    $ids = array_keys($ids);
+    $out = [];
+    foreach ($ids as $id) {
+        $out[$id] = ['primera' => null, 'ultima' => null];
+    }
+    if (!$ids) {
+        return $out;
+    }
+
+    $in = implode(',', array_fill(0, count($ids), '?'));
+    $rows = DB::select(
+        "SELECT ruta_id, tipo, estancia_id, cruce_id
+           FROM rutas_eventos
+          WHERE ruta_id IN ($in)",
+        $ids
+    );
+    $estDeRuta = [];
+    $cruDeRuta = [];
+    $todasEst = [];
+    $todasCru = [];
+    foreach ($rows as $r) {
+        $rid = (int)$r['ruta_id'];
+        if ((string)$r['tipo'] === 'estancia' && $r['estancia_id'] !== null) {
+            $eid = (int)$r['estancia_id'];
+            $estDeRuta[$rid][] = $eid;
+            $todasEst[$eid] = true;
+        } elseif ((string)$r['tipo'] === 'cruce' && $r['cruce_id'] !== null) {
+            $cid = (int)$r['cruce_id'];
+            $cruDeRuta[$rid][] = $cid;
+            $todasCru[$cid] = true;
+        }
+    }
+
+    $mapa = rutas_fotos_de_evidencias($local_id, array_keys($todasEst), array_keys($todasCru));
+    $proyectar = static function (array $f): array
+    {
+        return [
+            'id' => $f['id'],
+            'url' => $f['url'],
+            'captured_at' => $f['captured_at'],
+            'instante' => $f['instante'],
+            'camara_id' => $f['camara_id'],
+            'camara_nombre' => $f['camara_nombre'],
+            'tipo' => $f['tipo'],
+        ];
+    };
+
+    foreach ($ids as $rid) {
+        $candidatas = [];
+        foreach (($estDeRuta[$rid] ?? []) as $eid) {
+            foreach (($mapa['estancia:' . $eid] ?? []) as $foto) {
+                $candidatas[] = $foto;
+            }
+        }
+        foreach (($cruDeRuta[$rid] ?? []) as $cid) {
+            foreach (($mapa['cruce:' . $cid] ?? []) as $foto) {
+                $candidatas[] = $foto;
+            }
+        }
+        if (!$candidatas) {
+            continue;
+        }
+        usort($candidatas, static function (array $a, array $b): int
+        {
+            $ta = rutas_sesiones_instante($a['instante'] ?? null) ?? 0;
+            $tb = rutas_sesiones_instante($b['instante'] ?? null) ?? 0;
+            return [
+                $ta,
+                (int)($a['id'] ?? 0),
+                (string)($a['url'] ?? ''),
+            ] <=> [
+                $tb,
+                (int)($b['id'] ?? 0),
+                (string)($b['url'] ?? ''),
+            ];
+        });
+        $out[$rid] = [
+            'primera' => $proyectar($candidatas[0]),
+            'ultima' => $proyectar($candidatas[count($candidatas) - 1]),
+        ];
+    }
+    return $out;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Lectura: detalle de una ruta (con payload 3D)                             */
 /* ------------------------------------------------------------------------- */
 
@@ -1090,22 +1399,27 @@ function rutas_detalle(int $local_id, int $ruta_id): ?array
     }
     $normalizados = rutas_sesiones_normalizar_evidencias($evidencias);
 
-    // Fotos de las estancias.
+    // Fotos disponibles (existentes en disco) de estancias y cruces.
+    $fotosMapa = rutas_fotos_de_evidencias($local_id, $estIds, $cruIds);
+    $fotoDetalle = static function (array $f): array
+    {
+        return [
+            "id" => $f["id"],
+            "captured_at" => $f["captured_at"],
+            "url" => $f["url"],
+            "original_url" => $f["original_url"],
+        ];
+    };
     $fotosPorEst = [];
-    if ($estPorId) {
-        $in = implode(",", array_fill(0, count($estPorId), "?"));
-        $fotos = DB::select(
-            "SELECT id, estancia_id, captured_at FROM fotos WHERE estancia_id IN ($in) ORDER BY id ASC",
-            array_keys($estPorId)
-        );
-        foreach ($fotos as $f) {
-            $fid = (int)$f["id"];
-            $fotosPorEst[(int)$f["estancia_id"]][] = [
-                "id" => $fid,
-                "captured_at" => $f["captured_at"] !== null ? (string)$f["captured_at"] : null,
-                "url" => function_exists("foto_url") ? foto_url($fid) : "",
-                "original_url" => function_exists("foto_original_url") ? foto_original_url($fid) : "",
-            ];
+    foreach ($estIds as $eid) {
+        foreach (($fotosMapa["estancia:" . $eid] ?? []) as $f) {
+            $fotosPorEst[(int)$eid][] = $fotoDetalle($f);
+        }
+    }
+    $fotosPorCruce = [];
+    foreach ($cruIds as $cid) {
+        foreach (($fotosMapa["cruce:" . $cid] ?? []) as $f) {
+            $fotosPorCruce[(int)$cid][] = $fotoDetalle($f);
         }
     }
 
@@ -1113,7 +1427,7 @@ function rutas_detalle(int $local_id, int $ruta_id): ?array
     {
         return function_exists("camara_label") ? camara_label($desc, $camId) : $desc;
     };
-    $eventoCruce = static function (array $cr) use ($camaraNombre): array
+    $eventoCruce = static function (array $cr) use ($camaraNombre, $fotosPorCruce): array
     {
         $camId = (int)$cr["camara_id"];
         return [
@@ -1123,6 +1437,7 @@ function rutas_detalle(int $local_id, int $ruta_id): ?array
             "linea" => ["id" => (int)$cr["linea_id"], "nombre" => (string)($cr["linea_nombre"] ?? "")],
             "camara" => ["id" => $camId, "nombre" => $camaraNombre((string)($cr["camara_descripcion"] ?? ""), $camId)],
             "direccion" => (int)($cr["direccion"] ?? 0),
+            "fotos" => $fotosPorCruce[(int)$cr["id"]] ?? [],
         ];
     };
 
@@ -1352,6 +1667,16 @@ function rutas_listar(int $local_id, array $filtros, int $limit, int $offset): a
             "estado" => $estado,
             "duracion_s" => ($tIni !== false && $tFin !== false) ? max(0, $tFin - $tIni) : 0,
         ];
+    }
+    if ($out) {
+        $ids = array_map(static fn(array $fila): int => (int)$fila["id"], $out);
+        $extremos = rutas_fotos_extremos($local_id, $ids);
+        foreach ($out as &$fila) {
+            $ex = $extremos[(int)$fila["id"]] ?? ["primera" => null, "ultima" => null];
+            $fila["foto_primera"] = $ex["primera"];
+            $fila["foto_ultima"] = $ex["ultima"];
+        }
+        unset($fila);
     }
     return $out;
 }

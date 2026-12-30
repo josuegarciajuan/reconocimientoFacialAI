@@ -742,6 +742,45 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
         });
     }
 
+    /* Miniatura clicable de una foto de evento (abre el lightbox global). */
+    function PlayerMiniaturaFoto(foto, titulo) {
+        if (!foto || !foto.url) return null;
+        const url = String(foto.url);
+        const img = document.createElement("img");
+        img.className = "camino-evento__thumb";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.alt = titulo || "Foto";
+        img.title = (titulo || "Foto") + " — ampliar";
+        img.src = url;
+        img.addEventListener("click", function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (typeof window.verFoto === "function") {
+                window.verFoto(url, titulo || "Foto");
+            }
+        });
+        img.addEventListener("error", function () { img.style.display = "none"; });
+        return img;
+    }
+
+    /* Primera foto visible del evento (propia o de un cruce anidado). */
+    function PlayerFotoPrincipalEvento(ev) {
+        if (!ev || typeof ev !== "object") return null;
+        const fotos = Array.isArray(ev.fotos) ? ev.fotos : [];
+        for (let i = 0; i < fotos.length; i++) {
+            if (fotos[i] && fotos[i].url) return fotos[i];
+        }
+        const anidados = Array.isArray(ev.cruces_anidados) ? ev.cruces_anidados : [];
+        for (let i = 0; i < anidados.length; i++) {
+            const f = anidados[i] && Array.isArray(anidados[i].fotos) ? anidados[i].fotos : [];
+            for (let j = 0; j < f.length; j++) {
+                if (f[j] && f[j].url) return f[j];
+            }
+        }
+        return null;
+    }
+
     function PlayerRenderPanel(ruta) {
         const panel = document.getElementById("caminoPanel");
         if (!panel) return;
@@ -778,6 +817,10 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
 
             const marca = crearEl("span", "camino-evento__marca");
             boton.appendChild(marca);
+
+            const fotoCab = PlayerMiniaturaFoto(PlayerFotoPrincipalEvento(ev),
+                tipo === "cruce" ? "Cruce" : "Estancia");
+            if (fotoCab) boton.appendChild(fotoCab);
 
             const cuerpo = crearEl("span", "camino-evento__cuerpo");
             if (tipo === "estancia") {
@@ -864,10 +907,14 @@ $rf_videos_habilitados = (function_exists("videos_habilitados") && videos_habili
                         const ul = crearEl("ul", "camino-anidados");
                         anidados.forEach(function (cr) {
                             const li = crearEl("li", "camino-anidado");
+                            const fotosCr = Array.isArray(cr.fotos) ? cr.fotos : [];
+                            const thumbCr = PlayerMiniaturaFoto(fotosCr[0], "Cruce anidado");
+                            if (thumbCr) li.appendChild(thumbCr);
                             const tCr = PlayerEpoch(cr.instante);
                             const nombreLinea = (cr.linea && cr.linea.nombre) ? String(cr.linea.nombre) : "Cruce";
-                            li.textContent = (tCr !== null ? PlayerHora(tCr) + " · " : "") + nombreLinea
-                                + " · " + PlayerDireccion(cr.direccion);
+                            li.appendChild(crearEl("span", "camino-anidado__texto",
+                                (tCr !== null ? PlayerHora(tCr) + " · " : "") + nombreLinea
+                                + " · " + PlayerDireccion(cr.direccion)));
                             ul.appendChild(li);
                         });
                         det.appendChild(ul);
