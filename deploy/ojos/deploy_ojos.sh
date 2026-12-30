@@ -193,8 +193,11 @@ fi
 # Se compara el codigo que el proceso dice haber CARGADO al arrancar con el
 # checkout actual; si sirve una revision anterior, el despliegue falla.
 if systemctl is-active --quiet rf-labui.service 2>/dev/null; then
+    # V4.12: con la máquina cargada labui puede tardar >5 s en contestar;
+    # antes un simple tiempo de espera hacía fallar el despliegue entero.
     if ! python3 "$DIR/labs/josvision/tools/verify_loaded_revision.py" \
             --url "http://127.0.0.1:8790/rf/lab/api/status" \
+            --timeout 20 \
             --repo-root "$DIR" > /tmp/rf-labui-revision.json 2>&1; then
         echo "[ojos] ERROR: rf-labui sirve codigo de una revision anterior al checkout" >&2
         cat /tmp/rf-labui-revision.json >&2 || true
@@ -214,7 +217,8 @@ if printf '%s\n' "$CHANGED" | grep -qE '^(deploy/runtime/|deploy/systemd/rf-josv
     bash "$DIR/deploy/runtime/install.sh" --enable
 fi
 if systemctl is-active --quiet rf-josvision-runtime.service 2>/dev/null; then
-    if ! curl -fsS --max-time 3 http://127.0.0.1:8795/readyz >/tmp/rf-josvision-readyz.json 2>&1; then
+    # V4.12: margen bajo carga (3 s fallaba con la máquina a carga 30).
+    if ! curl -fsS --max-time 15 http://127.0.0.1:8795/readyz >/tmp/rf-josvision-readyz.json 2>&1; then
         echo "[ojos] ERROR: rf-josvision-runtime activo pero NO listo (modelo/proveedor)" >&2
         cat /tmp/rf-josvision-readyz.json >&2 || true
         exit 6
