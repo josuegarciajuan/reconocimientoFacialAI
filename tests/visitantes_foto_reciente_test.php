@@ -165,8 +165,8 @@ foreach ([
 ] as $pagina) {
     $c = $leer($pagina);
     vfr_ok(
-        strpos($c, 'n/d/Y') !== false,
-        'defecto del datepicker con año en ' . $pagina
+        strpos($c, 'rango_a_datepicker(') !== false,
+        'los campos pintan la fecha aplicada con año en ' . $pagina
     );
 }
 

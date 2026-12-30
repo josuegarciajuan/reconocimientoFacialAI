@@ -35,14 +35,14 @@ if (!in_array($estado_sel, ["en_curso", "cerrada"], true)) {
 $duracion_min = max(0, (int)($_GET["duracion_min"] ?? 0));
 $con_cruces = isset($_GET["con_cruces"]) && (string)$_GET["con_cruces"] === "1";
 
-$desde = trim((string)($_GET["desde"] ?? ""));
-if ($desde === "") {
-    $desde = date("n/d/Y") . " 12:00 AM";
-}
-$hasta = trim((string)($_GET["hasta"] ?? ""));
-if ($hasta === "") {
-    $hasta = date("n/d/Y") . " 11:59 PM";
-}
+[$rutas_desde_sql, $rutas_hasta_sql] = rango_fechas_a_sql(
+    trim((string)($_GET["desde"] ?? "")),
+    trim((string)($_GET["hasta"] ?? "")),
+    date("Y-m-d 00:00:00"),
+    date("Y-m-d 23:59:59")
+);
+$desde = rango_a_datepicker($rutas_desde_sql);
+$hasta = rango_a_datepicker($rutas_hasta_sql);
 
 // --- plano de fondo (para el reproductor 2D) ---
 $plano_url = plano_url($local_id);
@@ -137,11 +137,11 @@ $sin_maqueta = !plano3d_existe($local_id);
         </div>
         <div class="filter-item">
             <label for="desde">Desde</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="desde" value="<?= htmlspecialchars($desde, ENT_QUOTES); ?>">
+            <input data-timepicker="true" class="datepicker input border w-48" id="desde" value="<?= htmlspecialchars($desde, ENT_QUOTES); ?>">
         </div>
         <div class="filter-item">
             <label for="hasta">Hasta</label>
-            <input data-timepicker="true" class="datepicker input border w-32" id="hasta" value="<?= htmlspecialchars($hasta, ENT_QUOTES); ?>">
+            <input data-timepicker="true" class="datepicker input border w-48" id="hasta" value="<?= htmlspecialchars($hasta, ENT_QUOTES); ?>">
         </div>
         <button class="button text-white bg-theme-1 shadow-md" onclick="buscar()">Buscar</button>
     </div>

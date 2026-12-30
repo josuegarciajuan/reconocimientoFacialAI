@@ -17,16 +17,15 @@ $local_id = (int)$_SESSION["local_id"];
 $ahora = time();
 $inicio_hoy = strtotime(date("Y-m-d 00:00:00", $ahora));
 $fin_hoy = strtotime(date("Y-m-d 23:59:59", $ahora));
-$desde = trim((string)($_GET["desde"] ?? ""));
-if ($desde === "") { $desde = date("n/d/Y h:i A", $inicio_hoy); }
-$hasta = trim((string)($_GET["hasta"] ?? ""));
-if ($hasta === "") { $hasta = date("n/d/Y h:i A", $fin_hoy); }
 [$desde_sql, $hasta_sql] = rango_fechas_a_sql(
     trim((string)($_GET["desde"] ?? "")),
     trim((string)($_GET["hasta"] ?? "")),
     date("Y-m-d H:i:s", $inicio_hoy),
     date("Y-m-d H:i:s", $fin_hoy)
 );
+// Los campos muestran la fecha ya resuelta y CON año (el datepicker la reescribe al iniciarse).
+$desde = rango_a_datepicker($desde_sql);
+$hasta = rango_a_datepicker($hasta_sql);
 
 $camara_filtro = (isset($_GET["camara"]) && $_GET["camara"] !== "" && $_GET["camara"] !== "-") ? (int)$_GET["camara"] : 0;
 $trabajador_filtro = (isset($_GET["trabajador"]) && $_GET["trabajador"] == 1);
