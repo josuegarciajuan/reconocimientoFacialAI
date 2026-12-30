@@ -117,7 +117,7 @@ Environment=RF_HQ_FIRST=active
 Environment=RF_HQ_HISTORY_WINDOW_S=30.0
 Environment=RF_HQ_HISTORY_MAX_WINDOW_S=45.0
 Environment=RF_HQ_HISTORY_POST_S=2.5
-Environment=RF_HQ_HISTORY_MAX_DECODE=2
+Environment=RF_HQ_HISTORY_MAX_DECODE=4
 Environment=RF_HQ_HISTORY_BUDGET_MB=1536
 Environment=RF_HQ_HISTORY_MAX_FRAMES=24
 # V4.12: muestreo de decodificación (2 fps). Sin él, una ventana de 45 s a
