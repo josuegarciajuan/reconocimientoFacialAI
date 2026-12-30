@@ -11,6 +11,7 @@
 
 require_once __DIR__ . "/db.php";
 require_once __DIR__ . "/photo_images.php";
+require_once __DIR__ . "/fechas.php";
 
 /**
  * Instante real de captura (`Y-m-d H:i:s`) deducido del nombre del fichero.
@@ -94,6 +95,106 @@ function foto_persona_primera_id(int $persona_id, bool $nueva = false): int
         }
     }
     return 0;
+}
+
+/**
+ * URL de la foto EXISTENTE más reciente de una persona (ver
+ * `foto_persona_reciente_id`). "" si no hay ninguna.
+ */
+function foto_persona_reciente_url(int $persona_id, array $filtros = []): string
+{
+    $id = foto_persona_reciente_id($persona_id, $filtros);
+    return $id > 0 ? "./caras_procesadas/" . $id . ".jpg" : "";
+}
+
+/**
+ * id de la foto EXISTENTE más reciente de una persona, o 0.
+ *
+ * Ordena por el instante REAL de captura —`COALESCE(captured_at, estancia.fecha_ini)`
+ * con desempate por id—, el mismo criterio que la galería de la ficha.
+ *
+ * `$filtros` (todos opcionales) acota qué fotos cuentan:
+ *   - `local_id`  int  cámaras del local de la sesión
+ *   - `camara_id` int  una sola cámara (0/ausente = todas)
+ *   - `desde` / `hasta` "Y-m-d H:i:s" sobre el instante de captura
+ *
+ * Si con filtros no hay ninguna foto y `$respaldo` es true, se devuelve la más
+ * reciente sin filtros (así una fila del listado nunca se queda sin cara).
+ */
+function foto_persona_reciente_id(int $persona_id, array $filtros = [], bool $respaldo = true): int
+{
+    if ($persona_id <= 0) {
+        return 0;
+    }
+    $id = foto_persona_reciente_id_filtrada($persona_id, $filtros);
+    if ($id === 0 && $respaldo && $filtros) {
+        $id = foto_persona_reciente_id_filtrada($persona_id, []);
+    }
+    return $id;
+}
+
+/** Una pasada de `foto_persona_reciente_id` sin respaldo. */
+function foto_persona_reciente_id_filtrada(int $persona_id, array $filtros): int
+{
+    $where = ["e.persona_id = ?"];
+    $params = [$persona_id];
+    if ((int)($filtros["local_id"] ?? 0) > 0) {
+        $where[] = "c.local_id = ?";
+        $params[] = (int)$filtros["local_id"];
+    }
+    if ((int)($filtros["camara_id"] ?? 0) > 0) {
+        $where[] = "e.camara_id = ?";
+        $params[] = (int)$filtros["camara_id"];
+    }
+    if ((string)($filtros["desde"] ?? "") !== "") {
+        $where[] = "COALESCE(f.captured_at, e.fecha_ini) >= ?";
+        $params[] = (string)$filtros["desde"];
+    }
+    if ((string)($filtros["hasta"] ?? "") !== "") {
+        $where[] = "COALESCE(f.captured_at, e.fecha_ini) <= ?";
+        $params[] = (string)$filtros["hasta"];
+    }
+    $rows = DB::select(
+        "SELECT f.id FROM fotos f
+         JOIN estancias e ON e.id = f.estancia_id
+         JOIN camaras c ON c.id = e.camara_id
+         WHERE " . implode(" AND ", $where) . "
+         ORDER BY COALESCE(f.captured_at, e.fecha_ini) DESC, f.id DESC",
+        $params
+    );
+    foreach ($rows as $r) {
+        $id = (int)$r["id"];
+        if (foto_existe($id)) {
+            return $id;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Filtros de foto equivalentes a los del listado de visitantes (parámetros
+ * `camara`, `desde` y `hasta` del datepicker).
+ *
+ * - Sin las claves `desde`/`hasta` (p. ej. desde la ficha, que no tiene esos
+ *   campos) no hay límite de fechas: la más reciente de cualquier día.
+ * - Clave presente pero vacía = el día de hoy completo, igual que el listado.
+ */
+function fotos_filtros_visitante(array $src, int $local_id): array
+{
+    $cam = trim((string)($src["camara"] ?? ""));
+    $filtros = [
+        "local_id"  => $local_id,
+        "camara_id" => ($cam !== "" && $cam !== "-") ? (int)$cam : 0,
+        "desde"     => null,
+        "hasta"     => null,
+    ];
+    if (array_key_exists("desde", $src)) {
+        $filtros["desde"] = rango_a_sql(trim((string)$src["desde"]), date("Y-m-d 00:00:00"));
+    }
+    if (array_key_exists("hasta", $src)) {
+        $filtros["hasta"] = rango_a_sql(trim((string)$src["hasta"]), date("Y-m-d 23:59:59"));
+    }
+    return $filtros;
 }
 
 /**

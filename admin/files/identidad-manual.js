@@ -181,14 +181,34 @@
       '<div id="rf-im-res" class="rf-im-list" role="listbox"></div>';
   }
 
+  // Filtros con los que está cargado el listado de visitantes (cámara y rango
+  // de fechas). La miniatura de cada persona es su foto más reciente dentro de
+  // esos filtros; en la ficha no hay inputs y no se envía ninguno.
+  function filtrosListado() {
+    var f = {};
+    var cam = doc.getElementById("camara");
+    var desde = doc.getElementById("desde");
+    var hasta = doc.getElementById("hasta");
+    if (cam) { f.camara = cam.value; }
+    if (desde) { f.desde = desde.value; }
+    if (hasta) { f.hasta = hasta.value; }
+    return f;
+  }
+
+  function conFiltros(params) {
+    var out = filtrosListado();
+    Object.keys(params || {}).forEach(function (k) { out[k] = params[k]; });
+    return out;
+  }
+
   function cargarCandidatos(q, excluir) {
     var res = doc.getElementById("rf-im-res");
     if (!res) { return; }
     res.innerHTML = '<div class="rf-im-empty">Buscando…</div>';
-    getAction("candidatos", {
+    getAction("candidatos", conFiltros({
       q: q || "",
       excluir: (excluir || []).join(",")
-    }, function (data) {
+    }), function (data) {
       var box = doc.getElementById("rf-im-res");
       if (!box) { return; }
       if (!data || !data.ok) {
@@ -246,7 +266,7 @@
 
   function abrirPreviewUnir(a, b) {
     abrirModal("Uniendo personas…", '<div class="rf-im-empty">Cargando vista previa…</div>');
-    getAction("preview_unir", { dst: a.id, src: b.id }, function (data) {
+    getAction("preview_unir", conFiltros({ dst: a.id, src: b.id }), function (data) {
       if (!data || !data.ok) {
         abrirModal("No se puede unir", '<div class="rf-im-warn">' +
           h((data && data.error) || "No se pudo preparar la vista previa.") + '</div>' +

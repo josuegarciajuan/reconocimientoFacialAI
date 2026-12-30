@@ -8,6 +8,11 @@
 /**
  * Convierte el formato de los inputs datepicker "n/d hh:mm AM|PM" a "Y-m-d H:i:s".
  * Si la cadena está vacía o malformada, devuelve $defecto.
+ *
+ * El datepicker no envía año: se elige la ocurrencia más cercana a «ahora»
+ * (año anterior, actual o siguiente). Así, filtrar el 30/12 el día 2 de enero
+ * resuelve el 30/12 del año pasado (y no dentro de 11 meses), y filtrar
+ * «hasta 02/01» el 30 de diciembre resuelve el 2 de enero del año que entra.
  */
 function rango_a_sql($str, $defecto) {
     if ($str === null || trim((string)$str) === "") {
@@ -32,8 +37,25 @@ function rango_a_sql($str, $defecto) {
     } elseif ($ampm === "AM" && $h === 12) {
         $h = 0;
     }
-    $anio = (int)date("Y");
-    return sprintf("%04d-%02d-%02d %02d:%02d:00", $anio, $mes, $dia, $h, $m);
+    $ahora = time();
+    $anio = (int)date("Y", $ahora);
+    $mejor = null;
+    $mejor_dist = null;
+    foreach ([$anio - 1, $anio, $anio + 1] as $candidato) {
+        $ts = mktime($h, $m, 0, $mes, $dia, $candidato);
+        if ($ts === false) {
+            continue;
+        }
+        $dist = abs($ts - $ahora);
+        if ($mejor_dist === null || $dist < $mejor_dist) {
+            $mejor_dist = $dist;
+            $mejor = $ts;
+        }
+    }
+    if ($mejor === null) {
+        return $defecto;
+    }
+    return date("Y-m-d H:i:s", $mejor);
 }
 
 /**

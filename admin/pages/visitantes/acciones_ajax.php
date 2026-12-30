@@ -128,6 +128,9 @@ switch ($_GET["a"] ?? "") {
              LIMIT 30",
             $params
         );
+        // La miniatura es la foto más reciente dentro de los filtros con los que
+        // está cargado el listado (camara/desde/hasta); sin filtros, la más reciente.
+        $filtros_foto = fotos_filtros_visitante($_GET, $local_id);
         $out = [];
         foreach ($rows as $r) {
             $pid = (int)$r["id"];
@@ -135,7 +138,7 @@ switch ($_GET["a"] ?? "") {
                 "id" => $pid,
                 "label" => persona_label((string)$r["nombre"], (string)$r["cod_interno"]),
                 "cod" => (string)$r["cod_interno"],
-                "thumb" => foto_persona_url($pid),
+                "thumb" => foto_persona_reciente_url($pid, $filtros_foto),
                 "fotos" => (int)$r["fotos"],
                 "estancias" => (int)$r["estancias"],
                 "ultima" => (string)($r["ultima"] ?? ""),
@@ -173,14 +176,15 @@ switch ($_GET["a"] ?? "") {
         $enc_res = rf_im_cli(["encodings", (string)$local_id,
             (string)$dst["cod_interno"], (string)$src["cod_interno"]]);
         $enc = is_array($enc_res["encodings"] ?? null) ? $enc_res["encodings"] : [];
-        $card = static function (array $p, array $st) use ($enc): array {
+        $filtros_foto = fotos_filtros_visitante($_GET, $local_id);
+        $card = static function (array $p, array $st) use ($enc, $filtros_foto): array {
             $pid = (int)$p["id"];
             $cod = (string)$p["cod_interno"];
             return [
                 "id" => $pid,
                 "label" => persona_label((string)$p["nombre"], $cod),
                 "cod" => $cod,
-                "thumb" => foto_persona_url($pid),
+                "thumb" => foto_persona_reciente_url($pid, $filtros_foto),
                 "fotos" => $st["fotos"],
                 "estancias" => $st["estancias"],
                 "camaras" => $st["camaras"],
