@@ -1777,6 +1777,28 @@ class MainHistoryService:
                             "window_end": merged.window_end}
             # Nueva petición.
             self._prune_requests_locked(now)
+            # V4.12: una sola petición viva por cámara. Las ventanas de pistas
+            # distintas se solapan casi siempre; admitir varias a la vez
+            # llenaba la cola (180 descartes por cupo en 19 min) y producía
+            # `asociacion_ambigua` (18). Se rechaza la nueva mientras haya una
+            # viva de esa cámara; se prioriza la que ya está en curso.
+            for _rid_v, _r_v in list(self._requests.items()):
+                if _rid_v == pass_req.request_id:
+                    continue
+                if _rid_v in self._terminal_requests:
+                    continue
+                if str(_r_v.camera_id) == cid:
+                    self.counters["hq_rejected_cam_busy"] += 1
+                    self._note_missing("rejected_cam_busy", cid)
+                    self._note_motive("rejected_cam_busy")
+                    self._trace_reject(
+                        pass_req.request_id, "rejected_cam_busy",
+                        camera_id=cid, event_id=str(pass_req.event_id),
+                        track_id=str(pass_req.track_id),
+                        first_ts=float(pass_req.first_ts),
+                        last_ts=float(pass_req.last_ts))
+                    return {"admitted": False, "status": "rejected_cam_busy",
+                            "request_id": pass_req.request_id}
             # V4.12: rechazo temprano si la ventana ya no es recuperable del
             # búfer (sin keyframe anterior o inicio ya expulsado). Antes se
             # encolaba y gastaba turno de decodificación para acabar igual en
