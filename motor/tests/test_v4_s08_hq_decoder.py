@@ -415,8 +415,9 @@ def test_s08_retro_off_global_hasta_s09(monkeypatch):
     root = Path(__file__).resolve().parents[2]
     for unit in ("rf-stream.service", "rf-stream-viavalentia.service"):
         text = (root / "deploy" / "systemd" / unit).read_text()
-        # V4.1/R03.2: retro OFF global mientras no haya capacidad/beneficio;
-        # la politica sigue siendo unica (sin listas de camaras).
-        assert "RF_F4_RETRO_BUFFER=0" in text
+        # V4/S09+: el retro esta ACTIVO globalmente en las 42 camaras (sin
+        # listas ni pilotos). V4.12: la expectativa anterior (OFF) quedo
+        # obsoleta cuando se activo el 29-dic y hacia fallar la bateria.
+        assert "RF_F4_RETRO_BUFFER=1" in text
         assert "RF_F4_RETRO_CAMERAS=\n" in text
         assert "RF_F4_RETRO_CAMERAS_FORZAR=0" in text
