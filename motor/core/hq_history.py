@@ -1436,11 +1436,18 @@ class MainHistoryService:
             self._cam(cid)["sin_tap"] = True
             self._note_missing("sin_tap", cid)
             return
-        if self._tap_factory is not None:
-            tap_factory = self._tap_factory
-        else:
-            from motor.core.hq_frame_provider import FFmpegPacketTap
-            tap_factory = None
+        self._abrir_tap(cid)
+
+    def _abrir_tap(self, cid: str) -> None:
+        """Crea y arranca el tap comprimido de la cámara si no existe (V4.12)."""
+        cid = str(cid)
+        if cid in self.taps:
+            return
+        spec = self._specs.get(cid) or {}
+        main = str(spec.get("main_url") or "")
+        if not main.lower().startswith("rtsp://"):
+            return
+        tap_factory = self._tap_factory
 
         def _on_packet(pkt, codec, params, _cid=cid):
             self.on_packet(_cid, pkt, codec, params)
@@ -1458,6 +1465,43 @@ class MainHistoryService:
             tap.start()
         except Exception as exc:  # noqa: BLE001
             self._note_motive(f"tap_error:{type(exc).__name__}")
+
+    def set_tap_activo(self, camera_id: str, activo: bool) -> bool:
+        """Arranca o para el tap HQ de una cámara según su captura esté viva.
+
+        V4.12: una cámara que no entrega fotogramas (RTSP caído) no puede
+        aportar ventana histórica; su tap solo abre otra conexión y gasta CPU.
+        En `mail` las cámaras 35-49 llevan días sin conectar (0 frames, ~20
+        reconexiones cada 9 min) y sus taps consumían ~1 núcleo. El búfer y el
+        spec se conservan: al volver la captura se reabre el tap y la ventana
+        se rellena sola.
+
+        Devuelve True si cambió el estado. Nunca lanza.
+        """
+        cid = str(camera_id)
+        try:
+            with self._lock:
+                if cid not in self._specs:
+                    return False
+                st = self._cam(cid)
+                if activo:
+                    if cid in self.taps:
+                        return False
+                    st["tap_suspendido"] = False
+                    self._abrir_tap(cid)
+                    return cid in self.taps
+                tap = self.taps.pop(cid, None)
+                if tap is None:
+                    return False
+                st["tap_suspendido"] = True
+                self._note_motive("tap_suspendido_captura_caida")
+            try:
+                tap.stop()
+            except Exception:  # noqa: BLE001 — el tap ya está fuera del mapa
+                pass
+            return True
+        except Exception:  # noqa: BLE001 — nunca rompe el estado del runner
+            return False
 
     def _bajar_camara(self, cid: str) -> None:
         self.jpeg_sources.pop(cid, None)

@@ -56,9 +56,11 @@ los taps HQ), ffmpeg 70 %.
   (~85 % de lo decodificado se tiraba). El fps de ANÁLISIS (`_analysis_eff_fps`)
   usa ahora el mismo tope, así que la ventana de movimiento sigue midiendo
   segundos reales (2 s → 8 frames a 4 fps, misma proporción de disparo).
-- Pendiente de medir tras el despliegue: 15 cámaras 35-49 de viavalentía siguen
-  sin conectar (0 frames, reconnects) y sus taps HQ consumen CPU sin poder dar
-  imagen; candidato siguiente: no abrir tap mientras la captura esté caída.
+- Taps HQ ligados a la captura (`_reconciliar_taps_hq` + `set_tap_activo`): una
+  cámara sin fotogramas durante 60 s (RTSP caído, p. ej. 35-49 del hotel) para
+  su tap y deja de reintentar; al volver la captura se reabre. Con 90 s de gracia
+  en el arranque para no suspender ningún tap antes de recibir los primeros
+  fotogramas. Pruebas: `motor/tests/test_hq_tap_captura_viva.py`.
 
 ## Pendiente (hacer antes de dar el plan por cerrado)
 
