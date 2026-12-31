@@ -132,7 +132,12 @@ Environment=RF_DISK_RESERVE_GB=30
 Environment=RF_CAPTURE_PROFILE_APPLY=0
 # V3/F1: 31 cámaras decodificaban ~23,5 fps cada una (~728 fps) para procesar
 # ~1 fps/cámara. Tope 8 fps = 3× menos decodificación; 0 = sin límite.
-Environment=RF_STREAM_CAPTURE_MAX_FPS=8
+# V4.12: 4 fps de decodificacion por camara (antes 8). El consumidor
+# entrega ~1-2 fps por camara y ~85% de los fotogramas decodificados se
+# tiraban; con la CPU saturada (carga 24) esto libera ~1 nucleo por
+# instancia sin perder cobertura (la ventana de movimiento sigue en
+# segundos y la HQ muestrea a 1 fps).
+Environment=RF_STREAM_CAPTURE_MAX_FPS=4
 Environment=RF_STREAM_MOTION_SUBSTREAM=1
 # V4.3/T03: inferencia (detección + embedding) en proceso hijo aislado
 # con prioridad propia; el runner conserva identidad y publicación.

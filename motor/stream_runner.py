@@ -1603,6 +1603,26 @@ class StreamRunner:
             self._cap_cfg = cfg
         return cfg
 
+    def _analysis_eff_fps(self, spec) -> float:
+        """FPS efectivo de ANÁLISIS de una cámara (V4.12).
+
+        `spec.fps` es el nominal de la cámara; `max_fps` (RF_STREAM_MAX_FPS) y
+        `capture_max_fps` (RF_STREAM_CAPTURE_MAX_FPS) recortan lo que de
+        verdad se decodifica. La ventana de movimiento se expresa en segundos
+        (`segundos_analizar`), así que su buffer se construye con el fps REAL:
+        alimentar a 4 fps un detector de 8 fps duplicaría la ventana de "2 s" y
+        retrasaría el disparo.
+        """
+        try:
+            fps = float(getattr(spec, "fps", 0) or 0)
+        except (TypeError, ValueError):
+            fps = 0.0
+        topes = [float(self.max_fps or 0.0), float(self.capture_max_fps or 0.0)]
+        for tope in topes:
+            if tope > 0:
+                fps = min(fps, tope) if fps > 0 else tope
+        return max(1.0, fps)
+
     def _build_runtime(self, spec: CameraSpec) -> CameraRuntime:
         from motor.core.motion import MotionConfig, MotionDetector
 
@@ -1617,8 +1637,7 @@ class StreamRunner:
         # La ventana de movimiento debe usar el fps REAL de procesado, no el
         # fps nominal de la cámara: con `fps=15` y `max_fps=8` la ventana de
         # 3 s abarcaba 5,6 s y exigía 36 fotogramas con movimiento (~4,5 s).
-        eff_fps = max(1, min(float(spec.fps), float(self.max_fps))
-                      if self.max_fps else float(spec.fps))
+        eff_fps = self._analysis_eff_fps(spec)
         motion = MotionDetector(MotionConfig(
             segundos_analizar=spec.segundos_analizar,
             porcentaje_mov=spec.porcentaje_mov,
@@ -1784,8 +1803,10 @@ class StreamRunner:
         motion_cfg = None
         if aislada and _env_flag_int("RF_CAPTURE_MOTION_CHILD", 0):
             try:
-                eff_fps = max(1, min(float(spec.fps), float(self.max_fps))
-                              if self.max_fps else float(spec.fps))
+                # V4.12: mismo fps efectivo que el análisis (incluye el tope de
+                # decodificación capture_max_fps) para que la ventana del
+                # detector de movimiento siga midiendo segundos reales.
+                eff_fps = self._analysis_eff_fps(spec)
                 motion_cfg = {
                     "segundos_analizar": int(spec.segundos_analizar),
                     "porcentaje_mov": int(spec.porcentaje_mov),

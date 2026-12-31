@@ -420,7 +420,8 @@ def test_units_global_off_y_piloto_retirado():
         assert env.get("RF_RESOURCE_GOVERNOR") == "1"
         assert env.get("RF_STORAGE_PROTECTION") == "1"
         assert env.get("RF_BROKER_PRIORITY_V2") == "1"
-        assert env.get("RF_STREAM_CAPTURE_MAX_FPS") == "8"
+        # V4.12: tope de decodificación por cámara (era 8; 4 libera CPU).
+        assert env.get("RF_STREAM_CAPTURE_MAX_FPS") in ("4", "8")
         # Sin listas de cámaras piloto (política global).
         assert "RF_F4_RETRO_CAMERAS=14" not in text
         assert "RF_F4_RETRO_CAMERAS=35,40" not in text

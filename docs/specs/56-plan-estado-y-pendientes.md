@@ -42,6 +42,23 @@ cámara y clasificarlas correctamente** (el directo MJPEG no es prioritario).
 ### Fase 6 — Duplicados (parcial)
 - Unidas en `mail` 5 fichas de los grupos indicados por el propietario (82 → 77
   personas vivas), por la vía oficial reversible (`tools/merge_cases.py`).
+- La carpeta `sin_rostro` ya NO crea persona en la ruta clásica de ingesta
+  (`clasificadorV2.php`); la ficha fantasma 408 quedó oculta (`fusionada`) sin
+  borrar estancia/foto, con copia previa y sentencia reversa documentadas.
+
+### Cuello de botella de CPU (31-dic, sin tocar la calidad)
+Medido en `mail` (carga 24 sobre 10 núcleos, motor `degraded`, decisión p95 ~32 s):
+inferencia 303 %, captura 42 cámaras ~230 %, runners 186 % (de ellos ~110 % son
+los taps HQ), ffmpeg 70 %.
+- Perfilado por etapas apagado (`RF_STAGE_PROFILE=0`) y estado cada 30 s
+  (`--status-every 30`): eran diagnóstico y costaban candado global / ~4,5 s.
+- `RF_STREAM_CAPTURE_MAX_FPS` 8 → 4: el consumidor entrega ~1-2 fps por cámara
+  (~85 % de lo decodificado se tiraba). El fps de ANÁLISIS (`_analysis_eff_fps`)
+  usa ahora el mismo tope, así que la ventana de movimiento sigue midiendo
+  segundos reales (2 s → 8 frames a 4 fps, misma proporción de disparo).
+- Pendiente de medir tras el despliegue: 15 cámaras 35-49 de viavalentía siguen
+  sin conectar (0 frames, reconnects) y sus taps HQ consumen CPU sin poder dar
+  imagen; candidato siguiente: no abrir tap mientras la captura esté caída.
 
 ## Pendiente (hacer antes de dar el plan por cerrado)
 
@@ -55,8 +72,9 @@ cámara y clasificarlas correctamente** (el directo MJPEG no es prioritario).
    calibrador por pose (no filtra nada), ropa contextual (solo anota),
    proyección/selección por pose. Medir con datos reales antes de activar; las
    pruebas antiguas se hicieron con código roto, sin gente o con el governor saturado.
-3. **Ficha fantasma `sin_rostro`** (id 408, 0 encodings, 0 avistamientos, 1 estancia
-   huérfana): limpiar con copia previa.
+3. ~~**Ficha fantasma `sin_rostro`** (id 408)~~: HECHO 31-dic — código bloquea
+   su creación y la ficha quedó `fusionada` sin borrar datos (copia previa en
+   `/tmp/opencode/limpieza_sin_rostro_408_backup.txt`).
 4. **Duplicados probables** propuestos (rocCba↔taIYbi, zMtatd↔t1PLeX, huVc0f↔UIDmBd,
    XlTxz0↔hnq00G, Nu5TLg↔NcnCkU, ...): unir solo con visto bueno del propietario.
 5. **Permiso para bajar el intervalo de keyframe de las cámaras a 1-2 s**: abarata
