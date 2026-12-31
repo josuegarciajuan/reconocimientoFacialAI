@@ -885,6 +885,13 @@ class Config:
     # Regla: una cara < identity_birth_min_side no crea identidad sola; solo
     # con evidencia sostenida (nº de observaciones y segundos de pista).
     identity_birth_min_side: float = 40.0     # RF_IDENTITY_BIRTH_MIN_SIDE
+    # V4.12: lado mínimo de la cara en el stream ANALIZADO (px reales, no
+    # equivalentes del principal) para crear una ficha. El análisis en
+    # substream (704x576) se escala x2,7 al tamaño del principal; una cara de
+    # 20 px reales pasaba por 54 px y creaba identidad siendo ruido. Con esto
+    # una cara pequeña no nace: queda diferida y debe llegar por HQ o con
+    # varias observaciones coherentes. 0 = desactivado.
+    identity_birth_min_stream_side: float = 0.0  # RF_IDENTITY_BIRTH_MIN_STREAM_SIDE
     identity_birth_min_obs_small: int = 4     # RF_IDENTITY_BIRTH_MIN_OBS_SMALL
     identity_birth_min_track_s: float = 3.0   # RF_IDENTITY_BIRTH_MIN_TRACK_S
     # Pero si una cara pequeña hace un match CONTUNDENTE (seguro) con una
@@ -1743,6 +1750,9 @@ class Config:
             ruta, "RF_IDENTITY_DUP_GROUP_COS", cfg.identity_dup_group_cos)
         cfg.identity_birth_min_side = get_float(
             ruta, "RF_IDENTITY_BIRTH_MIN_SIDE", cfg.identity_birth_min_side)
+        cfg.identity_birth_min_stream_side = get_float(
+            ruta, "RF_IDENTITY_BIRTH_MIN_STREAM_SIDE",
+            cfg.identity_birth_min_stream_side)
         cfg.identity_birth_min_obs_small = get_int(
             ruta, "RF_IDENTITY_BIRTH_MIN_OBS_SMALL", cfg.identity_birth_min_obs_small)
         cfg.identity_birth_min_track_s = get_float(
