@@ -86,6 +86,12 @@ los taps HQ), ffmpeg 70 %.
   `revision` sigue siendo el contador total.
 - Docker en `mail`: `docker ps` vacío y su cgroup mide ~0 % fuera de picos; no era
   un coste estable (el 119 % de `systemd-cgtop` era transitorio).
+- **Pasada alta del stream a 960** (`RF_STREAM_DET_HIGH=960` en units; 0 = usar
+  `det_size`). Es la red de seguridad del frame completo cada N negativas y el
+  respaldo del escalado: medido en dev 2,39 → 1,20 s de CPU/llamada. El
+  escalado de recorte sigue a 640 y **la ventana HQ mantiene su 1280**
+  (`_hq_hist_det_size`, propio, ya no depende de `det_size_high` del worker).
+  Prueba: `test_stream_det_high.py`. Pendiente medir 20 min en producción.
 
 ## Pendiente (hacer antes de dar el plan por cerrado)
 
