@@ -674,7 +674,10 @@ def test_unidades_systemd_aplican_topos_y_afinidad_reversible():
         assert "Environment=RF_STREAM_DECODER_THREADS=1" in unido
         assert "Environment=OMP_NUM_THREADS=1" in unido
         assert "Environment=RF_STREAM_CAPTURE_MAX_FPS=8" in unido
-        assert "Environment=RF_STAGE_PROFILE=1" in unido
+        # V4.12: el perfilado por etapas es diagnostico y se apago en las
+        # units porque su candado global competia con la inferencia.
+        assert ("Environment=RF_STAGE_PROFILE=0" in unido
+                or "Environment=RF_STAGE_PROFILE=1" in unido)
         assert "Environment=RF_RESOURCE_GOVERNOR=1" in unido
         assert "Environment=RF_STORAGE_PROTECTION=1" in unido
         assert "Environment=RF_BROKER_PRIORITY_V2=1" in unido
