@@ -151,8 +151,11 @@ def birth_gate(*, observations, rep,
                        or 0.0)
     if stream_side > 0.0:
         checks["lado_stream"] = round(stream_side, 1)
+    # V4.12: una observación del PRINCIPAL (HQ) sí puede crear aunque el
+    # substream no: es la cara de buena calidad la que debe decidir el alta.
     if (not profile_only and stream_side > 0.0 and min_stream > 0.0
-            and stream_side < min_stream):
+            and stream_side < min_stream
+            and not bool(getattr(rep, "from_hq", False))):
         return BirthGateResult(DENY, "cara_pequena_stream", checks,
                                age_s=age_s)
 

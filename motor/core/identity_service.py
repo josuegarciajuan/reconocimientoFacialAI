@@ -298,6 +298,9 @@ class Observation:
     # faceness (norma ArcFace) depende de esta resolución, no de la escalada a
     # px del principal. Al final para no alterar el orden posicional histórico.
     face_side_stream: float = 0.0
+    # V4.12: observación extraída del stream PRINCIPAL (HQ). Puede cerrar un
+    # alta que una cara pequeña del substream no puede crear.
+    from_hq: bool = False
 
     def quality_rank(self) -> tuple[float, float]:
         return (float(self.sharpness), float(self.det_score))
