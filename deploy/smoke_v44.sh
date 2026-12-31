@@ -161,13 +161,20 @@ proc_start_epoch() {  # $1=servicio -> epoch (acepta numero o fecha systemd)
     printf '%s' "$ep"
 }
 LOCAL_MARKER_SVC="$(marker_get_local ojos services)"
+LOCAL_MARKER_HAS_SVC=0
+if declare -F rf_marker_path >/dev/null 2>&1 && grep -q '^services=' "$(rf_marker_path ojos)" 2>/dev/null; then
+    LOCAL_MARKER_HAS_SVC=1
+fi
 if [ -n "$LOCAL_MARKER_TS" ]; then
     CHECKS=$((CHECKS+1))
     for s in $LOCAL_REQUIRED; do
         # V4.12: despliegue selectivo. Si el marcador anota qué servicios se
-        # reiniciaron, solo se exige arranque posterior a esos; los demás
-        # siguen sirviendo el código correcto si el diff no los tocaba.
-        if [ -n "$LOCAL_MARKER_SVC" ]; then
+        # reiniciaron, solo se exige arranque posterior a esos; si la lista
+        # está presente y vacía, no se reinició ninguno (cambio web/docs).
+        if [ "$LOCAL_MARKER_HAS_SVC" = "1" ]; then
+            if [ -z "$LOCAL_MARKER_SVC" ]; then
+                continue
+            fi
             case " $LOCAL_MARKER_SVC " in
                 *" $s "*) : ;;
                 *) continue ;;
@@ -415,10 +422,18 @@ else
             fail "mail: marcador desplegado ($MAIL_MARKER_SHA) != main ($MAIN_SHA)"
         fi
         MAIL_MARKER_SVC="$(printf '%s\n' "$MAIL_MARKER" | grep -m1 '^services=' | cut -d= -f2- || true)"
+        MAIL_MARKER_HAS_SVC=0
+        if printf '%s\n' "$MAIL_MARKER" | grep -q '^services='; then
+            MAIL_MARKER_HAS_SVC=1
+        fi
         if [ -n "$MAIL_MARKER_TS" ]; then
             for s in $MAIL_REQUIRED; do
-                # V4.12: despliegue selectivo: solo los servicios reiniciados.
-                if [ -n "$MAIL_MARKER_SVC" ]; then
+                # V4.12: despliegue selectivo: solo los servicios reiniciados
+                # (lista vacía presente = no se reinició ninguno).
+                if [ "$MAIL_MARKER_HAS_SVC" = "1" ]; then
+                    if [ -z "$MAIL_MARKER_SVC" ]; then
+                        continue
+                    fi
                     case " $MAIL_MARKER_SVC " in
                         *" $s "*) : ;;
                         *) continue ;;
