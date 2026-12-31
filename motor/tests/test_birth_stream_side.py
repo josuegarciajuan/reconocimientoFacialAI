@@ -41,3 +41,11 @@ def test_flag_apagada_no_cambia_nada():
     r = birth_gate(observations=[o], rep=o,
                    cfg=_cfg(identity_birth_min_stream_side=0.0), age_s=0.5)
     assert r.decision == ALLOW
+
+
+def test_hq_puede_crear_con_cara_pequena_stream():
+    from dataclasses import replace
+    o = _obs(side=54.0, stream=20.0)
+    o_hq = replace(o, from_hq=True)
+    r = birth_gate(observations=[o_hq], rep=o_hq, cfg=_cfg(), age_s=0.5)
+    assert r.decision == ALLOW

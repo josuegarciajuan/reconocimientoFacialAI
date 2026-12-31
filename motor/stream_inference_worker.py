@@ -7256,6 +7256,8 @@ class InferenceWorker:
             frame_h=_frame_size(img)[1],
             event_id=str(getattr(candidate, "event_id", "") or ""),
             generation=str(getattr(self, "generation", "") or ""),
+            from_hq=(str(getattr(candidate, "source", "") or "")
+                     in ("hq", "hq_confirm")),
         )
         camera_id = str(candidate.camera_id)
         frame_idx = int(candidate.frame_idx)
