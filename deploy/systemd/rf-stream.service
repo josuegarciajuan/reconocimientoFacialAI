@@ -34,8 +34,12 @@ Environment=OMP_NUM_THREADS=1
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
 Environment=NUMEXPR_NUM_THREADS=1
-# Perfilado por etapas (wall+CPU): apagado por defecto (0); activar con 1.
-Environment=RF_STAGE_PROFILE=1
+# Perfilado por etapas: OFF (V4.12). `StageProfiler.add` toma un candado
+# global en cada etapa desde los 3 hilos de inferencia y el de estado; con la
+# CPU saturada (carga 36) ese candado se veia en los volcados de atasco.
+# Es solo diagnostico: apagarlo no cambia ninguna decision. Reactivar con 1
+# para una sesion de perfilado puntual.
+Environment=RF_STAGE_PROFILE=0
 Environment=RF_HQ_FPS=1
 # V3/F2+F14A (activación): gestor dinámico de recursos y protección de
 # almacenamiento/memoria. El .env de producción (EnvironmentFile) va después.
@@ -165,7 +169,7 @@ Environment=RF_CLIP_CLEANUP_MAX_FILES=5000
 Environment=RF_CLIP_CLEANUP_MAX_S=30
 Environment=RF_MOTION_STABILIZE_S=2
 Environment=RF_MOTION_EARLY_MIN_FRAMES=1
-ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --local 1 --status-file /root/reconocimientoFacial/motor/logs/stream_status.json
+ExecStart=/root/reconocimientoFacial/motor/venv/bin/python -m motor.stream_runner --mode ${RF_STREAM_MODE} --local 1 --status-file /root/reconocimientoFacial/motor/logs/stream_status.json --status-every 30
 # Se reinicia también si el watchdog detiene el proceso por salud crítica
 # (sale con 0), pero con límite de intentos para no entrar en bucle si el
 # problema es persistente (p. ej. todas las cámaras caídas).
