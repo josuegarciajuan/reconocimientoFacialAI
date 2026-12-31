@@ -80,6 +80,10 @@ los taps HQ), ffmpeg 70 %.
   **retención del ledger a 128 filas terminales** (`RF_HQ_LEDGER_MAX_TERMINAL`;
   el fichero había llegado a 2,2 MB / 2056 filas y se reescribía entero ~1/s).
   Pruebas: `test_annexb_feed_grande.py`, `test_ledger_max_terminal.py`.
+- `revision_hashes` del ledger acotado a las **8 últimas** revisiones: las
+  peticiones de presencia se extienden sin parar (revisión 2804 = 191 KB de
+  hashes en una sola fila; el fichero seguía en 808 KB con 128 filas). El campo
+  `revision` sigue siendo el contador total.
 - Docker en `mail`: `docker ps` vacío y su cgroup mide ~0 % fuera de picos; no era
   un coste estable (el 119 % de `systemd-cgtop` era transitorio).
 

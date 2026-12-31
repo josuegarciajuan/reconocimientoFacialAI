@@ -46,6 +46,9 @@ TERMINALS = frozenset({
     EXPIRED, ERROR, DELIVERY_FAILED,
 })
 
+# V4.12: tope de hashes de revisión por petición (solo traza; ver `admit`).
+_MAX_REVISION_HASHES = 8
+
 TRANSITIONS: dict[str, frozenset[str]] = {
     QUEUED: frozenset({WAITING_TAIL, SNAPSHOT_RESERVED, DECODING, ANALYZED,
                        DELIVERING, EXPIRED, ERROR, REJECTED_NO_FACE,
@@ -338,8 +341,13 @@ class HQRequestLedger:
                 st.state = QUEUED
                 st.reason = "extension"
                 st.updated_at = now
-                st.revision_hashes = st.revision_hashes + (
-                    _revision_hash(entry),)
+                # V4.12: solo las últimas `_MAX_REVISION_HASHES` revisiones.
+                # Las peticiones de presencia se extienden sin parar (revisión
+                # 2804 en `mail`, 191 KB de hashes en una fila) y el ledger se
+                # serializa entero: el fichero llegó a 2,2 MB. El contador
+                # `revision` sigue siendo el total.
+                st.revision_hashes = (st.revision_hashes + (
+                    _revision_hash(entry),))[-_MAX_REVISION_HASHES:]
                 if rid in self._terminal_order:
                     self._terminal_order.remove(rid)
                 self.transitions += 1

@@ -53,3 +53,24 @@ def test_config_lee_max_terminal_del_entorno(monkeypatch):
     monkeypatch.delenv("RF_HQ_LEDGER_MAX_TERMINAL", raising=False)
     cfg = HistoryConfig.from_env(cameras=4)
     assert cfg.ledger_max_terminal == 128
+
+
+def test_revision_hashes_acotadas_en_extensiones_infinitas(tmp_path):
+    """Una petición de presencia se extiende miles de veces: los hashes no
+    pueden crecer sin límite (revisión 2804 = 191 KB en una sola fila)."""
+    import json as _json
+    path = str(tmp_path / "led.json")
+    led = HQRequestLedger(path)
+    rid = "presence:1:24:motion-0-x"
+    led.admit(rid, camera_id="24", session_key="1:24:presence:motion-0-x",
+              window_start=1.0, window_end=2.0)
+    for i in range(50):
+        led.admit(rid, camera_id="24", session_key="1:24:presence:motion-0-x",
+                  window_start=1.0, window_end=3.0 + i)
+    st = led.get(rid)
+    assert st.revision == 51                      # el contador sigue siendo el total
+    assert len(st.revision_hashes) <= 8           # los hashes van acotados
+    data = _json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    row = data["requests"][rid]
+    assert len(row["revision_hashes"]) <= 8
+    assert len(_json.dumps(row)) < 1200
