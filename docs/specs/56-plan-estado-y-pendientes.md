@@ -62,7 +62,8 @@ cámara y clasificarlas correctamente** (el directo MJPEG no es prioritario).
 6. **Validación en jornada real** (oficina, horario laboral): medir pases con cara
    frente a identificados, nacimientos con/sin HQ, duplicados nuevos y latencia
    (objetivo: decisión p95 < 2 s).
-7. **Pruebas/regresión**: pasar la batería completa; hay un test antiguo que falla en
-   `main` (`test_s08_retro_off_global_hasta_s09`, espera `RF_F4_RETRO_BUFFER=0`).
+7. **Pruebas/regresión**: pasar la batería completa. (Hecho: actualizado
+   `test_s08_retro_off_global_hasta_s09`, que esperaba el retro OFF y fallaba en
+   `main` desde la activación del 29-dic.)
 8. **Retirar el código del LLM** (descartado por el propietario) y la configuración
    duplicada en units frente a `.env`.
