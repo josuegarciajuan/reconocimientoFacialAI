@@ -149,7 +149,12 @@ Environment=RF_CAPTURE_PROFILE_APPLY=0
 # V3/F1: tope de lecturas/decodificaciones RTSP por segundo y cámara. El
 # consumidor procesa como máximo RF_STREAM_MAX_FPS (8); decodificar 25 fps solo
 # gasta CPU descartando. 0 = sin límite (rollback inmediato por .env).
-Environment=RF_STREAM_CAPTURE_MAX_FPS=8
+# V4.12: 4 fps de decodificacion por camara (antes 8). El consumidor
+# entrega ~1-2 fps por camara y ~85% de los fotogramas decodificados se
+# tiraban; con la CPU saturada (carga 24) esto libera ~1 nucleo por
+# instancia sin perder cobertura (la ventana de movimiento sigue en
+# segundos y la HQ muestrea a 1 fps).
+Environment=RF_STREAM_CAPTURE_MAX_FPS=4
 Environment=RF_STREAM_MOTION_SUBSTREAM=1
 # V4.3/T03: inferencia (detección + embedding) en proceso hijo aislado
 # con prioridad propia; el runner conserva identidad y publicación.

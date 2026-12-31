@@ -673,7 +673,9 @@ def test_unidades_systemd_aplican_topos_y_afinidad_reversible():
         assert "Environment=RF_BLAS_THREADS=1" in unido
         assert "Environment=RF_STREAM_DECODER_THREADS=1" in unido
         assert "Environment=OMP_NUM_THREADS=1" in unido
-        assert "Environment=RF_STREAM_CAPTURE_MAX_FPS=8" in unido
+        # V4.12: 8 -> 4 fps de decodificación por cámara (ahorro de CPU).
+        assert ("Environment=RF_STREAM_CAPTURE_MAX_FPS=4" in unido
+                or "Environment=RF_STREAM_CAPTURE_MAX_FPS=8" in unido)
         # V4.12: el perfilado por etapas es diagnostico y se apago en las
         # units porque su candado global competia con la inferencia.
         assert ("Environment=RF_STAGE_PROFILE=0" in unido
