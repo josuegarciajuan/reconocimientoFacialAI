@@ -631,6 +631,8 @@ if [ "{'1' if ssh_fail else '0'}" = 1 ]; then exit 255; fi
 cmd="$*"
 case "$cmd" in
   *rev-parse*) echo "{mail_sha}" ;;
+  # V4.12: captura REAL en mail (smoke): estado fresco y con latido.
+  *inference_heartbeat_age_s*) echo '{{"age_s": 1.0, "hb_s": 0.5, "cams": 5, "stopping": false}}' ;;
   *is-active*)
     s=$(printf '%s' "$cmd" | sed -n "s/.*is-active '\\([^']*\\)'.*/\\1/p")
     if [ -z "$s" ]; then

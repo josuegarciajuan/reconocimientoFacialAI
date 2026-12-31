@@ -873,7 +873,11 @@ def _smoke_env(tmp_path, *, active_local, active_mail, local_sha=None,
         "RF_MERGE_SINGLETON_SAME_CAM": {"value": False},
     }
     (logs / "stream_status.json").write_text(json.dumps({
-        "generation": "g1", "effective_flags": flags}), encoding="utf-8")
+        "generation": "g1", "effective_flags": flags,
+        # V4.12: el smoke exige captura REAL (latido + camaras con frames).
+        "heartbeat": {"inference_heartbeat_age_s": 0.5,
+                      "cameras_con_frames_30s": 5},
+        "lifecycle": {"stopping": False}}), encoding="utf-8")
     # V4.8 C02: flags efectivos POR ROL (proceso vivo) del pipeline clasico
     # (ojos): photo consume AE, clasificador/pipeline la politica de identidad.
     _MAP = {
@@ -944,6 +948,7 @@ case "$cmd" in
     case ",{active_mail}," in *",$s,"*) echo active;; *) echo inactive;; esac ;;
   *"cat "*last_deploy.txt*) printf 'sha=%s\\nts=%s\\n' "{msha}" "{marker_ts}" ;;
   *"systemctl show"*) echo "{proc_ts}" ;;
+  *inference_heartbeat_age_s*) echo '{{"age_s": 1.0, "hb_s": 0.5, "cams": 5, "stopping": false}}' ;;
   *"python3 -c"*"metricas"*|*metricas*) echo '{mmetrics}' ;;
   *"python3 -c"*) echo "{mf}" ;;
   *) echo "" ;;

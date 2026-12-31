@@ -101,30 +101,57 @@ los taps HQ), ffmpeg 70 %.
   un hilo; la primera lectura del proceso sigue siendo síncrona. Prueba:
   `test_calibracion_por_camara.py::test_caducidad_refresca_en_fondo_sin_bloquear`.
 
-## Pendiente (hacer antes de dar el plan por cerrado)
+## Cierre de pendientes — 31-dic (2ª parte)
 
-1. **Simetría**: implementación corregida (lado visible, 45°) pero
-   **RF_SYMMETRY=off**. Primera medida 31-dic en `mail`
-   (`tools/symmetry_pairs_auto.py`, 42 personas, 64 pares de galería):
-   **AUC crudo 1.0000 vs simétrico 0.9521 → no mejora; se mantiene OFF**.
-   Falta el banco de pares de **perfil** (la galería es sobre todo frontal/oblicua);
-   solo pasar a `aux` si mejora en perfiles sin subir impostores.
-2. **Otras capas complementarias apagadas** y sin banco: silueta (fórmula degenerada),
-   calibrador por pose (no filtra nada), ropa contextual (solo anota),
-   proyección/selección por pose. Medir con datos reales antes de activar; las
-   pruebas antiguas se hicieron con código roto, sin gente o con el governor saturado.
-3. ~~**Ficha fantasma `sin_rostro`** (id 408)~~: HECHO 31-dic — código bloquea
-   su creación y la ficha quedó `fusionada` sin borrar datos (copia previa en
+1. **Simetría — MEDIDO Y DECIDIDO (se queda OFF)**.
+   - Banco nuevo de **perfil**: `tools/symmetry_pairs_profile.py` (fotos con
+     |yaw| ≥ 25°; 20 personas con ≥2 fotos de perfil, 80 pares 40+40):
+     **AUC crudo 1.0000 vs simétrico 0.9413 → no mejora**.
+   - Galería completa (`tools/symmetry_pairs_auto.py`, 64 pares): 1.0000 vs 0.9521.
+   - `RF_SYMMETRY=off` definitivo; el banco queda para re-medir si cambia el modelo.
+2. **Capas complementarias — MEDIDO**.
+   - **Silueta**: AUC 0.7976 (34 personas con 2 fotos: intra 0.885 vs inter 0.819;
+     descriptores de 12 dims de landmarks). Señal débil-moderada → se queda en
+     `RF_SILUETA_MODE=log` (sin voto; `silueta_confirm_enabled` forzado a False en
+     `Config.from_env`), y no se usa como veto.
+   - **Ropa/torso** (`tools/eval_torso.py` sobre la galería real, 20 000 pares):
+     separación intra−inter **+0.079** (histograma HSV) y **+0.048** (rejilla 4×4)
+     → demasiado débil para decidir; se mantiene como contexto/anotación
+     (`RF_STREAM_TORSO_ENABLED` no actúa en la decisión del stream).
+   - Calibrador por pose / proyección: sin banco etiquetado propio; no se activan.
+3. **Ficha fantasma `sin_rostro`** (id 408) — HECHA: el código bloquea su creación y
+   la ficha quedó `fusionada` sin borrar datos (copia previa en
    `/tmp/opencode/limpieza_sin_rostro_408_backup.txt`).
-4. **Duplicados probables** propuestos (rocCba↔taIYbi, zMtatd↔t1PLeX, huVc0f↔UIDmBd,
-   XlTxz0↔hnq00G, Nu5TLg↔NcnCkU, ...): unir solo con visto bueno del propietario.
-5. **Permiso para bajar el intervalo de keyframe de las cámaras a 1-2 s**: abarata
-   cada ventana HQ y beneficia captura y clasificación. Pendiente de autorización.
-6. **Validación en jornada real** (oficina, horario laboral): medir pases con cara
-   frente a identificados, nacimientos con/sin HQ, duplicados nuevos y latencia
-   (objetivo: decisión p95 < 2 s).
-7. **Pruebas/regresión**: pasar la batería completa. (Hecho: actualizado
-   `test_s08_retro_off_global_hasta_s09`, que esperaba el retro OFF y fallaba en
-   `main` desde la activación del 29-dic.)
-8. **Retirar el código del LLM** (descartado por el propietario) y la configuración
-   duplicada en units frente a `.env`.
+4. **Duplicados probables** — INTENTADO, RETENIDO por la guarda de pureza.
+   - De la lista original ya estaban fusionados 3 grupos (t1PLeX→zMtatd,
+     hnq00G→XlTxz0, huVc0f/UIDmBd→MMtRI0).
+   - Quedaban rocCba↔taIYbi y Nu5TLg↔NcnCkU. `tools/merge_cases.py --apply`
+     → **RETENIDA** en ambos: `destino_impuro_sin_vecino_fuerte` (coseno de
+     centroides 0.331 y 0.324; evidencia de cara débil). No se fuerza: requieren
+     revisión visual del propietario.
+5. **Keyframe 1-2 s en las cámaras** — PENDIENTE EXTERNO: hay que tocar la
+   configuración de las cámaras/NVR (no hay acceso ni API en el repo). Beneficio
+   medible: cada ventana HQ decodifica desde el keyframe anterior (con GOP de 4-10 s
+   se decodifican segundos de más); bajar a 1-2 s abarata ~2-5× la decodificación de
+   cada ventana y reduce los `hq_decode_timeouts`.
+6. **Validación en jornada real (oficina, 31-dic)** — parcial (mañana de oficina):
+   - `mail`: salud `ok` en casi todo el tramo, con picos a mediodía (`degraded` por
+     latencia). Carga 24 (antes de las optimizaciones) → 13-16 de media; p50 de
+     decisión 4,5 → 1,7-2,8 s; p95 32 → 18-23 s (hasta 32 s en picos de tráfico).
+     Procesado 13-19/min frente a 26-33 candidatos/min (sigue habiendo embudo).
+   - Avistamientos: 125 asignados, 3 tentativos, 4 043 `sin_rostro`; 5 nacimientos
+     nuevos (3 tentativas + 2 fusionadas solas); 76 personas vivas.
+   - El objetivo p95 < 2 s NO se alcanza con la carga actual: el siguiente cuello es
+     la retención del candado de decisión (~2,3 s de media por evento; `identity.decide`
+     + publicación dentro de `_decision_lock`).
+7. **Batería completa de pruebas** — PASADA: ~2 000 pruebas, sin fallos salvo
+   `test_inference_process.py::test_real_model_equivalence_process_vs_inthread`, que
+   solo falla con el python del sistema (sin `insightface`); en el venv pasa (7/7).
+   Corregidas 5 pruebas obsoletas tras los cambios de la jornada
+   (`test_v410_sensibilidad`, `test_v43_t07_night_filter`, `test_v45_matriz`,
+   `test_v46_auditoria`).
+8. **Capa LLM/VLM RETIRADA** — `Config.from_env` fuerza a OFF
+   `vlm_enabled`, `openai_enabled`, `external_provider_allowed` y
+   `stream_vlm_inline` aunque el `.env` los active (prueba `test_llm_retirado.py`).
+   Config duplicada units vs `.env`: en `mail` solo coincidía `RF_STREAM_MODE`
+   (mismo valor, la unit lo usa en `ExecStart`); no hay más duplicados que quitar.
