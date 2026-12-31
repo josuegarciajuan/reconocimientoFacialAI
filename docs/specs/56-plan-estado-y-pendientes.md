@@ -91,7 +91,15 @@ los taps HQ), ffmpeg 70 %.
   respaldo del escalado: medido en dev 2,39 → 1,20 s de CPU/llamada. El
   escalado de recorte sigue a 640 y **la ventana HQ mantiene su 1280**
   (`_hq_hist_det_size`, propio, ya no depende de `det_size_high` del worker).
-  Prueba: `test_stream_det_high.py`. Pendiente medir 20 min en producción.
+  Prueba: `test_stream_det_high.py`. Medido en producción: salud `ok`, sin
+  errores; el pico de mediodía volvió a saturar (33 candidatos/min frente a
+  ~17 procesados/min), así que el siguiente objetivo es el candado de decisión.
+- **`calib_por_camara` refresca en segundo plano** (`camara_calib.py`): al
+  caducar el TTL (60 s) hacía `php ws.php calib_camaras` síncrono **dentro de
+  `identity.decide` y bajo el candado de decisión** (decide p95 6 s; espera del
+  candado 1,1 s por evento en `mail`). Ahora sirve el valor vigente y relee en
+  un hilo; la primera lectura del proceso sigue siendo síncrona. Prueba:
+  `test_calibracion_por_camara.py::test_caducidad_refresca_en_fondo_sin_bloquear`.
 
 ## Pendiente (hacer antes de dar el plan por cerrado)
 

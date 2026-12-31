@@ -114,3 +114,39 @@ def test_config_para_camara_sin_id_devuelve_cfg():
     cfg = Config()
     assert config_para_camara(cfg, None) is cfg
     assert config_para_camara(cfg, 0) is cfg
+
+
+def test_caducidad_refresca_en_fondo_sin_bloquear(monkeypatch, tmp_path):
+    """V4.12: al caducar el TTL se sirve el valor vigente y el `php ws.php`
+    (segundos) corre en un hilo: `calib_por_camara` entra en `identity.decide`
+    bajo el candado de decisión y no puede bloquear las pistas."""
+    import time
+    from motor.core import camara_calib as cc
+
+    invalidar_cache(str(tmp_path))
+    llamadas = {"n": 0}
+
+    def lector_lento(raiz):
+        llamadas["n"] += 1
+        time.sleep(0.25)                      # simula el PHP síncrono
+        return {"21": {"face_min_side": 10 * llamadas["n"]}}
+
+    monkeypatch.setattr(cc, "_leer_ws", lector_lento)
+    # Primera lectura: síncrona (una sola vez).
+    assert calib_por_camara(str(tmp_path)) == {"21": {"face_min_side": 10}}
+    # Forzar caducidad conservando el valor previo.
+    raiz = str(tmp_path)
+    cc._cache[raiz] = (time.time() - cc._CACHE_TTL - 1,
+                       {"21": {"face_min_side": 10}})
+    t0 = time.time()
+    r = calib_por_camara(raiz)
+    dt = time.time() - t0
+    assert r == {"21": {"face_min_side": 10}}     # valor vigente, sin esperar
+    assert dt < 0.1, f"bloqueó {dt:.2f}s al refrescar"
+    # El refresco en segundo plano acaba actualizando la caché.
+    for _ in range(100):
+        if cc._cache[raiz][1].get("21", {}).get("face_min_side") == 20:
+            break
+        time.sleep(0.02)
+    assert cc._cache[raiz][1] == {"21": {"face_min_side": 20}}
+    assert llamadas["n"] == 2
