@@ -807,6 +807,40 @@ class StreamRunner:
             self.hq_history_service = None
             self._hq_history_init_error = f"{type(exc).__name__}: {exc}"
 
+    #: V4.12: sin fotogramas de captura durante este tiempo la cámara está
+    #: caída y su tap HQ no puede aportar ventana histórica.
+    _TAP_SIN_FRAMES_S = 60.0
+
+    def _reconciliar_taps_hq(self, cameras, now=None) -> None:
+        """Para/reanuda los taps HQ según la captura esté viva (V4.12).
+
+        Se llama desde el ciclo de estado (cada ~30 s). Una cámara que no
+        entrega fotogramas (RTSP caído) no puede dar ventana histórica: su tap
+        solo gasta una conexión y CPU. Al volver los fotogramas se reabre.
+        """
+        svc = getattr(self, "hq_history_service", None)
+        if svc is None or not hasattr(svc, "set_tap_activo"):
+            return
+        now = float(time.time() if now is None else now)
+        # Arranque: las cámaras tardan unos segundos en entregar el primer
+        # fotograma. No se suspende ningún tap en el arranque (la ventana HQ
+        # se construiría sin datos en cada reinicio).
+        started = float(getattr(self, "started_at", 0.0) or 0.0)
+        if started <= 0 or (now - started) < 90.0:
+            return
+        for cam in cameras or []:
+            if not isinstance(cam, dict):
+                continue
+            cid = str(cam.get("camera_id") or "")
+            if not cid:
+                continue
+            last = float(cam.get("last_frame_ts") or 0.0)
+            vivo = bool(last > 0) and (now - last) <= self._TAP_SIN_FRAMES_S
+            try:
+                svc.set_tap_activo(cid, vivo)
+            except Exception:  # noqa: BLE001 — nunca rompe el estado
+                continue
+
     def _hq_history_reconnect(self, camera_id):
         """Propaga la reconexión de captura a la fuente histórica (AC02/C)."""
         svc = getattr(self, "hq_history_service", None)
@@ -3530,6 +3564,12 @@ class StreamRunner:
                              if hasattr(rt.worker, "adaptive_stats") else {}),
                 "capture": dict(getattr(rt.worker, "capture_stats", {}) or {}),
             })
+        # V4.12: los taps HQ siguen a la captura (no se mantiene una conexión
+        # RTSP principal para una cámara que no entrega fotogramas).
+        try:
+            self._reconciliar_taps_hq(cameras, now)
+        except Exception:  # noqa: BLE001 — nunca rompe el estado
+            pass
         spool_stats = self.spool.stats()
         status = {
             "mode": self.mode,
