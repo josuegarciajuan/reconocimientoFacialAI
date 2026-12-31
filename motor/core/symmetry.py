@@ -20,19 +20,32 @@ import numpy as np
 TARGET = 112
 
 
-def mirror_half(img: np.ndarray) -> np.ndarray | None:
-    """Devuelve la imagen con la mitad izquierda reflejada en la derecha.
+def mirror_half(img: np.ndarray, side: str = "left") -> np.ndarray | None:
+    """Reconstruye el rostro reflejando la mitad VISIBLE.
 
-    No modifica `img`. Funciona con arrays H×W o H×W×C de cualquier dtype.
+    - ``side="left"``: la mitad izquierda de la imagen es la visible (se
+      refleja en la derecha). Es el comportamiento histórico.
+    - ``side="right"``: la visible es la derecha.
+
+    V4.12: antes SIEMPRE se reflejaba la izquierda, así que en un perfil
+    girado al otro lado se duplicaba la mitad oculta y se perdía la visible.
     """
     try:
         a = np.asarray(img)
         if a.ndim < 2 or a.shape[1] < 4:
             return None
         h, w = a.shape[:2]
-        left = a[:, : w // 2]
-        mirror = left[:, ::-1]
-        out = np.concatenate([left, mirror], axis=1)
+        visible = str(side or "left").lower() == "right"
+        if visible:
+            half = a[:, (w + 1) // 2:]
+            mirror = half[:, ::-1]
+            out = np.concatenate([mirror, half], axis=1)
+            out = out[:, -w:]
+        else:
+            half = a[:, : w // 2]
+            mirror = half[:, ::-1]
+            out = np.concatenate([half, mirror], axis=1)
+            out = out[:, :w]
         if out.shape[1] < w:
             out = np.pad(out, ((0, 0), (0, w - out.shape[1]), (0, 0))
                          if a.ndim == 3 else ((0, 0), (0, w - out.shape[1])),
@@ -64,15 +77,29 @@ def align_112(img: np.ndarray) -> np.ndarray | None:
         return None
 
 
-def symmetry_crop(img: np.ndarray) -> np.ndarray | None:
-    mirrored = mirror_half(img)
+def side_for_pose(pose_label: str | None) -> str:
+    """Mitad visible según la etiqueta de pose (convención de yaw del motor).
+
+    yaw > 0 -> ``pi`` / ``m45i`` (rostro girado hacia la derecha de la imagen:
+    la mitad visible es la izquierda). yaw < 0 -> ``pd`` / ``m45d``.
+    """
+    p = str(pose_label or "").lower()
+    if p in ("pi", "m45i"):
+        return "left"
+    if p in ("pd", "m45d"):
+        return "right"
+    return "left"
+
+
+def symmetry_crop(img: np.ndarray, side: str = "left") -> np.ndarray | None:
+    mirrored = mirror_half(img, side=side)
     return None if mirrored is None else align_112(mirrored)
 
 
-def symmetry_embedding(embedder, img: np.ndarray):
+def symmetry_embedding(embedder, img: np.ndarray, side: str = "left"):
     """Embedding de la variante simétrica (None si no se puede)."""
     try:
-        crop = symmetry_crop(img)
+        crop = symmetry_crop(img, side=side)
         if crop is None or embedder is None:
             return None
         emb = embedder(crop)

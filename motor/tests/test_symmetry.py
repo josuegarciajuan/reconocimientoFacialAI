@@ -31,3 +31,21 @@ def test_flag_off():
     cfg = Config()
     cfg.symmetry = "off"
     assert symmetry.enabled(cfg) is False
+
+
+def test_mirror_right_usa_la_mitad_derecha_como_visible():
+    img = np.zeros((4, 8), dtype=np.uint8)
+    img[:, 4:] = 9          # visible a la derecha
+    out = symmetry.mirror_half(img, side="right")
+    assert np.array_equal(out, symmetry.mirror_half(img[:, ::-1].copy()))
+    # La mitad visible (derecha) se conserva y se refleja a la izquierda.
+    assert np.array_equal(out[:, 4:], img[:, 4:])
+    assert np.array_equal(out[:, :4], img[:, 4:][:, ::-1])
+
+
+def test_lado_visible_segun_pose():
+    assert symmetry.side_for_pose("pi") == "left"
+    assert symmetry.side_for_pose("pd") == "right"
+    assert symmetry.side_for_pose("m45i") == "left"
+    assert symmetry.side_for_pose("m45d") == "right"
+    assert symmetry.side_for_pose(None) == "left"

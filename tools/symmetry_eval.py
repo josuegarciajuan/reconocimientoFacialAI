@@ -72,10 +72,16 @@ def main(argv=None) -> int:
         ea, eb = emb.embed_best(ia), emb.embed_best(ib)
         if ea is None or eb is None:
             continue
+        # V4.12: `or ea` con un ndarray lanza ValueError (truth value
+        # ambiguo): el evaluador no podía ejecutarse tal cual.
         sa = symmetry.symmetry_embedding(
-            lambda c: emb.embed_best(c), ia) or ea
+            lambda c: emb.embed_best(c), ia)
         sb = symmetry.symmetry_embedding(
-            lambda c: emb.embed_best(c), ib) or eb
+            lambda c: emb.embed_best(c), ib)
+        if sa is None:
+            sa = ea
+        if sb is None:
+            sb = eb
         raw.append(float(np.dot(ea, eb)))
         sym.append(float(np.dot(sa, sb)))
         y.append(label)
