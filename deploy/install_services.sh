@@ -63,7 +63,7 @@ systemctl enable --now rf-watchdog.timer 2>/dev/null || true
 # Prerrequisitos de runtime (no versionados): el orquestador PHP escribe ahí
 # (markers aux/, tracking de hilos) y el panel (php-fpm/www-data) necesita leer
 # .env para conectar a la BD.
-mkdir -p "$DIR/aux" "$DIR/motor/logs" "$DIR/libs/threads_files_aux" "$DIR/admin/caras_procesadas" "$DIR/admin/fotos_camara"
+mkdir -p "$DIR/aux" "$DIR/motor/logs" "$DIR/libs/threads_files_aux" "$DIR/admin/caras_procesadas" "$DIR/admin/fotos_camara" "$DIR/motor/recovery_spool"
 chmod 777 "$DIR/libs/threads_files_aux"
 chown www-data:www-data "$DIR/admin/fotos_camara" 2>/dev/null || true
 chmod 775 "$DIR/admin/fotos_camara"
