@@ -72,6 +72,16 @@ los taps HQ), ffmpeg 70 %.
 - Pruebas de la historia rediseñada (`test_v410_ac_cierre.py`) actualizadas a la
   política vigente (una petición viva por cámara; el rechazo temprano consulta el
   búfer una vez; la cola se ejercita con una cámara por solicitud).
+- **Perfilado del runner (31-dic, `py-spy --gil`)**: el GIL se iba en el parser
+  Annex-B de los taps (`_next_start` 41 %), el `asdict` del ledger de peticiones
+  HQ (9 %) y las lecturas de 4 KB. Cambios: `AnnexBParser.feed` incremental
+  (escanea el bytearray una vez por byte, sin `bytes(self._buf)` por NAL),
+  lecturas de 64 KB en el tap, `to_dict` explícito sin `dataclasses.asdict` y
+  **retención del ledger a 128 filas terminales** (`RF_HQ_LEDGER_MAX_TERMINAL`;
+  el fichero había llegado a 2,2 MB / 2056 filas y se reescribía entero ~1/s).
+  Pruebas: `test_annexb_feed_grande.py`, `test_ledger_max_terminal.py`.
+- Docker en `mail`: `docker ps` vacío y su cgroup mide ~0 % fuera de picos; no era
+  un coste estable (el 119 % de `systemd-cgtop` era transitorio).
 
 ## Pendiente (hacer antes de dar el plan por cerrado)
 
