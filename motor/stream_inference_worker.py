@@ -7194,11 +7194,13 @@ class InferenceWorker:
         # escribe en la galería). `shadow` registra; `aux` mezcla la variante
         # simétrica con bajo peso para comparar perfiles. Default `off`.
         if str(getattr(self.cfg, "symmetry", "off")).lower() in ("shadow", "aux") \
-                and pose_label in ("pi", "pd"):
+                and pose_label in ("pi", "pd", "m45i", "m45d"):
             try:
                 from motor.core import symmetry as _sym
                 _crop = self.crop(img, face)
-                _sym_img = (_sym.symmetry_crop(_crop)
+                # V4.12: reflejar la mitad VISIBLE según el lado del perfil.
+                _lado_vis = _sym.side_for_pose(pose_label)
+                _sym_img = (_sym.symmetry_crop(_crop, side=_lado_vis)
                             if _crop is not None else None)
                 if _sym_img is not None:
                     _faces = self._analyze_generic(
