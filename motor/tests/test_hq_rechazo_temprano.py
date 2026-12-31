@@ -39,9 +39,10 @@ def test_sin_keyframe_previo_se_rechaza_al_admitir():
     ring = svc.buffers["50"]
     ring.configurar_codec(CodecParams("h264", 64, 48, b""))
     now = time.time()
-    # El primer keyframe retenido es reciente: una ventana anterior no tiene
-    # keyframe previo y no es decodificable.
-    ring.append(CompressedPacket(0, now - 1.0, b"x" * 32, keyframe=True))
+    # El keyframe retenido está fuera del margen de la ventana: ni la ventana
+    # estricta ni la parcial pueden servirla (V4.12: la parcial se consulta
+    # antes de rechazar).
+    ring.append(CompressedPacket(0, now - 3.0, b"x" * 32, keyframe=True))
     # Simula el búfer en el momento en que la ventana ya no tiene keyframe
     # anterior (p. ej. la clave se expulsó mientras la petición esperaba).
     orig = ring.snapshot_decodificable_detalle
@@ -88,3 +89,25 @@ def test_ventana_caducada_no_se_decodifica():
     svc._resolver_uno(req.request_id, lambda img: [])
     assert svc.counters["hq_windows_too_old"] == 1
     assert svc.window_missing["window_too_old"] == 1
+
+
+def test_con_ventana_parcial_no_se_rechaza_al_admitir():
+    """V4.12: si hay keyframe posterior dentro del pase (ventana parcial) la
+    peticion se ADMITE; el resolutor la entrega con cobertura parcial."""
+    svc = _svc()
+    ring = svc.buffers["50"]
+    ring.configurar_codec(CodecParams("h264", 64, 48, b""))
+    now = time.time()
+    # Keyframe dentro del propio pase (posterior al inicio de la ventana).
+    ring.append(CompressedPacket(0, now - 3.2, b"x" * 32, keyframe=False))
+    ring.append(CompressedPacket(0, now - 2.5, b"x" * 32, keyframe=True))
+    orig = ring.snapshot_decodificable_detalle
+    ring.snapshot_decodificable_detalle = lambda *a, **k: {
+        "ok": False, "motivo": "sin_keyframe_previo"}
+    try:
+        r = svc.submit(_req("parcial", now - 3.0, now - 2.0))
+    finally:
+        ring.snapshot_decodificable_detalle = orig
+    assert r["admitted"] is True, r
+    assert svc.counters.get("hq_rejected_sin_ventana", 0) == 0
+    assert "parcial" in svc._enqueued

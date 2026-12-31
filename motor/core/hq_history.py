@@ -1172,6 +1172,11 @@ class MainHistoryService:
         self.on_candidate = on_candidate
         self._decoder = decoder
         self._analyzer = analyzer
+        # V4.12: analizador para RECORTES de región (`_analizar_region_nativa`).
+        # Un recorte ya está encuadrado sobre la zona del pase: con el detector
+        # de frame completo (1280) se ampliaba y costaba ~4x por cada ventana.
+        # Si no se inyecta, se usa el mismo (comportamiento previo).
+        self._analyzer_crop = None
         self.clock = clock
         self.mono = mono
         self.geometry = geometry or GeometryStore(
@@ -1859,18 +1864,38 @@ class MainHistoryService:
             if isinstance(_snap_chk, dict) and not _snap_chk.get("ok"):
                 _mot = str(_snap_chk.get("motivo") or "")
                 if _mot in ("sin_keyframe_previo", "head_evicted"):
-                    self.counters["hq_rejected_sin_ventana"] += 1
-                    self._note_missing(f"rejected_{_mot}", cid)
-                    self._note_motive(f"rejected_early:{_mot}")
-                    self._trace_reject(
-                        pass_req.request_id, f"rejected_{_mot}",
-                        camera_id=cid, event_id=str(pass_req.event_id),
-                        track_id=str(pass_req.track_id),
-                        first_ts=float(pass_req.first_ts),
-                        last_ts=float(pass_req.last_ts))
-                    return {"admitted": False,
-                            "status": f"rejected_{_mot}",
-                            "request_id": pass_req.request_id}
+                    # V4.12: solo se rechaza si TAMPOCO hay ventana parcial
+                    # (keyframe posterior dentro del pase / hueco conocido): el
+                    # resolutor tiene esa vía de respaldo (V4.11) y rechazar
+                    # aquí la anulaba.
+                    _hay_parcial = False
+                    if hasattr(ring, "snapshot_parcial_detalle"):
+                        try:
+                            _alt = ring.snapshot_parcial_detalle(
+                                float(req.window_start
+                                      if req.window_start is not None
+                                      else w_start),
+                                float(req.window_end
+                                      if req.window_end is not None
+                                      else w_end),
+                                margen_s=max(1.0, float(self.cfg.pre_s)))
+                            _hay_parcial = bool(
+                                isinstance(_alt, dict) and _alt.get("ok"))
+                        except Exception:  # noqa: BLE001
+                            _hay_parcial = False
+                    if not _hay_parcial:
+                        self.counters["hq_rejected_sin_ventana"] += 1
+                        self._note_missing(f"rejected_{_mot}", cid)
+                        self._note_motive(f"rejected_early:{_mot}")
+                        self._trace_reject(
+                            pass_req.request_id, f"rejected_{_mot}",
+                            camera_id=cid, event_id=str(pass_req.event_id),
+                            track_id=str(pass_req.track_id),
+                            first_ts=float(pass_req.first_ts),
+                            last_ts=float(pass_req.last_ts))
+                        return {"admitted": False,
+                                "status": f"rejected_{_mot}",
+                                "request_id": pass_req.request_id}
             # V4.12: cupo de peticiones vivas. Si está lleno, se descarta la
             # más vieja (la que menos puede servir) y entra la nueva; si todas
             # se están resolviendo ahora mismo, se rechaza la nueva.
@@ -2639,7 +2664,10 @@ class MainHistoryService:
                 return []
             crop = img[py1:py2, px1:px2]
             self.counters["hq_region_crop_calls"] += 1
-            _st, crops = self._run_analyzer(analyzer, crop)
+            # V4.12: el recorte lleva su propio tamaño de detector (menor que
+            # el del frame completo; ver `_analyzer_crop`).
+            _st, crops = self._run_analyzer(
+                getattr(self, "_analyzer_crop", None) or analyzer, crop)
             out = []
             for f in crops:
                 fd = _face_dict(f)

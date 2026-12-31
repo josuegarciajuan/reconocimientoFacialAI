@@ -61,6 +61,17 @@ los taps HQ), ffmpeg 70 %.
   su tap y deja de reintentar; al volver la captura se reabre. Con 90 s de gracia
   en el arranque para no suspender ningún tap antes de recibir los primeros
   fotogramas. Pruebas: `motor/tests/test_hq_tap_captura_viva.py`.
+- Ventana HQ: el **recorte de región** (`_analizar_region_nativa`) usa su propio
+  detector (`crop_det_size` 640) en vez del del frame completo (1280 → lo
+  ampliaba y costaba ~4x). En `mail` eran 238 llamadas de recorte por cada 239
+  frames de ventana, con acierto del 23 %. Prueba:
+  `motor/tests/test_hq_region_crop_det_size.py`.
+- El rechazo temprano (`rejected_sin_keyframe_previo`/`head_evicted`) ahora solo
+  rechaza si **tampoco** hay ventana parcial (`snapshot_parcial_detalle`): la
+  vía V4.11 de ventana parcial queda operativa (antes la anulaba).
+- Pruebas de la historia rediseñada (`test_v410_ac_cierre.py`) actualizadas a la
+  política vigente (una petición viva por cámara; el rechazo temprano consulta el
+  búfer una vez; la cola se ejercita con una cámara por solicitud).
 
 ## Pendiente (hacer antes de dar el plan por cerrado)
 
