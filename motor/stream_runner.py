@@ -793,6 +793,14 @@ class StreamRunner:
                 ledger_path=ledger_path)
             svc._analyzer = self._hq_history_analyzer
             svc._analyzer_crop = self._hq_history_analyzer_crop
+            # V4.12: el frame completo de la ventana HQ mantiene el detector
+            # de siempre (`det_size`, 1280) aunque `det_size_high` del worker
+            # baje para la pasada alta del stream.
+            try:
+                self._hq_hist_det_size = int(
+                    getattr(self._capture_cfg(), "det_size", 1280) or 1280)
+            except Exception:  # noqa: BLE001 — sin config vale el del worker
+                self._hq_hist_det_size = 0
             info = svc.start(specs)
             self.hq_history_service = svc
             self._hq_history_start_info = info
@@ -930,7 +938,10 @@ class StreamRunner:
         return []``: el detector NUNCA se ejecutaba y toda imagen parecía vacía.
         """
         w = getattr(self, "inference_worker", None)
-        ds = getattr(w, "det_size_high", 1280) if w is not None else 1280
+        # V4.12: tamaño PROPIO de la ventana HQ (no depende de `det_size_high`
+        # del worker, que puede bajar para la pasada alta del stream).
+        ds = int(getattr(self, "_hq_hist_det_size", 0) or 0) or (
+            getattr(w, "det_size_high", 1280) if w is not None else 1280)
         # Llamada por la clase: los dobles de prueba del runner son objetos
         # ligeros (`SimpleNamespace`) con `inference_worker` y nada más.
         return StreamRunner._hq_history_detect(self, img, ds or 1280)
@@ -2326,11 +2337,19 @@ class StreamRunner:
         # V4.3/T03: proceso de inferencia aislado (RF_INFER_PROCESS=1).
         client = None
         low_fn = high_fn = None
+        # V4.12: pasada ALTA del stream con su propio det_size (0 = det_size).
+        # La ventana HQ conserva el suyo (`_hq_hist_det_size`, ver
+        # `_iniciar_hq_history`): aquí solo baja la red de seguridad del
+        # stream (frame completo cada N negativas y respaldo del escalado).
+        # Precedencia entorno del proceso (unit systemd) > `.env` > det_size.
+        det_high = _env_flag_int(
+            "RF_STREAM_DET_HIGH",
+            int(getattr(cfg, "stream_det_high", 0) or 0)) or int(
+            getattr(cfg, "det_size", 1280))
+        det_high = max(160, min(1920, int(det_high)))
         try:
             if bool(_env_flag_int("RF_INFER_PROCESS", 0)):
                 from motor.core.inference_process import InferenceProcessClient
-
-                det_high = int(getattr(cfg, "det_size", 1280))
                 client = InferenceProcessClient(
                     processes=_env_flag_int("RF_INFER_PROCESSES", 1),
                     lanes_per_process=_env_flag_int("RF_INFER_LANES", 3),
@@ -2364,8 +2383,9 @@ class StreamRunner:
             generation=self.generation, local_id=local, review_root=PROYECTO,
             analyze_low_fn=low_fn, analyze_high_fn=high_fn,
             det_size_low=(self.det_size_low, self.det_size_low),
-            det_size_high=(int(getattr(cfg, "det_size", 1280)),
-                           int(getattr(cfg, "det_size", 1280))),
+            # V4.12: `det_size_high` es también la pasada alta del stream
+            # (`analyze_high`); la ventana HQ usa `_hq_hist_det_size` aparte.
+            det_size_high=(det_high, det_high),
             on_face_found=self._mark_face,
             on_sin_identidad=lambda cam, roi=None, context=None: self._hq_request(cam, roi, context=context),
             on_hq_history_request=self._hq_history_request,

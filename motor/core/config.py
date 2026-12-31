@@ -162,6 +162,11 @@ class Config:
     # el default medido (~460 ms/frame); el `.env` puede bajarlo (448-512) para
     # ganar ritmo sin tocar el resto del motor. Solo lo usa `stream_runner`.
     stream_det_low: int = 640                 # RF_STREAM_DET_LOW
+    # V4.12: det_size de la PASADA ALTA del stream (frame completo cada N
+    # negativas y respaldo del escalado). 0 = usar `det_size` (1280). Medido
+    # en dev: 1280 = 2,39 s de CPU/llamada, 960 = 1,20 s (~mitad) con alcance
+    # casi igual; el escalado por recorte sigue a 640 para las caras pequeñas.
+    stream_det_high: int = 0                  # RF_STREAM_DET_HIGH
 
     # --- A1 (spec 34): escalado sobre el RECORTE de la cara ---
     # Una cara que necesita la segunda pasada (lado < escalate_face_side o
@@ -1548,6 +1553,9 @@ class Config:
         # el default sigue siendo 640.
         cfg.stream_det_low = min(1920, max(160, get_int(
             ruta, "RF_STREAM_DET_LOW", cfg.stream_det_low)))
+        # V4.12: pasada ALTA del stream (0 = seguir usando `det_size`).
+        cfg.stream_det_high = min(1920, max(0, get_int(
+            ruta, "RF_STREAM_DET_HIGH", cfg.stream_det_high)))
         # A1 (spec 34): escalado sobre el recorte de la cara.
         cfg.escalate_margin = max(0.0, get_float(
             ruta, "RF_ESCALATE_MARGIN", cfg.escalate_margin))

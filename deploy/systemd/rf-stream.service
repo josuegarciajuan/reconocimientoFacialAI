@@ -154,6 +154,10 @@ Environment=RF_CAPTURE_PROFILE_APPLY=0
 # tiraban; con la CPU saturada (carga 24) esto libera ~1 nucleo por
 # instancia sin perder cobertura (la ventana de movimiento sigue en
 # segundos y la HQ muestrea a 1 fps).
+# V4.12: pasada ALTA del stream a 960 (antes 1280, det_size). Medido:
+# 2,39 -> 1,20 s de CPU por llamada; las caras pequenas siguen cubiertas
+# por el escalado de recorte a 640 y la ventana HQ mantiene 1280.
+Environment=RF_STREAM_DET_HIGH=960
 Environment=RF_STREAM_CAPTURE_MAX_FPS=4
 Environment=RF_STREAM_MOTION_SUBSTREAM=1
 # V4.3/T03: inferencia (detección + embedding) en proceso hijo aislado
