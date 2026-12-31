@@ -25,6 +25,28 @@ from motor.core.config import Config
 _CACHE_TTL = 60.0
 _cache_lock = threading.Lock()
 _cache: dict[str, tuple[float, dict[str, dict]]] = {}
+# V4.12: raíces con refresco en curso (evita lanzar dos refrescos a la vez).
+_refreshing: set[str] = set()
+
+
+def _refrescar_en_fondo(raiz: str) -> None:
+    """Relee los overrides en un hilo aparte y actualiza la caché.
+
+    V4.12: `calib_por_camara` se llama desde `identity.decide`, DENTRO del
+    candado de decisión. Al caducar el TTL hacía `php ws.php calib_camaras`
+    síncrono (segundos en máquina cargada) y bloqueaba todas las pistas:
+    `decide` p95 6 s y espera de candado ~1,1 s por evento. Ahora se sirve el
+    valor vigente y la lectura se hace fuera del camino crítico.
+    """
+    try:
+        datos = _leer_ws(raiz)
+    except Exception:  # noqa: BLE001 — se mantiene el valor anterior
+        with _cache_lock:
+            _refreshing.discard(raiz)
+        return
+    with _cache_lock:
+        _cache[raiz] = (time.time(), datos)
+        _refreshing.discard(raiz)
 
 
 def calib_por_camara(ruta: str | None = None) -> dict[str, dict]:
@@ -35,7 +57,19 @@ def calib_por_camara(ruta: str | None = None) -> dict[str, dict]:
         hit = _cache.get(raiz)
         if hit is not None and (ahora - hit[0]) < _CACHE_TTL:
             return hit[1]
+        if hit is not None:
+            # Caducado: servir lo vigente y refrescar en segundo plano.
+            if raiz not in _refreshing:
+                _refreshing.add(raiz)
+                try:
+                    threading.Thread(
+                        target=_refrescar_en_fondo, args=(raiz,),
+                        daemon=True, name="calib-refresh").start()
+                except Exception:  # noqa: BLE001 — sin hilo, valor vigente
+                    _refreshing.discard(raiz)
+            return hit[1]
 
+    # Primera lectura (sin valor previo): se hace síncrona una sola vez.
     datos = _leer_ws(raiz)
     with _cache_lock:
         _cache[raiz] = (ahora, datos)
