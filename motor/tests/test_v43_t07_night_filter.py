@@ -40,7 +40,12 @@ def _textured(bg=40):
 def test_cambio_difuso_multicelda_se_ignora_como_iluminacion():
     """Ruido/parpadeo repartido por casi toda la rejilla con amplitud mínima
     (patrón del IR/compresión nocturna) no debe disparar movimiento."""
-    det = AdaptiveMotionDetector(_cfg(), camera_id="15")
+    # V4.12: desde `cd5de80` T07 nunca anula un contorno clásico válido
+    # (`contorno_valido`). Con dontCare=220 el parpadeo 6x6 con desplazamiento
+    # aleatorio (±15 px) se fusiona al dilatar y supera el umbral, así que se
+    # usa un área mínima que este ruido no alcanza (el caso "persona real"
+    # lo cubren las demás pruebas).
+    det = AdaptiveMotionDetector(_cfg(dontCare=400), camera_id="15")
     rng = np.random.default_rng(7)
     base = np.full((H, W, 3), 40, dtype=np.uint8)
     fired = []

@@ -1916,8 +1916,17 @@ class Config:
         cfg.perfil_layer_enabled = get_bool(ruta, "RF_PERFIL_LAYER_ENABLED", cfg.perfil_layer_enabled)
         cfg.vlm_enabled = get_bool(ruta, "RF_VLM_ENABLED", cfg.vlm_enabled)
         cfg.openai_enabled = get_bool(ruta, "RF_OPENAI_ENABLED", cfg.openai_enabled)
+        # V4.12: capa LLM/VLM RETIRADA por decisión del propietario ("descartar
+        # el analizar fotos con llm"). El proveedor externo y el VLM local
+        # quedan definitivamente OFF aunque el `.env` o la unit los activen:
+        # la decisión se toma solo con la cara y las capas locales.
+        cfg.vlm_enabled = False
+        cfg.openai_enabled = False
+        cfg.stream_vlm_inline = False
         cfg.sync_tail_budget_ms = get_int(ruta, "RF_SYNC_TAIL_BUDGET_MS", cfg.sync_tail_budget_ms)
         cfg.external_provider_allowed = get_bool(ruta, "RF_EXTERNAL_PROVIDER_ALLOWED", cfg.external_provider_allowed)
+        # V4.12: proveedor externo RETIRADO (ver bloque LLM/VLM arriba).
+        cfg.external_provider_allowed = False
         cfg.min_layer_conf = get_float(ruta, "RF_MIN_LAYER_CONF", cfg.min_layer_conf)
         cfg.llm_min_conf = get_float(ruta, "RF_LLM_MIN_CONF", cfg.llm_min_conf)
         cfg.veto_conf = get_float(ruta, "RF_VETO_CONF", cfg.veto_conf)

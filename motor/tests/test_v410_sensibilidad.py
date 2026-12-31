@@ -152,18 +152,22 @@ def test_sensibilidad_cola_llena_rechaza():
     svc = MainHistoryService(start_worker=False, cfg=cfg,
                              clock=lambda: 1000.0)
     try:
+        # V4.12: con `max_queue=1` y una sola petición viva por cámara, la
+        # segunda solicitud debe venir de OTRA cámara para llegar a la cola.
         svc.start([{"camera_id": "1", "local_id": 1,
-                    "url": "http://b:8111/c/1"}])
+                    "url": "http://b:8111/c/1"},
+                   {"camera_id": "2", "local_id": 1,
+                    "url": "http://b:8111/c/2"}])
 
-        def req(rid, sk):
+        def req(rid, sk, cam="1"):
             return PassRequest(
-                request_id=rid, local_id=1, camera_id="1", event_id=rid,
+                request_id=rid, local_id=1, camera_id=cam, event_id=rid,
                 session_key=sk, track_id="7", first_ts=999.0, last_ts=1000.0,
                 frame_idx=1, frame_sha256="h", frame_bytes=1,
                 ref_size=(64, 48), roi_norm=(0.1, 0.1, 0.5, 0.5), samples=())
 
         r1 = svc.submit(req("a", "1:1:a"))
-        r2 = svc.submit(req("b", "1:1:b"))
+        r2 = svc.submit(req("b", "1:2:b", cam="2"))
         assert r1["admitted"] is True
         assert r2["admitted"] is False
         assert r2["status"] == "rejected_cola_llena"
