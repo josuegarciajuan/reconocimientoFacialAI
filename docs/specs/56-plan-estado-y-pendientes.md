@@ -45,10 +45,12 @@ cámara y clasificarlas correctamente** (el directo MJPEG no es prioritario).
 
 ## Pendiente (hacer antes de dar el plan por cerrado)
 
-1. **Simetría ACTIVADA**: implementación corregida (lado visible, 45°) pero
-   **RF_SYMMETRY=off**. Falta banco de pares etiquetados (perfil misma/distinta),
-   ejecutar `tools/symmetry_eval.py` y pasar a `aux` solo si mejora sin subir
-   impostores.
+1. **Simetría**: implementación corregida (lado visible, 45°) pero
+   **RF_SYMMETRY=off**. Primera medida 31-dic en `mail`
+   (`tools/symmetry_pairs_auto.py`, 42 personas, 64 pares de galería):
+   **AUC crudo 1.0000 vs simétrico 0.9521 → no mejora; se mantiene OFF**.
+   Falta el banco de pares de **perfil** (la galería es sobre todo frontal/oblicua);
+   solo pasar a `aux` si mejora en perfiles sin subir impostores.
 2. **Otras capas complementarias apagadas** y sin banco: silueta (fórmula degenerada),
    calibrador por pose (no filtra nada), ropa contextual (solo anota),
    proyección/selección por pose. Medir con datos reales antes de activar; las
