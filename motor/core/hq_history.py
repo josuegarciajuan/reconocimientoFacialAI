@@ -223,6 +223,10 @@ class HistoryConfig:
     # V4.12: edad máxima de la ventana al resolver. Si ya pasó, no se decodifica
     # (el consumo la descartaría por `stale`).
     max_age_s: float = 300.0
+    # V4.12: filas terminales que el ledger durable retiene. El ledger se
+    # serializa entero cada vez que cambia (hasta 1/s); con 2048 filas eran
+    # 2,2 MB de JSON por guardado. 128 conserva de sobra el dedupe/ack tardío.
+    ledger_max_terminal: int = 128
 
     @classmethod
     def from_env(cls, *, cameras: int = 0) -> "HistoryConfig":
@@ -260,6 +264,8 @@ class HistoryConfig:
                 "RF_HQ_HISTORY_TAIL_WAIT_MAX_S", 30.0)),
             max_pending=max(4, _env_int("RF_HQ_HISTORY_MAX_PENDING", 48)),
             max_age_s=max(0.0, _env_float("RF_HQ_HISTORY_MAX_AGE_S", 300.0)),
+            ledger_max_terminal=max(16, _env_int(
+                "RF_HQ_LEDGER_MAX_TERMINAL", 128)),
         )
 
     def budget_por_camara(self, cameras: int) -> int:
@@ -1155,7 +1161,9 @@ class MainHistoryService:
             if path:
                 from motor.core.hq_request_ledger import HQRequestLedger
                 self.ledger = HQRequestLedger(
-                    str(path), clock=clock, max_retries=2, async_save=True)
+                    str(path), clock=clock, max_retries=2, async_save=True,
+                    max_terminal=int(getattr(
+                        self.cfg, "ledger_max_terminal", 128) or 128))
         self._delivered_acked: set[str] = set()
         # V4.11: trazabilidad por pase (embudo y motivo de cada pérdida).
         self._pass_trace: collections.OrderedDict = collections.OrderedDict()

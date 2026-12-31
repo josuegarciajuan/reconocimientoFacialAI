@@ -98,9 +98,26 @@ class RequestState:
     revision_hashes: tuple = ()
 
     def to_dict(self) -> dict:
-        d = dataclasses.asdict(self)
-        d["revision_hashes"] = list(self.revision_hashes)
-        return d
+        # V4.12: dict explícito en vez de `dataclasses.asdict` (recursivo y con
+        # genexpr sobre las tuplas). El ledger se serializa entero en cada
+        # guardado (hasta 1 vez/s): con ~2000 filas era el 9 % del GIL del
+        # runner (perfilado 31-dic).
+        return {
+            "request_id": self.request_id,
+            "revision": self.revision,
+            "state": self.state,
+            "window_start": self.window_start,
+            "window_end": self.window_end,
+            "camera_id": self.camera_id,
+            "session_key": self.session_key,
+            "reason": self.reason,
+            "attempts": self.attempts,
+            "ack_count": self.ack_count,
+            "published": self.published,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "revision_hashes": list(self.revision_hashes),
+        }
 
     @classmethod
     def from_dict(cls, d: dict) -> "RequestState":

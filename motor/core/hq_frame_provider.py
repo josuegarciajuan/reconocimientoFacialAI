@@ -1414,6 +1414,11 @@ class AnnexBParser:
         self._au = bytearray()
         self._au_vcl = False
         self._au_kf = False
+        # V4.12: estado de escaneo incremental (ver `feed`). `_scan` es la
+        # posición del búfer desde la que aún no se ha buscado un start code;
+        # `_en_nal` indica que el búfer EMPIEZA en un start code (NAL en curso).
+        self._scan = 0
+        self._en_nal = False
         # F4B-FIX4: lista de NALs de parámetros (bytes), no bytearray: el
         # código anterior hacía ``bytes(p)`` sobre enteros del bytearray y
         # generaba extradata de ceros (SPS/PPS perdidos → ffmpeg sin formato).
@@ -1444,22 +1449,48 @@ class AnnexBParser:
         self._au_kf = False
 
     def feed(self, chunk: bytes) -> list[dict]:
+        """Alimenta el parser y devuelve los NAL completados (V4.12).
+
+        Escaneo INCREMENTAL sobre el propio bytearray (el regex acepta buffer
+        protocol, sin copias intermedias): `_scan` recuerda por dónde se quedó
+        la búsqueda y `_en_nal` que el búfer empieza ya en un start code. Así
+        cada byte se escanea una sola vez aunque el NAL sea de 200 KB y llegue
+        en trozos de 64 KB. Antes se hacía `bytes(self._buf)` y `del
+        self._buf[:m2]` por CADA NAL y se reescaneaba el búfer entero en cada
+        lectura: era el 40 % del GIL de los hilos tap (perfilado 31-dic).
+        """
         self._buf.extend(chunk)
         salida: list[dict] = []
+        buf = self._buf
         while True:
-            # Parseo incremental: se busca desde el inicio del búfer solo lo
-            # necesario para el siguiente NAL completo (antes se reescaneaba
-            # todo el búfer desde 0 por cada NAL: coste cuadrático en Python).
-            data = bytes(self._buf)
-            m1 = _next_start(data)
-            if m1 is None:
-                break
-            m2 = _next_start(data, m1.end())
+            n = len(buf)
+            if not self._en_nal:
+                m1 = _next_start(buf, self._scan)
+                if m1 is None:
+                    # No hay start code: conservar los 3 últimos bytes (un
+                    # start code de 4 puede empezar en ellos) sin reescanear.
+                    self._scan = max(0, n - 3)
+                    break
+                ini = m1.start()
+                if ini > 0:
+                    del buf[:ini]
+                    self._scan = max(0, self._scan - ini)
+                    n = len(buf)
+                self._en_nal = True
+                # `_scan` queda tras el start code (3 o 4 bytes).
+                self._scan = m1.end() - m1.start()
+                continue
+            m2 = _next_start(buf, self._scan)
             if m2 is None:
+                self._scan = max(self._scan, n - 3)
                 break
-            nal = data[m1.start():m2.start()]
-            del self._buf[:m2.start()]
-            self._procesar_nal(nal, salida)
+            nal = bytes(buf[:m2.start()])
+            del buf[:m2.start()]
+            # El start code encontrado abre el SIGUIENTE NAL (queda en 0).
+            self._scan = m2.end() - m2.start()
+            self._en_nal = True
+            if nal:
+                self._procesar_nal(nal, salida)
         return salida
 
     def _procesar_nal(self, nal: bytes, salida: list) -> None:
@@ -1512,6 +1543,9 @@ class AnnexBParser:
             self._procesar_nal(nals[-1][2], salida)
         self._emit(salida)
         self._buf.clear()
+        # V4.12: reiniciar el estado de escaneo incremental.
+        self._scan = 0
+        self._en_nal = False
         return salida
 
 
@@ -1804,7 +1838,12 @@ class FFmpegPacketTap:
                 self._proc = proc
                 assert proc.stdout is not None
                 while not self._stop.is_set():
-                    chunk = proc.stdout.read(4096)
+                    # V4.12: lecturas de 64 KB (antes 4 KB). Un main de
+                    # 2560x1440 a 15 fps son ~500 KB/s: con 4 KB eran ~125
+                    # syscalls/s por cámara y otros tantos pases del parser
+                    # en Python (los taps eran el 80-100 % de la CPU del
+                    # runner). El parser ya no es cuadrático por NAL.
+                    chunk = proc.stdout.read(65536)
                     if not chunk:
                         break
                     salida = parser.feed(chunk)
