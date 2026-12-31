@@ -319,6 +319,49 @@ check_flags_expected "ojos/photo" "$CFG_OJOS_PHOTO" "$FLAGS_OBLIG_LOCAL" "$EXPEC
 check_flags_expected "ojos/clasificador" "$CFG_OJOS_CLASIF" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
 check_flags_expected "ojos/pipeline" "$CFG_OJOS_PIPE" "$FLAGS_OBLIG_LOCAL" "$EXPECTED_FLAGS"
 
+# --- V4.12: captura REAL en marcha (no basta con el servicio `active`) -------
+# El 29-dic rf-stream estuvo 18 h colgado con systemd en `active` y el smoke
+# pasó. Ahora se exige estado fresco, latido de inferencia vivo y cámaras con
+# fotogramas recientes en los locales que capturan.
+CAPTURE_PY='
+import json, os, sys, time
+path = sys.argv[1]
+try:
+    mtime = os.path.getmtime(path)
+    with open(path, encoding="utf-8") as fh:
+        st = json.load(fh)
+except Exception:
+    print("SIN_ESTADO")
+    raise SystemExit(0)
+age = round(time.time() - mtime, 1)
+hb = (st.get("heartbeat") or {}).get("inference_heartbeat_age_s")
+cf = (st.get("heartbeat") or {}).get("cameras_con_frames_30s")
+stop = bool((st.get("lifecycle") or {}).get("stopping"))
+print(json.dumps({"age_s": age, "hb_s": hb, "cams": cf, "stopping": stop}))
+'
+check_capture() {  # $1=prefijo $2=salida
+    local pfx="$1" out="$2"
+    if [ -z "$out" ] || [ "$out" = "SIN_ESTADO" ]; then
+        fail "$pfx sin estado de captura legible"
+        return 0
+    fi
+    CHECKS=$((CHECKS+1))
+    local bad
+    bad="$(printf '%s' "$out" | python3 -c "import json,sys
+d=json.load(sys.stdin); m=[]
+if (d.get('age_s') or 1e9) > 300: m.append('estado_obsoleto')
+hb=d.get('hb_s')
+if hb is None or float(hb) > 180: m.append('inferencia_sin_latido')
+cf=d.get('cams')
+if cf is not None and int(cf) < 1: m.append('sin_camaras_con_frames')
+print(','.join(m))" 2>/dev/null || echo error) "
+    log "[smoke] $pfx captura_real=$out"
+    [ -z "$bad" ] || fail "$pfx captura no saludable: $bad"
+}
+if [ -n "$LOCAL_MARKER_TS" ] && [ "$STANDBY_LOCAL" != "1" ] && [ -f "${DIR}/motor/logs/stream_status.json" ]; then
+    check_capture "ojos" "$(python3 -c "$CAPTURE_PY" "${DIR}/motor/logs/stream_status.json" 2>/dev/null || true)"
+fi
+
 # --- mail (prod por SSH, rol laboral: pipeline stream) ----------------------
 SSH=()
 PROD_HOST="$(env_get RF_PROD_HOST)"
@@ -420,49 +463,6 @@ if [ "${#SSH[@]}" -gt 0 ]; then
     if [ "$MON_MAIL" != "active" ]; then
         fail "mail: monitorizacion rf-v45-metrics.timer no activa ($MON_MAIL)"
     fi
-fi
-
-# --- V4.12: captura REAL en marcha (no basta con el servicio `active`) -------
-# El 29-dic rf-stream estuvo 18 h colgado con systemd en `active` y el smoke
-# pasó. Ahora se exige estado fresco, latido de inferencia vivo y cámaras con
-# fotogramas recientes en los locales que capturan.
-CAPTURE_PY='
-import json, os, sys, time
-path = sys.argv[1]
-try:
-    mtime = os.path.getmtime(path)
-    with open(path, encoding="utf-8") as fh:
-        st = json.load(fh)
-except Exception:
-    print("SIN_ESTADO")
-    raise SystemExit(0)
-age = round(time.time() - mtime, 1)
-hb = (st.get("heartbeat") or {}).get("inference_heartbeat_age_s")
-cf = (st.get("heartbeat") or {}).get("cameras_con_frames_30s")
-stop = bool((st.get("lifecycle") or {}).get("stopping"))
-print(json.dumps({"age_s": age, "hb_s": hb, "cams": cf, "stopping": stop}))
-'
-check_capture() {  # $1=prefijo $2=salida
-    local pfx="$1" out="$2"
-    if [ -z "$out" ] || [ "$out" = "SIN_ESTADO" ]; then
-        fail "$pfx sin estado de captura legible"
-        return 0
-    fi
-    CHECKS=$((CHECKS+1))
-    local bad
-    bad="$(printf '%s' "$out" | python3 -c "import json,sys
-d=json.load(sys.stdin); m=[]
-if (d.get('age_s') or 1e9) > 300: m.append('estado_obsoleto')
-hb=d.get('hb_s')
-if hb is None or float(hb) > 180: m.append('inferencia_sin_latido')
-cf=d.get('cams')
-if cf is not None and int(cf) < 1: m.append('sin_camaras_con_frames')
-print(','.join(m))" 2>/dev/null || echo error) "
-    log "[smoke] $pfx captura_real=$out"
-    [ -z "$bad" ] || fail "$pfx captura no saludable: $bad"
-}
-if [ -n "$LOCAL_MARKER_TS" ] && [ "$STANDBY_LOCAL" != "1" ] && [ -f "${DIR}/motor/logs/stream_status.json" ]; then
-    check_capture "ojos" "$(python3 -c "$CAPTURE_PY" "${DIR}/motor/logs/stream_status.json" 2>/dev/null || true)"
 fi
 
 # --- V4.6 F10: muestra reciente con metricas reales (si hay marcador) -------
