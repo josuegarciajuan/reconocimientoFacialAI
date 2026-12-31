@@ -60,6 +60,8 @@ Environment=RF_BEST_PHOTO_V3=1
 # V4.12: una cara <24 px REALES en el substream no crea ficha (antes se escalaba
 # x2,7 y pasaba por 54 px del principal).
 Environment=RF_IDENTITY_BIRTH_MIN_STREAM_SIDE=24
+# V4.12: recuperación multiframe durable (el worker ya escribe y consume el spool).
+Environment=RF_RECOVERY_SPOOL_ROOT=/root/reconocimientoFacial/motor/recovery_spool
 # V3/F10: rollback temporal por regresión en producción (health=degraded por
 # latencia p95 al aplicar derivados). A 0 hasta revisar coste/latencia.
 # V4/S01: OFF global explícito (master + alias).
