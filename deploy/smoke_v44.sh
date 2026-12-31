@@ -354,7 +354,7 @@ hb=d.get('hb_s')
 if hb is None or float(hb) > 180: m.append('inferencia_sin_latido')
 cf=d.get('cams')
 if cf is not None and int(cf) < 1: m.append('sin_camaras_con_frames')
-print(','.join(m))" 2>/dev/null || echo error) "
+print(','.join(m))" 2>/dev/null || echo error)"
     log "[smoke] $pfx captura_real=$out"
     [ -z "$bad" ] || fail "$pfx captura no saludable: $bad"
 }
