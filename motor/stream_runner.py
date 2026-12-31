@@ -792,6 +792,7 @@ class StreamRunner:
                 sub_jpeg_provider=self._hq_history_sub_jpeg,
                 ledger_path=ledger_path)
             svc._analyzer = self._hq_history_analyzer
+            svc._analyzer_crop = self._hq_history_analyzer_crop
             info = svc.start(specs)
             self.hq_history_service = svc
             self._hq_history_start_info = info
@@ -904,6 +905,21 @@ class StreamRunner:
         except Exception:  # noqa: BLE001
             return None
 
+    def _hq_history_analyzer_crop(self, img):
+        """Analizador para RECORTES de región (V4.12).
+
+        `_analizar_region_nativa` recorta la zona del pase a resolución nativa:
+        pasarle el detector del frame completo (1280) la ampliaba sin ganar
+        nada y costaba ~4x por cada ventana. Con `crop_det_size` (640) la cara
+        del recorte queda igual de visible y el coste baja.
+        """
+        ds = 640
+        try:
+            ds = int(getattr(self._capture_cfg(), "crop_det_size", 640) or 640)
+        except Exception:  # noqa: BLE001 — sin config se usa el valor seguro
+            ds = 640
+        return StreamRunner._hq_history_detect(self, img, ds)
+
     def _hq_history_analyzer(self, img):
         """Analizador REAL (modelo compartido del worker) para frames del main.
 
@@ -913,6 +929,14 @@ class StreamRunner:
         = ``(1280, 1280)`` -> TypeError, atrapado por ``except Exception:
         return []``: el detector NUNCA se ejecutaba y toda imagen parecía vacía.
         """
+        w = getattr(self, "inference_worker", None)
+        ds = getattr(w, "det_size_high", 1280) if w is not None else 1280
+        # Llamada por la clase: los dobles de prueba del runner son objetos
+        # ligeros (`SimpleNamespace`) con `inference_worker` y nada más.
+        return StreamRunner._hq_history_detect(self, img, ds or 1280)
+
+    def _hq_history_detect(self, img, det_size):
+        """Detección de la ventana histórica con resultado TIPADO."""
         from motor.core.hq_history import (
             DETECTOR_INTERNAL_ERROR, DETECTOR_INVALID_CONFIG,
             DETECTOR_INVALID_FRAME, DETECTOR_OK_EMPTY, DETECTOR_OK_FACES,
@@ -927,7 +951,7 @@ class StreamRunner:
             return detector_outcome(status=DETECTOR_INVALID_FRAME,
                                     error="frame_invalido")
         try:
-            ds = detector_size_scalar(getattr(w, "det_size_high", 1280) or 1280)
+            ds = detector_size_scalar(det_size or 1280)
         except InvalidDetectorSize as exc:
             return detector_outcome(status=DETECTOR_INVALID_CONFIG,
                                     error=str(exc),

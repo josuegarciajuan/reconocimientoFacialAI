@@ -163,7 +163,11 @@ class _FakeRing:
 
     def snapshot_decodificable_detalle(self, t0, t1, **kw):
         self.calls += 1
-        if self.calls < 2:
+        # V4.12: `submit` consulta el búfer una vez (rechazo temprano de
+        # ventanas sin keyframe), así que la primera consulta del RESOLUTOR es
+        # la 2ª llamada. Se devuelve waiting_tail en las dos primeras para que
+        # el resolutor siga ejercitando el reintento AC03.
+        if self.calls < 3:
             return {"ok": False, "motivo": "waiting_tail"}
         return {
             "ok": True, "motivo": "", "codec": "mjpeg",
@@ -254,17 +258,20 @@ def test_cola_drena_todas_las_solicitudes():
         tap_factory=lambda url, cb, name="x": SimpleNamespace(
             start=lambda: None, stop=lambda: None))
     try:
-        svc.start([{"camera_id": "1", "local_id": 1,
-                    "url": "http://b:8111/c/1"}])
-        svc.buffers["1"] = _OkRing(jpg)
         N = 6
+        # V4.12: una sola petición viva por cámara. Para ejercitar el drenaje
+        # de la COLA (AC12) se usa una cámara distinta por solicitud: con la
+        # misma cámara, la 2ª sería rechazada como `rejected_cam_busy`.
+        svc.start([{"camera_id": str(1 + i), "local_id": 1,
+                    "url": f"http://b:8111/c/{1 + i}"} for i in range(N)])
         for i in range(N):
-            # Ventanas secuenciales (no simultáneas): el objeto de esta prueba
-            # es el drenaje de la cola, no la asociación global 1:1 (AC06).
+            svc.buffers[str(1 + i)] = _OkRing(jpg)
+        for i in range(N):
             base = 990.0 + i * 10.0
             req = PassRequest(
-                request_id=f"r{i}", local_id=1, camera_id="1",
-                event_id=f"e{i}", session_key=f"1:1:{i}", track_id=str(i),
+                request_id=f"r{i}", local_id=1, camera_id=str(1 + i),
+                event_id=f"e{i}", session_key=f"1:{1 + i}:{i}",
+                track_id=str(i),
                 first_ts=base, last_ts=base + 1.0, frame_idx=1,
                 frame_sha256="h" * 64, frame_bytes=100, ref_size=(64, 48),
                 roi_norm=(0.1, 0.1, 0.8, 0.8), samples=())
@@ -397,23 +404,34 @@ def _service_for_assoc(delivered):
 
 
 def test_dos_pistas_simultaneas_una_cara_no_se_confirman():
+    """Dos pistas simultáneas de la misma cámara no confirman ambas.
+
+    V4.12: la política es UNA petición viva por cámara, así que la primera
+    entra y la segunda se rechaza en la admisión (`rejected_cam_busy`). Antes
+    entraban las dos y la asociación global 1:1 marcaba ambigua la cara común.
+    """
     delivered = []
     svc = _service_for_assoc(delivered)
     try:
+        reqs = []
         for name in ("A", "B"):
-            req = PassRequest(
+            reqs.append(PassRequest(
                 request_id=name, local_id=1, camera_id="1", event_id=name,
                 session_key=f"1:1:{name}", track_id=name,
                 first_ts=990.0, last_ts=991.0, frame_idx=1,
                 frame_sha256="h" * 64, frame_bytes=100, ref_size=(64, 48),
-                roi_norm=(0.1, 0.1, 0.7, 0.7), samples=())
-            assert svc.submit(req)["admitted"] is True
+                roi_norm=(0.1, 0.1, 0.7, 0.7), samples=()))
+        assert svc.submit(reqs[0])["admitted"] is True
+        segundo = svc.submit(reqs[1])
+        assert segundo["admitted"] is False
+        assert segundo["status"] == "rejected_cam_busy"
         deadline = time.time() + 5.0
-        while time.time() < deadline and svc._queue.qsize() > 0:
+        while time.time() < deadline and len(delivered) < 1:
             time.sleep(0.02)
-        time.sleep(0.3)
-        assert delivered == [], "la misma cara no puede confirmar dos pistas"
-        assert int(svc.counters.get("hq_association_ambiguous", 0)) >= 2
+        time.sleep(0.2)
+        # Solo la pista admitida puede confirmarse.
+        assert [d[0] for d in delivered] == ["A"]
+        assert int(svc.counters.get("hq_rejected_cam_busy", 0)) >= 1
     finally:
         svc.stop()
 
