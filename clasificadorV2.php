@@ -295,6 +295,15 @@ function procesa_foto($ruta, $elemento) {
         // Sidecar presente pero no utilizable: se continúa con la ruta clásica.
     }
 
+    // V4.12: 'sin_rostro' es una CARPETA de evidencia de pases sin identidad
+    // resuelta, NO una persona. Si el sidecar no era utilizable, la ruta
+    // clásica creaba una persona fantasma con cod_interno='sin_rostro' y su
+    // estancia (caso real: persona 408, 29-dic 09:55). No se crea nunca.
+    if (strtolower(trim((string)$persona)) === "sin_rostro") {
+        error_log("[clasificadorV2] evidencia sin_rostro sin sidecar utilizable: no se crea persona ($elemento)");
+        return;
+    }
+
     $p = DB::selectOne("SELECT id FROM personas WHERE cod_interno = ?", [$persona]);
     if (!$p) {
         // persona nueva
