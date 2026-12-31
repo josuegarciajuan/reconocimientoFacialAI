@@ -140,6 +140,22 @@ def birth_gate(*, observations, rep,
         checks["motivo_calidad"] = why_q
         return BirthGateResult(DENY, why_q, checks, age_s=age_s)
 
+    # V4.12: tamaño REAL en el stream analizado. El lado equivalente del
+    # principal (x escala) no añade información: una cara de 20 px en el
+    # substream no debe crear una ficha aunque se muestre como 54 px.
+    try:
+        stream_side = float(getattr(rep, "face_side_stream", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        stream_side = 0.0
+    min_stream = float(getattr(cfg, "identity_birth_min_stream_side", 0.0)
+                       or 0.0)
+    if stream_side > 0.0:
+        checks["lado_stream"] = round(stream_side, 1)
+    if (not profile_only and stream_side > 0.0 and min_stream > 0.0
+            and stream_side < min_stream):
+        return BirthGateResult(DENY, "cara_pequena_stream", checks,
+                               age_s=age_s)
+
     if not bool(getattr(cfg, "birth_gate", True)):
         checks["gate"] = "off"
         return BirthGateResult(ALLOW, "gate_off", checks, age_s=age_s)
